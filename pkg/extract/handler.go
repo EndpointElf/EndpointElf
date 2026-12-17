@@ -1,0 +1,1287 @@
+package extract
+
+import (
+	"go/ast"
+	"go/token"
+	"go/types"
+	"net/http"
+	"strconv"
+	"strings"
+
+	"golang.org/x/tools/go/packages"
+)
+
+const maxHandlerDepth = 8
+
+type handlerInfo struct {
+	params    []Param
+	body      *Body
+	responses []Response
+	methods   []string
+}
+
+type resolvedHandler struct {
+	pkg  *packages.Package
+	file *ast.File
+	body *ast.BlockStmt
+	fn   ast.Node
+	name string
+}
+
+func (p *Program) inspectHandler(pkg *packages.Package, expr ast.Expr, schemas map[string]*Schema) handlerInfo {
+	var info handlerInfo
+	visited := make(map[string]bool)
+	for _, h := range p.resolveHandler(pkg, expr, 0) {
+		got := p.inspectResolved(h, schemas, visited, 0)
+		info.params = mergeParams(info.params, got.params)
+		if info.body == nil {
+			info.body = got.body
+		}
+		info.responses = mergeResponses(info.responses, got.responses)
+		info.methods = unique(append(info.methods, got.methods...))
+	}
+	if len(info.responses) == 0 {
+		info.responses = []Response{{
+			Status:      http.StatusOK,
+			Description: statusText(http.StatusOK),
+		}}
+	}
+	return info
+}
+
+func (p *Program) inspectResolved(h resolvedHandler, schemas map[string]*Schema, visited map[string]bool, depth int) handlerInfo {
+	var info handlerInfo
+	if h.body == nil || depth > maxHandlerDepth {
+		return info
+	}
+	key := h.pkg.PkgPath + ":" + h.name + ":" + strconv.Itoa(int(h.body.Pos()))
+	if visited[key] {
+		return info
+	}
+	visited[key] = true
+
+	wName, rName := writerRequestNames(h.fn)
+	in := &inspector{
+		p:           p,
+		pkg:         h.pkg,
+		file:        h.file,
+		schemas:     schemas,
+		visited:     visited,
+		wName:       wName,
+		rName:       rName,
+		depth:       depth,
+		encoderVars: map[string]string{},
+		marshalVars: map[string]*Body{},
+		valueVars:   map[string]ast.Expr{},
+	}
+	in.walkBlock(h.body)
+	info.params = in.params
+	info.body = in.reqBody
+	info.responses = in.responses
+	info.methods = unique(in.methods)
+	return info
+}
+
+func writerRequestNames(fn ast.Node) (wName, rName string) {
+	var fields []*ast.Field
+	switch n := fn.(type) {
+	case *ast.FuncDecl:
+		if n.Type != nil && n.Type.Params != nil {
+			fields = n.Type.Params.List
+		}
+	case *ast.FuncLit:
+		if n.Type != nil && n.Type.Params != nil {
+			fields = n.Type.Params.List
+		}
+	}
+	// Prefer typed matches; fall back to the conventional (w, r) pair.
+	type param struct {
+		name string
+		typ  ast.Expr
+	}
+	var params []param
+	for _, f := range fields {
+		for _, n := range f.Names {
+			params = append(params, param{name: n.Name, typ: f.Type})
+		}
+		if len(f.Names) == 0 {
+			params = append(params, param{typ: f.Type})
+		}
+	}
+	for _, p := range params {
+		if isWriterTypeExpr(p.typ) && wName == "" {
+			wName = p.name
+		}
+		if isRequestTypeExpr(p.typ) && rName == "" {
+			rName = p.name
+		}
+	}
+	if wName == "" || rName == "" {
+		// Skip receiver; pick first two remaining names.
+		names := make([]string, 0, len(params))
+		for _, p := range params {
+			if p.name != "" && p.name != "_" {
+				names = append(names, p.name)
+			}
+		}
+		if wName == "" && len(names) > 0 {
+			wName = names[0]
+		}
+		if rName == "" && len(names) > 1 {
+			rName = names[1]
+		}
+	}
+	if wName == "" {
+		wName = "w"
+	}
+	if rName == "" {
+		rName = "r"
+	}
+	return wName, rName
+}
+
+func isWriterTypeExpr(expr ast.Expr) bool {
+	switch t := expr.(type) {
+	case *ast.SelectorExpr:
+		return t.Sel.Name == "ResponseWriter"
+	case *ast.Ident:
+		return t.Name == "ResponseWriter"
+	}
+	return false
+}
+
+func isRequestTypeExpr(expr ast.Expr) bool {
+	switch t := expr.(type) {
+	case *ast.StarExpr:
+		return isRequestTypeExpr(t.X)
+	case *ast.SelectorExpr:
+		return t.Sel.Name == "Request"
+	case *ast.Ident:
+		return t.Name == "Request"
+	}
+	return false
+}
+
+type inspector struct {
+	p       *Program
+	pkg     *packages.Package
+	file    *ast.File
+	schemas map[string]*Schema
+	visited map[string]bool
+	wName   string
+	rName   string
+	depth   int
+
+	headers   []Header
+	params    []Param
+	reqBody   *Body
+	responses []Response
+	methods   []string
+	sawWrite  bool
+
+	encoderVars map[string]string
+	marshalVars map[string]*Body
+	valueVars   map[string]ast.Expr
+}
+
+func (in *inspector) walkBlock(block *ast.BlockStmt) {
+	if block == nil {
+		return
+	}
+	for _, stmt := range block.List {
+		in.walkStmt(stmt)
+	}
+}
+
+func (in *inspector) walkStmt(stmt ast.Stmt) {
+	switch s := stmt.(type) {
+	case *ast.ExprStmt:
+		in.walkExpr(s.X)
+	case *ast.AssignStmt:
+		for _, rhs := range s.Rhs {
+			in.walkExpr(rhs)
+		}
+		in.recordAssign(s)
+	case *ast.DeclStmt:
+		if gd, ok := s.Decl.(*ast.GenDecl); ok && gd.Tok == token.VAR {
+			for _, spec := range gd.Specs {
+				if vs, ok := spec.(*ast.ValueSpec); ok {
+					for _, v := range vs.Values {
+						in.walkExpr(v)
+					}
+				}
+			}
+		}
+	case *ast.ReturnStmt:
+		for _, r := range s.Results {
+			in.walkExpr(r)
+		}
+	case *ast.IfStmt:
+		if s.Init != nil {
+			in.walkStmt(s.Init)
+		}
+		in.walkExpr(s.Cond)
+		in.walkBlock(s.Body)
+		if s.Else != nil {
+			in.walkStmt(s.Else)
+		}
+	case *ast.BlockStmt:
+		in.walkBlock(s)
+	case *ast.SwitchStmt:
+		if s.Init != nil {
+			in.walkStmt(s.Init)
+		}
+		in.walkExpr(s.Tag)
+		if s.Body != nil {
+			for _, stmt := range s.Body.List {
+				if cc, ok := stmt.(*ast.CaseClause); ok {
+					for _, e := range cc.List {
+						if m, ok := in.p.methodValue(in.pkg, e); ok {
+							in.methods = append(in.methods, m)
+						}
+					}
+					for _, b := range cc.Body {
+						in.walkStmt(b)
+					}
+				}
+			}
+		}
+	case *ast.TypeSwitchStmt:
+		if s.Init != nil {
+			in.walkStmt(s.Init)
+		}
+		if s.Body != nil {
+			for _, stmt := range s.Body.List {
+				if cc, ok := stmt.(*ast.CaseClause); ok {
+					for _, b := range cc.Body {
+						in.walkStmt(b)
+					}
+				}
+			}
+		}
+	case *ast.RangeStmt:
+		in.walkBlock(s.Body)
+	case *ast.ForStmt:
+		in.walkBlock(s.Body)
+	case *ast.GoStmt:
+		in.walkExpr(s.Call)
+	case *ast.DeferStmt:
+		in.walkExpr(s.Call)
+	}
+}
+
+func (in *inspector) walkExpr(expr ast.Expr) {
+	if expr == nil {
+		return
+	}
+	switch e := expr.(type) {
+	case *ast.CallExpr:
+		in.handleCall(e)
+	case *ast.FuncLit:
+		// Nested handler / middleware callback.
+		child := in.p.inspectResolved(resolvedHandler{
+			pkg:  in.pkg,
+			file: in.file,
+			body: e.Body,
+			fn:   e,
+			name: "funcLit",
+		}, in.schemas, in.visited, in.depth+1)
+		in.mergeChild(child)
+	case *ast.ParenExpr:
+		in.walkExpr(e.X)
+	case *ast.UnaryExpr:
+		in.walkExpr(e.X)
+	case *ast.BinaryExpr:
+		in.observeMethodCompare(e)
+		in.walkExpr(e.X)
+		in.walkExpr(e.Y)
+	case *ast.SelectorExpr:
+		in.observeSelector(e)
+	case *ast.IndexExpr:
+		in.observeIndex(e)
+		in.walkExpr(e.X)
+		in.walkExpr(e.Index)
+	}
+}
+
+func (in *inspector) mergeChild(child handlerInfo) {
+	in.params = mergeParams(in.params, child.params)
+	if in.reqBody == nil {
+		in.reqBody = child.body
+	}
+	in.responses = mergeResponses(in.responses, child.responses)
+	in.methods = unique(append(in.methods, child.methods...))
+	if len(child.responses) > 0 {
+		in.sawWrite = true
+	}
+}
+
+func (in *inspector) handleCall(call *ast.CallExpr) {
+	sc := in.p.resolveCall(in.pkg, call)
+
+	// w.Header().Set / Add
+	if sc.Name == "Set" || sc.Name == "Add" {
+		if in.isHeaderSet(call) {
+			if len(sc.Args) >= 2 {
+				key, ok := in.p.stringValue(in.pkg, sc.Args[0])
+				if ok {
+					val, _ := in.p.stringValue(in.pkg, sc.Args[1])
+					in.addHeader(key, val)
+				}
+			}
+			return
+		}
+	}
+
+	// w.WriteHeader(code)
+	if sc.Name == "WriteHeader" && in.isWriterRecv(sc.RecvExpr) && len(sc.Args) == 1 {
+		if code, ok := in.p.intValue(in.pkg, sc.Args[0]); ok && code > 0 {
+			in.addResponse(code, nil)
+		}
+		return
+	}
+
+	// w.Write(...) — implicit 200 if no status written yet on this path.
+	if sc.Name == "Write" && in.isWriterRecv(sc.RecvExpr) {
+		var body *Body
+		if len(sc.Args) > 0 {
+			body = in.bodyFromWriteArg(sc.Args[0])
+		}
+		if !in.sawWrite {
+			in.addResponse(http.StatusOK, body)
+		} else if body != nil {
+			in.attachBody(body)
+		}
+		return
+	}
+
+	// http.Error(w, msg, code)
+	if sc.Name == "Error" && (sc.PkgPath == pkgNetHTTP || sc.PkgPath == "") && len(sc.Args) >= 3 {
+		if code, ok := in.p.intValue(in.pkg, sc.Args[2]); ok {
+			msg, _ := in.p.stringValue(in.pkg, sc.Args[1])
+			in.addResponse(code, &Body{
+				ContentType: "text/plain",
+				Schema:      &Schema{Type: "string"},
+				Example:     nonempty(msg),
+			})
+		}
+		return
+	}
+
+	// http.NotFound(w, r)
+	if sc.Name == "NotFound" && (sc.PkgPath == pkgNetHTTP || sc.PkgPath == "") {
+		in.addResponse(http.StatusNotFound, &Body{ContentType: "text/plain", Schema: &Schema{Type: "string"}})
+		return
+	}
+
+	// http.Redirect(w, r, url, code)
+	if sc.Name == "Redirect" && (sc.PkgPath == pkgNetHTTP || sc.PkgPath == "") && len(sc.Args) >= 4 {
+		if code, ok := in.p.intValue(in.pkg, sc.Args[3]); ok {
+			loc, _ := in.p.stringValue(in.pkg, sc.Args[2])
+			if loc != "" {
+				in.addHeader("Location", loc)
+			}
+			in.addResponse(code, nil)
+		}
+		return
+	}
+
+	// json.NewEncoder(w).Encode(x) / enc.Encode(x)
+	if sc.Name == "Encode" {
+		if body := in.bodyFromEncode(call, sc); body != nil {
+			if !in.sawWrite {
+				in.addResponse(http.StatusOK, body)
+			} else {
+				in.attachBody(body)
+			}
+			if body.ContentType != "" {
+				in.addHeader("Content-Type", body.ContentType)
+			}
+		}
+		for _, a := range call.Args {
+			in.walkExpr(a)
+		}
+		return
+	}
+
+	// json.Marshal / xml.Marshal used as a call (also recorded on assign).
+	if sc.Name == "Marshal" || sc.Name == "MarshalIndent" {
+		if body := in.bodyFromMarshal(call, sc); body != nil {
+			// Keep walking; assignment records the buffer for a later Write.
+			_ = body
+		}
+	}
+
+	// json.NewDecoder(r.Body).Decode(&x)
+	if sc.Name == "Decode" && len(sc.Args) >= 1 {
+		if ct, sch := in.decodeSchema(call); ct != "" {
+			in.reqBody = &Body{ContentType: ct, Schema: sch, Required: true}
+		}
+		in.walkExpr(sc.Args[0])
+		return
+	}
+
+	// r.Header.Get / Values
+	if (sc.Name == "Get" || sc.Name == "Values") && in.isRequestHeader(sc.RecvExpr) && len(sc.Args) >= 1 {
+		if key, ok := in.p.stringValue(in.pkg, sc.Args[0]); ok {
+			in.params = mergeParams(in.params, []Param{{
+				Name:     http.CanonicalHeaderKey(key),
+				In:       InHeader,
+				Required: false,
+				Schema:   &Schema{Type: "string"},
+			}})
+		}
+		return
+	}
+
+	// r.URL.Query().Get / Has
+	if (sc.Name == "Get" || sc.Name == "Has") && in.isRequestQuery(sc.RecvExpr) && len(sc.Args) >= 1 {
+		if key, ok := in.p.stringValue(in.pkg, sc.Args[0]); ok {
+			in.params = mergeParams(in.params, []Param{{
+				Name:   key,
+				In:     InQuery,
+				Schema: &Schema{Type: "string"},
+			}})
+		}
+		return
+	}
+
+	// r.FormValue / PostFormValue / PathValue
+	if (sc.Name == "FormValue" || sc.Name == "PostFormValue" || sc.Name == "PathValue") && in.isRequestIdent(sc.RecvExpr) && len(sc.Args) >= 1 {
+		if key, ok := in.p.stringValue(in.pkg, sc.Args[0]); ok {
+			loc := InQuery
+			req := false
+			if sc.Name == "PathValue" {
+				loc = InPath
+				req = true
+			}
+			if sc.Name == "PostFormValue" {
+				loc = InQuery
+			}
+			in.params = mergeParams(in.params, []Param{
+				{Name: key, In: loc, Required: req, Schema: &Schema{Type: "string"}},
+			})
+		}
+		return
+	}
+
+	// mux.Vars(r)["id"] is handled via IndexExpr; mux.Vars itself is a call.
+	if sc.Name == "Vars" && (sc.PkgPath == pkgGorillaMux || sc.PkgPath == "") {
+		return
+	}
+
+	// fmt.Fprint/Fprintf/Fprintln to w → implicit 200
+	if strings.HasPrefix(sc.Name, "Fprint") && (sc.PkgPath == pkgFmt || sc.PkgPath == "") {
+		if len(sc.Args) > 0 && in.isWriterRecv(sc.Args[0]) {
+			body := in.bodyFromPrint(sc)
+			if !in.sawWrite {
+				in.addResponse(http.StatusOK, body)
+			} else {
+				in.attachBody(body)
+			}
+		}
+		return
+	}
+
+	// io.WriteString(w, ...)
+	if sc.Name == "WriteString" && (sc.PkgPath == pkgIO || sc.PkgPath == "") {
+		if len(sc.Args) > 0 && in.isWriterRecv(sc.Args[0]) {
+			var ex any
+			if len(sc.Args) > 1 {
+				ex = in.p.exampleFromExpr(in.pkg, sc.Args[1])
+			}
+			body := &Body{ContentType: in.preferredContentType("text/plain"), Schema: &Schema{Type: "string"}, Example: ex}
+			if !in.sawWrite {
+				in.addResponse(http.StatusOK, body)
+			} else {
+				in.attachBody(body)
+			}
+		}
+		return
+	}
+
+	// Recurse into FuncLit arguments (middleware).
+	for _, a := range sc.Args {
+		if lit, ok := a.(*ast.FuncLit); ok {
+			in.walkExpr(lit)
+		}
+	}
+
+	// Recurse into callees that take a ResponseWriter.
+	in.inspectCallee(call, sc)
+}
+
+func (in *inspector) inspectCallee(call *ast.CallExpr, sc staticCall) {
+	if in.depth >= maxHandlerDepth {
+		return
+	}
+	// Don't follow well-known stdlib helpers we already handled.
+	if sc.PkgPath == pkgNetHTTP || sc.PkgPath == pkgEncodingJSON || sc.PkgPath == pkgEncodingXML || sc.PkgPath == pkgFmt || sc.PkgPath == pkgIO {
+		return
+	}
+	targets := in.p.resolveHandler(in.pkg, call.Fun, in.depth+1)
+	if len(targets) == 0 {
+		// Factory-style: foo() where foo returns a handler? Already resolved at registration.
+		// Try resolving the call itself if Fun is an ident/selector of a function.
+		if obj := in.p.objectOf(in.pkg, call.Fun); obj != nil {
+			if fn, ok := obj.(*types.Func); ok {
+				if pkg, decl := in.p.findFuncDecl(fn); decl != nil && decl.Body != nil {
+					targets = []resolvedHandler{{
+						pkg:  pkg,
+						file: in.p.fileContaining(pkg, decl.Pos()),
+						body: decl.Body,
+						fn:   decl,
+						name: decl.Name.Name,
+					}}
+				}
+			}
+		}
+	}
+	for _, h := range targets {
+		child := in.p.inspectResolved(h, in.schemas, in.visited, in.depth+1)
+		in.mergeChild(child)
+	}
+}
+
+func (in *inspector) recordAssign(stmt *ast.AssignStmt) {
+	if in.encoderVars == nil {
+		in.encoderVars = map[string]string{}
+	}
+	if in.marshalVars == nil {
+		in.marshalVars = map[string]*Body{}
+	}
+	if in.valueVars == nil {
+		in.valueVars = map[string]ast.Expr{}
+	}
+	if len(stmt.Lhs) == 0 || len(stmt.Rhs) == 0 {
+		return
+	}
+	ident, ok := stmt.Lhs[0].(*ast.Ident)
+	if !ok || ident.Name == "_" {
+		return
+	}
+	in.valueVars[ident.Name] = stmt.Rhs[0]
+	call, ok := stmt.Rhs[0].(*ast.CallExpr)
+	if !ok {
+		return
+	}
+	sc := in.p.resolveCall(in.pkg, call)
+	switch sc.Name {
+	case "NewEncoder":
+		if ct := in.codecContentType(sc, call); ct != "" {
+			in.encoderVars[ident.Name] = ct
+		}
+	case "Marshal", "MarshalIndent":
+		if body := in.bodyFromMarshal(call, sc); body != nil {
+			in.marshalVars[ident.Name] = body
+		}
+	}
+}
+
+func (in *inspector) bodyFromEncode(call *ast.CallExpr, sc staticCall) *Body {
+	ct := ""
+	if sc.PkgPath == pkgEncodingJSON {
+		ct = "application/json"
+	} else if sc.PkgPath == pkgEncodingXML {
+		ct = "application/xml"
+	}
+	if ct == "" {
+		if inner, ok := sc.RecvExpr.(*ast.CallExpr); ok {
+			ct = in.codecContentType(in.p.resolveCall(in.pkg, inner), inner)
+		}
+	}
+	if ct == "" {
+		if ident, ok := sc.RecvExpr.(*ast.Ident); ok {
+			ct = in.encoderVars[ident.Name]
+		}
+	}
+	if ct == "" {
+		ct = in.encodeSchemaContentType(call)
+	}
+	if ct == "" || len(call.Args) == 0 {
+		return nil
+	}
+	arg := in.resolveValue(call.Args[0])
+	tag := tagForContentType(ct)
+	return in.finishBody(&Body{
+		ContentType: in.preferredContentType(ct),
+		Schema:      in.p.schemaOf(in.p.typeOf(in.pkg, call.Args[0]), in.schemas),
+		Example:     in.p.exampleFromExprTag(in.pkg, arg, tag),
+	})
+}
+
+func (in *inspector) finishBody(body *Body) *Body {
+	if body == nil {
+		return nil
+	}
+	if !exampleMatches(body.Example, body.Schema, in.schemas) {
+		body.Example = nil
+	}
+	return body
+}
+
+func (in *inspector) resolveValue(expr ast.Expr) ast.Expr {
+	ident, ok := expr.(*ast.Ident)
+	if !ok || in.valueVars == nil {
+		return expr
+	}
+	if alt, ok := in.valueVars[ident.Name]; ok && alt != nil {
+		return alt
+	}
+	return expr
+}
+
+func (in *inspector) encodeSchemaContentType(call *ast.CallExpr) string {
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok {
+		return ""
+	}
+	inner, ok := sel.X.(*ast.CallExpr)
+	if !ok {
+		return ""
+	}
+	return in.codecContentType(in.p.resolveCall(in.pkg, inner), inner)
+}
+
+func (in *inspector) bodyFromMarshal(call *ast.CallExpr, sc staticCall) *Body {
+	ct := in.codecContentType(sc, call)
+	if ct == "" || len(call.Args) == 0 {
+		return nil
+	}
+	arg := call.Args[0]
+	return in.finishBody(&Body{
+		ContentType: ct,
+		Schema:      in.p.schemaOf(in.p.typeOf(in.pkg, arg), in.schemas),
+		Example:     in.p.exampleFromExprTag(in.pkg, in.resolveValue(arg), tagForContentType(ct)),
+	})
+}
+
+func (in *inspector) codecContentType(sc staticCall, call *ast.CallExpr) string {
+	switch sc.PkgPath {
+	case pkgEncodingJSON:
+		return "application/json"
+	case pkgEncodingXML:
+		return "application/xml"
+	}
+	fun := call.Fun
+	if sel, ok := fun.(*ast.SelectorExpr); ok {
+		if in.p.isPkgName(in.pkg, sel.X, pkgEncodingJSON) {
+			return "application/json"
+		}
+		if in.p.isPkgName(in.pkg, sel.X, pkgEncodingXML) {
+			return "application/xml"
+		}
+		if ident, ok := sel.X.(*ast.Ident); ok {
+			switch ident.Name {
+			case "json":
+				return "application/json"
+			case "xml":
+				return "application/xml"
+			}
+		}
+	}
+	return ""
+}
+
+func (in *inspector) decodeSchema(call *ast.CallExpr) (contentType string, schema *Schema) {
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok {
+		return "", nil
+	}
+	inner, ok := sel.X.(*ast.CallExpr)
+	if !ok {
+		return "", nil
+	}
+	contentType = in.codecContentType(in.p.resolveCall(in.pkg, inner), inner)
+	if contentType == "" || len(call.Args) == 0 {
+		return contentType, nil
+	}
+	t := in.p.typeOf(in.pkg, call.Args[0])
+	if ptr, ok := t.(*types.Pointer); ok {
+		t = ptr.Elem()
+	}
+	return contentType, in.p.schemaOf(t, in.schemas)
+}
+
+func (in *inspector) bodyFromWriteArg(arg ast.Expr) *Body {
+	if ident, ok := arg.(*ast.Ident); ok {
+		if body, ok := in.marshalVars[ident.Name]; ok && body != nil {
+			cp := *body
+			cp.ContentType = in.preferredContentType(cp.ContentType)
+			return &cp
+		}
+	}
+	ex := in.p.exampleFromExpr(in.pkg, arg)
+	if s, ok := ex.(string); ok && s != "" {
+		ct := in.preferredContentType(guessContentType(s))
+		sch := &Schema{Type: "string"}
+		if ct == "application/json" || ct == "application/xml" {
+			sch = &Schema{Type: "object"}
+		}
+		return in.finishBody(&Body{ContentType: ct, Schema: sch, Example: s})
+	}
+	if ct := in.headerContentType(); ct != "" {
+		return &Body{ContentType: ct, Schema: &Schema{Type: "string"}}
+	}
+	return nil
+}
+
+func (in *inspector) bodyFromPrint(sc staticCall) *Body {
+	var ex any
+	if sc.Name == "Fprint" || sc.Name == "Fprintln" {
+		if len(sc.Args) >= 2 {
+			ex = in.p.exampleFromExpr(in.pkg, sc.Args[1])
+		}
+	} else if sc.Name == "Fprintf" && len(sc.Args) >= 2 {
+		if format, ok := in.p.stringValue(in.pkg, sc.Args[1]); ok && !strings.Contains(format, "%") {
+			ex = format
+		}
+	}
+	return in.finishBody(&Body{
+		ContentType: in.preferredContentType("text/plain"),
+		Schema:      &Schema{Type: "string"},
+		Example:     ex,
+	})
+}
+
+func (in *inspector) headerContentType() string {
+	for _, h := range in.headers {
+		if strings.EqualFold(h.Name, "Content-Type") && h.Description != "" {
+			return normalizeContentType(h.Description)
+		}
+	}
+	return ""
+}
+
+func (in *inspector) preferredContentType(fallback string) string {
+	if ct := in.headerContentType(); ct != "" {
+		return ct
+	}
+	return fallback
+}
+
+func tagForContentType(ct string) string {
+	if strings.Contains(ct, "xml") {
+		return "xml"
+	}
+	return "json"
+}
+
+func nonempty(s string) any {
+	if s == "" {
+		return nil
+	}
+	return s
+}
+
+func (in *inspector) addHeader(key, value string) {
+	key = http.CanonicalHeaderKey(key)
+	if key == "" {
+		return
+	}
+	for i, h := range in.headers {
+		if strings.EqualFold(h.Name, key) {
+			if value != "" && h.Description == "" {
+				in.headers[i].Description = value
+			}
+			return
+		}
+	}
+	in.headers = append(in.headers, Header{
+		Name:        key,
+		Description: value,
+		Schema:      &Schema{Type: "string"},
+	})
+}
+
+func (in *inspector) addResponse(code int, body *Body) {
+	in.sawWrite = true
+	headers := append([]Header(nil), in.headers...)
+	if body != nil && body.ContentType != "" {
+		hasCT := false
+		for _, h := range headers {
+			if strings.EqualFold(h.Name, "Content-Type") {
+				hasCT = true
+				break
+			}
+		}
+		if !hasCT {
+			headers = append(headers, Header{
+				Name:        "Content-Type",
+				Description: body.ContentType,
+				Schema:      &Schema{Type: "string"},
+			})
+		}
+	}
+	resp := Response{
+		Status:      code,
+		Description: statusText(code),
+		Headers:     headers,
+		Body:        body,
+	}
+	in.responses = mergeResponses(in.responses, []Response{resp})
+}
+
+func (in *inspector) attachBody(body *Body) {
+	if body == nil {
+		return
+	}
+	if len(in.responses) == 0 {
+		in.addResponse(http.StatusOK, body)
+		return
+	}
+	idx := len(in.responses) - 1
+	for i := len(in.responses) - 1; i >= 0; i-- {
+		if in.responses[i].Status >= 200 && in.responses[i].Status < 300 {
+			idx = i
+			break
+		}
+	}
+	in.responses[idx].Body = mergeBody(in.responses[idx].Body, body)
+}
+
+func mergeBody(dst, src *Body) *Body {
+	if src == nil {
+		return dst
+	}
+	if dst == nil {
+		cp := *src
+		return &cp
+	}
+	if dst.ContentType == "" {
+		dst.ContentType = src.ContentType
+	}
+	if dst.Schema == nil || (dst.Schema.Type == "string" && src.Schema != nil && src.Schema.Type != "string") {
+		dst.Schema = src.Schema
+	}
+	if dst.Example == nil {
+		dst.Example = src.Example
+	}
+	if src.Required {
+		dst.Required = true
+	}
+	return dst
+}
+
+func (in *inspector) isWriterRecv(expr ast.Expr) bool {
+	return identName(expr) == in.wName
+}
+
+func (in *inspector) isRequestIdent(expr ast.Expr) bool {
+	return identName(expr) == in.rName
+}
+
+func (in *inspector) isHeaderSet(call *ast.CallExpr) bool {
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok {
+		return false
+	}
+	// w.Header().Set
+	if inner, ok := sel.X.(*ast.CallExpr); ok {
+		innerSel, ok := inner.Fun.(*ast.SelectorExpr)
+		if ok && innerSel.Sel.Name == "Header" && identName(innerSel.X) == in.wName {
+			return true
+		}
+	}
+	return false
+}
+
+func (in *inspector) isRequestHeader(expr ast.Expr) bool {
+	// r.Header
+	sel, ok := expr.(*ast.SelectorExpr)
+	return ok && sel.Sel.Name == "Header" && identName(sel.X) == in.rName
+}
+
+func (in *inspector) isRequestQuery(expr ast.Expr) bool {
+	// r.URL.Query()
+	call, ok := expr.(*ast.CallExpr)
+	if !ok {
+		return false
+	}
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok || sel.Sel.Name != "Query" {
+		return false
+	}
+	urlSel, ok := sel.X.(*ast.SelectorExpr)
+	return ok && urlSel.Sel.Name == "URL" && identName(urlSel.X) == in.rName
+}
+
+func (in *inspector) observeMethodCompare(e *ast.BinaryExpr) {
+	if e.Op != token.EQL && e.Op != token.NEQ {
+		return
+	}
+	check := func(x, y ast.Expr) {
+		if sel, ok := x.(*ast.SelectorExpr); ok && sel.Sel.Name == "Method" && identName(sel.X) == in.rName {
+			if m, ok := in.p.methodValue(in.pkg, y); ok {
+				in.methods = append(in.methods, m)
+			}
+		}
+	}
+	check(e.X, e.Y)
+	check(e.Y, e.X)
+}
+
+func (in *inspector) observeSelector(sel *ast.SelectorExpr) {
+	// r.URL.Path compared elsewhere; mux.Vars handled in index.
+}
+
+func (in *inspector) observeIndex(e *ast.IndexExpr) {
+	// mux.Vars(r)["id"] or vars["id"] where vars := mux.Vars(r)
+	key, ok := in.p.stringValue(in.pkg, e.Index)
+	if !ok || key == "" {
+		return
+	}
+	if in.isMuxVars(e.X) {
+		in.params = mergeParams(in.params, []Param{{
+			Name:     key,
+			In:       InPath,
+			Required: true,
+			Schema:   &Schema{Type: "string"},
+		}})
+	}
+}
+
+func (in *inspector) isMuxVars(expr ast.Expr) bool {
+	switch e := expr.(type) {
+	case *ast.CallExpr:
+		sc := in.p.resolveCall(in.pkg, e)
+		return sc.Name == "Vars" && (sc.PkgPath == pkgGorillaMux || sc.PkgPath == "")
+	case *ast.Ident:
+		// vars := mux.Vars(r)
+		if obj := in.pkg.TypesInfo.ObjectOf(e); obj != nil {
+			if _, ok := obj.(*types.Var); ok {
+				// Heuristic: name vars / pathVars plus map type.
+				n := strings.ToLower(e.Name)
+				if n == "vars" || strings.Contains(n, "var") {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func identName(expr ast.Expr) string {
+	switch e := expr.(type) {
+	case *ast.Ident:
+		return e.Name
+	case *ast.ParenExpr:
+		return identName(e.X)
+	}
+	return ""
+}
+
+func mergeResponses(dst, src []Response) []Response {
+	if len(src) == 0 {
+		return dst
+	}
+	byStatus := make(map[int]int, len(dst))
+	for i, r := range dst {
+		byStatus[r.Status] = i
+	}
+	for _, r := range src {
+		if i, ok := byStatus[r.Status]; ok {
+			dst[i] = mergeResponse(dst[i], r)
+			continue
+		}
+		byStatus[r.Status] = len(dst)
+		dst = append(dst, r)
+	}
+	return dst
+}
+
+func mergeResponse(a, b Response) Response {
+	if a.Description == "" {
+		a.Description = b.Description
+	}
+	a.Body = mergeBody(a.Body, b.Body)
+	seen := make(map[string]bool)
+	for _, h := range a.Headers {
+		seen[strings.ToLower(h.Name)] = true
+	}
+	for _, h := range b.Headers {
+		if !seen[strings.ToLower(h.Name)] {
+			a.Headers = append(a.Headers, h)
+		}
+	}
+	return a
+}
+
+func (p *Program) resolveHandler(pkg *packages.Package, expr ast.Expr, depth int) []resolvedHandler {
+	if expr == nil || depth > maxHandlerDepth {
+		return nil
+	}
+	switch e := expr.(type) {
+	case *ast.FuncLit:
+		return []resolvedHandler{{
+			pkg:  pkg,
+			file: p.fileContaining(pkg, e.Pos()),
+			body: e.Body,
+			fn:   e,
+			name: "funcLit",
+		}}
+	case *ast.Ident:
+		return p.resolveObjHandler(pkg, pkg.TypesInfo.ObjectOf(e), e.Name, depth)
+	case *ast.SelectorExpr:
+		return p.resolveSelectorHandler(pkg, e, depth)
+	case *ast.CallExpr:
+		return p.resolveCallHandler(pkg, e, depth)
+	case *ast.UnaryExpr:
+		return p.resolveHandler(pkg, e.X, depth+1)
+	case *ast.ParenExpr:
+		return p.resolveHandler(pkg, e.X, depth)
+	case *ast.CompositeLit:
+		return p.resolveTypeHandler(pkg, p.typeOf(pkg, e), depth)
+	}
+	return nil
+}
+
+func (p *Program) resolveSelectorHandler(pkg *packages.Package, sel *ast.SelectorExpr, depth int) []resolvedHandler {
+	obj := pkg.TypesInfo.ObjectOf(sel.Sel)
+	if obj != nil {
+		if hs := p.resolveObjHandler(pkg, obj, sel.Sel.Name, depth); len(hs) > 0 {
+			return hs
+		}
+	}
+	// Method value: c.initiate — look up method on the receiver type.
+	if t := p.typeOf(pkg, sel.X); t != nil {
+		if fn := lookupMethod(t, sel.Sel.Name); fn != nil {
+			if pkg2, decl := p.findFuncDecl(fn); decl != nil {
+				return []resolvedHandler{{
+					pkg:  pkg2,
+					file: p.fileContaining(pkg2, decl.Pos()),
+					body: decl.Body,
+					fn:   decl,
+					name: decl.Name.Name,
+				}}
+			}
+		}
+	}
+	return nil
+}
+
+func lookupMethod(t types.Type, name string) *types.Func {
+	if t == nil {
+		return nil
+	}
+	obj, _, _ := types.LookupFieldOrMethod(t, true, nil, name)
+	fn, _ := obj.(*types.Func)
+	return fn
+}
+
+func (p *Program) resolveCallHandler(pkg *packages.Package, call *ast.CallExpr, depth int) []resolvedHandler {
+	sc := p.resolveCall(pkg, call)
+
+	// http.HandlerFunc(fn) conversion or call
+	if sc.Name == "HandlerFunc" && (sc.PkgPath == pkgNetHTTP || sc.PkgPath == "") && len(sc.Args) >= 1 {
+		return p.resolveHandler(pkg, sc.Args[0], depth+1)
+	}
+
+	// Type conversion to a named handler type: HandlerAlias(func(...){...})
+	if ident, ok := call.Fun.(*ast.Ident); ok && len(call.Args) == 1 {
+		if obj := pkg.TypesInfo.ObjectOf(ident); obj != nil {
+			if _, isType := obj.(*types.TypeName); isType {
+				if hs := p.resolveHandler(pkg, call.Args[0], depth+1); len(hs) > 0 {
+					return hs
+				}
+				return p.resolveTypeHandler(pkg, obj.Type(), depth)
+			}
+		}
+	}
+	if sel, ok := call.Fun.(*ast.SelectorExpr); ok && len(call.Args) == 1 {
+		if obj := pkg.TypesInfo.ObjectOf(sel.Sel); obj != nil {
+			if _, isType := obj.(*types.TypeName); isType {
+				if hs := p.resolveHandler(pkg, call.Args[0], depth+1); len(hs) > 0 {
+					return hs
+				}
+			}
+		}
+	}
+
+	// Factory: search() http.HandlerFunc { return func(...) { ... } }
+	if obj := p.objectOf(pkg, call.Fun); obj != nil {
+		if fn, ok := obj.(*types.Func); ok {
+			if pkg2, decl := p.findFuncDecl(fn); decl != nil && decl.Body != nil {
+				var out []resolvedHandler
+				ast.Inspect(decl.Body, func(n ast.Node) bool {
+					ret, ok := n.(*ast.ReturnStmt)
+					if !ok {
+						return true
+					}
+					for _, r := range ret.Results {
+						out = append(out, p.resolveHandler(pkg2, r, depth+1)...)
+					}
+					return true
+				})
+				if len(out) > 0 {
+					return out
+				}
+				// Fall through: inspect the factory body itself (it may write to w).
+				return []resolvedHandler{{
+					pkg:  pkg2,
+					file: p.fileContaining(pkg2, decl.Pos()),
+					body: decl.Body,
+					fn:   decl,
+					name: decl.Name.Name,
+				}}
+			}
+		}
+	}
+	return nil
+}
+
+func (p *Program) resolveObjHandler(pkg *packages.Package, obj types.Object, name string, depth int) []resolvedHandler {
+	if obj == nil {
+		// Name search in this package.
+		if decl := findFuncByName(pkg, name); decl != nil {
+			return []resolvedHandler{{
+				pkg:  pkg,
+				file: p.fileContaining(pkg, decl.Pos()),
+				body: decl.Body,
+				fn:   decl,
+				name: decl.Name.Name,
+			}}
+		}
+		return nil
+	}
+	switch obj := obj.(type) {
+	case *types.Func:
+		if pkg2, decl := p.findFuncDecl(obj); decl != nil {
+			return []resolvedHandler{{
+				pkg:  pkg2,
+				file: p.fileContaining(pkg2, decl.Pos()),
+				body: decl.Body,
+				fn:   decl,
+				name: decl.Name.Name,
+			}}
+		}
+	case *types.Var:
+		// Package-level var assigned a handler.
+		if decl := findVarAssign(pkg, obj); decl != nil {
+			return p.resolveHandler(pkg, decl, depth+1)
+		}
+		return p.resolveTypeHandler(pkg, obj.Type(), depth)
+	}
+	return nil
+}
+
+func (p *Program) resolveTypeHandler(pkg *packages.Package, t types.Type, depth int) []resolvedHandler {
+	if t == nil {
+		return nil
+	}
+	fn := lookupMethod(t, "ServeHTTP")
+	if fn == nil {
+		return nil
+	}
+	if pkg2, decl := p.findFuncDecl(fn); decl != nil {
+		return []resolvedHandler{{
+			pkg:  pkg2,
+			file: p.fileContaining(pkg2, decl.Pos()),
+			body: decl.Body,
+			fn:   decl,
+			name: "ServeHTTP",
+		}}
+	}
+	return nil
+}
+
+func (p *Program) findFuncDecl(fn *types.Func) (*packages.Package, *ast.FuncDecl) {
+	if fn == nil {
+		return nil, nil
+	}
+	var candidates []*packages.Package
+	if fn.Pkg() != nil {
+		for _, pkg := range p.pkgs {
+			if pkg.Types == fn.Pkg() || pkg.PkgPath == fn.Pkg().Path() {
+				candidates = append(candidates, pkg)
+			}
+		}
+	}
+	if len(candidates) == 0 {
+		candidates = p.pkgs
+	}
+	for _, pkg := range candidates {
+		for _, file := range pkg.Syntax {
+			for _, decl := range file.Decls {
+				fd, ok := decl.(*ast.FuncDecl)
+				if !ok {
+					continue
+				}
+				if obj := pkg.TypesInfo.Defs[fd.Name]; obj == fn {
+					return pkg, fd
+				}
+			}
+		}
+	}
+	// Fallback: match by name + receiver.
+	wantRecv := ""
+	if sig, ok := fn.Type().(*types.Signature); ok && sig.Recv() != nil {
+		wantRecv = typeName(sig.Recv().Type())
+	}
+	for _, pkg := range candidates {
+		for _, file := range pkg.Syntax {
+			for _, decl := range file.Decls {
+				fd, ok := decl.(*ast.FuncDecl)
+				if !ok || fd.Name.Name != fn.Name() {
+					continue
+				}
+				gotRecv := ""
+				if fd.Recv != nil && len(fd.Recv.List) > 0 {
+					gotRecv = recvTypeName(fd.Recv.List[0].Type)
+				}
+				if gotRecv == wantRecv {
+					return pkg, fd
+				}
+			}
+		}
+	}
+	return nil, nil
+}
+
+func recvTypeName(expr ast.Expr) string {
+	switch t := expr.(type) {
+	case *ast.StarExpr:
+		return recvTypeName(t.X)
+	case *ast.Ident:
+		return t.Name
+	case *ast.IndexExpr:
+		return recvTypeName(t.X)
+	case *ast.SelectorExpr:
+		return t.Sel.Name
+	}
+	return ""
+}
+
+func findFuncByName(pkg *packages.Package, name string) *ast.FuncDecl {
+	for _, file := range pkg.Syntax {
+		for _, decl := range file.Decls {
+			if fd, ok := decl.(*ast.FuncDecl); ok && fd.Name.Name == name && fd.Recv == nil {
+				return fd
+			}
+		}
+	}
+	return nil
+}
+
+func findVarAssign(pkg *packages.Package, obj types.Object) ast.Expr {
+	for _, file := range pkg.Syntax {
+		for _, decl := range file.Decls {
+			gd, ok := decl.(*ast.GenDecl)
+			if !ok {
+				continue
+			}
+			for _, spec := range gd.Specs {
+				vs, ok := spec.(*ast.ValueSpec)
+				if !ok {
+					continue
+				}
+				for i, n := range vs.Names {
+					if pkg.TypesInfo.Defs[n] == obj && i < len(vs.Values) {
+						return vs.Values[i]
+					}
+				}
+			}
+		}
+	}
+	return nil
+}

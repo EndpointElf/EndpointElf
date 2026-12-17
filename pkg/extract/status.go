@@ -1,0 +1,219 @@
+package extract
+
+import (
+	"go/ast"
+	"go/constant"
+	"go/token"
+	"go/types"
+	"strconv"
+	"strings"
+
+	"golang.org/x/tools/go/packages"
+)
+
+// httpStatusByName maps net/http status constant names to codes.
+var httpStatusByName = map[string]int{
+	"StatusContinue":                      100,
+	"StatusSwitchingProtocols":            101,
+	"StatusProcessing":                    102,
+	"StatusEarlyHints":                    103,
+	"StatusOK":                            200,
+	"StatusCreated":                       201,
+	"StatusAccepted":                      202,
+	"StatusNonAuthoritativeInfo":          203,
+	"StatusNoContent":                     204,
+	"StatusResetContent":                  205,
+	"StatusPartialContent":                206,
+	"StatusMultiStatus":                   207,
+	"StatusAlreadyReported":               208,
+	"StatusIMUsed":                        226,
+	"StatusMultipleChoices":               300,
+	"StatusMovedPermanently":              301,
+	"StatusFound":                         302,
+	"StatusSeeOther":                      303,
+	"StatusNotModified":                   304,
+	"StatusUseProxy":                      305,
+	"StatusTemporaryRedirect":             307,
+	"StatusPermanentRedirect":             308,
+	"StatusBadRequest":                    400,
+	"StatusUnauthorized":                  401,
+	"StatusPaymentRequired":               402,
+	"StatusForbidden":                     403,
+	"StatusNotFound":                      404,
+	"StatusMethodNotAllowed":              405,
+	"StatusNotAcceptable":                 406,
+	"StatusProxyAuthRequired":             407,
+	"StatusRequestTimeout":                408,
+	"StatusConflict":                      409,
+	"StatusGone":                          410,
+	"StatusLengthRequired":                411,
+	"StatusPreconditionFailed":            412,
+	"StatusRequestEntityTooLarge":         413,
+	"StatusRequestURITooLong":             414,
+	"StatusUnsupportedMediaType":          415,
+	"StatusRequestedRangeNotSatisfiable":  416,
+	"StatusExpectationFailed":             417,
+	"StatusTeapot":                        418,
+	"StatusMisdirectedRequest":            421,
+	"StatusUnprocessableEntity":           422,
+	"StatusLocked":                        423,
+	"StatusFailedDependency":              424,
+	"StatusTooEarly":                      425,
+	"StatusUpgradeRequired":               426,
+	"StatusPreconditionRequired":          428,
+	"StatusTooManyRequests":               429,
+	"StatusRequestHeaderFieldsTooLarge":   431,
+	"StatusUnavailableForLegalReasons":    451,
+	"StatusInternalServerError":           500,
+	"StatusNotImplemented":                501,
+	"StatusBadGateway":                    502,
+	"StatusServiceUnavailable":            503,
+	"StatusGatewayTimeout":                504,
+	"StatusHTTPVersionNotSupported":       505,
+	"StatusVariantAlsoNegotiates":         506,
+	"StatusInsufficientStorage":           507,
+	"StatusLoopDetected":                  508,
+	"StatusNotExtended":                   510,
+	"StatusNetworkAuthenticationRequired": 511,
+}
+
+// httpMethodByName maps net/http method constants to their values.
+var httpMethodByName = map[string]string{
+	"MethodGet":     "GET",
+	"MethodHead":    "HEAD",
+	"MethodPost":    "POST",
+	"MethodPut":     "PUT",
+	"MethodPatch":   "PATCH",
+	"MethodDelete":  "DELETE",
+	"MethodConnect": "CONNECT",
+	"MethodOptions": "OPTIONS",
+	"MethodTrace":   "TRACE",
+}
+
+func (p *Program) intValue(pkg *packages.Package, expr ast.Expr) (int, bool) {
+	if expr == nil {
+		return 0, false
+	}
+	if tv, ok := pkg.TypesInfo.Types[expr]; ok && tv.Value != nil {
+		if n, ok := constantToInt(tv.Value); ok {
+			return n, true
+		}
+	}
+	switch e := expr.(type) {
+	case *ast.BasicLit:
+		if e.Kind == token.INT {
+			n, err := strconv.Atoi(e.Value)
+			return n, err == nil
+		}
+	case *ast.Ident:
+		if obj := pkg.TypesInfo.ObjectOf(e); obj != nil {
+			if c, ok := obj.(*types.Const); ok {
+				if n, ok := constantToInt(c.Val()); ok {
+					return n, true
+				}
+			}
+		}
+		if n, ok := httpStatusByName[e.Name]; ok {
+			return n, true
+		}
+	case *ast.SelectorExpr:
+		if n, ok := httpStatusByName[e.Sel.Name]; ok {
+			if p.isPkgName(pkg, e.X, "net/http") {
+				return n, true
+			}
+			// Fall back to the constant name even when types are incomplete.
+			if ident, ok := e.X.(*ast.Ident); ok && (ident.Name == "http" || strings.HasSuffix(ident.Name, "http")) {
+				return n, true
+			}
+		}
+		if obj := pkg.TypesInfo.ObjectOf(e.Sel); obj != nil {
+			if c, ok := obj.(*types.Const); ok {
+				if n, ok := constantToInt(c.Val()); ok {
+					return n, true
+				}
+			}
+		}
+	case *ast.CallExpr:
+		// int(http.StatusOK) and similar conversions
+		if len(e.Args) == 1 {
+			return p.intValue(pkg, e.Args[0])
+		}
+	}
+	return 0, false
+}
+
+func (p *Program) methodValue(pkg *packages.Package, expr ast.Expr) (string, bool) {
+	if s, ok := p.stringValue(pkg, expr); ok {
+		s = strings.ToUpper(strings.TrimSpace(s))
+		if s != "" {
+			return s, true
+		}
+	}
+	switch e := expr.(type) {
+	case *ast.SelectorExpr:
+		if m, ok := httpMethodByName[e.Sel.Name]; ok {
+			return m, true
+		}
+	case *ast.Ident:
+		if m, ok := httpMethodByName[e.Name]; ok {
+			return m, true
+		}
+	}
+	return "", false
+}
+
+func constantToInt(v constant.Value) (int, bool) {
+	if v == nil {
+		return 0, false
+	}
+	switch v.Kind() {
+	case constant.Int:
+		n, ok := constant.Int64Val(v)
+		return int(n), ok
+	case constant.Unknown, constant.Bool, constant.String, constant.Float, constant.Complex:
+		if s := v.ExactString(); s != "" {
+			n, err := strconv.Atoi(s)
+			return n, err == nil
+		}
+	}
+	return 0, false
+}
+
+func statusText(code int) string {
+	if s, ok := statusTextByCode[code]; ok {
+		return s
+	}
+	return "Response"
+}
+
+var statusTextByCode = map[int]string{
+	100: "Continue",
+	101: "Switching Protocols",
+	200: "OK",
+	201: "Created",
+	202: "Accepted",
+	204: "No Content",
+	206: "Partial Content",
+	301: "Moved Permanently",
+	302: "Found",
+	303: "See Other",
+	304: "Not Modified",
+	307: "Temporary Redirect",
+	308: "Permanent Redirect",
+	400: "Bad Request",
+	401: "Unauthorized",
+	403: "Forbidden",
+	404: "Not Found",
+	405: "Method Not Allowed",
+	409: "Conflict",
+	410: "Gone",
+	412: "Precondition Failed",
+	415: "Unsupported Media Type",
+	422: "Unprocessable Entity",
+	429: "Too Many Requests",
+	500: "Internal Server Error",
+	501: "Not Implemented",
+	502: "Bad Gateway",
+	503: "Service Unavailable",
+	504: "Gateway Timeout",
+}

@@ -1,0 +1,140 @@
+package extract
+
+import (
+	"fmt"
+	"path/filepath"
+	"sort"
+	"strings"
+)
+
+// Extract type-checks the Go packages under paths and returns the HTTP routes
+// they register. Engine may be "", "auto", "stdlib", or "gorilla".
+func Extract(paths []string, opts Options) (*Spec, error) {
+	prog, err := LoadWithOptions(paths, opts)
+	if err != nil {
+		return nil, err
+	}
+	return prog.Extract(opts)
+}
+
+// Extract walks the loaded packages and returns a normalized spec.
+func (p *Program) Extract(opts Options) (*Spec, error) {
+	engine := strings.ToLower(strings.TrimSpace(opts.Engine))
+	if engine == "" || engine == "detect" {
+		engine = "auto"
+	}
+	switch engine {
+	case "auto", "stdlib", "gorilla":
+	default:
+		return nil, fmt.Errorf("unknown engine %q (want auto, stdlib, or gorilla)", opts.Engine)
+	}
+
+	schemas := make(map[string]*Schema)
+	var routes []Route
+
+	if engine == "auto" || engine == "stdlib" {
+		routes = append(routes, p.detectStdlib(schemas)...)
+	}
+	if engine == "auto" || engine == "gorilla" {
+		if engine == "gorilla" || p.importsPath(pkgGorillaMux) {
+			routes = append(routes, p.detectGorilla(schemas)...)
+		}
+	}
+
+	spec := &Spec{
+		Title:   p.title(),
+		Version: "1.0.0",
+		Routes:  dedupRoutes(routes),
+		Schemas: schemas,
+	}
+	return spec, nil
+}
+
+func (p *Program) title() string {
+	if len(p.roots) > 0 {
+		base := filepath.Base(p.roots[0])
+		if base != "" && base != "." && base != string(filepath.Separator) && base != "testdata" {
+			return base
+		}
+	}
+	for _, pkg := range p.pkgs {
+		if pkg.Module != nil && pkg.Module.Path != "" {
+			base := defaultPkgName(pkg.Module.Path)
+			if base != "" && base != "." {
+				return base
+			}
+		}
+	}
+	return "API"
+}
+
+func dedupRoutes(routes []Route) []Route {
+	type key struct{ method, path string }
+	seen := make(map[key]int, len(routes))
+	var out []Route
+	for _, r := range routes {
+		if r.Path == "" {
+			r.Path = "/"
+		}
+		r.Method = strings.ToUpper(r.Method)
+		k := key{r.Method, r.Path}
+		if i, ok := seen[k]; ok {
+			out[i] = mergeRoute(out[i], r)
+			continue
+		}
+		seen[k] = len(out)
+		out = append(out, r)
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].Path != out[j].Path {
+			return out[i].Path < out[j].Path
+		}
+		return methodOrder(out[i].Method) < methodOrder(out[j].Method)
+	})
+	return out
+}
+
+func mergeRoute(a, b Route) Route {
+	a.Params = mergeParams(a.Params, b.Params)
+	a.Responses = mergeResponses(a.Responses, b.Responses)
+	if a.RequestBody == nil {
+		a.RequestBody = b.RequestBody
+	}
+	if a.Summary == "" {
+		a.Summary = b.Summary
+	}
+	if a.Description == "" {
+		a.Description = b.Description
+	}
+	if a.Name == "" {
+		a.Name = b.Name
+	}
+	if a.Framework == "" {
+		a.Framework = b.Framework
+	}
+	a.MethodDefaulted = a.MethodDefaulted && b.MethodDefaulted
+	return a
+}
+
+func methodOrder(m string) int {
+	switch m {
+	case "GET":
+		return 1
+	case "HEAD":
+		return 2
+	case "POST":
+		return 3
+	case "PUT":
+		return 4
+	case "PATCH":
+		return 5
+	case "DELETE":
+		return 6
+	case "OPTIONS":
+		return 7
+	case "TRACE":
+		return 8
+	default:
+		return 50
+	}
+}

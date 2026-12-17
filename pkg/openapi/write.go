@@ -1,0 +1,611 @@
+package openapi
+
+import (
+	"bytes"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/getkin/kin-openapi/openapi3"
+	"gopkg.in/yaml.v3"
+)
+
+// WriteDocument writes doc to filename as stable, human-readable YAML.
+func WriteDocument(doc *openapi3.T, filename string) error {
+	if doc == nil {
+		return fmt.Errorf("nil openapi document")
+	}
+	data, err := MarshalYAML(doc)
+	if err != nil {
+		return err
+	}
+	dir := filepath.Dir(filename)
+	if dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return fmt.Errorf("creating %s: %w", dir, err)
+		}
+	}
+	// OpenAPI documents are shared artifacts; 0644 matches typical spec checkouts.
+	if err := os.WriteFile(filename, data, 0o644); err != nil { //nolint:gosec
+		return fmt.Errorf("writing %s: %w", filename, err)
+	}
+	return nil
+}
+
+// MarshalYAML renders an OpenAPI document with stable key order.
+func MarshalYAML(doc *openapi3.T) ([]byte, error) {
+	node := documentNode(doc)
+	var buf bytes.Buffer
+	enc := yaml.NewEncoder(&buf)
+	enc.SetIndent(2)
+	if err := enc.Encode(node); err != nil {
+		return nil, fmt.Errorf("encoding yaml: %w", err)
+	}
+	if err := enc.Close(); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+func documentNode(doc *openapi3.T) *yaml.Node {
+	n := mapping()
+	put(n, "openapi", scalar(firstNonEmpty(doc.OpenAPI, "3.0.3")))
+	if doc.Info != nil {
+		put(n, "info", infoNode(doc.Info))
+	}
+	if len(doc.Servers) > 0 {
+		put(n, "servers", serversNode(doc.Servers))
+	}
+	if len(doc.Tags) > 0 {
+		put(n, "tags", tagsNode(doc.Tags))
+	}
+	if len(doc.Security) > 0 {
+		put(n, "security", securityNode(doc.Security))
+	}
+	put(n, "paths", pathsNode(doc.Paths))
+	if doc.Components != nil && !componentsEmpty(doc.Components) {
+		put(n, "components", componentsNode(doc.Components))
+	}
+	if doc.ExternalDocs != nil {
+		put(n, "externalDocs", externalDocsNode(doc.ExternalDocs))
+	}
+	return n
+}
+
+func infoNode(info *openapi3.Info) *yaml.Node {
+	n := mapping()
+	if info.Title != "" {
+		put(n, "title", scalar(info.Title))
+	}
+	if info.Description != "" {
+		put(n, "description", scalar(info.Description))
+	}
+	if info.TermsOfService != "" {
+		put(n, "termsOfService", scalar(info.TermsOfService))
+	}
+	if info.Contact != nil {
+		c := mapping()
+		if info.Contact.Name != "" {
+			put(c, "name", scalar(info.Contact.Name))
+		}
+		if info.Contact.URL != "" {
+			put(c, "url", scalar(info.Contact.URL))
+		}
+		if info.Contact.Email != "" {
+			put(c, "email", scalar(info.Contact.Email))
+		}
+		if len(c.Content) > 0 {
+			put(n, "contact", c)
+		}
+	}
+	if info.License != nil {
+		l := mapping()
+		if info.License.Name != "" {
+			put(l, "name", scalar(info.License.Name))
+		}
+		if info.License.URL != "" {
+			put(l, "url", scalar(info.License.URL))
+		}
+		if len(l.Content) > 0 {
+			put(n, "license", l)
+		}
+	}
+	if info.Version != "" {
+		put(n, "version", scalar(info.Version))
+	}
+	return n
+}
+
+func serversNode(servers openapi3.Servers) *yaml.Node {
+	seq := sequence()
+	for _, s := range servers {
+		if s == nil {
+			continue
+		}
+		item := mapping()
+		if s.URL != "" {
+			put(item, "url", scalar(s.URL))
+		}
+		if s.Description != "" {
+			put(item, "description", scalar(s.Description))
+		}
+		seq.Content = append(seq.Content, item)
+	}
+	return seq
+}
+
+func tagsNode(tags openapi3.Tags) *yaml.Node {
+	seq := sequence()
+	for _, t := range tags {
+		if t == nil {
+			continue
+		}
+		item := mapping()
+		if t.Name != "" {
+			put(item, "name", scalar(t.Name))
+		}
+		if t.Description != "" {
+			put(item, "description", scalar(t.Description))
+		}
+		seq.Content = append(seq.Content, item)
+	}
+	return seq
+}
+
+func securityNode(reqs openapi3.SecurityRequirements) *yaml.Node {
+	seq := sequence()
+	for _, req := range reqs {
+		item := mapping()
+		keys := make([]string, 0, len(req))
+		for k := range req {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			scopes := sequence()
+			for _, s := range req[k] {
+				scopes.Content = append(scopes.Content, scalar(s))
+			}
+			put(item, k, scopes)
+		}
+		seq.Content = append(seq.Content, item)
+	}
+	return seq
+}
+
+func pathsNode(paths *openapi3.Paths) *yaml.Node {
+	n := mapping()
+	if paths == nil {
+		return n
+	}
+	keys := make([]string, 0, paths.Len())
+	for k := range paths.Map() {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		put(n, k, pathItemNode(paths.Value(k)))
+	}
+	return n
+}
+
+func pathItemNode(item *openapi3.PathItem) *yaml.Node {
+	n := mapping()
+	if item == nil {
+		return n
+	}
+	if item.Summary != "" {
+		put(n, "summary", scalar(item.Summary))
+	}
+	if item.Description != "" {
+		put(n, "description", scalar(item.Description))
+	}
+	for _, method := range []string{"get", "put", "post", "delete", "options", "head", "patch", "trace"} {
+		if op := item.GetOperation(strings.ToUpper(method)); op != nil {
+			put(n, method, operationNode(op))
+		}
+	}
+	return n
+}
+
+func operationNode(op *openapi3.Operation) *yaml.Node {
+	n := mapping()
+	if len(op.Tags) > 0 {
+		tags := sequence()
+		for _, t := range op.Tags {
+			tags.Content = append(tags.Content, scalar(t))
+		}
+		put(n, "tags", tags)
+	}
+	if op.Summary != "" {
+		put(n, "summary", scalar(op.Summary))
+	}
+	if op.Description != "" {
+		put(n, "description", scalar(op.Description))
+	}
+	if op.OperationID != "" {
+		put(n, "operationId", scalar(op.OperationID))
+	}
+	if len(op.Parameters) > 0 {
+		params := sequence()
+		for _, p := range op.Parameters {
+			params.Content = append(params.Content, parameterNode(p))
+		}
+		put(n, "parameters", params)
+	}
+	if op.RequestBody != nil {
+		put(n, "requestBody", requestBodyNode(op.RequestBody))
+	}
+	if op.Responses != nil && op.Responses.Len() > 0 {
+		put(n, "responses", responsesNode(op.Responses))
+	}
+	if op.Deprecated {
+		put(n, "deprecated", boolNode(true))
+	}
+	if op.Security != nil {
+		put(n, "security", securityNode(*op.Security))
+	}
+	return n
+}
+
+func parameterNode(ref *openapi3.ParameterRef) *yaml.Node {
+	if ref == nil {
+		return mapping()
+	}
+	if ref.Ref != "" {
+		n := mapping()
+		put(n, "$ref", scalar(ref.Ref))
+		return n
+	}
+	p := ref.Value
+	if p == nil {
+		return mapping()
+	}
+	n := mapping()
+	put(n, "name", scalar(p.Name))
+	put(n, "in", scalar(p.In))
+	if p.Description != "" {
+		put(n, "description", scalar(p.Description))
+	}
+	if p.Required {
+		put(n, "required", boolNode(true))
+	}
+	if p.Schema != nil {
+		put(n, "schema", schemaRefNode(p.Schema))
+	}
+	if p.Example != nil {
+		put(n, "example", anyNode(p.Example))
+	}
+	return n
+}
+
+func requestBodyNode(ref *openapi3.RequestBodyRef) *yaml.Node {
+	if ref == nil {
+		return mapping()
+	}
+	if ref.Ref != "" {
+		n := mapping()
+		put(n, "$ref", scalar(ref.Ref))
+		return n
+	}
+	b := ref.Value
+	if b == nil {
+		return mapping()
+	}
+	n := mapping()
+	if b.Description != "" {
+		put(n, "description", scalar(b.Description))
+	}
+	if b.Required {
+		put(n, "required", boolNode(true))
+	}
+	if len(b.Content) > 0 {
+		put(n, "content", contentNode(b.Content))
+	}
+	return n
+}
+
+func responsesNode(resps *openapi3.Responses) *yaml.Node {
+	n := mapping()
+	keys := make([]string, 0, resps.Len())
+	for k := range resps.Map() {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		return statusSortKey(keys[i]) < statusSortKey(keys[j])
+	})
+	for _, k := range keys {
+		put(n, k, responseRefNode(resps.Value(k)))
+	}
+	return n
+}
+
+func statusSortKey(s string) int {
+	if s == "default" {
+		return 9999
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil {
+		return 5000
+	}
+	return n
+}
+
+func responseRefNode(ref *openapi3.ResponseRef) *yaml.Node {
+	if ref == nil {
+		return mapping()
+	}
+	if ref.Ref != "" {
+		n := mapping()
+		put(n, "$ref", scalar(ref.Ref))
+		return n
+	}
+	r := ref.Value
+	if r == nil {
+		return mapping()
+	}
+	n := mapping()
+	if r.Description != nil {
+		put(n, "description", scalar(*r.Description))
+	}
+	if len(r.Headers) > 0 {
+		headers := mapping()
+		keys := make([]string, 0, len(r.Headers))
+		for k := range r.Headers {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			headers.Content = append(headers.Content, scalar(k), headerRefNode(r.Headers[k]))
+		}
+		put(n, "headers", headers)
+	}
+	if len(r.Content) > 0 {
+		put(n, "content", contentNode(r.Content))
+	}
+	return n
+}
+
+func headerRefNode(ref *openapi3.HeaderRef) *yaml.Node {
+	if ref == nil {
+		return mapping()
+	}
+	if ref.Ref != "" {
+		n := mapping()
+		put(n, "$ref", scalar(ref.Ref))
+		return n
+	}
+	n := mapping()
+	if ref.Value == nil {
+		return n
+	}
+	if ref.Value.Description != "" {
+		put(n, "description", scalar(ref.Value.Description))
+	}
+	if ref.Value.Schema != nil {
+		put(n, "schema", schemaRefNode(ref.Value.Schema))
+	}
+	return n
+}
+
+func contentNode(content openapi3.Content) *yaml.Node {
+	n := mapping()
+	keys := make([]string, 0, len(content))
+	for k := range content {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		mt := content[k]
+		item := mapping()
+		if mt != nil && mt.Schema != nil {
+			put(item, "schema", schemaRefNode(mt.Schema))
+		}
+		if mt != nil && mt.Example != nil {
+			put(item, "example", anyNode(mt.Example))
+		}
+		put(n, k, item)
+	}
+	return n
+}
+
+func schemaRefNode(ref *openapi3.SchemaRef) *yaml.Node {
+	if ref == nil {
+		return mapping()
+	}
+	if ref.Ref != "" {
+		n := mapping()
+		put(n, "$ref", scalar(ref.Ref))
+		return n
+	}
+	return schemaNode(ref.Value)
+}
+
+func schemaNode(s *openapi3.Schema) *yaml.Node {
+	n := mapping()
+	if s == nil {
+		return n
+	}
+	if s.Type != nil && len(*s.Type) > 0 {
+		if len(*s.Type) == 1 {
+			put(n, "type", scalar((*s.Type)[0]))
+		} else {
+			seq := sequence()
+			for _, t := range *s.Type {
+				seq.Content = append(seq.Content, scalar(t))
+			}
+			put(n, "type", seq)
+		}
+	}
+	if s.Format != "" {
+		put(n, "format", scalar(s.Format))
+	}
+	if s.Description != "" {
+		put(n, "description", scalar(s.Description))
+	}
+	if s.Pattern != "" {
+		put(n, "pattern", scalar(s.Pattern))
+	}
+	if s.Nullable {
+		put(n, "nullable", boolNode(true))
+	}
+	if s.Example != nil {
+		put(n, "example", anyNode(s.Example))
+	}
+	if s.Items != nil {
+		put(n, "items", schemaRefNode(s.Items))
+	}
+	if len(s.Properties) > 0 {
+		props := mapping()
+		keys := make([]string, 0, len(s.Properties))
+		for k := range s.Properties {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			props.Content = append(props.Content, scalar(k), schemaRefNode(s.Properties[k]))
+		}
+		put(n, "properties", props)
+	}
+	if len(s.Required) > 0 {
+		req := sequence()
+		for _, r := range s.Required {
+			req.Content = append(req.Content, scalar(r))
+		}
+		put(n, "required", req)
+	}
+	if s.AdditionalProperties.Schema != nil {
+		put(n, "additionalProperties", schemaRefNode(s.AdditionalProperties.Schema))
+	}
+	return n
+}
+
+func componentsNode(c *openapi3.Components) *yaml.Node {
+	n := mapping()
+	if len(c.Schemas) > 0 {
+		schemas := mapping()
+		keys := make([]string, 0, len(c.Schemas))
+		for k := range c.Schemas {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			schemas.Content = append(schemas.Content, scalar(k), schemaRefNode(c.Schemas[k]))
+		}
+		put(n, "schemas", schemas)
+	}
+	if len(c.SecuritySchemes) > 0 {
+		schemes := mapping()
+		keys := make([]string, 0, len(c.SecuritySchemes))
+		for k := range c.SecuritySchemes {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			schemes.Content = append(schemes.Content, scalar(k), securitySchemeNode(c.SecuritySchemes[k]))
+		}
+		put(n, "securitySchemes", schemes)
+	}
+	return n
+}
+
+func securitySchemeNode(ref *openapi3.SecuritySchemeRef) *yaml.Node {
+	n := mapping()
+	if ref == nil {
+		return n
+	}
+	if ref.Ref != "" {
+		put(n, "$ref", scalar(ref.Ref))
+		return n
+	}
+	if ref.Value == nil {
+		return n
+	}
+	s := ref.Value
+	if s.Type != "" {
+		put(n, "type", scalar(s.Type))
+	}
+	if s.Description != "" {
+		put(n, "description", scalar(s.Description))
+	}
+	if s.Name != "" {
+		put(n, "name", scalar(s.Name))
+	}
+	if s.In != "" {
+		put(n, "in", scalar(s.In))
+	}
+	if s.Scheme != "" {
+		put(n, "scheme", scalar(s.Scheme))
+	}
+	if s.BearerFormat != "" {
+		put(n, "bearerFormat", scalar(s.BearerFormat))
+	}
+	return n
+}
+
+func externalDocsNode(d *openapi3.ExternalDocs) *yaml.Node {
+	n := mapping()
+	if d.Description != "" {
+		put(n, "description", scalar(d.Description))
+	}
+	if d.URL != "" {
+		put(n, "url", scalar(d.URL))
+	}
+	return n
+}
+
+func componentsEmpty(c *openapi3.Components) bool {
+	return len(c.Schemas) == 0 && len(c.Responses) == 0 && len(c.Parameters) == 0 &&
+		len(c.RequestBodies) == 0 && len(c.Headers) == 0 && len(c.SecuritySchemes) == 0
+}
+
+func mapping() *yaml.Node {
+	return &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+}
+
+func sequence() *yaml.Node {
+	return &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq"}
+}
+
+func scalar(s string) *yaml.Node {
+	n := &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: s}
+	if needsQuotes(s) {
+		n.Style = yaml.DoubleQuotedStyle
+	}
+	return n
+}
+
+func boolNode(v bool) *yaml.Node {
+	if v {
+		return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!bool", Value: "true"}
+	}
+	return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!bool", Value: "false"}
+}
+
+func anyNode(v any) *yaml.Node {
+	var n yaml.Node
+	if err := n.Encode(v); err != nil {
+		return scalar(fmt.Sprint(v))
+	}
+	return &n
+}
+
+func put(m *yaml.Node, key string, value *yaml.Node) {
+	m.Content = append(m.Content, scalar(key), value)
+}
+
+func needsQuotes(s string) bool {
+	if s == "" {
+		return true
+	}
+	if s == "true" || s == "false" || s == "null" || s == "yes" || s == "no" {
+		return true
+	}
+	if _, err := strconv.Atoi(s); err == nil {
+		return true
+	}
+	return strings.ContainsAny(s, ":#{}[],&*!|>%@`'")
+}

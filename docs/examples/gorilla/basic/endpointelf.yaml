@@ -1,0 +1,8 @@
+# Existing document to merge extracted routes into
+# baseDocument: ""
+
+# Filepath where the generated OpenAPI document is written
+outputPath: api.yaml
+
+# auto | stdlib | gorilla
+engine: gorilla

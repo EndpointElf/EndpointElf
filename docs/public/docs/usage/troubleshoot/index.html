@@ -1,0 +1,523 @@
+<!DOCTYPE html>
+<html lang="en-us" dir="ltr">
+<head><script src="/livereload.js?mindelay=10&amp;v=2&amp;port=1313&amp;path=livereload" data-no-instant defer></script>
+  <meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="description" content="
+  Troubleshoot
+  #
+
+We appreciate you trying out EndpointElf on your projects and are working hard on improving its detection and extraction.
+Reach out to support@endpointelf.com anytime for help running EndpontElf.
+
+  Didn’t Route was not extracted
+  #
+
+Cause: EndpointElf tries several strategies to find and extract HTTP routes, but not all possible paths are covered yet.
+Solution:
+
+Check Syntax: Make sure the route is defined in a recognizable syntax, such as using mux.HandleFunc or http.HandleFunc.
+Open an Issue: Report the issue (with sample code) to EndpointElf&rsquo;s development team.
+
+
+  Supported Code
+Currently EndpointElf only supports gorilla/mux for route detection and extraction.
+We are working to add Go&rsquo;s standard library net/http and
+ServeMux support next.
+
+
+
+
+  Part of my route was missed or incorrect (e.g., Query Parameters, Path Variables)
+  #
+
+Cause: If route parameters aren&rsquo;t explicitly documented or are built dynamically, EndpointElf may miss or misinterpret them. EndpointElf may miss some code patterns.">
+<meta name="theme-color" media="(prefers-color-scheme: light)" content="#ffffff">
+<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#343a40">
+<meta name="color-scheme" content="light dark"><meta property="og:url" content="http://localhost:1313/docs/usage/troubleshoot/">
+  <meta property="og:site_name" content="EndpointElf">
+  <meta property="og:title" content="EndpointElf">
+  <meta property="og:description" content="Troubleshoot # We appreciate you trying out EndpointElf on your projects and are working hard on improving its detection and extraction. Reach out to support@endpointelf.com anytime for help running EndpontElf.
+Didn’t Route was not extracted # Cause: EndpointElf tries several strategies to find and extract HTTP routes, but not all possible paths are covered yet.
+Solution:
+Check Syntax: Make sure the route is defined in a recognizable syntax, such as using mux.HandleFunc or http.HandleFunc. Open an Issue: Report the issue (with sample code) to EndpointElf’s development team. Supported Code Currently EndpointElf only supports gorilla/mux for route detection and extraction. We are working to add Go’s standard library net/http and ServeMux support next. Part of my route was missed or incorrect (e.g., Query Parameters, Path Variables) # Cause: If route parameters aren’t explicitly documented or are built dynamically, EndpointElf may miss or misinterpret them. EndpointElf may miss some code patterns.">
+  <meta property="og:locale" content="en_us">
+  <meta property="og:type" content="article">
+    <meta property="article:section" content="docs">
+<title>Troubleshoot | EndpointElf</title>
+<link rel="manifest" href="/manifest.json">
+<link rel="icon" href="/favicon.png" >
+<link rel="canonical" href="http://localhost:1313/docs/usage/troubleshoot/">
+<link rel="stylesheet" href="/book.min.309b7ed028807cdb68d8d61e26d609f48369c098dbf5e4d8c0dcf4cdf49feafc.css" integrity="sha256-MJt&#43;0CiAfNto2NYeJtYJ9INpwJjb9eTYwNz0zfSf6vw=" crossorigin="anonymous">
+  <script defer src="/fuse.min.js"></script>
+  <script defer src="/en.search.min.d6a975b662feb1c64ed024b8acb4ec11bcad25ccbc667855ac2d7cc1595c6c9a.js" integrity="sha256-1ql1tmL&#43;scZO0CS4rLTsEbytJcy8ZnhVrC18wVlcbJo=" crossorigin="anonymous"></script>
+<!--
+Made with Book Theme
+https://github.com/alex-shpak/hugo-book
+-->
+  
+</head>
+<body dir="ltr">
+  <input type="checkbox" class="hidden toggle" id="menu-control" />
+  <input type="checkbox" class="hidden toggle" id="toc-control" />
+  <main class="container flex">
+    <aside class="book-menu">
+      <div class="book-menu-content">
+        
+  <nav>
+<h2 class="book-brand">
+  <a class="flex align-center" href="/"><span>EndpointElf</span>
+  </a>
+</h2>
+
+
+<div class="book-search hidden">
+  <input type="text" id="book-search-input" placeholder="Search" aria-label="Search" maxlength="64" data-hotkeys="s/" />
+  <div class="book-search-spinner hidden"></div>
+  <ul id="book-search-results"></ul>
+</div>
+<script>document.querySelector(".book-search").classList.remove("hidden")</script>
+
+
+
+
+
+
+
+
+
+
+
+
+  
+
+
+
+  
+  <ul>
+    
+      
+        <li class="book-section-flat" >
+          
+  
+  
+
+  
+    <span>Introduction</span>
+  
+
+          
+  <ul>
+    
+      
+        <li>
+          
+  
+  
+
+  
+    <a href="/docs/introduction/example/" class="">Example</a>
+  
+
+        </li>
+      
+    
+      
+        <li>
+          
+  
+  
+
+  
+    <a href="/docs/introduction/install/" class="">Install</a>
+  
+
+        </li>
+      
+    
+      
+        <li>
+          
+  
+  
+
+  
+    <a href="/docs/introduction/pricing/" class="">Pricing</a>
+  
+
+        </li>
+      
+    
+      
+        <li>
+          
+  
+  
+
+  
+    <a href="/docs/introduction/support/" class="">Support</a>
+  
+
+        </li>
+      
+    
+  </ul>
+
+        </li>
+      
+    
+      
+        <li class="book-section-flat" >
+          
+  
+  
+
+  
+    <span>Usage</span>
+  
+
+          
+  <ul>
+    
+      
+        <li>
+          
+  
+  
+
+  
+    <a href="/docs/usage/cli/" class="">CLI</a>
+  
+
+        </li>
+      
+    
+      
+        <li>
+          
+  
+  
+
+  
+    <a href="/docs/usage/configuration/" class="">Configuration</a>
+  
+
+        </li>
+      
+    
+      
+        <li>
+          
+  
+  
+
+  
+    <a href="/docs/usage/license/" class="">License</a>
+  
+
+        </li>
+      
+    
+      
+        <li>
+          
+  
+  
+
+  
+    <a href="/docs/usage/troubleshoot/" class="active">Troubleshoot</a>
+  
+
+        </li>
+      
+    
+  </ul>
+
+        </li>
+      
+    
+      
+        <li class="book-section-flat" >
+          
+  
+  
+
+  
+    <span>Enterprise</span>
+  
+
+          
+  <ul>
+    
+      
+        <li>
+          
+  
+  
+
+  
+    <a href="/docs/enterprise/code-privacy/" class="">Code Privacy</a>
+  
+
+        </li>
+      
+    
+      
+        <li>
+          
+  
+  
+
+  
+    <a href="/docs/enterprise/bring-your-own-model/" class="">Bring Your Own Model</a>
+  
+
+        </li>
+      
+    
+  </ul>
+
+        </li>
+      
+    
+      
+        <li class="book-section-flat" >
+          
+  
+  
+
+  
+    <span>Developers</span>
+  
+
+          
+  <ul>
+    
+      
+        <li>
+          
+  
+  
+
+  
+    <a href="/docs/developers/release-notes/" class="">Release Notes</a>
+  
+
+        </li>
+      
+    
+  </ul>
+
+        </li>
+      
+    
+      
+        <li class="book-section-flat" >
+          
+  
+  
+
+  
+    <span>Company</span>
+  
+
+          
+  <ul>
+    
+      
+        <li>
+          
+  
+  
+
+  
+    <a href="/docs/company/about/" class="">About</a>
+  
+
+        </li>
+      
+    
+      
+        <li>
+          
+  
+  
+
+  
+    <a href="/docs/company/careers/" class="">Careers</a>
+  
+
+        </li>
+      
+    
+  </ul>
+
+        </li>
+      
+    
+  </ul>
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+</nav>
+
+
+
+
+  <script>(function(){var e=document.querySelector("aside .book-menu-content");addEventListener("beforeunload",function(){localStorage.setItem("menu.scrollTop",e.scrollTop)}),e.scrollTop=localStorage.getItem("menu.scrollTop")})()</script>
+
+
+ 
+      </div>
+    </aside>
+
+    <div class="book-page">
+      <header class="book-header">
+        
+  <div class="flex align-center justify-between">
+  <label for="menu-control">
+    <img src="/svg/menu.svg" class="book-icon" alt="Menu" />
+  </label>
+
+  <strong>Troubleshoot</strong>
+
+  <label for="toc-control">
+    
+  </label>
+</div>
+
+
+  
+ 
+      </header>
+
+      
+      
+  <article class="markdown book-article"><h2 id="troubleshoot">
+  Troubleshoot
+  <a class="anchor" href="#troubleshoot">#</a>
+</h2>
+<p>We appreciate you trying out EndpointElf on your projects and are working hard on improving its detection and extraction.
+Reach out to <a href="mailto:support@endpointelf.com"><code>support@endpointelf.com</code></a> anytime for help running EndpontElf.</p>
+<h3 id="didnt-route-was-not-extracted">
+  <strong>Didn’t Route was not extracted</strong>
+  <a class="anchor" href="#didnt-route-was-not-extracted">#</a>
+</h3>
+<p><strong>Cause</strong>: EndpointElf tries several strategies to find and extract HTTP routes, but not all possible paths are covered yet.</p>
+<p><strong>Solution</strong>:</p>
+<ul>
+<li><strong>Check Syntax</strong>: Make sure the route is defined in a recognizable syntax, such as using <code>mux.HandleFunc</code> or <code>http.HandleFunc</code>.</li>
+<li><strong>Open an Issue</strong>: Report the issue (with sample code) to <a href="mailto:support@endpointelf.com">EndpointElf&rsquo;s development team</a>.</li>
+</ul>
+<blockquote class="book-hint warning">
+  <strong>Supported Code</strong>
+Currently EndpointElf only supports <a href="https://github.com/gorilla/mux"><code>gorilla/mux</code></a> for route detection and extraction.
+We are working to add Go&rsquo;s standard library <a href="https://pkg.go.dev/net/http#hdr-Servers"><code>net/http</code></a> and
+<a href="https://pkg.go.dev/net/http#ServeMux"><code>ServeMux</code></a> support next.
+</blockquote>
+
+<hr>
+<h3 id="part-of-my-route-was-missed-or-incorrect-eg-query-parameters-path-variables">
+  <strong>Part of my route was missed or incorrect</strong> (e.g., Query Parameters, Path Variables)
+  <a class="anchor" href="#part-of-my-route-was-missed-or-incorrect-eg-query-parameters-path-variables">#</a>
+</h3>
+<p><strong>Cause</strong>: If route parameters aren&rsquo;t explicitly documented or are built dynamically, EndpointElf may miss or misinterpret them. EndpointElf may miss some code patterns.</p>
+<p><strong>Solution</strong>:</p>
+<ul>
+<li><strong>Check Syntax</strong>: Make sure the route is defined in a recognizable syntax, such as using <code>mux.HandleFunc</code> or <code>http.HandleFunc</code>.</li>
+<li><strong>Open an Issue</strong>: Report the issue (with sample code) to <a href="mailto:support@endpointelf.com">EndpointElf&rsquo;s development team</a>.</li>
+</ul>
+<blockquote class="book-hint info">
+  <strong>Code Patterns</strong>
+We are rapidly working on improving route detection in EndpointElf following common code patterns. If your project follows a unique
+coding style it may be harder for EndpointElf to find routes.
+</blockquote>
+
+<hr>
+<h3 id="the-openapi-document-was-invalid-incorrect-or-missing-details">
+  <strong>The OpenAPI document was invalid, incorrect, or missing details</strong>
+  <a class="anchor" href="#the-openapi-document-was-invalid-incorrect-or-missing-details">#</a>
+</h3>
+<p><strong>Cause</strong>: Sometimes, EndpointElf may misinterpret data types if they are defined indirectly or via complex structures in Go.</p>
+<p><strong>Solution</strong>:</p>
+<ul>
+<li><strong>Specify Data Types Directly</strong>: If possible, make the data types in your structs explicit (e.g., <code>string</code>, <code>int</code>) and avoid type aliases that might be confusing.</li>
+<li><strong>Open an Issue</strong>: Report the issue (with sample code) to <a href="mailto:support@endpointelf.com">EndpointElf&rsquo;s development team</a>.</li>
+</ul>
+<hr>
+<h3 id="endpointelf-ignores-certain-files-or-directories">
+  <strong>EndpointElf ignores certain files or directories</strong>
+  <a class="anchor" href="#endpointelf-ignores-certain-files-or-directories">#</a>
+</h3>
+<p><strong>Cause</strong>: EndpointElf may ignore files or directories that aren&rsquo;t included in its scanning configuration or are located outside the specified project path.</p>
+<p><strong>Solution</strong>:</p>
+<ul>
+<li><strong>Verify Scanning Configuration</strong>: Ensure that all relevant files are within the paths specified for EndpointElf scanning. Update the config if files were accidentally excluded.</li>
+<li><strong>Check Ignored Patterns</strong>: Review EndpointElf&rsquo;s settings for ignored files and patterns, and adjust them if necessary.</li>
+<li><strong>Open an Issue</strong>: Report the issue (with sample code) to <a href="mailto:support@endpointelf.com">EndpointElf&rsquo;s development team</a>.</li>
+</ul>
+<hr>
+</article>
+ 
+      
+
+      <footer class="book-footer">
+        
+  <div class="flex flex-wrap justify-between">
+
+
+
+
+
+</div>
+
+
+
+  <script>(function(){function e(e){const t=window.getSelection(),n=document.createRange();n.selectNodeContents(e),t.removeAllRanges(),t.addRange(n)}document.querySelectorAll("pre code").forEach(t=>{t.addEventListener("click",function(){if(window.getSelection().toString())return;e(t.parentElement),navigator.clipboard&&navigator.clipboard.writeText(t.parentElement.textContent)})})})()</script>
+
+
+ 
+        
+      </footer>
+
+      
+  
+  <div class="book-comments">
+
+</div>
+  
+ 
+
+      <label for="menu-control" class="hidden book-menu-overlay"></label>
+    </div>
+
+    
+  </main>
+
+  
+</body>
+</html>
+
+
+
+
+
+
+
+
+
+
+
+
