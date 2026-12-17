@@ -1,0 +1,56 @@
+package endpointelf
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
+
+func TestConfigFromFile_EmptyPath(t *testing.T) {
+	cfg, err := ConfigFromFile("")
+	require.NoError(t, err)
+	require.Empty(t, cfg.OutputPath)
+}
+
+func TestConfigFromFile_Basic(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "endpointelf.yaml")
+	require.NoError(t, os.WriteFile(path, []byte(`
+baseDocument: existing.yaml
+outputPath: api.yaml
+engine: gorilla
+`), 0o644))
+
+	cfg, err := ConfigFromFile(path)
+	require.NoError(t, err)
+	require.Equal(t, "existing.yaml", cfg.BaseDocument)
+	require.Equal(t, "api.yaml", cfg.OutputPath)
+	require.Equal(t, "gorilla", cfg.Engine)
+}
+
+func TestConfigFromFile_LegacyASTEngine(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "endpointelf.yaml")
+	require.NoError(t, os.WriteFile(path, []byte(`
+ast:
+  engine: stdlib
+useAI: false
+useAST: true
+`), 0o644))
+
+	cfg, err := ConfigFromFile(path)
+	require.NoError(t, err)
+	require.Equal(t, "stdlib", cfg.Engine)
+}
+
+func TestFindConfigFilepath(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	require.Equal(t, "", FindConfigFilepath(""))
+
+	require.NoError(t, os.WriteFile("endpointelf.yaml", []byte("outputPath: x.yaml\n"), 0o644))
+	require.Equal(t, "endpointelf.yaml", FindConfigFilepath(""))
+	require.Equal(t, "custom.yaml", FindConfigFilepath("custom.yaml"))
+}

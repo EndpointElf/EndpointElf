@@ -32,3 +32,13 @@ go.work.sum
 # Editor/IDE
 # .idea/
 # .vscode/
+
+.DS_Store
+
+/bin/
+/lint-project.sh
+
+# Generated OpenAPI files in the working tree
+/openapi.yaml
+
+/public/

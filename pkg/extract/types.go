@@ -1,0 +1,253 @@
+package extract
+
+import (
+	"go/ast"
+	"go/types"
+	"strings"
+
+	"golang.org/x/tools/go/packages"
+)
+
+const (
+	pkgNetHTTP      = "net/http"
+	pkgGorillaMux   = "github.com/gorilla/mux"
+	pkgEncodingJSON = "encoding/json"
+	pkgEncodingXML  = "encoding/xml"
+	pkgFmt          = "fmt"
+	pkgIO           = "io"
+)
+
+func deref(t types.Type) types.Type {
+	for {
+		if p, ok := t.(*types.Pointer); ok {
+			t = p.Elem()
+			continue
+		}
+		return t
+	}
+}
+
+func namedOf(t types.Type) *types.Named {
+	t = deref(t)
+	named, _ := t.(*types.Named)
+	return named
+}
+
+func typePkgPath(t types.Type) string {
+	named := namedOf(t)
+	if named == nil || named.Obj() == nil || named.Obj().Pkg() == nil {
+		return ""
+	}
+	return named.Obj().Pkg().Path()
+}
+
+func typeName(t types.Type) string {
+	named := namedOf(t)
+	if named == nil || named.Obj() == nil {
+		return ""
+	}
+	return named.Obj().Name()
+}
+
+func isNamed(t types.Type, pkgPath, name string) bool {
+	return typePkgPath(t) == pkgPath && typeName(t) == name
+}
+
+func isMuxRouter(t types.Type) bool {
+	return isNamed(t, pkgGorillaMux, "Router")
+}
+
+func isMuxRoute(t types.Type) bool {
+	return isNamed(t, pkgGorillaMux, "Route")
+}
+
+func isServeMux(t types.Type) bool {
+	return isNamed(t, pkgNetHTTP, "ServeMux")
+}
+
+func (p *Program) typeOf(pkg *packages.Package, expr ast.Expr) types.Type {
+	if pkg == nil || pkg.TypesInfo == nil || expr == nil {
+		return nil
+	}
+	if tv, ok := pkg.TypesInfo.Types[expr]; ok {
+		return tv.Type
+	}
+	if sel, ok := expr.(*ast.SelectorExpr); ok {
+		if obj := pkg.TypesInfo.ObjectOf(sel.Sel); obj != nil {
+			return obj.Type()
+		}
+	}
+	if ident, ok := expr.(*ast.Ident); ok {
+		if obj := pkg.TypesInfo.ObjectOf(ident); obj != nil {
+			return obj.Type()
+		}
+	}
+	return nil
+}
+
+func (p *Program) isPkgName(pkg *packages.Package, expr ast.Expr, pkgPath string) bool {
+	switch e := expr.(type) {
+	case *ast.Ident:
+		if obj := pkg.TypesInfo.ObjectOf(e); obj != nil {
+			if pn, ok := obj.(*types.PkgName); ok {
+				return pn.Imported() != nil && pn.Imported().Path() == pkgPath
+			}
+		}
+		// Fallback when types are incomplete: match the import alias or default name.
+		want := defaultPkgName(pkgPath)
+		if e.Name == want {
+			return p.fileImports(pkg, e, pkgPath)
+		}
+		return p.fileImportsAlias(pkg, e.Name, pkgPath)
+	}
+	return false
+}
+
+func defaultPkgName(pkgPath string) string {
+	if i := strings.LastIndex(pkgPath, "/"); i >= 0 {
+		return pkgPath[i+1:]
+	}
+	return pkgPath
+}
+
+func (p *Program) fileImports(pkg *packages.Package, ident *ast.Ident, pkgPath string) bool {
+	file := p.fileContaining(pkg, ident.Pos())
+	if file == nil {
+		return false
+	}
+	for _, spec := range file.Imports {
+		path := strings.Trim(spec.Path.Value, `"`)
+		if path != pkgPath {
+			continue
+		}
+		if spec.Name == nil {
+			return true
+		}
+		return spec.Name.Name == ident.Name
+	}
+	return false
+}
+
+func (p *Program) fileImportsAlias(pkg *packages.Package, alias, pkgPath string) bool {
+	for _, file := range pkg.Syntax {
+		for _, spec := range file.Imports {
+			path := strings.Trim(spec.Path.Value, `"`)
+			if path != pkgPath {
+				continue
+			}
+			if spec.Name != nil && spec.Name.Name == alias {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// staticCall is a resolved function or method call.
+type staticCall struct {
+	PkgPath  string
+	Recv     string // named receiver type, empty for package functions
+	Name     string
+	RecvExpr ast.Expr
+	Args     []ast.Expr
+	Call     *ast.CallExpr
+}
+
+func (p *Program) resolveCall(pkg *packages.Package, call *ast.CallExpr) staticCall {
+	if call == nil {
+		return staticCall{}
+	}
+	sc := staticCall{Args: call.Args, Call: call}
+
+	// Prefer type information.
+	if pkg.TypesInfo != nil {
+		var obj types.Object
+		switch fun := call.Fun.(type) {
+		case *ast.SelectorExpr:
+			sc.RecvExpr = fun.X
+			obj = pkg.TypesInfo.ObjectOf(fun.Sel)
+		case *ast.Ident:
+			obj = pkg.TypesInfo.ObjectOf(fun)
+		}
+		if fn, ok := obj.(*types.Func); ok {
+			sc.Name = fn.Name()
+			if fn.Pkg() != nil {
+				sc.PkgPath = fn.Pkg().Path()
+			}
+			if sig, ok := fn.Type().(*types.Signature); ok && sig.Recv() != nil {
+				sc.Recv = typeName(sig.Recv().Type())
+			}
+			return sc
+		}
+	}
+
+	// Name-based fallback.
+	switch fun := call.Fun.(type) {
+	case *ast.SelectorExpr:
+		sc.RecvExpr = fun.X
+		sc.Name = fun.Sel.Name
+		if ident, ok := fun.X.(*ast.Ident); ok {
+			if p.isPkgName(pkg, ident, pkgNetHTTP) {
+				sc.PkgPath = pkgNetHTTP
+			} else if p.isPkgName(pkg, ident, pkgGorillaMux) {
+				sc.PkgPath = pkgGorillaMux
+			} else if p.isPkgName(pkg, ident, pkgEncodingJSON) {
+				sc.PkgPath = pkgEncodingJSON
+			} else if p.isPkgName(pkg, ident, pkgEncodingXML) {
+				sc.PkgPath = pkgEncodingXML
+			} else if p.isPkgName(pkg, ident, pkgFmt) {
+				sc.PkgPath = pkgFmt
+			} else if t := p.typeOf(pkg, fun.X); t != nil {
+				sc.PkgPath = typePkgPath(t)
+				sc.Recv = typeName(t)
+			} else {
+				// Best-effort: treat selector of a local ident as a method.
+				sc.Recv = ident.Name
+			}
+		} else if t := p.typeOf(pkg, fun.X); t != nil {
+			sc.PkgPath = typePkgPath(t)
+			sc.Recv = typeName(t)
+		} else if inner, ok := fun.X.(*ast.CallExpr); ok {
+			// Chained call: infer from the inner call when possible.
+			innerSC := p.resolveCall(pkg, inner)
+			sc.PkgPath = innerSC.PkgPath
+			if innerSC.Recv != "" {
+				sc.Recv = innerSC.Recv
+			}
+		}
+	case *ast.Ident:
+		sc.Name = fun.Name
+	}
+	return sc
+}
+
+func (c staticCall) is(pkgPath, recv, name string) bool {
+	if c.Name != name {
+		return false
+	}
+	if pkgPath != "" && c.PkgPath != "" && c.PkgPath != pkgPath {
+		return false
+	}
+	if recv != "" && c.Recv != "" && c.Recv != recv {
+		return false
+	}
+	return true
+}
+
+func (p *Program) importsPath(pkgPath string) bool {
+	for _, pkg := range p.userPackages() {
+		for _, file := range pkg.Syntax {
+			for _, spec := range file.Imports {
+				if strings.Trim(spec.Path.Value, `"`) == pkgPath {
+					return true
+				}
+			}
+		}
+		if pkg.Imports != nil {
+			if _, ok := pkg.Imports[pkgPath]; ok {
+				return true
+			}
+		}
+	}
+	return false
+}

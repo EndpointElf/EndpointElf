@@ -1,0 +1,94 @@
+package openapi
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/getkin/kin-openapi/openapi3"
+	"github.com/stretchr/testify/require"
+)
+
+func TestFilterSecondaryPaths(t *testing.T) {
+	loader := openapi3.NewLoader()
+
+	primary, err := loader.LoadFromFile(filepath.Join("testdata", "filter", "primary.yaml"))
+	require.NoError(t, err)
+
+	secondary, err := loader.LoadFromFile(filepath.Join("testdata", "filter", "secondary.yaml"))
+	require.NoError(t, err)
+
+	// Run the filter function
+	filtered, err := FilterSecondaryPaths(primary, secondary)
+	require.NoError(t, err)
+
+	// Verify the results
+	tests := []struct {
+		name        string
+		path        string
+		shouldExist bool
+	}{
+		{
+			name:        "should keep existing path /users",
+			path:        "/users",
+			shouldExist: true,
+		},
+		{
+			name:        "should keep existing path /products",
+			path:        "/products",
+			shouldExist: true,
+		},
+		{
+			name:        "should remove non-existing path /orders",
+			path:        "/orders",
+			shouldExist: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pathItem := filtered.Paths.Find(tt.path)
+			require.Equal(t, tt.shouldExist, pathItem != nil, "path existence mismatch for %s", tt.path)
+		})
+	}
+
+	// Additional verification
+	t.Run("filtered should maintain secondary implementations", func(t *testing.T) {
+		usersPath := filtered.Paths.Find("/users")
+		require.NotNil(t, usersPath)
+		require.Contains(t, usersPath.Get.Summary, "secondary",
+			"should maintain secondary implementation details")
+	})
+
+	// Test error cases
+	t.Run("nil documents", func(t *testing.T) {
+		_, err := FilterSecondaryPaths(nil, secondary)
+		require.Error(t, err, "should error with nil primary")
+
+		_, err = FilterSecondaryPaths(primary, nil)
+		require.Error(t, err, "should error with nil secondary")
+	})
+}
+
+// TestFilterSecondaryPathsWithRealFiles tests the function with actual files
+func TestFilterSecondaryPathsWithRealFiles(t *testing.T) {
+	// Skip if files don't exist
+	if _, err := os.Stat("testdata/primary.yaml"); os.IsNotExist(err) {
+		t.Skip("testdata/primary.yaml not found, skipping real file test")
+	}
+
+	loader := openapi3.NewLoader()
+
+	primary, err := loader.LoadFromFile("testdata/primary.yaml")
+	require.NoError(t, err)
+
+	secondary, err := loader.LoadFromFile("testdata/secondary.yaml")
+	require.NoError(t, err)
+
+	filtered, err := FilterSecondaryPaths(primary, secondary)
+	require.NoError(t, err)
+
+	// Verify that the number of paths in filtered is less than or equal to primary
+	require.LessOrEqual(t, len(filtered.Paths.Map()), len(primary.Paths.Map()),
+		"filtered should not have more paths than primary")
+}

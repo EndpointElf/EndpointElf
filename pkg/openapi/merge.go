@@ -1,0 +1,416 @@
+package openapi
+
+import (
+	"cmp"
+	"fmt"
+	"strings"
+
+	"github.com/getkin/kin-openapi/openapi3"
+)
+
+// MergePreserving overlays generated onto base while keeping hand-edited
+// documentation fields from base: info, servers, tags, security, and per-operation
+// summary/description/tags/operationId/deprecated/examples.
+//
+// Paths that exist only in base are kept. Generated paths are added or updated.
+func MergePreserving(base, generated *openapi3.T) *openapi3.T {
+	if generated == nil {
+		if base == nil {
+			return emptyDocument()
+		}
+		return base
+	}
+	if base == nil {
+		return generated
+	}
+
+	out := *generated
+	out.Info = mergeInfo(base.Info, generated.Info)
+	if len(base.Servers) > 0 {
+		out.Servers = base.Servers
+	}
+	if len(base.Tags) > 0 {
+		out.Tags = mergeTags(base.Tags, generated.Tags)
+	}
+	if len(base.Security) > 0 {
+		out.Security = base.Security
+	}
+	if base.ExternalDocs != nil {
+		out.ExternalDocs = base.ExternalDocs
+	}
+
+	out.Paths = openapi3.NewPaths()
+	seen := map[string]bool{}
+
+	if generated.Paths != nil {
+		for path, genItem := range generated.Paths.Map() {
+			seen[path] = true
+			var baseItem *openapi3.PathItem
+			if base.Paths != nil {
+				baseItem = base.Paths.Find(path)
+			}
+			out.Paths.Set(path, mergePathItem(baseItem, genItem))
+		}
+	}
+	if base.Paths != nil {
+		for path, baseItem := range base.Paths.Map() {
+			if seen[path] {
+				continue
+			}
+			out.Paths.Set(path, baseItem)
+		}
+	}
+
+	out.Components = mergeComponents(base.Components, generated.Components)
+	return &out
+}
+
+func mergeInfo(base, gen *openapi3.Info) *openapi3.Info {
+	if gen == nil {
+		gen = &openapi3.Info{}
+	}
+	out := *gen
+	if base == nil {
+		return &out
+	}
+	// Prefer the user's documented title/description/version when present.
+	out.Title = firstNonEmpty(base.Title, gen.Title)
+	out.Description = firstNonEmpty(base.Description, gen.Description)
+	out.TermsOfService = firstNonEmpty(base.TermsOfService, gen.TermsOfService)
+	out.Version = firstNonEmpty(base.Version, gen.Version)
+	if base.Contact != nil {
+		out.Contact = base.Contact
+	}
+	if base.License != nil {
+		out.License = base.License
+	}
+	return &out
+}
+
+func mergeTags(base, gen openapi3.Tags) openapi3.Tags {
+	seen := map[string]bool{}
+	var out openapi3.Tags
+	for _, t := range base {
+		if t == nil || t.Name == "" || seen[t.Name] {
+			continue
+		}
+		seen[t.Name] = true
+		out = append(out, t)
+	}
+	for _, t := range gen {
+		if t == nil || t.Name == "" || seen[t.Name] {
+			continue
+		}
+		seen[t.Name] = true
+		out = append(out, t)
+	}
+	return out
+}
+
+func mergePathItem(base, gen *openapi3.PathItem) *openapi3.PathItem {
+	if gen == nil {
+		return base
+	}
+	if base == nil {
+		return gen
+	}
+	out := *gen
+	out.Summary = firstNonEmpty(base.Summary, gen.Summary)
+	out.Description = firstNonEmpty(base.Description, gen.Description)
+	if base.Servers != nil {
+		out.Servers = base.Servers
+	}
+	if len(base.Parameters) > 0 && len(gen.Parameters) == 0 {
+		out.Parameters = base.Parameters
+	}
+
+	ops := map[string]*openapi3.Operation{}
+	for method, op := range gen.Operations() {
+		ops[method] = mergeOperation(base.GetOperation(method), op)
+	}
+	// Keep extra methods the user documented that we did not generate.
+	for method, op := range base.Operations() {
+		if _, ok := ops[method]; !ok {
+			ops[method] = op
+		}
+	}
+	// Clear then set to avoid leftover pointers from the copy.
+	out.Get, out.Put, out.Post, out.Delete = nil, nil, nil, nil
+	out.Options, out.Head, out.Patch, out.Trace = nil, nil, nil, nil
+	for method, op := range ops {
+		out.SetOperation(method, op)
+	}
+	return &out
+}
+
+func mergeOperation(base, gen *openapi3.Operation) *openapi3.Operation {
+	if gen == nil {
+		return base
+	}
+	if base == nil {
+		return gen
+	}
+	out := *gen
+	out.Summary = firstNonEmpty(base.Summary, gen.Summary)
+	out.Description = firstNonEmpty(base.Description, gen.Description)
+	if len(base.Tags) > 0 {
+		out.Tags = append([]string(nil), base.Tags...)
+	}
+	if base.OperationID != "" {
+		out.OperationID = base.OperationID
+	}
+	out.Deprecated = base.Deprecated
+	if base.Security != nil {
+		out.Security = base.Security
+	}
+	if base.Servers != nil && len(*base.Servers) > 0 {
+		out.Servers = base.Servers
+	}
+	if base.ExternalDocs != nil {
+		out.ExternalDocs = base.ExternalDocs
+	}
+	// Prefer generated parameters (they reflect source) but keep any extra
+	// user-added parameters that we did not discover.
+	out.Parameters = mergeParametersKeepExtra(base.Parameters, gen.Parameters)
+	if gen.RequestBody == nil && base.RequestBody != nil {
+		out.RequestBody = base.RequestBody
+	}
+	out.Responses = mergeResponsesPreserve(base.Responses, gen.Responses)
+	return &out
+}
+
+func mergeParametersKeepExtra(base, gen openapi3.Parameters) openapi3.Parameters {
+	seen := map[string]bool{}
+	var out openapi3.Parameters
+	for _, p := range gen {
+		if p == nil || p.Value == nil {
+			continue
+		}
+		seen[p.Value.In+"|"+p.Value.Name] = true
+		out = append(out, p)
+	}
+	for _, p := range base {
+		if p == nil || p.Value == nil {
+			continue
+		}
+		key := p.Value.In + "|" + p.Value.Name
+		if seen[key] {
+			continue
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
+func mergeResponsesPreserve(base, gen *openapi3.Responses) *openapi3.Responses {
+	if gen == nil {
+		return base
+	}
+	if base == nil {
+		return gen
+	}
+	out := openapi3.NewResponses()
+	for status, g := range gen.Map() {
+		b := base.Value(status)
+		out.Set(status, mergeResponseRef(b, g))
+	}
+	for status, b := range base.Map() {
+		if out.Value(status) == nil {
+			out.Set(status, b)
+		}
+	}
+	return out
+}
+
+func mergeResponseRef(base, gen *openapi3.ResponseRef) *openapi3.ResponseRef {
+	if gen == nil {
+		return base
+	}
+	if base == nil || base.Value == nil || gen.Value == nil {
+		return gen
+	}
+	out := *gen.Value
+	if base.Value.Description != nil && (out.Description == nil || *out.Description == "" || isGenericDescription(*out.Description)) {
+		out.Description = base.Value.Description
+	}
+	if len(base.Value.Headers) > 0 {
+		if out.Headers == nil {
+			out.Headers = make(openapi3.Headers)
+		}
+		for k, v := range base.Value.Headers {
+			if _, ok := out.Headers[k]; !ok {
+				out.Headers[k] = v
+			}
+		}
+	}
+	return &openapi3.ResponseRef{Value: &out}
+}
+
+func isGenericDescription(s string) bool {
+	switch s {
+	case "", "OK", "Created", "Accepted", "No Content", "Bad Request",
+		"Unauthorized", "Forbidden", "Not Found", "Internal Server Error",
+		"Response":
+		return true
+	}
+	return false
+}
+
+func mergeComponents(base, gen *openapi3.Components) *openapi3.Components {
+	if gen == nil {
+		return base
+	}
+	if base == nil {
+		return gen
+	}
+	out := *gen
+	out.Schemas = mergeSchemas(base.Schemas, gen.Schemas)
+	if out.Responses == nil {
+		out.Responses = base.Responses
+	}
+	if out.Parameters == nil {
+		out.Parameters = base.Parameters
+	}
+	if out.RequestBodies == nil {
+		out.RequestBodies = base.RequestBodies
+	}
+	if out.Headers == nil {
+		out.Headers = base.Headers
+	}
+	if out.SecuritySchemes == nil {
+		out.SecuritySchemes = base.SecuritySchemes
+	}
+	return &out
+}
+
+func mergeSchemas(base, gen openapi3.Schemas) openapi3.Schemas {
+	out := make(openapi3.Schemas)
+	for k, v := range gen {
+		out[k] = v
+		if b, ok := base[k]; ok && b != nil && b.Value != nil && v != nil && v.Value != nil {
+			if v.Value.Description == "" {
+				v.Value.Description = b.Value.Description
+			}
+		}
+	}
+	for k, v := range base {
+		if _, ok := out[k]; !ok {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+func firstNonEmpty(a, b string) string {
+	return cmp.Or(strings.TrimSpace(a), b)
+}
+
+// MergeOpenAPIDocuments merges two documents, preferring doc1 and filling
+// gaps from doc2. Kept for compatibility with existing tests.
+func MergeOpenAPIDocuments(doc1, doc2 *openapi3.T) (*openapi3.T, error) {
+	if doc1 == nil && doc2 == nil {
+		return emptyDocument(), nil
+	}
+	if doc1 == nil {
+		return doc2, nil
+	}
+	if doc2 == nil {
+		return doc1, nil
+	}
+	out := overlaySecondary(doc1, doc2)
+	out.Info = mergeInfoFillGaps(doc1.Info, doc2.Info)
+	if len(out.Servers) == 0 {
+		out.Servers = doc2.Servers
+	}
+	if len(out.Tags) == 0 {
+		out.Tags = doc2.Tags
+	}
+	return out, nil
+}
+
+func mergeInfoFillGaps(primary, secondary *openapi3.Info) *openapi3.Info {
+	if primary == nil {
+		return secondary
+	}
+	out := *primary
+	if secondary == nil {
+		return &out
+	}
+	out.Title = firstNonEmpty(out.Title, secondary.Title)
+	out.Description = firstNonEmpty(out.Description, secondary.Description)
+	out.TermsOfService = firstNonEmpty(out.TermsOfService, secondary.TermsOfService)
+	out.Version = firstNonEmpty(out.Version, secondary.Version)
+	out.Contact = mergeContact(out.Contact, secondary.Contact)
+	out.License = mergeLicense(out.License, secondary.License)
+	return &out
+}
+
+func mergeContact(primary, secondary *openapi3.Contact) *openapi3.Contact {
+	if primary == nil {
+		return secondary
+	}
+	if secondary == nil {
+		return primary
+	}
+	out := *primary
+	out.Name = firstNonEmpty(out.Name, secondary.Name)
+	out.URL = firstNonEmpty(out.URL, secondary.URL)
+	out.Email = firstNonEmpty(out.Email, secondary.Email)
+	return &out
+}
+
+func mergeLicense(primary, secondary *openapi3.License) *openapi3.License {
+	if primary == nil {
+		return secondary
+	}
+	if secondary == nil {
+		return primary
+	}
+	out := *primary
+	out.Name = firstNonEmpty(out.Name, secondary.Name)
+	out.URL = firstNonEmpty(out.URL, secondary.URL)
+	return &out
+}
+
+func overlaySecondary(primary, secondary *openapi3.T) *openapi3.T {
+	out := *primary
+	if out.Paths == nil {
+		out.Paths = openapi3.NewPaths()
+	} else {
+		cloned := openapi3.NewPaths()
+		for p, item := range primary.Paths.Map() {
+			cloned.Set(p, item)
+		}
+		out.Paths = cloned
+	}
+	if secondary.Paths != nil {
+		for p, item := range secondary.Paths.Map() {
+			if existing := out.Paths.Find(p); existing != nil {
+				for method, op := range item.Operations() {
+					if existing.GetOperation(method) == nil {
+						existing.SetOperation(method, op)
+					}
+				}
+			} else {
+				out.Paths.Set(p, item)
+			}
+		}
+	}
+	if out.Info == nil {
+		out.Info = secondary.Info
+	}
+	return &out
+}
+
+// MergeFilepaths loads two OpenAPI files and merges them.
+func MergeFilepaths(path1, path2 string) (*openapi3.T, error) {
+	doc1, err := OpenDocument(path1)
+	if err != nil {
+		return nil, fmt.Errorf("opening %s: %w", path1, err)
+	}
+	doc2, err := OpenDocument(path2)
+	if err != nil {
+		return nil, fmt.Errorf("opening %s: %w", path2, err)
+	}
+	return MergeOpenAPIDocuments(doc1, doc2)
+}

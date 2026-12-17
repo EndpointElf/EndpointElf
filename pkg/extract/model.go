@@ -1,0 +1,105 @@
+package extract
+
+// Spec is the framework-neutral description of HTTP routes found in Go source.
+type Spec struct {
+	// Title is a best-effort API title, usually the module path's last element.
+	Title string
+	// Version is left empty unless a module version is known.
+	Version string
+	// Routes are unique by Method + Path. Order is stable: source order, then method.
+	Routes []Route
+	// Schemas are named request/response types keyed by OpenAPI component name.
+	Schemas map[string]*Schema
+}
+
+// Route is one HTTP operation extracted from source.
+type Route struct {
+	Method      string
+	Path        string
+	Name        string
+	Summary     string
+	Description string
+	Framework   string
+	Params      []Param
+	RequestBody *Body
+	Responses   []Response
+	Source      Source
+	// MethodDefaulted is true when the source did not specify an HTTP method
+	// and the extractor assumed GET.
+	MethodDefaulted bool
+}
+
+// Param is a path, query, or header parameter.
+type Param struct {
+	Name     string
+	In       string // path, query, header
+	Required bool
+	Schema   *Schema
+	Pattern  string
+	Example  string
+}
+
+// Body is a request or response payload.
+type Body struct {
+	ContentType string
+	Schema      *Schema
+	Required    bool
+	// Example is a literal value observed in source (composite lit, string, etc).
+	Example any
+}
+
+// Response is one status code the handler can produce.
+type Response struct {
+	Status      int
+	Description string
+	Headers     []Header
+	Body        *Body
+}
+
+// Header is a response header observed in the handler.
+type Header struct {
+	Name        string
+	Description string
+	Schema      *Schema
+}
+
+// Schema is a JSON Schema-like description of a Go type.
+type Schema struct {
+	Name        string
+	Type        string
+	Format      string
+	Ref         string
+	Description string
+	Properties  []Prop
+	Items       *Schema
+	Required    []string
+	Pattern     string
+	Additional  *Schema
+	Nullable    bool
+	Example     any
+}
+
+// Prop is a named field of an object schema.
+type Prop struct {
+	Name   string
+	Schema *Schema
+}
+
+// Source points at the route registration in Go source.
+type Source struct {
+	File string
+	Line int
+}
+
+// Framework identifiers recorded on Route.Framework.
+const (
+	FrameworkStdlib  = "stdlib"
+	FrameworkGorilla = "gorilla"
+)
+
+// Parameter locations.
+const (
+	InPath   = "path"
+	InQuery  = "query"
+	InHeader = "header"
+)

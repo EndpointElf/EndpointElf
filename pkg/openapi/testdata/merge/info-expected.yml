@@ -1,0 +1,23 @@
+openapi: 3.0.2
+info:
+  description: Moov ACH ([Automated Clearing House](https://en.wikipedia.org/wiki/Automated_Clearing_House)) implements an HTTP API for creating, parsing, and validating ACH files. ACH is the primary method of electronic money movement throughout the United States.
+  title: ACH API
+  contact:
+    url: https://github.com/moov-io/ach
+  license:
+    name: Apache 2.0
+    url: http://www.apache.org/licenses/LICENSE-2.0.html
+  version: v1
+
+servers:
+  - url: http://localhost:8080
+    description: Local development
+
+tags:
+  - name: 'ACH Files'
+    description: |
+      File contains the structures of an ACH File. It contains one and only one File Header and File Control with at least one Batch.
+      Batch objects within Files hold the Batch Header and Batch Control and all Entry Records and Addenda Records for the Batch.
+
+paths: {}
+components: {}

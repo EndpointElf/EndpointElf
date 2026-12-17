@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8" standalone="yes"?>
+<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom">
+  <channel>
+    <title>EndpointElf</title>
+    <link>http://localhost:1313/docs/enterprise/</link>
+    <description>Recent content on EndpointElf</description>
+    <generator>Hugo</generator>
+    <language>en-us</language>
+    <atom:link href="http://localhost:1313/docs/enterprise/index.xml" rel="self" type="application/rss+xml" />
+    <item>
+      <title></title>
+      <link>http://localhost:1313/docs/enterprise/code-privacy/</link>
+      <pubDate>Mon, 01 Jan 0001 00:00:00 +0000</pubDate>
+      <guid>http://localhost:1313/docs/enterprise/code-privacy/</guid>
+      <description>&lt;h2 id=&#34;code-privacy&#34;&gt;&#xA;  Code Privacy&#xA;  &lt;a class=&#34;anchor&#34; href=&#34;#code-privacy&#34;&gt;#&lt;/a&gt;&#xA;&lt;/h2&gt;&#xA;&lt;p&gt;EndpointElf prioritizes code privacy by offering flexibility in how scanning is conducted, particularly for organizations&#xA;with strict security standards. At its core, EndpointElf leverages Abstract Syntax Tree (AST) parsing to extract valuable&#xA;information from source code, such as HTTP routes and endpoint details, without the need to share code externally.&lt;/p&gt;&#xA;&lt;p&gt;By analyzing the structure of the code directly, EndpointElf avoids transmitting code to third-party servers, preserving&#xA;privacy while still delivering a complete OpenAPI documentation output that reflects the live routes in your application.&lt;/p&gt;</description>
+    </item>
+    <item>
+      <title></title>
+      <link>http://localhost:1313/docs/enterprise/bring-your-own-model/</link>
+      <pubDate>Mon, 01 Jan 0001 00:00:00 +0000</pubDate>
+      <guid>http://localhost:1313/docs/enterprise/bring-your-own-model/</guid>
+      <description>&lt;h2 id=&#34;bring-your-own-model&#34;&gt;&#xA;  Bring Your Own Model&#xA;  &lt;a class=&#34;anchor&#34; href=&#34;#bring-your-own-model&#34;&gt;#&lt;/a&gt;&#xA;&lt;/h2&gt;&#xA;&lt;h3 id=&#34;ollama&#34;&gt;&#xA;  ollama&#xA;  &lt;a class=&#34;anchor&#34; href=&#34;#ollama&#34;&gt;#&lt;/a&gt;&#xA;&lt;/h3&gt;&#xA;&lt;p&gt;Running models locally with ollama is supported. Using ollama as a local model manager and runner is supported&#xA;and after &lt;a href=&#34;https://www.ollama.com/download&#34;&gt;downloading and installing ollama&lt;/a&gt; EndpointElf can use the local models.&lt;/p&gt;&#xA;&lt;p&gt;Run a model locally,&lt;/p&gt;&#xA;&#xA;&#xA;&#xA;&#xA;&lt;div class=&#34;book-tabs&#34;&gt;&lt;input type=&#34;radio&#34; class=&#34;toggle&#34; name=&#34;tabs-run-ollama-model&#34; id=&#34;tabs-run-ollama-model-0&#34; checked=&#34;checked&#34; /&gt;&#xA;  &lt;label for=&#34;tabs-run-ollama-model-0&#34;&gt;qwen2.5&lt;/label&gt;&#xA;  &lt;div class=&#34;book-tabs-content markdown-inner&#34;&gt;&lt;pre tabindex=&#34;0&#34;&gt;&lt;code&gt;ollama run qwen2.5&#xA;&lt;/code&gt;&lt;/pre&gt;&lt;p&gt;Ollama &lt;a href=&#34;https://ollama.com/library/qwen2.5&#34;&gt;documentation on qwen2.5&lt;/a&gt;&lt;/p&gt;&lt;/div&gt;&lt;input type=&#34;radio&#34; class=&#34;toggle&#34; name=&#34;tabs-run-ollama-model&#34; id=&#34;tabs-run-ollama-model-1&#34;  /&gt;&#xA;  &lt;label for=&#34;tabs-run-ollama-model-1&#34;&gt;codellama&lt;/label&gt;&#xA;  &lt;div class=&#34;book-tabs-content markdown-inner&#34;&gt;&lt;pre tabindex=&#34;0&#34;&gt;&lt;code&gt;ollama run codellama&#xA;&lt;/code&gt;&lt;/pre&gt;&lt;p&gt;Ollama &lt;a href=&#34;https://ollama.com/library/codellama&#34;&gt;documentation on codellama&lt;/a&gt;&lt;/p&gt;&lt;/div&gt;&lt;/div&gt;&#xA;&#xA;&lt;blockquote class=&#34;book-hint info&#34;&gt;&#xA;  &lt;strong&gt;Hint&lt;/strong&gt;:&#xA;Take advantage of &lt;a href=&#34;https://anakin.ai/blog/how-to-make-ollama-faster/&#34;&gt;performance improvements&lt;/a&gt; that ollama supports and their &lt;a href=&#34;https://github.com/ollama/ollama/blob/main/docs/faq.md&#34;&gt;FAQ&lt;/a&gt;.&#xA;&lt;/blockquote&gt;&#xA;&#xA;&lt;h2 id=&#34;running-endpointelf&#34;&gt;&#xA;  Running EndpointElf&#xA;  &lt;a class=&#34;anchor&#34; href=&#34;#running-endpointelf&#34;&gt;#&lt;/a&gt;&#xA;&lt;/h2&gt;&#xA;&lt;p&gt;With your model running include it in EndpointElf&amp;rsquo;s configuration. If you want to only extract routes with AI add &lt;code&gt;-ai=false&lt;/code&gt; to the command.&lt;/p&gt;</description>
+    </item>
+  </channel>
+</rss>

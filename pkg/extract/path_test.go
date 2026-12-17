@@ -1,0 +1,104 @@
+package extract
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
+
+func TestParsePattern(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		in, method, path string
+	}{
+		{"GET /users/{id}", "GET", "/users/{id}"},
+		{"POST /contact", "POST", "/contact"},
+		{"/home", "", "/home"},
+		{"GET /{$}", "GET", "/{$}"},
+		{"  PUT   /x  ", "PUT", "/x"},
+		{"example.com/foo", "", "/foo"},
+	}
+	for _, tc := range cases {
+		m, p := parsePattern(tc.in)
+		require.Equal(t, tc.method, m, tc.in)
+		require.Equal(t, tc.path, p, tc.in)
+	}
+}
+
+func TestOpenAPIPath(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		in    string
+		path  string
+		names []string
+		pats  []string
+	}{
+		{"/users/{id}", "/users/{id}", []string{"id"}, []string{""}},
+		{"/accounts/{accountID}/bank-accounts/{bankAccountID}/verify",
+			"/accounts/{accountID}/bank-accounts/{bankAccountID}/verify",
+			[]string{"accountID", "bankAccountID"}, []string{"", ""}},
+		{"/items/{id:[0-9]+}", "/items/{id}", []string{"id"}, []string{"[0-9]+"}},
+		{"/files/{path...}", "/files/{path}", []string{"path"}, []string{""}},
+		{"/{$}", "/", nil, nil},
+		{"/", "/", nil, nil},
+	}
+	for _, tc := range cases {
+		path, params := openAPIPath(tc.in)
+		require.Equal(t, tc.path, path, tc.in)
+		require.Len(t, params, len(tc.names), tc.in)
+		for i, name := range tc.names {
+			require.Equal(t, name, params[i].Name, tc.in)
+			require.Equal(t, InPath, params[i].In)
+			require.True(t, params[i].Required)
+			require.Equal(t, tc.pats[i], params[i].Pattern)
+		}
+	}
+}
+
+func TestJoinPaths(t *testing.T) {
+	t.Parallel()
+	require.Equal(t, "/api/users", joinPaths("/api", "/users"))
+	require.Equal(t, "/api/users", joinPaths("/api/", "users"))
+	require.Equal(t, "/users", joinPaths("", "/users"))
+	require.Equal(t, "/api", joinPaths("/api", ""))
+	require.Equal(t, "/sub/resource", joinPaths("/sub", "/resource"))
+}
+
+func TestPinGoCommandUsesCompiledToolchain(t *testing.T) {
+	goBin := filepath.Join(compiledGOROOT(), "bin", "go")
+	if _, err := os.Stat(goBin); err != nil {
+		t.Skip("compiled GOROOT has no go binary")
+	}
+
+	oldPath := os.Getenv("PATH")
+	_, hadRoot := os.LookupEnv("GOROOT")
+	_, hadTC := os.LookupEnv("GOTOOLCHAIN")
+
+	restore := pinGoCommand()
+	require.Equal(t, "local", os.Getenv("GOTOOLCHAIN"))
+	require.Equal(t, compiledGOROOT(), os.Getenv("GOROOT"))
+	bin := filepath.Join(compiledGOROOT(), "bin")
+	require.True(t, strings.HasPrefix(os.Getenv("PATH"), bin+string(os.PathListSeparator)) || os.Getenv("PATH") == bin)
+	found, err := exec.LookPath("go")
+	require.NoError(t, err)
+	require.Equal(t, goBin, found)
+	restore()
+
+	require.Equal(t, oldPath, os.Getenv("PATH"))
+	_, stillRoot := os.LookupEnv("GOROOT")
+	_, stillTC := os.LookupEnv("GOTOOLCHAIN")
+	require.Equal(t, hadRoot, stillRoot)
+	require.Equal(t, hadTC, stillTC)
+}
+
+func TestStatusCodeFromConst(t *testing.T) {
+	t.Parallel()
+	require.Equal(t, 200, httpStatusByName["StatusOK"])
+	require.Equal(t, 204, httpStatusByName["StatusNoContent"])
+	require.Equal(t, 307, httpStatusByName["StatusTemporaryRedirect"])
+	require.Equal(t, 500, httpStatusByName["StatusInternalServerError"])
+}

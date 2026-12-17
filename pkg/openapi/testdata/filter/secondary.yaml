@@ -1,0 +1,42 @@
+openapi: 3.0.0
+info:
+  title: Secondary API
+  version: 1.0.0
+  description: Secondary API with potentially additional paths
+paths:
+  /users:
+    get:
+      summary: secondary
+      description: Enhanced implementation
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+    post:
+      summary: Create user
+      responses:
+        '201':
+          description: Created
+  /products:
+    get:
+      summary: List products
+      responses:
+        '200':
+          description: Success
+    post:
+      summary: Create product
+      responses:
+        '200':
+          description: Success
+  /orders:
+    get:
+      summary: List orders
+      description: This path should be filtered out
+      responses:
+        '200':
+          description: Success
