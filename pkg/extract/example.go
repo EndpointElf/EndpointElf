@@ -1,0 +1,345 @@
+package extract
+
+import (
+	"go/ast"
+	"go/constant"
+	"go/token"
+	"go/types"
+	"strconv"
+	"strings"
+
+	"golang.org/x/tools/go/packages"
+)
+
+func (p *Program) exampleFromExpr(pkg *packages.Package, expr ast.Expr) any {
+	return p.exampleFromExprTag(pkg, expr, "json")
+}
+
+func (p *Program) exampleFromExprTag(pkg *packages.Package, expr ast.Expr, tag string) any {
+	if expr == nil {
+		return nil
+	}
+	switch e := expr.(type) {
+	case *ast.BasicLit:
+		return basicLitValue(e)
+	case *ast.Ident:
+		switch e.Name {
+		case "true":
+			return true
+		case "false":
+			return false
+		case "nil":
+			return nil
+		}
+		if obj := pkg.TypesInfo.ObjectOf(e); obj != nil {
+			if c, ok := obj.(*types.Const); ok && c.Val() != nil {
+				return constantValue(c.Val())
+			}
+		}
+		if s, ok := p.stringValue(pkg, e); ok {
+			return s
+		}
+		if n, ok := p.intValue(pkg, e); ok {
+			return n
+		}
+	case *ast.UnaryExpr:
+		if e.Op == token.AND || e.Op == token.ADD {
+			return p.exampleFromExprTag(pkg, e.X, tag)
+		}
+	case *ast.ParenExpr:
+		return p.exampleFromExprTag(pkg, e.X, tag)
+	case *ast.CompositeLit:
+		return p.exampleFromComposite(pkg, e, tag)
+	case *ast.CallExpr:
+		// []byte("...")
+		if isByteSliceConv(e) && len(e.Args) == 1 {
+			return p.exampleFromExprTag(pkg, e.Args[0], tag)
+		}
+	}
+	return nil
+}
+
+func (p *Program) exampleFromComposite(pkg *packages.Package, lit *ast.CompositeLit, tag string) any {
+	t := p.typeOf(pkg, lit)
+	if t == nil && lit.Type != nil {
+		t = p.typeOf(pkg, lit.Type)
+	}
+	t = deref(types.Unalias(t))
+
+	switch ut := underlying(t).(type) {
+	case *types.Map:
+		return p.exampleFromMapLit(pkg, lit, tag)
+	case *types.Slice, *types.Array:
+		return p.exampleFromListLit(pkg, lit, tag)
+	case *types.Struct:
+		return p.exampleFromStructLit(pkg, lit, ut, tag)
+	}
+	// Untyped composite: treat keyed elts as object, otherwise as array.
+	if len(lit.Elts) > 0 {
+		if _, ok := lit.Elts[0].(*ast.KeyValueExpr); ok {
+			return p.exampleFromMapLit(pkg, lit, tag)
+		}
+		return p.exampleFromListLit(pkg, lit, tag)
+	}
+	return nil
+}
+
+func (p *Program) exampleFromMapLit(pkg *packages.Package, lit *ast.CompositeLit, tag string) map[string]any {
+	out := map[string]any{}
+	for _, elt := range lit.Elts {
+		kv, ok := elt.(*ast.KeyValueExpr)
+		if !ok {
+			continue
+		}
+		key, ok := p.stringValue(pkg, kv.Key)
+		if !ok {
+			if ident, ok := kv.Key.(*ast.Ident); ok {
+				key = ident.Name
+			}
+		}
+		if key == "" {
+			continue
+		}
+		if v := p.exampleFromExprTag(pkg, kv.Value, tag); v != nil {
+			out[key] = v
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func (p *Program) exampleFromListLit(pkg *packages.Package, lit *ast.CompositeLit, tag string) []any {
+	var out []any
+	for _, elt := range lit.Elts {
+		if kv, ok := elt.(*ast.KeyValueExpr); ok {
+			elt = kv.Value
+		}
+		if v := p.exampleFromExprTag(pkg, elt, tag); v != nil {
+			out = append(out, v)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func (p *Program) exampleFromStructLit(pkg *packages.Package, lit *ast.CompositeLit, st *types.Struct, tag string) map[string]any {
+	out := map[string]any{}
+	exported := exportedFields(st)
+	positional := 0
+	for _, elt := range lit.Elts {
+		var field *types.Var
+		var fieldTag string
+		var val ast.Expr
+		if kv, ok := elt.(*ast.KeyValueExpr); ok {
+			val = kv.Value
+			name := identName(kv.Key)
+			field, fieldTag = fieldByName(st, name)
+		} else {
+			val = elt
+			if positional >= len(exported) {
+				continue
+			}
+			field = exported[positional].field
+			fieldTag = exported[positional].tag
+			positional++
+		}
+		if field == nil || field.Name() == "XMLName" {
+			continue
+		}
+		name, _ := parseFieldTag(fieldTag, field.Name(), tag)
+		if name == "-" {
+			continue
+		}
+		if v := p.exampleFromExprTag(pkg, val, tag); v != nil {
+			out[name] = v
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+type structField struct {
+	field *types.Var
+	tag   string
+}
+
+func exportedFields(st *types.Struct) []structField {
+	var out []structField
+	for i := 0; i < st.NumFields(); i++ {
+		f := st.Field(i)
+		if !f.Exported() || f.Name() == "XMLName" {
+			continue
+		}
+		out = append(out, structField{field: f, tag: st.Tag(i)})
+	}
+	return out
+}
+
+func fieldByName(st *types.Struct, name string) (*types.Var, string) {
+	for i := 0; i < st.NumFields(); i++ {
+		f := st.Field(i)
+		if f.Name() == name {
+			return f, st.Tag(i)
+		}
+	}
+	return nil, ""
+}
+
+func underlying(t types.Type) types.Type {
+	if t == nil {
+		return nil
+	}
+	return t.Underlying()
+}
+
+func isByteSliceConv(call *ast.CallExpr) bool {
+	switch fun := call.Fun.(type) {
+	case *ast.ArrayType:
+		if ident, ok := fun.Elt.(*ast.Ident); ok && ident.Name == "byte" {
+			return true
+		}
+	case *ast.Ident:
+		return fun.Name == "string"
+	}
+	return false
+}
+
+func basicLitValue(lit *ast.BasicLit) any {
+	if lit.Kind == token.STRING {
+		s, err := strconv.Unquote(lit.Value)
+		if err != nil {
+			return strings.Trim(lit.Value, "`\"")
+		}
+		return s
+	}
+	if lit.Kind == token.INT {
+		n, err := strconv.Atoi(lit.Value)
+		if err != nil {
+			return lit.Value
+		}
+		return n
+	}
+	if lit.Kind == token.FLOAT {
+		f, err := strconv.ParseFloat(lit.Value, 64)
+		if err != nil {
+			return lit.Value
+		}
+		return f
+	}
+	if lit.Kind == token.CHAR {
+		s, err := strconv.Unquote(lit.Value)
+		if err == nil && s != "" {
+			return s
+		}
+	}
+	return nil
+}
+
+func constantValue(v constant.Value) any {
+	if v == nil {
+		return nil
+	}
+	switch v.Kind() {
+	case constant.Bool:
+		return constant.BoolVal(v)
+	case constant.String:
+		return constant.StringVal(v)
+	case constant.Int:
+		if n, ok := constant.Int64Val(v); ok {
+			return int(n)
+		}
+	case constant.Float:
+		if f, ok := constant.Float64Val(v); ok {
+			return f
+		}
+	case constant.Complex, constant.Unknown:
+		return nil
+	}
+	return nil
+}
+
+func guessContentType(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	if strings.HasPrefix(s, "{") || strings.HasPrefix(s, "[") {
+		return "application/json"
+	}
+	if strings.HasPrefix(s, "<") && strings.Contains(s, ">") {
+		return "application/xml"
+	}
+	return "text/plain"
+}
+
+// exampleMatches reports whether ex is valid against schema. Partial objects
+// that omit required properties are not, because OpenAPI example validation
+// rejects them.
+func exampleMatches(ex any, schema *Schema, schemas map[string]*Schema) bool {
+	if ex == nil || schema == nil {
+		return true
+	}
+	return exampleMatchesRec(ex, schema, schemas, map[*Schema]bool{})
+}
+
+func exampleMatchesRec(ex any, schema *Schema, schemas map[string]*Schema, seen map[*Schema]bool) bool {
+	if schema == nil || ex == nil {
+		return true
+	}
+	if schema.Ref != "" && schemas != nil {
+		if resolved, ok := schemas[schema.Ref]; ok && resolved != nil {
+			schema = resolved
+		}
+	}
+	if seen[schema] {
+		return true
+	}
+	seen[schema] = true
+	defer delete(seen, schema)
+
+	switch v := ex.(type) {
+	case map[string]any:
+		present := make(map[string]bool, len(v))
+		for k := range v {
+			present[k] = true
+		}
+		for _, req := range schema.Required {
+			if !present[req] {
+				return false
+			}
+		}
+		props := make(map[string]*Schema, len(schema.Properties))
+		for _, p := range schema.Properties {
+			props[p.Name] = p.Schema
+		}
+		for k, child := range v {
+			if !exampleMatchesRec(child, props[k], schemas, seen) {
+				return false
+			}
+		}
+		return true
+	case []any:
+		for _, el := range v {
+			if !exampleMatchesRec(el, schema.Items, schemas, seen) {
+				return false
+			}
+		}
+		return true
+	default:
+		return true
+	}
+}
+
+func normalizeContentType(s string) string {
+	s = strings.TrimSpace(s)
+	if i := strings.Index(s, ";"); i >= 0 {
+		s = strings.TrimSpace(s[:i])
+	}
+	return strings.ToLower(s)
+}

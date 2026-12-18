@@ -1,0 +1,344 @@
+package extract
+
+import (
+	"go/ast"
+	"net/http"
+	"strings"
+
+	"golang.org/x/tools/go/packages"
+)
+
+func (p *Program) detectGorilla(schemas map[string]*Schema) []Route {
+	type site struct {
+		pkg  *packages.Package
+		file *ast.File
+		call *ast.CallExpr
+	}
+	var calls []site
+	// Inner calls are the receiver of another mux chain method. Only the
+	// outermost call of a chain is a route, so
+	//   r.HandleFunc("/items", h).Methods("POST")
+	// keeps POST instead of also recording a default GET.
+	inner := map[*ast.CallExpr]bool{}
+	for _, pkg := range p.userPackages() {
+		for _, file := range pkg.Syntax {
+			ast.Inspect(file, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok || !p.isMuxChainMethod(pkg, call) {
+					return true
+				}
+				calls = append(calls, site{pkg: pkg, file: file, call: call})
+				if recv := recvCallExpr(call); recv != nil {
+					inner[recv] = true
+				}
+				return true
+			})
+		}
+	}
+
+	var routes []Route
+	for _, c := range calls {
+		if inner[c.call] || !p.chainHasHandler(c.pkg, c.call) {
+			continue
+		}
+		routes = append(routes, p.routesFromGorillaCall(c.pkg, c.file, c.call, schemas)...)
+	}
+	return routes
+}
+
+func isMuxChainName(name string) bool {
+	switch name {
+	case "Handle", "HandleFunc", "Handler", "HandlerFunc",
+		"Methods", "Path", "PathPrefix", "Headers", "HeadersRegexp",
+		"Queries", "Host", "Schemes", "Name", "Subrouter", "MatcherFunc":
+		return true
+	default:
+		return false
+	}
+}
+
+// isMuxChainMethod reports whether call is a gorilla/mux method that returns
+// a *Route or *Router and can appear in a registration chain.
+func (p *Program) isMuxChainMethod(pkg *packages.Package, call *ast.CallExpr) bool {
+	sc := p.resolveCall(pkg, call)
+	if !isMuxChainName(sc.Name) {
+		return false
+	}
+	// net/http registrations are not mux chains. HandlerFunc conversions
+	// (http.HandlerFunc(fn)) have an empty receiver.
+	if sc.PkgPath == pkgNetHTTP {
+		switch sc.Name {
+		case "Handle", "HandleFunc":
+			if sc.Recv == "" || sc.Recv == "ServeMux" {
+				return false
+			}
+		case "Handler", "HandlerFunc":
+			if sc.Recv == "" {
+				return false
+			}
+		}
+	}
+	if sc.PkgPath == pkgGorillaMux {
+		return true
+	}
+	if sc.RecvExpr == nil {
+		return false
+	}
+	return p.looksLikeMuxRecv(pkg, sc.RecvExpr)
+}
+
+// chainHasHandler reports whether expr or a call it is chained onto sets a handler.
+func (p *Program) chainHasHandler(pkg *packages.Package, expr ast.Expr) bool {
+	call := unwrapCall(expr)
+	if call == nil {
+		return false
+	}
+	sc := p.resolveCall(pkg, call)
+	switch sc.Name {
+	case "Handle", "HandleFunc", "Handler", "HandlerFunc":
+		if len(sc.Args) >= 1 {
+			return true
+		}
+	}
+	return p.chainHasHandler(pkg, sc.RecvExpr)
+}
+
+func recvCallExpr(call *ast.CallExpr) *ast.CallExpr {
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok {
+		return nil
+	}
+	return unwrapCall(sel.X)
+}
+
+func unwrapCall(expr ast.Expr) *ast.CallExpr {
+	for expr != nil {
+		switch e := expr.(type) {
+		case *ast.CallExpr:
+			return e
+		case *ast.ParenExpr:
+			expr = e.X
+		default:
+			return nil
+		}
+	}
+	return nil
+}
+
+func (p *Program) looksLikeMuxRecv(pkg *packages.Package, expr ast.Expr) bool {
+	if expr == nil {
+		return false
+	}
+	if t := p.typeOf(pkg, expr); t != nil {
+		if isMuxRouter(t) || isMuxRoute(t) {
+			return true
+		}
+		// If we have a concrete non-mux type, this is not gorilla.
+		if typePkgPath(t) != "" && typePkgPath(t) != pkgGorillaMux {
+			return false
+		}
+	}
+	if st, ok := p.stateFromExpr(pkg, expr); ok {
+		return st.kind == kindRouter || st.kind == kindRoute
+	}
+	// Chained call that started from mux.NewRouter or a router ident.
+	if call, ok := expr.(*ast.CallExpr); ok {
+		sc := p.resolveCall(pkg, call)
+		if sc.PkgPath == pkgGorillaMux || isMuxChainName(sc.Name) || sc.Name == "NewRouter" {
+			return true
+		}
+		return p.looksLikeMuxRecv(pkg, sc.RecvExpr)
+	}
+	return false
+}
+
+type gorillaChain struct {
+	methods []string
+	path    string
+	headers []Param
+	queries []Param
+	name    string
+	handler ast.Expr
+}
+
+func (p *Program) routesFromGorillaCall(pkg *packages.Package, file *ast.File, call *ast.CallExpr, schemas map[string]*Schema) []Route {
+	var chain gorillaChain
+	p.fillGorillaChain(pkg, call, &chain)
+	if chain.handler == nil {
+		return nil
+	}
+
+	full := chain.path
+	if full == "" {
+		full = "/"
+	}
+	path, pathParams := openAPIPath(full)
+	params := mergeParams(pathParams, chain.headers)
+	params = mergeParams(params, chain.queries)
+
+	info := p.inspectHandler(pkg, chain.handler, schemas)
+	params = mergeParams(params, info.params)
+
+	methods := chain.methods
+	if len(methods) == 0 {
+		methods = info.methods
+	}
+	defaulted := false
+	if len(methods) == 0 {
+		methods = []string{http.MethodGet}
+		defaulted = true
+	}
+
+	summary := commentBefore(file, call.Pos(), p.fset)
+	src := p.position(call.Pos())
+
+	var routes []Route
+	for _, method := range methods {
+		r := Route{
+			Method:          method,
+			Path:            path,
+			Name:            chain.name,
+			Summary:         summary,
+			Framework:       FrameworkGorilla,
+			Params:          append([]Param(nil), params...),
+			RequestBody:     info.body,
+			Responses:       append([]Response(nil), info.responses...),
+			Source:          src,
+			MethodDefaulted: defaulted,
+		}
+		if r.Name != "" && r.Summary == "" {
+			r.Summary = r.Name
+		}
+		routes = append(routes, r)
+	}
+	return routes
+}
+
+func (p *Program) fillGorillaChain(pkg *packages.Package, expr ast.Expr, chain *gorillaChain) {
+	if expr == nil {
+		return
+	}
+	if paren, ok := expr.(*ast.ParenExpr); ok {
+		p.fillGorillaChain(pkg, paren.X, chain)
+		return
+	}
+	call, ok := expr.(*ast.CallExpr)
+	if !ok {
+		// Inherited template from a router/route variable. gorilla appends
+		// later Path, PathPrefix, and HandleFunc paths onto it.
+		if tmpl := p.templateOfExpr(pkg, expr); tmpl != "" {
+			chain.path = joinPaths(chain.path, tmpl)
+		}
+		return
+	}
+	sc := p.resolveCall(pkg, call)
+	if sc.RecvExpr != nil {
+		p.fillGorillaChain(pkg, sc.RecvExpr, chain)
+	}
+
+	env := map[string]string{}
+	if file := p.fileContaining(pkg, call.Pos()); file != nil {
+		// Local strings from the enclosing function, if any.
+		ast.Inspect(file, func(n ast.Node) bool {
+			var body *ast.BlockStmt
+			switch fn := n.(type) {
+			case *ast.FuncDecl:
+				if fn.Body != nil && fn.Pos() <= call.Pos() && call.Pos() <= fn.End() {
+					body = fn.Body
+				}
+			case *ast.FuncLit:
+				if fn.Body != nil && fn.Pos() <= call.Pos() && call.Pos() <= fn.End() {
+					body = fn.Body
+				}
+			}
+			if body != nil {
+				for k, v := range localStringEnv(n) {
+					env[k] = v
+				}
+			}
+			return true
+		})
+	}
+
+	strArg := func(i int) (string, bool) {
+		if i >= len(sc.Args) {
+			return "", false
+		}
+		return p.stringValueEnv(pkg, sc.Args[i], env)
+	}
+
+	switch sc.Name {
+	case "Methods":
+		for _, a := range sc.Args {
+			if m, ok := p.methodValue(pkg, a); ok {
+				chain.methods = append(chain.methods, m)
+			}
+		}
+	case "Path", "PathPrefix":
+		// Both append. mux.Route.Path/PathPrefix concatenate onto the template
+		// already stored on the route (subrouter prefix or an earlier segment).
+		if s, ok := strArg(0); ok {
+			chain.path = joinPaths(chain.path, s)
+		}
+	case "HandleFunc", "Handle":
+		// Router.HandleFunc(path, handler) / Router.Handle(path, handler).
+		// The path is appended to any inherited subrouter template.
+		if len(sc.Args) >= 2 {
+			if s, ok := strArg(0); ok {
+				chain.path = joinPaths(chain.path, s)
+			}
+			chain.handler = sc.Args[1]
+		} else if len(sc.Args) == 1 && chain.handler == nil {
+			chain.handler = sc.Args[0]
+		}
+	case "HandlerFunc", "Handler":
+		if len(sc.Args) >= 1 {
+			chain.handler = sc.Args[0]
+		}
+	case "Headers", "HeadersRegexp":
+		for i := 0; i+1 < len(sc.Args); i += 2 {
+			k, ok := p.stringValueEnv(pkg, sc.Args[i], env)
+			if !ok || k == "" {
+				continue
+			}
+			v, _ := p.stringValueEnv(pkg, sc.Args[i+1], env)
+			chain.headers = append(chain.headers, Param{
+				Name:     http.CanonicalHeaderKey(k),
+				In:       InHeader,
+				Required: true,
+				Schema:   &Schema{Type: "string"},
+				Example:  v,
+			})
+		}
+	case "Queries":
+		for i := 0; i+1 < len(sc.Args); i += 2 {
+			k, ok := p.stringValueEnv(pkg, sc.Args[i], env)
+			if !ok || k == "" {
+				continue
+			}
+			v, _ := p.stringValueEnv(pkg, sc.Args[i+1], env)
+			name := k
+			pattern := ""
+			if strings.HasPrefix(v, "{") && strings.HasSuffix(v, "}") {
+				n, pat := splitWildcard(strings.Trim(v, "{}"))
+				if n != "" {
+					name = n
+				}
+				pattern = pat
+			}
+			chain.queries = append(chain.queries, Param{
+				Name:     name,
+				In:       InQuery,
+				Required: true,
+				Schema:   &Schema{Type: "string"},
+				Pattern:  pattern,
+			})
+		}
+	case "Name":
+		if s, ok := strArg(0); ok {
+			chain.name = s
+		}
+	case "Subrouter":
+		// prefix already accumulated from PathPrefix
+	}
+}

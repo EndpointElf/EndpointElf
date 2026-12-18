@@ -1,0 +1,63 @@
+# EndpointElf
+
+Generate OpenAPI documents from Go HTTP source — the opposite of code-from-spec tools.
+
+EndpointElf type-checks your module with `go/packages` and walks the AST with type
+information. It does **not** send source to an AI model.
+
+Supported today:
+
+- Go `net/http` (`http.Handle`, `http.HandleFunc`, `http.ServeMux`, including Go 1.22+ method+path patterns)
+- [gorilla/mux](https://github.com/gorilla/mux) (chained `Methods`/`Path`/`Headers`/`Queries`, subrouters, method values)
+
+Gin and other frameworks can be added as additional typed detectors later.
+
+## Install
+
+```
+go install github.com/EndpointElf/EndpointElf/cmd/endpointelf@latest
+```
+
+## Usage
+
+```
+endpointelf update ./cmd/api
+endpointelf update -o api.yaml -engine gorilla ./pkg/server
+endpointelf update --base existing.yaml --output api.yaml .
+```
+
+`update` writes `openapi.yaml` in the current directory unless `-o`/`outputPath` is set.
+If the output file already exists it is used as the base document so hand-edited
+`info`, `summary`, `description`, and `tags` are kept.
+
+### Config file
+
+`endpointelf.yaml` (or `ENDPOINTELF_CONFIG`):
+
+```yaml
+baseDocument: existing.yaml
+outputPath: api.yaml
+engine: auto   # auto | stdlib | gorilla
+```
+
+## How it works
+
+1. Load the requested packages with `golang.org/x/tools/go/packages` (full type info).
+2. Find route registrations (`http.HandleFunc`, `mux.NewRouter().Path(...).HandlerFunc`, …).
+3. Resolve the handler (func literal, named func, method value, factory, `ServeHTTP`).
+4. Inspect the handler body for status codes, headers, path/query/header params, and JSON bodies.
+5. Emit OpenAPI 3.0.3 and merge with any existing document.
+
+Tree-sitter is not used. For Go, `go/types` is what makes handler resolution and
+cross-file mux wiring reliable.
+
+## Develop
+
+```
+go test ./...
+go run ./cmd/endpointelf update -o /tmp/api.yaml ./pkg/extract/testdata/gorilla/multifile
+```
+
+## License
+
+EndpointElf is licensed under the [GNU General Public License v3.0](LICENSE).

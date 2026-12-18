@@ -1,0 +1,34 @@
+# https://docs.coderabbit.ai/reference/configuration
+reviews:
+  auto_review:
+    enabled: true
+    base_branches:
+      - "^master$"
+  path_filters:
+    - "!docs/public/**"
+    - "!docs/resources/_gen/**"
+  path_instructions:
+    - path: "pkg/extract/**"
+      instructions: |
+        Type-checks Go with go/packages and walks go/ast and go/types to recover
+        HTTP routes from net/http ServeMux and gorilla/mux.
+
+        - Resolve calls through types.Info. Do not match on identifier spelling alone.
+        - Preserve method, joined path prefix, path parameters, and the call that
+          actually sets the handler. Go 1.22 ServeMux patterns and gorilla
+          registration chains both matter.
+        - OpenAPI path conversion must not drop, rename, or reorder parameters.
+        - Flag changes that swallow load errors, unpin PATH/GOROOT/GOTOOLCHAIN, or
+          treat a partial example as valid against its schema.
+    - path: "pkg/openapi/**"
+      instructions: |
+        Turns an extract.Spec into an OpenAPI 3 document (kin-openapi) and merges
+        it with a hand-edited spec.
+
+        - MergePreserving must keep hand-edited info, servers, tags, security, and
+          per-operation summary, description, operationId, and examples. Paths that
+          exist only in the base document stay.
+        - Schema conversion must keep required properties, component $refs, and
+          request/response media types.
+        - Dedup and secondary-path filtering must not drop a distinct method or path.
+        - Unchanged input should keep producing the same YAML.

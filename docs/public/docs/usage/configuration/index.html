@@ -1,0 +1,542 @@
+<!DOCTYPE html>
+<html lang="en-us" dir="ltr">
+<head><script src="/livereload.js?mindelay=10&amp;v=2&amp;port=1313&amp;path=livereload" data-no-instant defer></script>
+  <meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="description" content="
+  Configuration
+  #
+
+EndpointElf supports configuration through CLI flags or a configuration file.
+
+  Example
+  #
+
+baseDocument: &lt;string&gt;
+outputPath: &lt;string&gt;
+license:
+  key: &lt;string&gt;
+  filepath: &lt;string&gt;
+ai:
+  engine: &lt;string&gt; # e.g. ollama, openai, anthropic
+  model: &lt;string&gt;  # e.g. phi3, gpt-4o, claude-3-5-sonnet-latest
+  url: &lt;string&gt;    # e.g. http://localhost:11434/ - optional
+ast:
+  engine: &lt;string&gt; # e.g. gorilla
+useAI: &lt;boolean&gt;
+useAST: &lt;boolean&gt;
+
+  Basic Config
+  #
+
+TODO
+
+  AI Models
+  #
+
+EndpointElf supports multiple AI engines for extracting routes and model descriptions.
+
+
+
+
+
+  OpenAI
+  ai:
+  engine: &#34;openai&#34;
+  model: &#34;gpt-4o&#34; # Optional
+  url: &lt;string&gt;   # Optional
+
+Refer to the OpenAI documentation for their current models.">
+<meta name="theme-color" media="(prefers-color-scheme: light)" content="#ffffff">
+<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#343a40">
+<meta name="color-scheme" content="light dark"><meta property="og:url" content="http://localhost:1313/docs/usage/configuration/">
+  <meta property="og:site_name" content="EndpointElf">
+  <meta property="og:title" content="EndpointElf">
+  <meta property="og:description" content="Configuration # EndpointElf supports configuration through CLI flags or a configuration file.
+Example # baseDocument: &lt;string&gt; outputPath: &lt;string&gt; license: key: &lt;string&gt; filepath: &lt;string&gt; ai: engine: &lt;string&gt; # e.g. ollama, openai, anthropic model: &lt;string&gt; # e.g. phi3, gpt-4o, claude-3-5-sonnet-latest url: &lt;string&gt; # e.g. http://localhost:11434/ - optional ast: engine: &lt;string&gt; # e.g. gorilla useAI: &lt;boolean&gt; useAST: &lt;boolean&gt; Basic Config # TODO
+AI Models # EndpointElf supports multiple AI engines for extracting routes and model descriptions.
+OpenAI ai: engine: &#34;openai&#34; model: &#34;gpt-4o&#34; # Optional url: &lt;string&gt; # Optional Refer to the OpenAI documentation for their current models.">
+  <meta property="og:locale" content="en_us">
+  <meta property="og:type" content="article">
+    <meta property="article:section" content="docs">
+<title>Configuration | EndpointElf</title>
+<link rel="manifest" href="/manifest.json">
+<link rel="icon" href="/favicon.png" >
+<link rel="canonical" href="http://localhost:1313/docs/usage/configuration/">
+<link rel="stylesheet" href="/book.min.309b7ed028807cdb68d8d61e26d609f48369c098dbf5e4d8c0dcf4cdf49feafc.css" integrity="sha256-MJt&#43;0CiAfNto2NYeJtYJ9INpwJjb9eTYwNz0zfSf6vw=" crossorigin="anonymous">
+  <script defer src="/fuse.min.js"></script>
+  <script defer src="/en.search.min.d6a975b662feb1c64ed024b8acb4ec11bcad25ccbc667855ac2d7cc1595c6c9a.js" integrity="sha256-1ql1tmL&#43;scZO0CS4rLTsEbytJcy8ZnhVrC18wVlcbJo=" crossorigin="anonymous"></script>
+<!--
+Made with Book Theme
+https://github.com/alex-shpak/hugo-book
+-->
+  
+</head>
+<body dir="ltr">
+  <input type="checkbox" class="hidden toggle" id="menu-control" />
+  <input type="checkbox" class="hidden toggle" id="toc-control" />
+  <main class="container flex">
+    <aside class="book-menu">
+      <div class="book-menu-content">
+        
+  <nav>
+<h2 class="book-brand">
+  <a class="flex align-center" href="/"><span>EndpointElf</span>
+  </a>
+</h2>
+
+
+<div class="book-search hidden">
+  <input type="text" id="book-search-input" placeholder="Search" aria-label="Search" maxlength="64" data-hotkeys="s/" />
+  <div class="book-search-spinner hidden"></div>
+  <ul id="book-search-results"></ul>
+</div>
+<script>document.querySelector(".book-search").classList.remove("hidden")</script>
+
+
+
+
+
+
+
+
+
+
+
+
+  
+
+
+
+  
+  <ul>
+    
+      
+        <li class="book-section-flat" >
+          
+  
+  
+
+  
+    <span>Introduction</span>
+  
+
+          
+  <ul>
+    
+      
+        <li>
+          
+  
+  
+
+  
+    <a href="/docs/introduction/example/" class="">Example</a>
+  
+
+        </li>
+      
+    
+      
+        <li>
+          
+  
+  
+
+  
+    <a href="/docs/introduction/install/" class="">Install</a>
+  
+
+        </li>
+      
+    
+      
+        <li>
+          
+  
+  
+
+  
+    <a href="/docs/introduction/pricing/" class="">Pricing</a>
+  
+
+        </li>
+      
+    
+      
+        <li>
+          
+  
+  
+
+  
+    <a href="/docs/introduction/support/" class="">Support</a>
+  
+
+        </li>
+      
+    
+  </ul>
+
+        </li>
+      
+    
+      
+        <li class="book-section-flat" >
+          
+  
+  
+
+  
+    <span>Usage</span>
+  
+
+          
+  <ul>
+    
+      
+        <li>
+          
+  
+  
+
+  
+    <a href="/docs/usage/cli/" class="">CLI</a>
+  
+
+        </li>
+      
+    
+      
+        <li>
+          
+  
+  
+
+  
+    <a href="/docs/usage/configuration/" class="active">Configuration</a>
+  
+
+        </li>
+      
+    
+      
+        <li>
+          
+  
+  
+
+  
+    <a href="/docs/usage/license/" class="">License</a>
+  
+
+        </li>
+      
+    
+      
+        <li>
+          
+  
+  
+
+  
+    <a href="/docs/usage/troubleshoot/" class="">Troubleshoot</a>
+  
+
+        </li>
+      
+    
+  </ul>
+
+        </li>
+      
+    
+      
+        <li class="book-section-flat" >
+          
+  
+  
+
+  
+    <span>Enterprise</span>
+  
+
+          
+  <ul>
+    
+      
+        <li>
+          
+  
+  
+
+  
+    <a href="/docs/enterprise/code-privacy/" class="">Code Privacy</a>
+  
+
+        </li>
+      
+    
+      
+        <li>
+          
+  
+  
+
+  
+    <a href="/docs/enterprise/bring-your-own-model/" class="">Bring Your Own Model</a>
+  
+
+        </li>
+      
+    
+  </ul>
+
+        </li>
+      
+    
+      
+        <li class="book-section-flat" >
+          
+  
+  
+
+  
+    <span>Developers</span>
+  
+
+          
+  <ul>
+    
+      
+        <li>
+          
+  
+  
+
+  
+    <a href="/docs/developers/release-notes/" class="">Release Notes</a>
+  
+
+        </li>
+      
+    
+  </ul>
+
+        </li>
+      
+    
+      
+        <li class="book-section-flat" >
+          
+  
+  
+
+  
+    <span>Company</span>
+  
+
+          
+  <ul>
+    
+      
+        <li>
+          
+  
+  
+
+  
+    <a href="/docs/company/about/" class="">About</a>
+  
+
+        </li>
+      
+    
+      
+        <li>
+          
+  
+  
+
+  
+    <a href="/docs/company/careers/" class="">Careers</a>
+  
+
+        </li>
+      
+    
+  </ul>
+
+        </li>
+      
+    
+  </ul>
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+</nav>
+
+
+
+
+  <script>(function(){var e=document.querySelector("aside .book-menu-content");addEventListener("beforeunload",function(){localStorage.setItem("menu.scrollTop",e.scrollTop)}),e.scrollTop=localStorage.getItem("menu.scrollTop")})()</script>
+
+
+ 
+      </div>
+    </aside>
+
+    <div class="book-page">
+      <header class="book-header">
+        
+  <div class="flex align-center justify-between">
+  <label for="menu-control">
+    <img src="/svg/menu.svg" class="book-icon" alt="Menu" />
+  </label>
+
+  <strong>Configuration</strong>
+
+  <label for="toc-control">
+    
+  </label>
+</div>
+
+
+  
+ 
+      </header>
+
+      
+      
+  <article class="markdown book-article"><h2 id="configuration">
+  Configuration
+  <a class="anchor" href="#configuration">#</a>
+</h2>
+<p>EndpointElf supports configuration through CLI flags or a configuration file.</p>
+<h3 id="example">
+  <strong>Example</strong>
+  <a class="anchor" href="#example">#</a>
+</h3>
+<div class="highlight"><pre tabindex="0" style="color:#f8f8f2;background-color:#272822;-moz-tab-size:4;-o-tab-size:4;tab-size:4;"><code class="language-yaml" data-lang="yaml"><span style="display:flex;"><span><span style="color:#f92672">baseDocument</span>: <span style="color:#ae81ff">&lt;string&gt;</span>
+</span></span><span style="display:flex;"><span><span style="color:#f92672">outputPath</span>: <span style="color:#ae81ff">&lt;string&gt;</span>
+</span></span><span style="display:flex;"><span><span style="color:#f92672">license</span>:
+</span></span><span style="display:flex;"><span>  <span style="color:#f92672">key</span>: <span style="color:#ae81ff">&lt;string&gt;</span>
+</span></span><span style="display:flex;"><span>  <span style="color:#f92672">filepath</span>: <span style="color:#ae81ff">&lt;string&gt;</span>
+</span></span><span style="display:flex;"><span><span style="color:#f92672">ai</span>:
+</span></span><span style="display:flex;"><span>  <span style="color:#f92672">engine</span>: <span style="color:#ae81ff">&lt;string&gt;</span> <span style="color:#75715e"># e.g. ollama, openai, anthropic</span>
+</span></span><span style="display:flex;"><span>  <span style="color:#f92672">model</span>: <span style="color:#ae81ff">&lt;string&gt; </span> <span style="color:#75715e"># e.g. phi3, gpt-4o, claude-3-5-sonnet-latest</span>
+</span></span><span style="display:flex;"><span>  <span style="color:#f92672">url</span>: <span style="color:#ae81ff">&lt;string&gt;   </span> <span style="color:#75715e"># e.g. http://localhost:11434/ - optional</span>
+</span></span><span style="display:flex;"><span><span style="color:#f92672">ast</span>:
+</span></span><span style="display:flex;"><span>  <span style="color:#f92672">engine</span>: <span style="color:#ae81ff">&lt;string&gt;</span> <span style="color:#75715e"># e.g. gorilla</span>
+</span></span><span style="display:flex;"><span><span style="color:#f92672">useAI</span>: <span style="color:#ae81ff">&lt;boolean&gt;</span>
+</span></span><span style="display:flex;"><span><span style="color:#f92672">useAST</span>: <span style="color:#ae81ff">&lt;boolean&gt;</span>
+</span></span></code></pre></div><h3 id="basic-config">
+  <strong>Basic Config</strong>
+  <a class="anchor" href="#basic-config">#</a>
+</h3>
+<p>TODO</p>
+<h3 id="ai-models">
+  <strong>AI Models</strong>
+  <a class="anchor" href="#ai-models">#</a>
+</h3>
+<p>EndpointElf supports multiple AI engines for extracting routes and model descriptions.</p>
+
+
+
+
+<div class="book-tabs"><input type="radio" class="toggle" name="tabs-extraction-ai-models" id="tabs-extraction-ai-models-0" checked="checked" />
+  <label for="tabs-extraction-ai-models-0">OpenAI</label>
+  <div class="book-tabs-content markdown-inner"><div class="highlight"><pre tabindex="0" style="color:#f8f8f2;background-color:#272822;-moz-tab-size:4;-o-tab-size:4;tab-size:4;"><code class="language-yaml" data-lang="yaml"><span style="display:flex;"><span><span style="color:#f92672">ai</span>:
+</span></span><span style="display:flex;"><span>  <span style="color:#f92672">engine</span>: <span style="color:#e6db74">&#34;openai&#34;</span>
+</span></span><span style="display:flex;"><span>  <span style="color:#f92672">model</span>: <span style="color:#e6db74">&#34;gpt-4o&#34;</span> <span style="color:#75715e"># Optional</span>
+</span></span><span style="display:flex;"><span>  <span style="color:#f92672">url</span>: <span style="color:#ae81ff">&lt;string&gt;  </span> <span style="color:#75715e"># Optional</span>
+</span></span></code></pre></div><blockquote>
+<p>Refer to the <a href="https://platform.openai.com/docs/models">OpenAI documentation for their current models</a>.</p>
+</blockquote></div><input type="radio" class="toggle" name="tabs-extraction-ai-models" id="tabs-extraction-ai-models-1"  />
+  <label for="tabs-extraction-ai-models-1">Anthropic</label>
+  <div class="book-tabs-content markdown-inner"><div class="highlight"><pre tabindex="0" style="color:#f8f8f2;background-color:#272822;-moz-tab-size:4;-o-tab-size:4;tab-size:4;"><code class="language-yaml" data-lang="yaml"><span style="display:flex;"><span><span style="color:#f92672">ai</span>:
+</span></span><span style="display:flex;"><span>  <span style="color:#f92672">engine</span>: <span style="color:#e6db74">&#34;anthropic&#34;</span>
+</span></span><span style="display:flex;"><span>  <span style="color:#f92672">model</span>: <span style="color:#e6db74">&#34;claude-3-5-sonnet-latest&#34;</span> <span style="color:#75715e"># Optional</span>
+</span></span><span style="display:flex;"><span>  <span style="color:#f92672">url</span>: <span style="color:#ae81ff">&lt;string&gt;                    </span> <span style="color:#75715e"># Optional</span>
+</span></span></code></pre></div><blockquote>
+<p>Refer to the <a href="https://docs.anthropic.com/en/docs/about-claude/models">Anthropic documentation for their current models</a>.</p>
+</blockquote></div><input type="radio" class="toggle" name="tabs-extraction-ai-models" id="tabs-extraction-ai-models-2"  />
+  <label for="tabs-extraction-ai-models-2">Ollama</label>
+  <div class="book-tabs-content markdown-inner"><div class="highlight"><pre tabindex="0" style="color:#f8f8f2;background-color:#272822;-moz-tab-size:4;-o-tab-size:4;tab-size:4;"><code class="language-yaml" data-lang="yaml"><span style="display:flex;"><span><span style="color:#f92672">ai</span>:
+</span></span><span style="display:flex;"><span>  <span style="color:#f92672">engine</span>: <span style="color:#e6db74">&#34;ollama&#34;</span>
+</span></span><span style="display:flex;"><span>  <span style="color:#f92672">model</span>: <span style="color:#e6db74">&#34;qwen2.5&#34;</span>
+</span></span><span style="display:flex;"><span>  <span style="color:#f92672">url</span>: <span style="color:#ae81ff">&lt;string&gt;</span> <span style="color:#75715e"># Optional</span>
+</span></span></code></pre></div><blockquote>
+<p>Refer to the <a href="https://ollama.com/search">Ollama documentation for their current models</a>.</p>
+</blockquote></div></div>
+
+<blockquote class="book-hint danger">
+  <strong>Danger</strong>
+Uploading code to third-party AI agents may not be allowed by your company or license covering your project.
+Make sure you&rsquo;re authorized to upload code to the AI agent you&rsquo;re using or consider <a href="/docs/enterprise/bring-your-own-model/">bringing your own model</a>.
+</blockquote>
+
+</article>
+ 
+      
+
+      <footer class="book-footer">
+        
+  <div class="flex flex-wrap justify-between">
+
+
+
+
+
+</div>
+
+
+
+  <script>(function(){function e(e){const t=window.getSelection(),n=document.createRange();n.selectNodeContents(e),t.removeAllRanges(),t.addRange(n)}document.querySelectorAll("pre code").forEach(t=>{t.addEventListener("click",function(){if(window.getSelection().toString())return;e(t.parentElement),navigator.clipboard&&navigator.clipboard.writeText(t.parentElement.textContent)})})})()</script>
+
+
+ 
+        
+      </footer>
+
+      
+  
+  <div class="book-comments">
+
+</div>
+  
+ 
+
+      <label for="menu-control" class="hidden book-menu-overlay"></label>
+    </div>
+
+    
+  </main>
+
+  
+</body>
+</html>
+
+
+
+
+
+
+
+
+
+
+
+

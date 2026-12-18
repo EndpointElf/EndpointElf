@@ -1,0 +1,54 @@
+openapi: 3.0.3
+info:
+  title: path
+  version: 1.0.0
+paths:
+  /search:
+    get:
+      operationId: getSearch
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: OK
+          headers:
+            Content-Type:
+              description: application/json
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SearchResponse"
+        "400":
+          description: Bad Request
+        default:
+          description: ""
+components:
+  schemas:
+    Product:
+      type: object
+      properties:
+        name:
+          type: string
+        price:
+          type: integer
+        upc:
+          type: string
+      required:
+        - name
+        - price
+        - upc
+    SearchResponse:
+      type: object
+      properties:
+        product:
+          type: array
+          items:
+            $ref: "#/components/schemas/Product"
+      required:
+        - product
