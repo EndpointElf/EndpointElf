@@ -42,3 +42,9 @@ go.work.sum
 /openapi.yaml
 
 /public/
+
+# Hugo generated output
+/docs/public/
+/docs/resources/_gen/
+/docs/.hugo_build.lock
+
