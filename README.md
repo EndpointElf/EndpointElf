@@ -58,6 +58,14 @@ go test ./...
 go run ./cmd/endpointelf update -o /tmp/api.yaml ./pkg/extract/testdata/gorilla/multifile
 ```
 
+End-to-end golden files live under `pkg/openapi/testdata/e2e/`. Normal
+`go test ./...` fails with a diff when generated OpenAPI drifts. After an
+intentional extractor or generator change, rewrite the golden specs with:
+
+```
+go test ./... -update
+```
+
 ## License
 
 EndpointElf is licensed under the [GNU General Public License v3.0](LICENSE).
