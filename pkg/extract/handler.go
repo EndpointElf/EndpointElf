@@ -29,6 +29,17 @@ type resolvedHandler struct {
 }
 
 func (p *Program) inspectHandler(pkg *packages.Package, expr ast.Expr, schemas map[string]*Schema) handlerInfo {
+	info := p.inspectHandlerRaw(pkg, expr, schemas)
+	if len(info.responses) == 0 {
+		info.responses = []Response{{
+			Status:      http.StatusOK,
+			Description: statusText(http.StatusOK),
+		}}
+	}
+	return info
+}
+
+func (p *Program) inspectHandlerRaw(pkg *packages.Package, expr ast.Expr, schemas map[string]*Schema) handlerInfo {
 	var info handlerInfo
 	visited := make(map[string]bool)
 	for _, h := range p.resolveHandler(pkg, expr, 0) {
@@ -39,12 +50,6 @@ func (p *Program) inspectHandler(pkg *packages.Package, expr ast.Expr, schemas m
 		}
 		info.responses = mergeResponses(info.responses, got.responses)
 		info.methods = sortMethods(append(info.methods, got.methods...))
-	}
-	if len(info.responses) == 0 {
-		info.responses = []Response{{
-			Status:      http.StatusOK,
-			Description: statusText(http.StatusOK),
-		}}
 	}
 	return info
 }
@@ -73,6 +78,7 @@ func (p *Program) inspectResolved(h resolvedHandler, schemas map[string]*Schema,
 		encoderVars: map[string]string{},
 		marshalVars: map[string]*Body{},
 		valueVars:   map[string]ast.Expr{},
+		muxVars:     map[types.Object]bool{},
 	}
 	in.walkBlock(h.body)
 	info.params = in.params
@@ -182,6 +188,7 @@ type inspector struct {
 	encoderVars map[string]string
 	marshalVars map[string]*Body
 	valueVars   map[string]ast.Expr
+	muxVars     map[types.Object]bool
 }
 
 func (in *inspector) walkBlock(block *ast.BlockStmt) {
@@ -470,7 +477,7 @@ func (in *inspector) handleCall(call *ast.CallExpr) {
 	}
 
 	// mux.Vars(r)["id"] is handled via IndexExpr; mux.Vars itself is a call.
-	if sc.Name == "Vars" && (sc.PkgPath == pkgGorillaMux || sc.PkgPath == "") {
+	if in.p.isGorillaMuxVars(in.pkg, call) {
 		return
 	}
 
@@ -561,23 +568,55 @@ func (in *inspector) recordAssign(stmt *ast.AssignStmt) {
 		return
 	}
 	ident, ok := stmt.Lhs[0].(*ast.Ident)
-	if !ok || ident.Name == "_" {
-		return
-	}
-	in.valueVars[ident.Name] = stmt.Rhs[0]
-	call, ok := stmt.Rhs[0].(*ast.CallExpr)
-	if !ok {
-		return
-	}
-	sc := in.p.resolveCall(in.pkg, call)
-	switch sc.Name {
-	case "NewEncoder":
-		if ct := in.codecContentType(sc, call); ct != "" {
-			in.encoderVars[ident.Name] = ct
+	if ok && ident.Name != "_" {
+		in.valueVars[ident.Name] = stmt.Rhs[0]
+		if call, ok := stmt.Rhs[0].(*ast.CallExpr); ok {
+			sc := in.p.resolveCall(in.pkg, call)
+			switch sc.Name {
+			case "NewEncoder":
+				if ct := in.codecContentType(sc, call); ct != "" {
+					in.encoderVars[ident.Name] = ct
+				}
+			case "Marshal", "MarshalIndent":
+				if body := in.bodyFromMarshal(call, sc); body != nil {
+					in.marshalVars[ident.Name] = body
+				}
+			}
 		}
-	case "Marshal", "MarshalIndent":
-		if body := in.bodyFromMarshal(call, sc); body != nil {
-			in.marshalVars[ident.Name] = body
+	}
+	in.recordMuxVarsAssign(stmt)
+}
+
+func (in *inspector) recordMuxVarsAssign(stmt *ast.AssignStmt) {
+	if in.pkg == nil || in.pkg.TypesInfo == nil {
+		return
+	}
+	for i, lhs := range stmt.Lhs {
+		ident, ok := lhs.(*ast.Ident)
+		if !ok || ident.Name == "_" {
+			continue
+		}
+		obj := in.pkg.TypesInfo.ObjectOf(ident)
+		if obj == nil {
+			continue
+		}
+		var rhs ast.Expr
+		if len(stmt.Rhs) == 1 {
+			rhs = stmt.Rhs[0]
+		} else if i < len(stmt.Rhs) {
+			rhs = stmt.Rhs[i]
+		} else {
+			continue
+		}
+		if in.isMuxVars(rhs) {
+			if in.muxVars == nil {
+				in.muxVars = map[types.Object]bool{}
+			}
+			in.muxVars[obj] = true
+			continue
+		}
+		if in.muxVars != nil {
+			delete(in.muxVars, obj)
 		}
 	}
 }
@@ -989,21 +1028,41 @@ func (in *inspector) observeIndex(e *ast.IndexExpr) {
 func (in *inspector) isMuxVars(expr ast.Expr) bool {
 	switch e := expr.(type) {
 	case *ast.CallExpr:
-		sc := in.p.resolveCall(in.pkg, e)
-		return sc.Name == "Vars" && (sc.PkgPath == pkgGorillaMux || sc.PkgPath == "")
+		return in.p.isGorillaMuxVars(in.pkg, e)
 	case *ast.Ident:
-		// vars := mux.Vars(r)
-		if obj := in.pkg.TypesInfo.ObjectOf(e); obj != nil {
-			if _, ok := obj.(*types.Var); ok {
-				// Heuristic: name vars / pathVars plus map type.
-				n := strings.ToLower(e.Name)
-				if n == "vars" || strings.Contains(n, "var") {
-					return true
-				}
-			}
+		if in.pkg == nil || in.pkg.TypesInfo == nil || in.muxVars == nil {
+			return false
 		}
+		obj := in.pkg.TypesInfo.ObjectOf(e)
+		return obj != nil && in.muxVars[obj]
+	case *ast.ParenExpr:
+		return in.isMuxVars(e.X)
 	}
 	return false
+}
+
+// isGorillaMuxVars reports whether call is github.com/gorilla/mux.Vars,
+// resolved through types.Info. A local function variable named Vars is not a
+// match, and neither is an empty package path.
+func (p *Program) isGorillaMuxVars(pkg *packages.Package, call *ast.CallExpr) bool {
+	if call == nil || pkg == nil || pkg.TypesInfo == nil {
+		return false
+	}
+	var obj types.Object
+	switch fun := unparen(call.Fun).(type) {
+	case *ast.Ident:
+		obj = pkg.TypesInfo.ObjectOf(fun)
+	case *ast.SelectorExpr:
+		obj = pkg.TypesInfo.ObjectOf(fun.Sel)
+	}
+	fn, ok := obj.(*types.Func)
+	if !ok || fn == nil {
+		return false
+	}
+	if fn.Pkg() == nil || fn.Pkg().Path() != pkgGorillaMux {
+		return false
+	}
+	return fn.Name() == "Vars"
 }
 
 func identName(expr ast.Expr) string {
