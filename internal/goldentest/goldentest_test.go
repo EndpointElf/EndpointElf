@@ -25,3 +25,12 @@ func TestCompare_Match(t *testing.T) {
 	}
 	Compare(t, path, []byte("ok\n"))
 }
+
+func TestCompare_IgnoresCRLF(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "out.golden.yaml")
+	if err := os.WriteFile(path, []byte("openapi: 3.0.3\r\ninfo:\r\n  title: basic\r\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	Compare(t, path, []byte("openapi: 3.0.3\ninfo:\n  title: basic\n"))
+}

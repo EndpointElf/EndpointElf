@@ -29,6 +29,8 @@ func Updating() bool {
 func Compare(t *testing.T, path string, got []byte) {
 	t.Helper()
 
+	got = normalizeNewlines(got)
+
 	if Updating() {
 		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 			t.Fatalf("creating golden dir for %s: %v", path, err)
@@ -47,10 +49,19 @@ func Compare(t *testing.T, path string, got []byte) {
 		}
 		t.Fatalf("reading golden %s: %v", path, err)
 	}
+	want = normalizeNewlines(want)
 	if string(want) == string(got) {
 		return
 	}
 	t.Fatalf("golden file mismatch: %s\nre-run with -update to accept the new output\n\n%s", path, UnifiedDiff(path, want, got))
+}
+
+// normalizeNewlines converts CRLF and CR line endings to LF so golden files
+// checked out on Windows still match generated output.
+func normalizeNewlines(b []byte) []byte {
+	s := strings.ReplaceAll(string(b), "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\r", "\n")
+	return []byte(s)
 }
 
 // UnifiedDiff returns a unified diff of want versus got.
