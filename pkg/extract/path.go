@@ -90,11 +90,15 @@ func openAPIPath(path string) (string, []Param) {
 		b.WriteString(name)
 		b.WriteByte('}')
 
+		sch := &Schema{Type: "string"}
+		if pattern != "" {
+			sch.Pattern = pattern
+		}
 		p := Param{
 			Name:     name,
 			In:       InPath,
 			Required: true,
-			Schema:   &Schema{Type: "string"},
+			Schema:   sch,
 			Pattern:  pattern,
 		}
 		if looksLikeID(name) && pattern == "" {

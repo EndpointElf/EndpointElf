@@ -23,6 +23,19 @@ type Program struct {
 	loadErrors []packages.Error
 	// schemaKeys maps pkgPath.name to the OpenAPI component name we assigned.
 	schemaKeys map[string]string
+	// extraRouters holds additional gorilla router identities when a variable
+	// or function parameter is bound to more than one *mux.Router (e.g. a
+	// helper invoked with two different subrouters).
+	extraRouters map[types.Object][]objectState
+	// routerParent maps a gorilla subrouter identity to its parent router.
+	routerParent map[string]string
+	// routerUses maps a gorilla router identity to middleware registered via Use.
+	routerUses map[string][]gorillaMW
+}
+
+type gorillaMW struct {
+	pkg  *packages.Package
+	expr ast.Expr
 }
 
 type objectState struct {
@@ -32,6 +45,9 @@ type objectState struct {
 	// muxID is a stable identity for a *http.ServeMux, copied across aliases
 	// (api := mux) so sub-mux mounts can be joined onto the right registrations.
 	muxID string
+	// routerID is a stable identity for a *mux.Router, copied across aliases
+	// and helper parameters so middleware and prefixes stay attached.
+	routerID string
 }
 
 type objKind int
@@ -94,9 +110,12 @@ func LoadWithOptions(paths []string, opts Options) (*Program, error) {
 	}
 
 	p := &Program{
-		fset:  token.NewFileSet(),
-		roots: roots,
-		objs:  make(map[types.Object]*objectState),
+		fset:         token.NewFileSet(),
+		roots:        roots,
+		objs:         make(map[types.Object]*objectState),
+		extraRouters: make(map[types.Object][]objectState),
+		routerParent: make(map[string]string),
+		routerUses:   make(map[string][]gorillaMW),
 	}
 	if len(pkgs) > 0 && pkgs[0].Fset != nil {
 		p.fset = pkgs[0].Fset
@@ -323,14 +342,19 @@ func (p *Program) setState(obj types.Object, st objectState) {
 	if st.muxID != "" {
 		cur.muxID = st.muxID
 	}
+	if st.routerID != "" {
+		cur.routerID = st.routerID
+	}
 }
 
 func (p *Program) indexObjects() {
 	// Multiple passes so assignments like
 	//   api := r.PathPrefix("/api")
 	//   sub := api.Subrouter()
+	// and helper bindings like
+	//   registerRoutes(r.PathPrefix("/v1").Subrouter())
 	// see the earlier binding.
-	for range 4 {
+	for range 8 {
 		changed := false
 		for _, pkg := range p.pkgs {
 			for _, file := range pkg.Syntax {
@@ -342,6 +366,11 @@ func (p *Program) indexObjects() {
 						}
 					case *ast.ValueSpec:
 						if p.indexValueSpec(pkg, stmt) {
+							changed = true
+						}
+					}
+					if call, ok := n.(*ast.CallExpr); ok {
+						if p.indexCallArgs(pkg, call) {
 							changed = true
 						}
 					}
@@ -472,7 +501,7 @@ func (p *Program) stateFromCall(pkg *packages.Package, call *ast.CallExpr) (obje
 	sc := p.resolveCall(pkg, call)
 	switch {
 	case sc.is(pkgGorillaMux, "", "NewRouter") || (sc.Name == "NewRouter" && sc.Recv == ""):
-		return objectState{kind: kindRouter}, true
+		return objectState{kind: kindRouter, routerID: p.posKey(call.Pos())}, true
 	case sc.is(pkgNetHTTP, "", "NewServeMux") || sc.Name == "NewServeMux":
 		return objectState{kind: kindServeMux, muxID: p.posKey(call.Pos())}, true
 	case sc.Name == "Subrouter":
@@ -480,7 +509,11 @@ func (p *Program) stateFromCall(pkg *packages.Package, call *ast.CallExpr) (obje
 		if prefix == "/" {
 			prefix = ""
 		}
-		return objectState{kind: kindRouter, prefix: prefix}, true
+		id := p.posKey(call.Pos())
+		if parentID := p.routerIDOf(pkg, sc.RecvExpr); parentID != "" && parentID != id {
+			p.routerParent[id] = parentID
+		}
+		return objectState{kind: kindRouter, prefix: prefix, routerID: id}, true
 	case (sc.Name == "PathPrefix" || sc.Name == "Path") && len(sc.Args) > 0:
 		// gorilla concatenates each Path/PathPrefix onto the route template
 		// accumulated so far (including a parent subrouter or PathPrefix).
@@ -488,14 +521,15 @@ func (p *Program) stateFromCall(pkg *packages.Package, call *ast.CallExpr) (obje
 		if parent == "/" {
 			parent = ""
 		}
+		parentID := p.routerIDOf(pkg, sc.RecvExpr)
 		seg, ok := p.stringValue(pkg, sc.Args[0])
 		if !ok || seg == "" {
 			if parent == "" {
-				return objectState{kind: kindRoute}, true
+				return objectState{kind: kindRoute, routerID: parentID}, true
 			}
-			return objectState{kind: kindRoute, path: parent}, true
+			return objectState{kind: kindRoute, path: parent, routerID: parentID}, true
 		}
-		return objectState{kind: kindRoute, path: joinPaths(parent, seg)}, true
+		return objectState{kind: kindRoute, path: joinPaths(parent, seg), routerID: parentID}, true
 	case sc.Name == "Methods" || sc.Name == "Headers" || sc.Name == "HeadersRegexp" ||
 		sc.Name == "Queries" || sc.Name == "Host" || sc.Name == "Schemes" || sc.Name == "Name" ||
 		sc.Name == "MatcherFunc":
@@ -508,8 +542,25 @@ func (p *Program) stateFromCall(pkg *packages.Package, call *ast.CallExpr) (obje
 			return objectState{kind: kindRoute, path: tmpl}, true
 		}
 		return objectState{kind: kindRoute}, true
+	case isMuxRouterOpt(sc.Name):
+		if st, ok := p.stateFromExpr(pkg, sc.RecvExpr); ok {
+			return st, true
+		}
+		return objectState{}, false
+	}
+	if st, ok := p.returnedRouterState(pkg, call); ok {
+		return st, true
 	}
 	return objectState{}, false
+}
+
+func isMuxRouterOpt(name string) bool {
+	switch name {
+	case "StrictSlash", "UseEncodedPath", "SkipClean":
+		return true
+	default:
+		return false
+	}
 }
 
 // templateOfExpr is the path template already accumulated on expr.
@@ -517,10 +568,195 @@ func (p *Program) stateFromCall(pkg *packages.Package, call *ast.CallExpr) (obje
 // joined onto "/".
 func (p *Program) templateOfExpr(pkg *packages.Package, expr ast.Expr) string {
 	st, ok := p.stateFromExpr(pkg, expr)
-	if !ok || (st.prefix == "" && st.path == "") {
+	if !ok {
+		return ""
+	}
+	return templateOfState(st)
+}
+
+func templateOfState(st objectState) string {
+	if st.prefix == "" && st.path == "" {
 		return ""
 	}
 	return joinPaths(st.prefix, st.path)
+}
+
+func (p *Program) routerIDOf(pkg *packages.Package, expr ast.Expr) string {
+	st, ok := p.stateFromExpr(pkg, expr)
+	if !ok {
+		return ""
+	}
+	return st.routerID
+}
+
+func (p *Program) indexCallArgs(pkg *packages.Package, call *ast.CallExpr) bool {
+	if call == nil {
+		return false
+	}
+	sc := p.resolveCall(pkg, call)
+	if sc.Name == "" || sc.Name == "NewRouter" || sc.Name == "Use" || isMuxChainName(sc.Name) || isMuxRouterOpt(sc.Name) {
+		return false
+	}
+	if sc.PkgPath == pkgGorillaMux || sc.PkgPath == pkgNetHTTP {
+		return false
+	}
+	obj := p.objectOf(pkg, call.Fun)
+	fn, ok := obj.(*types.Func)
+	if !ok {
+		return false
+	}
+	if fn.Pkg() != nil && (fn.Pkg().Path() == pkgGorillaMux || fn.Pkg().Path() == pkgNetHTTP) {
+		return false
+	}
+	pkg2, decl := p.findFuncDecl(fn)
+	if decl == nil || decl.Type == nil || decl.Type.Params == nil {
+		return false
+	}
+	if pkg2 == nil {
+		pkg2 = pkg
+	}
+	var params []*ast.Ident
+	for _, field := range decl.Type.Params.List {
+		params = append(params, field.Names...)
+	}
+	changed := false
+	for i, arg := range sc.Args {
+		if i >= len(params) {
+			break
+		}
+		if params[i] == nil || params[i].Name == "_" {
+			continue
+		}
+		st, ok := p.stateFromExpr(pkg, arg)
+		if !ok || (st.kind != kindRouter && st.kind != kindRoute) {
+			continue
+		}
+		paramObj := pkg2.TypesInfo.Defs[params[i]]
+		if paramObj == nil {
+			paramObj = pkg2.TypesInfo.ObjectOf(params[i])
+		}
+		if p.bindRouterState(paramObj, st) {
+			changed = true
+		}
+	}
+	return changed
+}
+
+func (p *Program) bindRouterState(obj types.Object, st objectState) bool {
+	if obj == nil {
+		return false
+	}
+	cur := p.objs[obj]
+	if cur == nil {
+		p.setState(obj, st)
+		return true
+	}
+	if sameRouterState(*cur, st) {
+		return false
+	}
+	changed := false
+	if cur.kind == kindUnknown && st.kind != kindUnknown {
+		cur.kind = st.kind
+		changed = true
+	}
+	if cur.prefix == "" && st.prefix != "" {
+		cur.prefix = st.prefix
+		changed = true
+	}
+	if cur.path == "" && st.path != "" {
+		cur.path = st.path
+		changed = true
+	}
+	if cur.routerID == "" && st.routerID != "" {
+		cur.routerID = st.routerID
+		changed = true
+	}
+	if sameRouterState(*cur, st) {
+		return changed
+	}
+	for _, ex := range p.extraRouters[obj] {
+		if sameRouterState(ex, st) {
+			return changed
+		}
+	}
+	p.extraRouters[obj] = append(p.extraRouters[obj], st)
+	return true
+}
+
+func sameRouterState(a, b objectState) bool {
+	return templateOfState(a) == templateOfState(b) && a.routerID == b.routerID && a.kind == b.kind
+}
+
+func (p *Program) returnedRouterState(pkg *packages.Package, call *ast.CallExpr) (objectState, bool) {
+	sc := p.resolveCall(pkg, call)
+	if sc.PkgPath == pkgGorillaMux || sc.PkgPath == pkgNetHTTP {
+		return objectState{}, false
+	}
+	obj := p.objectOf(pkg, call.Fun)
+	fn, ok := obj.(*types.Func)
+	if !ok || !funcReturnsMuxRouter(fn) {
+		return objectState{}, false
+	}
+	pkg2, decl := p.findFuncDecl(fn)
+	if decl == nil || decl.Body == nil {
+		return objectState{}, false
+	}
+	if pkg2 == nil {
+		pkg2 = pkg
+	}
+	var last objectState
+	found := false
+	ast.Inspect(decl.Body, func(n ast.Node) bool {
+		ret, ok := n.(*ast.ReturnStmt)
+		if !ok {
+			return true
+		}
+		for _, r := range ret.Results {
+			if !p.safeRouterReturn(pkg2, r) {
+				continue
+			}
+			st, ok := p.stateFromExpr(pkg2, r)
+			if !ok || (st.kind != kindRouter && st.kind != kindRoute) {
+				continue
+			}
+			last = st
+			found = true
+		}
+		return true
+	})
+	return last, found
+}
+
+func (p *Program) safeRouterReturn(pkg *packages.Package, expr ast.Expr) bool {
+	expr = unparen(expr)
+	switch e := expr.(type) {
+	case *ast.Ident, *ast.SelectorExpr:
+		return true
+	case *ast.CallExpr:
+		sc := p.resolveCall(pkg, e)
+		if isMuxChainName(sc.Name) || isMuxRouterOpt(sc.Name) || sc.Name == "NewRouter" {
+			return true
+		}
+		return false
+	default:
+		return true
+	}
+}
+
+func funcReturnsMuxRouter(fn *types.Func) bool {
+	if fn == nil {
+		return false
+	}
+	sig, ok := fn.Type().(*types.Signature)
+	if !ok || sig.Results() == nil {
+		return false
+	}
+	for i := 0; i < sig.Results().Len(); i++ {
+		if isMuxRouter(sig.Results().At(i).Type()) {
+			return true
+		}
+	}
+	return false
 }
 
 const defaultServeMuxKey = "net/http.DefaultServeMux"

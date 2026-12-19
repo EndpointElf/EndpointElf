@@ -29,6 +29,17 @@ type resolvedHandler struct {
 }
 
 func (p *Program) inspectHandler(pkg *packages.Package, expr ast.Expr, schemas map[string]*Schema) handlerInfo {
+	info := p.inspectHandlerRaw(pkg, expr, schemas)
+	if len(info.responses) == 0 {
+		info.responses = []Response{{
+			Status:      http.StatusOK,
+			Description: statusText(http.StatusOK),
+		}}
+	}
+	return info
+}
+
+func (p *Program) inspectHandlerRaw(pkg *packages.Package, expr ast.Expr, schemas map[string]*Schema) handlerInfo {
 	var info handlerInfo
 	visited := make(map[string]bool)
 	for _, h := range p.resolveHandler(pkg, expr, 0) {
@@ -39,12 +50,6 @@ func (p *Program) inspectHandler(pkg *packages.Package, expr ast.Expr, schemas m
 		}
 		info.responses = mergeResponses(info.responses, got.responses)
 		info.methods = sortMethods(append(info.methods, got.methods...))
-	}
-	if len(info.responses) == 0 {
-		info.responses = []Response{{
-			Status:      http.StatusOK,
-			Description: statusText(http.StatusOK),
-		}}
 	}
 	return info
 }
@@ -73,6 +78,7 @@ func (p *Program) inspectResolved(h resolvedHandler, schemas map[string]*Schema,
 		encoderVars: map[string]string{},
 		marshalVars: map[string]*Body{},
 		valueVars:   map[string]ast.Expr{},
+		muxVars:     map[string]bool{},
 	}
 	in.walkBlock(h.body)
 	info.params = in.params
@@ -182,6 +188,7 @@ type inspector struct {
 	encoderVars map[string]string
 	marshalVars map[string]*Body
 	valueVars   map[string]ast.Expr
+	muxVars     map[string]bool
 }
 
 func (in *inspector) walkBlock(block *ast.BlockStmt) {
@@ -578,6 +585,13 @@ func (in *inspector) recordAssign(stmt *ast.AssignStmt) {
 	case "Marshal", "MarshalIndent":
 		if body := in.bodyFromMarshal(call, sc); body != nil {
 			in.marshalVars[ident.Name] = body
+		}
+	case "Vars":
+		if sc.PkgPath == pkgGorillaMux || sc.PkgPath == "" {
+			if in.muxVars == nil {
+				in.muxVars = map[string]bool{}
+			}
+			in.muxVars[ident.Name] = true
 		}
 	}
 }
@@ -992,6 +1006,9 @@ func (in *inspector) isMuxVars(expr ast.Expr) bool {
 		sc := in.p.resolveCall(in.pkg, e)
 		return sc.Name == "Vars" && (sc.PkgPath == pkgGorillaMux || sc.PkgPath == "")
 	case *ast.Ident:
+		if in.muxVars != nil && in.muxVars[e.Name] {
+			return true
+		}
 		// vars := mux.Vars(r)
 		if obj := in.pkg.TypesInfo.ObjectOf(e); obj != nil {
 			if _, ok := obj.(*types.Var); ok {
@@ -1002,6 +1019,8 @@ func (in *inspector) isMuxVars(expr ast.Expr) bool {
 				}
 			}
 		}
+	case *ast.ParenExpr:
+		return in.isMuxVars(e.X)
 	}
 	return false
 }

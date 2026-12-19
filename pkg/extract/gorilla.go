@@ -3,12 +3,16 @@ package extract
 import (
 	"go/ast"
 	"net/http"
+	"sort"
+	"strconv"
 	"strings"
 
 	"golang.org/x/tools/go/packages"
 )
 
 func (p *Program) detectGorilla(schemas map[string]*Schema) []Route {
+	p.collectGorillaUses()
+
 	type site struct {
 		pkg  *packages.Package
 		file *ast.File
@@ -168,48 +172,51 @@ func (p *Program) routesFromGorillaCall(pkg *packages.Package, file *ast.File, c
 		return nil
 	}
 
-	full := chain.path
-	if full == "" {
-		full = "/"
-	}
-	path, pathParams := openAPIPath(full)
-	params := mergeParams(pathParams, chain.headers)
-	params = mergeParams(params, chain.queries)
-
 	info := p.inspectHandler(pkg, chain.handler, schemas)
-	params = mergeParams(params, info.params)
-
-	methods := chain.methods
-	if len(methods) == 0 {
-		methods = info.methods
-	}
-	defaulted := false
-	if len(methods) == 0 {
-		methods = []string{http.MethodGet}
-		defaulted = true
-	}
-
 	summary := commentBefore(file, call.Pos(), p.fset)
 	src := p.position(call.Pos())
 
 	var routes []Route
-	for _, method := range methods {
-		r := Route{
-			Method:          method,
-			Path:            path,
-			Name:            chain.name,
-			Summary:         summary,
-			Framework:       FrameworkGorilla,
-			Params:          append([]Param(nil), params...),
-			RequestBody:     info.body,
-			Responses:       append([]Response(nil), info.responses...),
-			Source:          src,
-			MethodDefaulted: defaulted,
+	for _, ref := range p.routerRefsOf(pkg, p.muxChainRoot(pkg, call)) {
+		full := joinPaths(templateOfState(ref), chain.path)
+		if full == "" {
+			full = "/"
 		}
-		if r.Name != "" && r.Summary == "" {
-			r.Summary = r.Name
+		path, pathParams := openAPIPath(full)
+		params := mergeParams(pathParams, chain.headers)
+		params = mergeParams(params, chain.queries)
+
+		refInfo := p.applyRouterMiddleware(ref.routerID, info, schemas)
+		params = mergeParams(params, refInfo.params)
+
+		methods := chain.methods
+		if len(methods) == 0 {
+			methods = refInfo.methods
 		}
-		routes = append(routes, r)
+		defaulted := false
+		if len(methods) == 0 {
+			methods = []string{http.MethodGet}
+			defaulted = true
+		}
+
+		for _, method := range methods {
+			r := Route{
+				Method:          method,
+				Path:            path,
+				Name:            chain.name,
+				Summary:         summary,
+				Framework:       FrameworkGorilla,
+				Params:          append([]Param(nil), params...),
+				RequestBody:     refInfo.body,
+				Responses:       append([]Response(nil), refInfo.responses...),
+				Source:          src,
+				MethodDefaulted: defaulted,
+			}
+			if r.Name != "" && r.Summary == "" {
+				r.Summary = r.Name
+			}
+			routes = append(routes, r)
+		}
 	}
 	return routes
 }
@@ -224,11 +231,8 @@ func (p *Program) fillGorillaChain(pkg *packages.Package, expr ast.Expr, chain *
 	}
 	call, ok := expr.(*ast.CallExpr)
 	if !ok {
-		// Inherited template from a router/route variable. gorilla appends
-		// later Path, PathPrefix, and HandleFunc paths onto it.
-		if tmpl := p.templateOfExpr(pkg, expr); tmpl != "" {
-			chain.path = joinPaths(chain.path, tmpl)
-		}
+		// Inherited prefix/path is applied in routesFromGorillaCall so a
+		// helper parameter bound to multiple subrouters can emit each prefix.
 		return
 	}
 	sc := p.resolveCall(pkg, call)
@@ -295,7 +299,7 @@ func (p *Program) fillGorillaChain(pkg *packages.Package, expr ast.Expr, chain *
 		if len(sc.Args) >= 1 {
 			chain.handler = sc.Args[0]
 		}
-	case "Headers", "HeadersRegexp":
+	case "Headers":
 		for i := 0; i+1 < len(sc.Args); i += 2 {
 			k, ok := p.stringValueEnv(pkg, sc.Args[i], env)
 			if !ok || k == "" {
@@ -308,6 +312,25 @@ func (p *Program) fillGorillaChain(pkg *packages.Package, expr ast.Expr, chain *
 				Required: true,
 				Schema:   &Schema{Type: "string"},
 				Example:  v,
+			})
+		}
+	case "HeadersRegexp":
+		for i := 0; i+1 < len(sc.Args); i += 2 {
+			k, ok := p.stringValueEnv(pkg, sc.Args[i], env)
+			if !ok || k == "" {
+				continue
+			}
+			v, _ := p.stringValueEnv(pkg, sc.Args[i+1], env)
+			sch := &Schema{Type: "string"}
+			if v != "" {
+				sch.Pattern = v
+			}
+			chain.headers = append(chain.headers, Param{
+				Name:     http.CanonicalHeaderKey(k),
+				In:       InHeader,
+				Required: true,
+				Schema:   sch,
+				Pattern:  v,
 			})
 		}
 	case "Queries":
@@ -326,11 +349,15 @@ func (p *Program) fillGorillaChain(pkg *packages.Package, expr ast.Expr, chain *
 				}
 				pattern = pat
 			}
+			sch := &Schema{Type: "string"}
+			if pattern != "" {
+				sch.Pattern = pattern
+			}
 			chain.queries = append(chain.queries, Param{
 				Name:     name,
 				In:       InQuery,
 				Required: true,
-				Schema:   &Schema{Type: "string"},
+				Schema:   sch,
 				Pattern:  pattern,
 			})
 		}
@@ -338,7 +365,177 @@ func (p *Program) fillGorillaChain(pkg *packages.Package, expr ast.Expr, chain *
 		if s, ok := strArg(0); ok {
 			chain.name = s
 		}
-	case "Subrouter":
-		// prefix already accumulated from PathPrefix
+	case "Subrouter", "StrictSlash", "UseEncodedPath", "SkipClean", "Host", "Schemes", "MatcherFunc":
+		// Matchers that do not contribute OpenAPI path/params. Prefix is
+		// accumulated from Path/PathPrefix; identity is tracked in objectState.
 	}
+}
+
+func (p *Program) muxChainRoot(pkg *packages.Package, expr ast.Expr) ast.Expr {
+	expr = unparen(expr)
+	for expr != nil {
+		call := unwrapCall(expr)
+		if call == nil {
+			return expr
+		}
+		sc := p.resolveCall(pkg, call)
+		if sc.RecvExpr == nil {
+			return expr
+		}
+		if isMuxChainName(sc.Name) || isMuxRouterOpt(sc.Name) || sc.Name == "NewRouter" {
+			expr = unparen(sc.RecvExpr)
+			continue
+		}
+		return expr
+	}
+	return expr
+}
+
+func (p *Program) routerRefsOf(pkg *packages.Package, expr ast.Expr) []objectState {
+	var out []objectState
+	seen := map[string]bool{}
+	add := func(st objectState) {
+		key := templateOfState(st) + "\x00" + st.routerID
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		out = append(out, st)
+	}
+	if st, ok := p.stateFromExpr(pkg, expr); ok {
+		add(st)
+	}
+	if obj := p.objectOf(pkg, expr); obj != nil {
+		for _, st := range p.extraRouters[obj] {
+			add(st)
+		}
+	}
+	if len(out) == 0 {
+		return []objectState{{}}
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		ti, tj := templateOfState(out[i]), templateOfState(out[j])
+		if ti != tj {
+			return ti < tj
+		}
+		return out[i].routerID < out[j].routerID
+	})
+	return out
+}
+
+func (p *Program) collectGorillaUses() {
+	if p.routerUses == nil {
+		p.routerUses = make(map[string][]gorillaMW)
+	}
+	for _, pkg := range p.userPackages() {
+		for _, file := range pkg.Syntax {
+			ast.Inspect(file, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				sc := p.resolveCall(pkg, call)
+				if sc.Name != "Use" || len(sc.Args) == 0 {
+					return true
+				}
+				if sc.PkgPath == pkgNetHTTP {
+					return true
+				}
+				if sc.RecvExpr == nil || !p.looksLikeMuxRecv(pkg, sc.RecvExpr) {
+					return true
+				}
+				ids := p.routerIDsOf(pkg, sc.RecvExpr)
+				if len(ids) == 0 {
+					return true
+				}
+				for _, id := range ids {
+					for _, a := range sc.Args {
+						p.routerUses[id] = append(p.routerUses[id], gorillaMW{pkg: pkg, expr: a})
+					}
+				}
+				return true
+			})
+		}
+	}
+}
+
+func (p *Program) routerIDsOf(pkg *packages.Package, expr ast.Expr) []string {
+	var ids []string
+	seen := map[string]bool{}
+	add := func(id string) {
+		if id == "" || seen[id] {
+			return
+		}
+		seen[id] = true
+		ids = append(ids, id)
+	}
+	if st, ok := p.stateFromExpr(pkg, expr); ok {
+		add(st.routerID)
+	}
+	if obj := p.objectOf(pkg, expr); obj != nil {
+		for _, st := range p.extraRouters[obj] {
+			add(st.routerID)
+		}
+	}
+	return ids
+}
+
+func (p *Program) applyRouterMiddleware(routerID string, info handlerInfo, schemas map[string]*Schema) handlerInfo {
+	if routerID == "" || p.routerUses == nil {
+		return info
+	}
+	var ids []string
+	seenRouter := map[string]bool{}
+	for id := routerID; id != "" && !seenRouter[id]; id = p.routerParent[id] {
+		seenRouter[id] = true
+		ids = append(ids, id)
+	}
+	var chain []gorillaMW
+	for i := len(ids) - 1; i >= 0; i-- {
+		chain = append(chain, p.routerUses[ids[i]]...)
+	}
+	if len(chain) == 0 {
+		return info
+	}
+
+	seenMW := map[string]bool{}
+	var mwInfo handlerInfo
+	for _, mw := range chain {
+		key := p.middlewareKey(mw.pkg, mw.expr)
+		if seenMW[key] {
+			continue
+		}
+		seenMW[key] = true
+		got := p.inspectHandlerRaw(mw.pkg, mw.expr, schemas)
+		mwInfo.params = mergeParams(mwInfo.params, got.params)
+		mwInfo.responses = mergeResponses(mwInfo.responses, got.responses)
+		if mwInfo.body == nil {
+			mwInfo.body = got.body
+		}
+	}
+
+	info.params = mergeParams(mwInfo.params, info.params)
+	info.responses = mergeResponses(mwInfo.responses, info.responses)
+	if info.body == nil {
+		info.body = mwInfo.body
+	}
+	return info
+}
+
+func (p *Program) middlewareKey(pkg *packages.Package, expr ast.Expr) string {
+	expr = unparen(expr)
+	if ident, ok := expr.(*ast.Ident); ok {
+		if obj := pkg.TypesInfo.ObjectOf(ident); obj != nil {
+			return p.objectKey(obj)
+		}
+		return ident.Name
+	}
+	if sel, ok := expr.(*ast.SelectorExpr); ok {
+		if obj := pkg.TypesInfo.ObjectOf(sel.Sel); obj != nil {
+			return p.objectKey(obj)
+		}
+		return sel.Sel.Name
+	}
+	pos := p.position(expr.Pos())
+	return pos.File + ":" + strconv.Itoa(pos.Line)
 }

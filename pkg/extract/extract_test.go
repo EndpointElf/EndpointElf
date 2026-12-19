@@ -445,6 +445,180 @@ func TestExtract_StdlibBodies(t *testing.T) {
 	require.Equal(t, map[string]any{"isbn": "978-2", "title": "New"}, created.Body.Example)
 }
 
+func TestExtract_GorillaRegex(t *testing.T) {
+	spec := mustExtract(t, "gorilla/regex", extract.Options{Engine: "gorilla"})
+	got := indexRoutes(spec)
+
+	require.Contains(t, got, "GET /users/{id}")
+	require.Contains(t, got, "GET /files/{path}")
+	require.Contains(t, got, "GET /posts/{slug}")
+	require.Contains(t, got, "PUT /items/{id}")
+	require.NotContains(t, got, "GET /users/{id:[0-9]+}")
+
+	user := got["GET /users/{id}"]
+	require.True(t, hasParam(user, extract.InPath, "id"))
+	require.Equal(t, "[0-9]+", paramPattern(user, extract.InPath, "id"))
+	require.True(t, hasStatus(user, http.StatusOK))
+
+	file := got["GET /files/{path}"]
+	require.Equal(t, ".+", paramPattern(file, extract.InPath, "path"))
+
+	post := got["GET /posts/{slug}"]
+	require.Equal(t, "[a-z0-9-]+", paramPattern(post, extract.InPath, "slug"))
+
+	item := got["PUT /items/{id}"]
+	require.Equal(t, "[0-9]+", paramPattern(item, extract.InPath, "id"))
+	require.True(t, hasStatus(item, http.StatusNoContent))
+	assertRouteOrder(t, spec)
+}
+
+func TestExtract_GorillaHelpers(t *testing.T) {
+	spec := mustExtract(t, "gorilla/helpers", extract.Options{Engine: "gorilla"})
+	got := indexRoutes(spec)
+
+	require.Contains(t, got, "GET /v1/users")
+	require.Contains(t, got, "GET /v1/users/{id}")
+	require.Contains(t, got, "GET /legacy/users")
+	require.Contains(t, got, "GET /legacy/users/{id}")
+	require.Contains(t, got, "GET /api/status")
+	require.Contains(t, got, "GET /v2/admin/stats")
+	require.Contains(t, got, "GET /strict/ping")
+
+	require.NotContains(t, got, "GET /users")
+	require.NotContains(t, got, "GET /status")
+	require.NotContains(t, got, "GET /stats")
+	require.NotContains(t, got, "GET /ping")
+
+	require.True(t, hasParam(got["GET /v1/users/{id}"], extract.InPath, "id"))
+	require.True(t, hasStatus(got["GET /strict/ping"], http.StatusNoContent))
+	assertRouteOrder(t, spec)
+}
+
+func TestExtract_GorillaMatchers(t *testing.T) {
+	spec := mustExtract(t, "gorilla/matchers", extract.Options{Engine: "gorilla"})
+	got := indexRoutes(spec)
+
+	require.Contains(t, got, "POST /items")
+	require.Contains(t, got, "GET /items/{id}")
+	require.Contains(t, got, "GET /search")
+	require.Contains(t, got, "GET /traced")
+	require.Contains(t, got, "GET /files")
+	require.Contains(t, got, "GET /hooks")
+	require.Contains(t, got, "GET /healthz")
+
+	_, dupGET := got["GET /items"]
+	require.False(t, dupGET)
+	require.False(t, got["POST /items"].MethodDefaulted)
+	require.True(t, hasStatus(got["POST /items"], http.StatusCreated))
+
+	item := got["GET /items/{id}"]
+	require.False(t, item.MethodDefaulted)
+	require.True(t, hasParam(item, extract.InPath, "id"))
+	require.True(t, hasParam(item, extract.InQuery, "format"))
+	require.True(t, hasParam(item, extract.InHeader, "X-Api-Key"))
+
+	search := got["GET /search"]
+	require.Equal(t, "search", search.Name)
+	require.True(t, hasParam(search, extract.InQuery, "q"))
+	require.Equal(t, "[a-z]+", paramPattern(search, extract.InQuery, "q"))
+
+	traced := got["GET /traced"]
+	require.True(t, hasParam(traced, extract.InHeader, "X-Request-Id"))
+	require.Equal(t, "^[0-9a-f]+$", paramPattern(traced, extract.InHeader, "X-Request-Id"))
+
+	require.True(t, hasStatus(got["GET /hooks"], http.StatusAccepted))
+	require.Equal(t, "health", got["GET /healthz"].Name)
+	require.True(t, got["GET /files"].MethodDefaulted)
+	assertRouteOrder(t, spec)
+}
+
+func TestExtract_GorillaVars(t *testing.T) {
+	spec := mustExtract(t, "gorilla/vars", extract.Options{Engine: "gorilla"})
+	got := indexRoutes(spec)
+
+	for _, key := range []string{"GET /direct/{id}", "GET /assigned/{id}", "GET /mapped/{id}", "GET /helper/{id}"} {
+		require.Contains(t, got, key)
+		require.True(t, hasParam(got[key], extract.InPath, "id"), key)
+	}
+
+	multi := got["GET /multi/{id}/{slug}"]
+	require.True(t, hasParam(multi, extract.InPath, "id"))
+	require.True(t, hasParam(multi, extract.InPath, "slug"))
+	assertRouteOrder(t, spec)
+}
+
+func TestExtract_GorillaMiddleware(t *testing.T) {
+	spec := mustExtract(t, "gorilla/middleware", extract.Options{Engine: "gorilla"})
+	got := indexRoutes(spec)
+
+	require.Contains(t, got, "GET /secret")
+	require.Contains(t, got, "GET /open")
+	require.Contains(t, got, "GET /admin/users")
+	require.Contains(t, got, "GET /dup/again")
+
+	secret := got["GET /secret"]
+	require.True(t, hasParam(secret, extract.InHeader, "Authorization"))
+	require.True(t, hasStatus(secret, http.StatusUnauthorized))
+	require.True(t, hasStatus(secret, http.StatusOK))
+	ok := responseByStatus(secret, http.StatusOK)
+	require.NotNil(t, ok.Body)
+	require.Equal(t, "application/json", ok.Body.ContentType)
+	require.Equal(t, "Secret", ok.Body.Schema.Ref)
+
+	open := got["GET /open"]
+	require.True(t, hasParam(open, extract.InHeader, "Authorization"))
+	require.True(t, hasStatus(open, http.StatusUnauthorized))
+	require.True(t, hasStatus(open, http.StatusNoContent))
+
+	admin := got["GET /admin/users"]
+	require.True(t, hasParam(admin, extract.InHeader, "Authorization"))
+	require.True(t, hasParam(admin, extract.InHeader, "X-Admin"))
+	require.True(t, hasStatus(admin, http.StatusUnauthorized))
+	require.True(t, hasStatus(admin, http.StatusForbidden))
+	require.True(t, hasStatus(admin, http.StatusOK))
+
+	dup := got["GET /dup/again"]
+	require.True(t, hasParam(dup, extract.InHeader, "Authorization"))
+	require.True(t, hasStatus(dup, http.StatusUnauthorized))
+	require.True(t, hasStatus(dup, http.StatusOK))
+	assertRouteOrder(t, spec)
+}
+
+func TestExtract_GorillaWrappers(t *testing.T) {
+	spec := mustExtract(t, "gorilla/wrappers", extract.Options{Engine: "gorilla"})
+	got := indexRoutes(spec)
+
+	require.Contains(t, got, "GET /secret")
+	require.Contains(t, got, "GET /plain")
+	require.Contains(t, got, "GET /struct")
+	require.Contains(t, got, "GET /value")
+	require.Contains(t, got, "GET /nested")
+	require.Contains(t, got, "GET /fn")
+
+	secret := got["GET /secret"]
+	require.True(t, hasParam(secret, extract.InHeader, "Authorization"))
+	require.True(t, hasStatus(secret, http.StatusUnauthorized))
+	require.True(t, hasStatus(secret, http.StatusOK))
+
+	nested := got["GET /nested"]
+	require.True(t, hasParam(nested, extract.InHeader, "Authorization"))
+	require.True(t, hasStatus(nested, http.StatusUnauthorized))
+	require.True(t, hasStatus(nested, http.StatusOK))
+
+	require.True(t, hasStatus(got["GET /plain"], http.StatusNoContent))
+	require.True(t, hasStatus(got["GET /struct"], http.StatusOK))
+	require.True(t, hasStatus(got["GET /value"], http.StatusAccepted))
+	require.True(t, hasStatus(got["GET /fn"], http.StatusNoContent))
+	assertRouteOrder(t, spec)
+}
+
+func TestExtract_GorillaHelpersDeterministic(t *testing.T) {
+	a := mustExtract(t, "gorilla/helpers", extract.Options{Engine: "gorilla"})
+	b := mustExtract(t, "gorilla/helpers", extract.Options{Engine: "gorilla"})
+	require.Equal(t, routeKeys(a), routeKeys(b))
+	require.Equal(t, paramNames(a), paramNames(b))
+}
+
 func TestExtract_UnknownEngine(t *testing.T) {
 	_, err := extract.Extract([]string{testdata(t, "stdlib/basic")}, extract.Options{Engine: "gin"})
 	require.Error(t, err)
@@ -511,6 +685,18 @@ func hasProp(s *extract.Schema, name string) bool {
 		}
 	}
 	return false
+}
+
+func paramPattern(r extract.Route, in, name string) string {
+	for _, p := range r.Params {
+		if p.In == in && p.Name == name {
+			return p.Pattern
+		}
+		if p.In == in && http.CanonicalHeaderKey(p.Name) == http.CanonicalHeaderKey(name) {
+			return p.Pattern
+		}
+	}
+	return ""
 }
 
 func hasParam(r extract.Route, in, name string) bool {
