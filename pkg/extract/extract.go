@@ -91,6 +91,61 @@ func dedupRoutes(routes []Route) []Route {
 		}
 		return methodOrder(out[i].Method) < methodOrder(out[j].Method)
 	})
+	for i := range out {
+		out[i].Params = sortedParams(out[i].Params)
+		out[i].Responses = sortedResponses(out[i].Responses)
+	}
+	return out
+}
+
+func sortMethods(methods []string) []string {
+	methods = unique(methods)
+	sort.SliceStable(methods, func(i, j int) bool {
+		oi, oj := methodOrder(methods[i]), methodOrder(methods[j])
+		if oi != oj {
+			return oi < oj
+		}
+		return methods[i] < methods[j]
+	})
+	return methods
+}
+
+func sortedParams(params []Param) []Param {
+	if len(params) == 0 {
+		return params
+	}
+	out := append([]Param(nil), params...)
+	sort.SliceStable(out, func(i, j int) bool {
+		oi, oj := paramInOrder(out[i].In), paramInOrder(out[j].In)
+		if oi != oj {
+			return oi < oj
+		}
+		return out[i].Name < out[j].Name
+	})
+	return out
+}
+
+func paramInOrder(in string) int {
+	switch in {
+	case InPath:
+		return 1
+	case InQuery:
+		return 2
+	case InHeader:
+		return 3
+	default:
+		return 9
+	}
+}
+
+func sortedResponses(resps []Response) []Response {
+	if len(resps) == 0 {
+		return resps
+	}
+	out := append([]Response(nil), resps...)
+	sort.SliceStable(out, func(i, j int) bool {
+		return out[i].Status < out[j].Status
+	})
 	return out
 }
 

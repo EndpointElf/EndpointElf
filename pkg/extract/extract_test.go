@@ -244,6 +244,149 @@ func TestExtract_GorillaComments(t *testing.T) {
 	require.Equal(t, "date-time", createdAt.Format)
 }
 
+func TestExtract_StdlibPatterns(t *testing.T) {
+	spec := mustExtract(t, "stdlib/patterns", extract.Options{Engine: "stdlib"})
+	got := indexRoutes(spec)
+
+	require.Contains(t, got, "GET /")
+	require.Contains(t, got, "GET /users/{id}")
+	require.Contains(t, got, "POST /users")
+	require.Contains(t, got, "PUT /users/{id}")
+	require.Contains(t, got, "DELETE /users/{id}/")
+	require.Contains(t, got, "GET /files/{path}")
+	require.Contains(t, got, "GET /v1/items")
+	require.Contains(t, got, "GET /v1/ping")
+	require.Contains(t, got, "GET /health")
+	require.Contains(t, got, "GET /ready")
+
+	require.NotContains(t, got, "GET api.example.com/v1/items")
+	require.NotContains(t, got, "GET /users/{id}/{$}")
+	require.NotContains(t, got, "GET /files/{path...}")
+
+	user := got["GET /users/{id}"]
+	require.True(t, hasParam(user, extract.InPath, "id"))
+	require.True(t, hasParam(user, extract.InQuery, "expand"))
+	require.True(t, hasStatus(user, http.StatusOK))
+	require.True(t, hasStatus(user, http.StatusBadRequest))
+
+	file := got["GET /files/{path}"]
+	require.True(t, hasParam(file, extract.InPath, "path"))
+
+	del := got["DELETE /users/{id}/"]
+	require.True(t, hasParam(del, extract.InPath, "id"))
+	require.True(t, hasStatus(del, http.StatusNoContent))
+
+	require.Equal(t, extract.FrameworkStdlib, user.Framework)
+	assertRouteOrder(t, spec)
+}
+
+func TestExtract_StdlibMount(t *testing.T) {
+	spec := mustExtract(t, "stdlib/mount", extract.Options{Engine: "stdlib"})
+	got := indexRoutes(spec)
+
+	require.Contains(t, got, "GET /health")
+	require.Contains(t, got, "GET /api/users")
+	require.Contains(t, got, "GET /api/users/{id}")
+	require.Contains(t, got, "POST /api/users")
+	require.Contains(t, got, "GET /api/v1/items")
+	require.Contains(t, got, "GET /api/v1/items/{id}")
+	require.Contains(t, got, "GET /admin/stats")
+	require.Contains(t, got, "GET /internal/status")
+
+	require.NotContains(t, got, "GET /users")
+	require.NotContains(t, got, "GET /users/{id}")
+	require.NotContains(t, got, "POST /users")
+	require.NotContains(t, got, "GET /items")
+	require.NotContains(t, got, "GET /v1/items")
+	require.NotContains(t, got, "GET /api/")
+	require.NotContains(t, got, "GET /admin/")
+	require.NotContains(t, got, "GET /internal/")
+	require.NotContains(t, got, "GET /stats")
+	require.NotContains(t, got, "GET /status")
+
+	user := got["GET /api/users/{id}"]
+	require.True(t, hasParam(user, extract.InPath, "id"))
+	require.True(t, hasStatus(user, http.StatusOK))
+
+	create := got["POST /api/users"]
+	require.True(t, hasStatus(create, http.StatusCreated))
+	require.False(t, create.MethodDefaulted)
+
+	item := got["GET /api/v1/items/{id}"]
+	require.True(t, hasParam(item, extract.InPath, "id"))
+
+	assertRouteOrder(t, spec)
+}
+
+func TestExtract_StdlibMiddleware(t *testing.T) {
+	spec := mustExtract(t, "stdlib/middleware", extract.Options{Engine: "stdlib"})
+	got := indexRoutes(spec)
+
+	require.Contains(t, got, "GET /secret")
+	require.Contains(t, got, "GET /logged")
+	require.Contains(t, got, "GET /timeout")
+	require.Contains(t, got, "GET /nested")
+
+	secret := got["GET /secret"]
+	require.True(t, hasParam(secret, extract.InHeader, "Authorization"))
+	require.True(t, hasStatus(secret, http.StatusUnauthorized))
+	require.True(t, hasStatus(secret, http.StatusOK))
+	ok := responseByStatus(secret, http.StatusOK)
+	require.NotNil(t, ok)
+	require.NotNil(t, ok.Body)
+	require.Equal(t, "application/json", ok.Body.ContentType)
+	require.Equal(t, "Secret", ok.Body.Schema.Ref)
+
+	logged := got["GET /logged"]
+	require.True(t, hasStatus(logged, http.StatusNoContent))
+
+	timeout := got["GET /timeout"]
+	require.True(t, hasStatus(timeout, http.StatusOK))
+
+	nested := got["GET /nested"]
+	require.True(t, hasParam(nested, extract.InHeader, "Authorization"))
+	require.True(t, hasStatus(nested, http.StatusUnauthorized))
+	require.True(t, hasStatus(nested, http.StatusOK))
+}
+
+func TestExtract_StdlibMethodDispatch(t *testing.T) {
+	spec := mustExtract(t, "stdlib/methods", extract.Options{Engine: "stdlib"})
+	got := indexRoutes(spec)
+
+	require.Contains(t, got, "GET /items")
+	require.Contains(t, got, "POST /items")
+	require.Contains(t, got, "PUT /items")
+	require.NotContains(t, got, "DELETE /items")
+
+	require.Contains(t, got, "GET /login")
+	require.Contains(t, got, "POST /login")
+
+	require.Contains(t, got, "DELETE /alt")
+	require.Contains(t, got, "PATCH /alt")
+
+	require.Contains(t, got, "OPTIONS /assigned")
+	require.Contains(t, got, "HEAD /assigned")
+
+	for _, key := range []string{"GET /items", "POST /items", "PUT /items"} {
+		require.False(t, got[key].MethodDefaulted, key)
+	}
+
+	itemsGET := got["GET /items"]
+	require.True(t, hasStatus(itemsGET, http.StatusOK))
+	require.True(t, hasStatus(itemsGET, http.StatusCreated))
+	require.True(t, hasStatus(itemsGET, http.StatusNoContent))
+	require.True(t, hasStatus(itemsGET, http.StatusMethodNotAllowed))
+
+	assertRouteOrder(t, spec)
+}
+
+func TestExtract_StdlibPatternsDeterministic(t *testing.T) {
+	a := mustExtract(t, "stdlib/patterns", extract.Options{Engine: "stdlib"})
+	b := mustExtract(t, "stdlib/patterns", extract.Options{Engine: "stdlib"})
+	require.Equal(t, routeKeys(a), routeKeys(b))
+	require.Equal(t, paramNames(a), paramNames(b))
+}
+
 func TestExtract_StdlibBodies(t *testing.T) {
 	spec := mustExtract(t, "stdlib/bodies", extract.Options{Engine: "stdlib"})
 	got := indexRoutes(spec)
@@ -380,4 +523,83 @@ func hasParam(r extract.Route, in, name string) bool {
 		}
 	}
 	return false
+}
+
+func assertRouteOrder(t *testing.T, spec *extract.Spec) {
+	t.Helper()
+	for i := 1; i < len(spec.Routes); i++ {
+		prev, cur := spec.Routes[i-1], spec.Routes[i]
+		if prev.Path == cur.Path {
+			require.LessOrEqual(t, methodRank(prev.Method), methodRank(cur.Method), "%s %s before %s %s", prev.Method, prev.Path, cur.Method, cur.Path)
+			continue
+		}
+		require.Less(t, prev.Path, cur.Path, "%s before %s", prev.Path, cur.Path)
+	}
+	for _, r := range spec.Routes {
+		for i := 1; i < len(r.Params); i++ {
+			prev, cur := r.Params[i-1], r.Params[i]
+			if prev.In == cur.In {
+				require.LessOrEqual(t, prev.Name, cur.Name, "params on %s %s", r.Method, r.Path)
+				continue
+			}
+			require.LessOrEqual(t, paramRank(prev.In), paramRank(cur.In), "params on %s %s", r.Method, r.Path)
+		}
+		for i := 1; i < len(r.Responses); i++ {
+			require.LessOrEqual(t, r.Responses[i-1].Status, r.Responses[i].Status, "responses on %s %s", r.Method, r.Path)
+		}
+	}
+}
+
+func methodRank(m string) int {
+	switch m {
+	case "GET":
+		return 1
+	case "HEAD":
+		return 2
+	case "POST":
+		return 3
+	case "PUT":
+		return 4
+	case "PATCH":
+		return 5
+	case "DELETE":
+		return 6
+	case "OPTIONS":
+		return 7
+	case "TRACE":
+		return 8
+	default:
+		return 50
+	}
+}
+
+func paramRank(in string) int {
+	switch in {
+	case extract.InPath:
+		return 1
+	case extract.InQuery:
+		return 2
+	case extract.InHeader:
+		return 3
+	default:
+		return 9
+	}
+}
+
+func routeKeys(spec *extract.Spec) []string {
+	out := make([]string, 0, len(spec.Routes))
+	for _, r := range spec.Routes {
+		out = append(out, r.Method+" "+r.Path)
+	}
+	return out
+}
+
+func paramNames(spec *extract.Spec) []string {
+	var out []string
+	for _, r := range spec.Routes {
+		for _, p := range r.Params {
+			out = append(out, r.Method+" "+r.Path+" "+p.In+":"+p.Name)
+		}
+	}
+	return out
 }
