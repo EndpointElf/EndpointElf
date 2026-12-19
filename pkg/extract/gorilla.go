@@ -2,6 +2,7 @@ package extract
 
 import (
 	"go/ast"
+	"go/token"
 	"net/http"
 	"sort"
 	"strings"
@@ -409,6 +410,11 @@ func (p *Program) routerRefsOf(pkg *packages.Package, expr ast.Expr) []objectSta
 			add(st)
 		}
 	}
+	if call, ok := unparen(expr).(*ast.CallExpr); ok && p.extraCallStates != nil {
+		for _, st := range p.extraCallStates[p.posKey(call.Pos())] {
+			add(st)
+		}
+	}
 	if len(out) == 0 {
 		return []objectState{{}}
 	}
@@ -480,6 +486,10 @@ func (p *Program) routerIDsOf(pkg *packages.Package, expr ast.Expr) []string {
 }
 
 func (p *Program) applyRouterMiddleware(routerID string, info handlerInfo, schemas map[string]*Schema) handlerInfo {
+	return p.applyRouterMiddlewareAt(routerID, info, schemas, token.NoPos)
+}
+
+func (p *Program) applyRouterMiddlewareAt(routerID string, info handlerInfo, schemas map[string]*Schema, routePos token.Pos) handlerInfo {
 	if routerID == "" || p.routerUses == nil {
 		return info
 	}
@@ -500,6 +510,9 @@ func (p *Program) applyRouterMiddleware(routerID string, info handlerInfo, schem
 	seenMW := map[string]bool{}
 	var mwInfo handlerInfo
 	for _, mw := range chain {
+		if !p.middlewareAppliesAt(mw, routePos) {
+			continue
+		}
 		key := p.middlewareKey(mw.pkg, mw.expr)
 		if seenMW[key] {
 			continue
@@ -519,6 +532,49 @@ func (p *Program) applyRouterMiddleware(routerID string, info handlerInfo, schem
 		info.body = mwInfo.body
 	}
 	return info
+}
+
+func (p *Program) middlewareAppliesAt(mw gorillaMW, routePos token.Pos) bool {
+	if !routePos.IsValid() || !mw.pos.IsValid() || mw.pos <= routePos {
+		return true
+	}
+	// A later Use in the same function does not apply retroactively.
+	return !p.sameEnclosingFunc(mw.pkg, mw.pos, routePos)
+}
+
+func (p *Program) sameEnclosingFunc(pkg *packages.Package, pos1, pos2 token.Pos) bool {
+	if pkg == nil {
+		return false
+	}
+	file1 := p.fileContaining(pkg, pos1)
+	file2 := p.fileContaining(pkg, pos2)
+	if file1 == nil || file1 != file2 {
+		return false
+	}
+	fn1 := enclosingFuncPos(file1, pos1)
+	fn2 := enclosingFuncPos(file1, pos2)
+	return fn1.IsValid() && fn1 == fn2
+}
+
+func enclosingFuncPos(file *ast.File, pos token.Pos) token.Pos {
+	var found token.Pos
+	if file == nil || !pos.IsValid() {
+		return found
+	}
+	ast.Inspect(file, func(n ast.Node) bool {
+		switch fn := n.(type) {
+		case *ast.FuncDecl:
+			if fn.Pos() <= pos && pos <= fn.End() {
+				found = fn.Pos()
+			}
+		case *ast.FuncLit:
+			if fn.Pos() <= pos && pos <= fn.End() {
+				found = fn.Pos()
+			}
+		}
+		return true
+	})
+	return found
 }
 
 func (p *Program) middlewareKey(pkg *packages.Package, expr ast.Expr) string {

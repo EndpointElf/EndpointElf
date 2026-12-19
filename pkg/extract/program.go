@@ -27,6 +27,9 @@ type Program struct {
 	// or function parameter is bound to more than one *mux.Router (e.g. a
 	// helper invoked with two different subrouters).
 	extraRouters map[types.Object][]objectState
+	// extraCallStates holds extra router identities for Group/Subrouter calls
+	// whose receiver is bound to more than one parent.
+	extraCallStates map[string][]objectState
 	// routerParent maps a gorilla subrouter identity to its parent router.
 	routerParent map[string]string
 	// routerUses maps a gorilla router identity to middleware registered via Use.
@@ -39,6 +42,7 @@ type Program struct {
 type gorillaMW struct {
 	pkg  *packages.Package
 	expr ast.Expr
+	pos  token.Pos
 }
 
 type objectState struct {
@@ -51,6 +55,9 @@ type objectState struct {
 	// routerID is a stable identity for a *mux.Router, copied across aliases
 	// and helper parameters so middleware and prefixes stay attached.
 	routerID string
+	// unresolved is true when a gin group prefix could not be resolved.
+	// Routes on unresolved groups are omitted so we do not emit a wrong root path.
+	unresolved bool
 }
 
 type objKind int
@@ -118,6 +125,7 @@ func LoadWithOptions(paths []string, opts Options) (*Program, error) {
 		roots:               roots,
 		objs:                make(map[types.Object]*objectState),
 		extraRouters:        make(map[types.Object][]objectState),
+		extraCallStates:     make(map[string][]objectState),
 		routerParent:        make(map[string]string),
 		routerUses:          make(map[string][]gorillaMW),
 		inspectingFactories: make(map[types.Object]bool),
@@ -350,6 +358,9 @@ func (p *Program) setState(obj types.Object, st objectState) {
 	if st.routerID != "" {
 		cur.routerID = st.routerID
 	}
+	if !st.unresolved {
+		cur.unresolved = false
+	}
 }
 
 func (p *Program) indexObjects() {
@@ -454,6 +465,9 @@ func (p *Program) indexAssign(pkg *packages.Package, stmt *ast.AssignStmt) bool 
 				}
 			}
 		}
+		if p.bindExtraCallStates(obj, rhs) {
+			changed = true
+		}
 	}
 	return changed
 }
@@ -518,6 +532,9 @@ func (p *Program) indexValueSpec(pkg *packages.Package, spec *ast.ValueSpec) boo
 						changed = true
 					}
 				}
+			}
+			if p.bindExtraCallStates(obj, rhs) {
+				changed = true
 			}
 		}
 	}
@@ -717,6 +734,9 @@ func (p *Program) indexCallArgs(pkg *packages.Package, call *ast.CallExpr) bool 
 				}
 			}
 		}
+		if p.bindExtraCallStates(paramObj, arg) {
+			changed = true
+		}
 	}
 	return changed
 }
@@ -768,6 +788,16 @@ func (p *Program) bindRouterState(obj types.Object, st objectState) bool {
 		cur.routerID = st.routerID
 		changed = true
 	}
+	if cur.unresolved && !st.unresolved {
+		cur.unresolved = false
+		if st.prefix != "" {
+			cur.prefix = st.prefix
+		}
+		if st.path != "" {
+			cur.path = st.path
+		}
+		changed = true
+	}
 	if sameRouterState(*cur, st) {
 		return changed
 	}
@@ -781,7 +811,24 @@ func (p *Program) bindRouterState(obj types.Object, st objectState) bool {
 }
 
 func sameRouterState(a, b objectState) bool {
-	return templateOfState(a) == templateOfState(b) && a.routerID == b.routerID && a.kind == b.kind
+	return templateOfState(a) == templateOfState(b) && a.routerID == b.routerID && a.kind == b.kind && a.unresolved == b.unresolved
+}
+
+func (p *Program) bindExtraCallStates(obj types.Object, expr ast.Expr) bool {
+	if obj == nil || expr == nil {
+		return false
+	}
+	call, ok := unparen(expr).(*ast.CallExpr)
+	if !ok || p.extraCallStates == nil {
+		return false
+	}
+	changed := false
+	for _, extra := range p.extraCallStates[p.posKey(call.Pos())] {
+		if p.bindRouterState(obj, extra) {
+			changed = true
+		}
+	}
+	return changed
 }
 
 func (p *Program) returnedRouterState(pkg *packages.Package, call *ast.CallExpr) (objectState, bool) {
@@ -887,6 +934,10 @@ func (p *Program) safeRouterReturn(pkg *packages.Package, expr ast.Expr) bool {
 			return true
 		}
 		if p.isGinFactoryCall(pkg, e) {
+			return true
+		}
+		obj := p.objectOf(pkg, e.Fun)
+		if fn, ok := obj.(*types.Func); ok && funcReturnsRouter(fn) {
 			return true
 		}
 		return false

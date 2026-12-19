@@ -791,11 +791,15 @@ func TestExtract_GinBindings(t *testing.T) {
 		require.Contains(t, got, key, "missing route %s", key)
 	}
 
-	for _, key := range []string{"POST /bind-json", "POST /should-bind", "POST /bind", "POST /should-bind-json"} {
+	for _, key := range []string{"POST /bind-json", "POST /should-bind-json"} {
 		require.NotNil(t, got[key].RequestBody, key)
 		require.Equal(t, "application/json", got[key].RequestBody.ContentType, key)
 		require.True(t, hasStatus(got[key], http.StatusBadRequest), key)
 	}
+	require.Nil(t, got["POST /bind"].RequestBody)
+	require.Nil(t, got["POST /should-bind"].RequestBody)
+	require.True(t, hasStatus(got["POST /bind"], http.StatusBadRequest))
+	require.True(t, hasStatus(got["POST /should-bind"], http.StatusBadRequest))
 	require.True(t, hasStatus(got["POST /bind-json"], http.StatusCreated))
 	require.True(t, hasStatus(got["POST /should-bind"], http.StatusAccepted))
 	require.Contains(t, spec.Schemas, "CreateItem")
@@ -887,6 +891,95 @@ func TestExtract_GinMiddleware(t *testing.T) {
 	require.True(t, hasParam(factory, extract.InHeader, "Authorization"))
 	require.True(t, hasParam(factory, extract.InHeader, "X-Factory"))
 	require.True(t, hasStatus(factory, http.StatusUnauthorized))
+	assertRouteOrder(t, spec)
+}
+
+func TestExtract_GinReviewFixes(t *testing.T) {
+	spec := mustExtract(t, "gin/reviewfixes", extract.Options{Engine: "gin"})
+	got := indexRoutes(spec)
+
+	require.Contains(t, got, "GET /items")
+	require.Contains(t, got, "POST /items")
+	require.NotContains(t, got, "PUT /items")
+
+	require.Contains(t, got, "GET /public/{filepath}")
+	require.Contains(t, got, "HEAD /public/{filepath}")
+	require.Contains(t, got, "GET /robots.txt")
+	require.Contains(t, got, "HEAD /robots.txt")
+
+	require.Contains(t, got, "GET /api/")
+	require.Contains(t, got, "GET /gone/x")
+	require.NotContains(t, got, "GET /api/../gone/x")
+
+	slice := got["GET /slice"]
+	require.True(t, hasParam(slice, extract.InHeader, "Authorization"))
+	require.True(t, hasStatus(slice, http.StatusUnauthorized))
+
+	gslice := got["GET /gslice/in"]
+	require.True(t, hasParam(gslice, extract.InHeader, "Authorization"))
+
+	early := got["GET /early"]
+	require.False(t, hasParam(early, extract.InHeader, "Authorization"))
+	late := got["GET /late"]
+	require.True(t, hasParam(late, extract.InHeader, "Authorization"))
+	require.True(t, hasStatus(late, http.StatusUnauthorized))
+
+	require.Contains(t, got, "GET /local/users")
+	require.NotContains(t, got, "GET /dynamic")
+	require.NotContains(t, got, "GET /nope/dynamic")
+
+	require.Contains(t, got, "GET /v1/api/users")
+	require.Contains(t, got, "GET /legacy/api/users")
+	require.NotContains(t, got, "GET /api/users")
+
+	require.Contains(t, got, "GET /factory/wrapped")
+	require.NotContains(t, got, "GET /wrapped")
+
+	ver := got["GET /v{version}/users"]
+	require.True(t, hasParam(ver, extract.InPath, "version"))
+	user := got["GET /users/{user-id}"]
+	require.True(t, hasParam(user, extract.InPath, "user-id"))
+	require.False(t, hasParam(user, extract.InPath, "userid"))
+
+	require.Contains(t, got, "GET /named")
+
+	bindGet := got["GET /bind-get"]
+	require.Nil(t, bindGet.RequestBody)
+	require.True(t, hasStatus(bindGet, http.StatusBadRequest))
+	require.True(t, hasStatus(bindGet, http.StatusOK))
+
+	bindPost := got["POST /bind-post"]
+	require.Nil(t, bindPost.RequestBody)
+	require.True(t, hasStatus(bindPost, http.StatusBadRequest))
+
+	bindJSON := got["POST /bindjson-silent"]
+	require.NotNil(t, bindJSON.RequestBody)
+	require.Equal(t, "application/json", bindJSON.RequestBody.ContentType)
+	require.True(t, hasStatus(bindJSON, http.StatusBadRequest))
+	require.True(t, hasStatus(bindJSON, http.StatusCreated))
+
+	shouldJSON := got["POST /shouldbindjson-silent"]
+	require.NotNil(t, shouldJSON.RequestBody)
+	require.Equal(t, "application/json", shouldJSON.RequestBody.ContentType)
+	require.True(t, hasStatus(shouldJSON, http.StatusCreated))
+	require.False(t, hasStatus(shouldJSON, http.StatusBadRequest))
+
+	fmtOK := responseByStatus(got["GET /fmt"], http.StatusOK)
+	require.NotNil(t, fmtOK.Body)
+	require.Equal(t, "text/plain", fmtOK.Body.ContentType)
+	require.Nil(t, fmtOK.Body.Example)
+
+	plainOK := responseByStatus(got["GET /plain"], http.StatusOK)
+	require.NotNil(t, plainOK.Body)
+	require.Equal(t, "hello", plainOK.Body.Example)
+
+	hdr := responseByStatus(got["GET /hdr"], http.StatusOK)
+	require.True(t, hasRespHeader(hdr, "X-Request-Id"))
+	require.False(t, hasRespHeader(hdr, "X-Deleted"))
+
+	typed := responseByStatus(got["GET /typed"], http.StatusOK)
+	require.True(t, hasRespHeader(typed, "X-Typed"))
+
 	assertRouteOrder(t, spec)
 }
 
@@ -1000,6 +1093,18 @@ func paramPattern(r extract.Route, in, name string) string {
 		}
 	}
 	return ""
+}
+
+func hasRespHeader(resp *extract.Response, name string) bool {
+	if resp == nil {
+		return false
+	}
+	for _, h := range resp.Headers {
+		if http.CanonicalHeaderKey(h.Name) == http.CanonicalHeaderKey(name) {
+			return true
+		}
+	}
+	return false
 }
 
 func hasParam(r extract.Route, in, name string) bool {

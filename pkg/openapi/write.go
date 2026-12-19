@@ -203,6 +203,8 @@ func pathItemNode(item *openapi3.PathItem) *yaml.Node {
 	if item.Description != "" {
 		put(n, "description", scalar(item.Description))
 	}
+	// OpenAPI 3.0 PathItem fields. CONNECT is not in the spec; addRoute
+	// warns and omits it so it is not silently dropped here.
 	for _, method := range []string{"get", "put", "post", "delete", "options", "head", "patch", "trace"} {
 		if op := item.GetOperation(strings.ToUpper(method)); op != nil {
 			put(n, method, operationNode(op))

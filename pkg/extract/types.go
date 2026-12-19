@@ -110,9 +110,13 @@ func (p *Program) typeOf(pkg *packages.Package, expr ast.Expr) types.Type {
 func (p *Program) isPkgName(pkg *packages.Package, expr ast.Expr, pkgPath string) bool {
 	switch e := expr.(type) {
 	case *ast.Ident:
-		if obj := pkg.TypesInfo.ObjectOf(e); obj != nil {
-			if pn, ok := obj.(*types.PkgName); ok {
-				return pn.Imported() != nil && pn.Imported().Path() == pkgPath
+		if pkg != nil && pkg.TypesInfo != nil {
+			if obj := pkg.TypesInfo.ObjectOf(e); obj != nil {
+				if pn, ok := obj.(*types.PkgName); ok {
+					return pn.Imported() != nil && pn.Imported().Path() == pkgPath
+				}
+				// Resolved to a value, type, or function — not a package name.
+				return false
 			}
 		}
 		// Fallback when types are incomplete: match the import alias or default name.
@@ -209,7 +213,12 @@ func (p *Program) resolveCall(pkg *packages.Package, call *ast.CallExpr) staticC
 		sc.RecvExpr = fun.X
 		sc.Name = fun.Sel.Name
 		if ident, ok := fun.X.(*ast.Ident); ok {
-			if p.isPkgName(pkg, ident, pkgNetHTTP) {
+			if t := p.typeOf(pkg, fun.X); t != nil && typeName(t) != "" {
+				// Prefer a resolved non-package receiver over a package-name
+				// fallback (e.g. a local variable named gin).
+				sc.PkgPath = typePkgPath(t)
+				sc.Recv = typeName(t)
+			} else if p.isPkgName(pkg, ident, pkgNetHTTP) {
 				sc.PkgPath = pkgNetHTTP
 			} else if p.isPkgName(pkg, ident, pkgGorillaMux) {
 				sc.PkgPath = pkgGorillaMux
@@ -221,9 +230,6 @@ func (p *Program) resolveCall(pkg *packages.Package, call *ast.CallExpr) staticC
 				sc.PkgPath = pkgEncodingXML
 			} else if p.isPkgName(pkg, ident, pkgFmt) {
 				sc.PkgPath = pkgFmt
-			} else if t := p.typeOf(pkg, fun.X); t != nil {
-				sc.PkgPath = typePkgPath(t)
-				sc.Recv = typeName(t)
 			} else {
 				// Best-effort: treat selector of a local ident as a method.
 				sc.Recv = ident.Name

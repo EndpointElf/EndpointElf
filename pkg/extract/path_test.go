@@ -81,6 +81,8 @@ func TestConvertGinWildcards(t *testing.T) {
 		{"/users/:id/", "/users/{id}/", []string{"id"}},
 		{"/download/*filepath", "/download/{filepath}", []string{"filepath"}},
 		{"/a/:b/c/:d", "/a/{b}/c/{d}", []string{"b", "d"}},
+		{"/v:version/users", "/v{version}/users", []string{"version"}},
+		{"/users/:user-id", "/users/{user-id}", []string{"user-id"}},
 		{"", "", nil},
 	}
 	for _, tc := range cases {
@@ -110,6 +112,17 @@ func TestJoinPaths(t *testing.T) {
 	require.Equal(t, "/sub/resource", joinPaths("/sub", "/resource"))
 	require.Equal(t, "/api/", joinPaths("/api", "/"))
 	require.Equal(t, "/api/v1/items", joinPaths("/api", "/v1/items"))
+}
+
+func TestJoinGinPaths(t *testing.T) {
+	t.Parallel()
+	require.Equal(t, "/api/", joinGinPaths("/api/", ""))
+	require.Equal(t, "/api", joinGinPaths("/api", ""))
+	require.Equal(t, "/api/", joinGinPaths("/api", "/"))
+	require.Equal(t, "/users", joinGinPaths("/api", "../users"))
+	require.Equal(t, "/gone/x", joinGinPaths(joinGinPaths("/api", "../gone"), "/x"))
+	require.Equal(t, "/api/users", joinGinPaths("/api", "/users"))
+	require.Equal(t, "/api/users", joinGinPaths("", "/api/users"))
 }
 
 func TestStdlibMountPrefix(t *testing.T) {

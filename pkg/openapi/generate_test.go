@@ -1,6 +1,9 @@
 package openapi_test
 
 import (
+	"bytes"
+	"log/slog"
+	"net/http"
 	"os"
 	"path/filepath"
 	"testing"
@@ -131,6 +134,61 @@ func TestMarshalYAML_StableOrder(t *testing.T) {
 	b, err := openapi.MarshalYAML(doc)
 	require.NoError(t, err)
 	require.Equal(t, string(a), string(b))
+}
+
+func TestFromSpec_WarnsOnUnsupportedMethod(t *testing.T) {
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn})))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	spec := &extract.Spec{
+		Title: "any",
+		Routes: []extract.Route{
+			{Method: http.MethodConnect, Path: "/any", Responses: []extract.Response{{Status: http.StatusOK}}},
+			{Method: http.MethodGet, Path: "/any", Responses: []extract.Response{{Status: http.StatusOK}}},
+		},
+	}
+	doc := openapi.FromSpec(spec)
+	item := doc.Paths.Find("/any")
+	require.NotNil(t, item)
+	require.NotNil(t, item.Get)
+	require.Nil(t, item.Connect)
+
+	require.Contains(t, buf.String(), "CONNECT")
+	require.Contains(t, buf.String(), "OpenAPI 3.0")
+
+	raw, err := openapi.MarshalYAML(doc)
+	require.NoError(t, err)
+	require.NotContains(t, string(raw), "connect:")
+}
+
+func TestFromSpec_GinAnyOmitsCONNECT(t *testing.T) {
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn})))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	spec, err := extract.Extract([]string{filepath.Join("..", "extract", "testdata", "gin", "basic")}, extract.Options{Engine: "gin"})
+	require.NoError(t, err)
+	var hasCONNECT bool
+	for _, r := range spec.Routes {
+		if r.Method == http.MethodConnect && r.Path == "/any" {
+			hasCONNECT = true
+			break
+		}
+	}
+	require.True(t, hasCONNECT, "extractor still records gin.Any CONNECT")
+
+	doc := openapi.FromSpec(spec)
+	raw, err := openapi.MarshalYAML(doc)
+	require.NoError(t, err)
+	require.NotContains(t, string(raw), "connect:")
+	require.Contains(t, buf.String(), "CONNECT")
+	if item := doc.Paths.Find("/any"); item != nil {
+		require.Nil(t, item.Connect)
+		require.NotNil(t, item.Get)
+	}
 }
 
 func mustOpen(t *testing.T, path string) *openapi3.T {
