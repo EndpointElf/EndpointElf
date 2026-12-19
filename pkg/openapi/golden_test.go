@@ -92,6 +92,8 @@ func engineForFixture(rel string) string {
 		return "gorilla"
 	case strings.HasPrefix(rel, "stdlib/"):
 		return "stdlib"
+	case strings.HasPrefix(rel, "gin/"):
+		return "gin"
 	default:
 		return "auto"
 	}

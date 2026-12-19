@@ -8,7 +8,7 @@ import (
 )
 
 // Extract type-checks the Go packages under paths and returns the HTTP routes
-// they register. Engine may be "", "auto", "stdlib", or "gorilla".
+// they register. Engine may be "", "auto", "stdlib", "gorilla", or "gin".
 func Extract(paths []string, opts Options) (*Spec, error) {
 	prog, err := LoadWithOptions(paths, opts)
 	if err != nil {
@@ -24,9 +24,9 @@ func (p *Program) Extract(opts Options) (*Spec, error) {
 		engine = "auto"
 	}
 	switch engine {
-	case "auto", "stdlib", "gorilla":
+	case "auto", "stdlib", "gorilla", "gin":
 	default:
-		return nil, fmt.Errorf("unknown engine %q (want auto, stdlib, or gorilla)", opts.Engine)
+		return nil, fmt.Errorf("unknown engine %q (want auto, stdlib, gorilla, or gin)", opts.Engine)
 	}
 
 	schemas := make(map[string]*Schema)
@@ -38,6 +38,11 @@ func (p *Program) Extract(opts Options) (*Spec, error) {
 	if engine == "auto" || engine == "gorilla" {
 		if engine == "gorilla" || p.importsPath(pkgGorillaMux) {
 			routes = append(routes, p.detectGorilla(schemas)...)
+		}
+	}
+	if engine == "auto" || engine == "gin" {
+		if engine == "gin" || p.importsPath(pkgGin) {
+			routes = append(routes, p.detectGin(schemas)...)
 		}
 	}
 
@@ -94,6 +99,9 @@ func dedupRoutes(routes []Route) []Route {
 	for i := range out {
 		out[i].Params = sortedParams(out[i].Params)
 		out[i].Responses = sortedResponses(out[i].Responses)
+		for j := range out[i].Responses {
+			out[i].Responses[j].Headers = sortedHeaders(out[i].Responses[j].Headers)
+		}
 	}
 	return out
 }
@@ -149,6 +157,17 @@ func sortedResponses(resps []Response) []Response {
 	return out
 }
 
+func sortedHeaders(headers []Header) []Header {
+	if len(headers) == 0 {
+		return headers
+	}
+	out := append([]Header(nil), headers...)
+	sort.SliceStable(out, func(i, j int) bool {
+		return out[i].Name < out[j].Name
+	})
+	return out
+}
+
 func mergeRoute(a, b Route) Route {
 	a.Params = mergeParams(a.Params, b.Params)
 	a.Responses = mergeResponses(a.Responses, b.Responses)
@@ -189,6 +208,8 @@ func methodOrder(m string) int {
 		return 7
 	case "TRACE":
 		return 8
+	case "CONNECT":
+		return 9
 	default:
 		return 50
 	}

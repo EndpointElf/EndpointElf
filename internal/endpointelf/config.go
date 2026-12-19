@@ -13,7 +13,7 @@ type Config struct {
 	BaseDocument string `yaml:"baseDocument"`
 	OutputPath   string `yaml:"outputPath"`
 	OutputFormat string `yaml:"outputFormat"`
-	// Engine selects the detector: auto (default), stdlib, or gorilla.
+	// Engine selects the detector: auto (default), stdlib, gorilla, or gin.
 	Engine string `yaml:"engine"`
 
 	License License `yaml:"license"`

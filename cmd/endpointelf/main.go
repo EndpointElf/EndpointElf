@@ -37,7 +37,7 @@ var (
 	}
 	flagEngine = &cli.StringFlag{
 		Name:        "engine",
-		Usage:       "Route detector: auto, stdlib, or gorilla",
+		Usage:       "Route detector: auto, stdlib, gorilla, or gin",
 		DefaultText: "auto",
 	}
 	flagVerbose = &cli.BoolFlag{
@@ -68,7 +68,7 @@ func newApp() *cli.App {
 		Name:        "EndpointElf",
 		Usage:       "Generate OpenAPI documents from Go HTTP source",
 		UsageText:   "endpointelf [global options] command [command options]",
-		Description: "Walks Go source with go/packages and go/types (no AI) and writes an OpenAPI 3 spec for net/http and gorilla/mux routes.",
+		Description: "Walks Go source with go/packages and go/types (no AI) and writes an OpenAPI 3 spec for net/http, gorilla/mux, and gin routes.",
 		Authors: []*cli.Author{
 			{Name: "EndpointElf Team", Email: "support@endpointelf.com"},
 		},

@@ -11,6 +11,7 @@ import (
 const (
 	pkgNetHTTP      = "net/http"
 	pkgGorillaMux   = "github.com/gorilla/mux"
+	pkgGin          = "github.com/gin-gonic/gin"
 	pkgEncodingJSON = "encoding/json"
 	pkgEncodingXML  = "encoding/xml"
 	pkgFmt          = "fmt"
@@ -73,6 +74,17 @@ func isMuxRoute(t types.Type) bool {
 
 func isServeMux(t types.Type) bool {
 	return isNamed(t, pkgNetHTTP, "ServeMux")
+}
+
+func isGinRouter(t types.Type) bool {
+	return isNamed(t, pkgGin, "Engine") ||
+		isNamed(t, pkgGin, "RouterGroup") ||
+		isNamed(t, pkgGin, "IRouter") ||
+		isNamed(t, pkgGin, "IRoutes")
+}
+
+func isGinContextType(t types.Type) bool {
+	return isNamed(t, pkgGin, "Context")
 }
 
 func (p *Program) typeOf(pkg *packages.Package, expr ast.Expr) types.Type {
@@ -201,6 +213,8 @@ func (p *Program) resolveCall(pkg *packages.Package, call *ast.CallExpr) staticC
 				sc.PkgPath = pkgNetHTTP
 			} else if p.isPkgName(pkg, ident, pkgGorillaMux) {
 				sc.PkgPath = pkgGorillaMux
+			} else if p.isPkgName(pkg, ident, pkgGin) {
+				sc.PkgPath = pkgGin
 			} else if p.isPkgName(pkg, ident, pkgEncodingJSON) {
 				sc.PkgPath = pkgEncodingJSON
 			} else if p.isPkgName(pkg, ident, pkgEncodingXML) {
