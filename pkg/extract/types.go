@@ -17,6 +17,16 @@ const (
 	pkgIO           = "io"
 )
 
+func unparen(expr ast.Expr) ast.Expr {
+	for {
+		p, ok := expr.(*ast.ParenExpr)
+		if !ok || p.X == nil {
+			return expr
+		}
+		expr = p.X
+	}
+}
+
 func deref(t types.Type) types.Type {
 	for {
 		if p, ok := t.(*types.Pointer); ok {

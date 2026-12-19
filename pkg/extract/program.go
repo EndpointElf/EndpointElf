@@ -29,6 +29,9 @@ type objectState struct {
 	kind   objKind
 	prefix string
 	path   string
+	// muxID is a stable identity for a *http.ServeMux, copied across aliases
+	// (api := mux) so sub-mux mounts can be joined onto the right registrations.
+	muxID string
 }
 
 type objKind int
@@ -317,6 +320,9 @@ func (p *Program) setState(obj types.Object, st objectState) {
 	if st.path != "" {
 		cur.path = st.path
 	}
+	if st.muxID != "" {
+		cur.muxID = st.muxID
+	}
 }
 
 func (p *Program) indexObjects() {
@@ -374,7 +380,7 @@ func (p *Program) indexAssign(pkg *packages.Package, stmt *ast.AssignStmt) bool 
 				case isMuxRoute(t):
 					st, ok = objectState{kind: kindRoute}, true
 				case isServeMux(t):
-					st, ok = objectState{kind: kindServeMux}, true
+					st, ok = objectState{kind: kindServeMux, muxID: p.objectKey(obj)}, true
 				}
 			}
 		}
@@ -408,7 +414,7 @@ func (p *Program) indexValueSpec(pkg *packages.Package, spec *ast.ValueSpec) boo
 				case isMuxRouter(t):
 					st, ok = objectState{kind: kindRouter}, true
 				case isServeMux(t):
-					st, ok = objectState{kind: kindServeMux}, true
+					st, ok = objectState{kind: kindServeMux, muxID: p.objectKey(obj)}, true
 				}
 			}
 		}
@@ -439,7 +445,7 @@ func (p *Program) stateFromExpr(pkg *packages.Package, expr ast.Expr) (objectSta
 			case isMuxRoute(t):
 				return objectState{kind: kindRoute}, true
 			case isServeMux(t):
-				return objectState{kind: kindServeMux}, true
+				return objectState{kind: kindServeMux, muxID: p.serveMuxKey(pkg, e)}, true
 			}
 		}
 	case *ast.UnaryExpr:
@@ -456,7 +462,7 @@ func (p *Program) stateFromExpr(pkg *packages.Package, expr ast.Expr) (objectSta
 		case isMuxRoute(t):
 			return objectState{kind: kindRoute}, true
 		case isServeMux(t):
-			return objectState{kind: kindServeMux}, true
+			return objectState{kind: kindServeMux, muxID: p.serveMuxKey(pkg, expr)}, true
 		}
 	}
 	return objectState{}, false
@@ -468,7 +474,7 @@ func (p *Program) stateFromCall(pkg *packages.Package, call *ast.CallExpr) (obje
 	case sc.is(pkgGorillaMux, "", "NewRouter") || (sc.Name == "NewRouter" && sc.Recv == ""):
 		return objectState{kind: kindRouter}, true
 	case sc.is(pkgNetHTTP, "", "NewServeMux") || sc.Name == "NewServeMux":
-		return objectState{kind: kindServeMux}, true
+		return objectState{kind: kindServeMux, muxID: p.posKey(call.Pos())}, true
 	case sc.Name == "Subrouter":
 		prefix := p.templateOfExpr(pkg, sc.RecvExpr)
 		if prefix == "/" {
@@ -515,4 +521,52 @@ func (p *Program) templateOfExpr(pkg *packages.Package, expr ast.Expr) string {
 		return ""
 	}
 	return joinPaths(st.prefix, st.path)
+}
+
+const defaultServeMuxKey = "net/http.DefaultServeMux"
+
+func (p *Program) objectKey(obj types.Object) string {
+	if obj == nil {
+		return ""
+	}
+	pkgPath := ""
+	if obj.Pkg() != nil {
+		pkgPath = obj.Pkg().Path()
+	}
+	return fmt.Sprintf("%s.%s#%d", pkgPath, obj.Name(), int(obj.Pos()))
+}
+
+func (p *Program) posKey(pos token.Pos) string {
+	if !pos.IsValid() || p.fset == nil {
+		return ""
+	}
+	fp := p.fset.Position(pos)
+	return fmt.Sprintf("%s:%d", fp.Filename, fp.Offset)
+}
+
+// serveMuxKey is a stable identity for a ServeMux expression. Aliases such as
+// `sub := api` share the muxID stored on objectState so mounts still match.
+func (p *Program) serveMuxKey(pkg *packages.Package, expr ast.Expr) string {
+	expr = unparen(expr)
+	if expr == nil {
+		return ""
+	}
+	if obj := p.objectOf(pkg, expr); obj != nil {
+		if obj.Pkg() != nil && obj.Pkg().Path() == pkgNetHTTP && obj.Name() == "DefaultServeMux" {
+			return defaultServeMuxKey
+		}
+		if st := p.objs[obj]; st != nil && st.kind == kindServeMux && st.muxID != "" {
+			return st.muxID
+		}
+		if isServeMux(obj.Type()) {
+			return p.objectKey(obj)
+		}
+	}
+	if t := p.typeOf(pkg, expr); isServeMux(t) {
+		if call, ok := expr.(*ast.CallExpr); ok {
+			return p.posKey(call.Pos())
+		}
+		return p.posKey(expr.Pos())
+	}
+	return ""
 }

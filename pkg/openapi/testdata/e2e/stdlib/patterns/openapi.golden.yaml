@@ -1,0 +1,166 @@
+openapi: 3.0.3
+info:
+  title: patterns
+  version: 1.0.0
+paths:
+  /:
+    get:
+      operationId: get
+      responses:
+        "200":
+          description: OK
+  /api/widgets:
+    get:
+      operationId: getApiWidgets
+      responses:
+        "200":
+          description: OK
+  "/api/widgets/{id}":
+    get:
+      operationId: getApiWidgetsId
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: OK
+  "/files/{path}":
+    get:
+      operationId: getFilesPath
+      parameters:
+        - name: path
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: OK
+  /health:
+    get:
+      operationId: getHealth
+      responses:
+        "204":
+          description: No Content
+  /items:
+    get:
+      operationId: getItems
+      responses:
+        "200":
+          description: OK
+        "201":
+          description: Created
+        "405":
+          description: Method Not Allowed
+    post:
+      operationId: postItems
+      responses:
+        "200":
+          description: OK
+        "201":
+          description: Created
+        "405":
+          description: Method Not Allowed
+  /secret:
+    get:
+      operationId: getSecret
+      parameters:
+        - name: Authorization
+          in: header
+          schema:
+            type: string
+      responses:
+        "200":
+          description: OK
+          headers:
+            Content-Type:
+              description: application/json
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/User"
+              example:
+                id: "0"
+                name: secret
+        "401":
+          description: Unauthorized
+  /users:
+    post:
+      operationId: postUsers
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateUser"
+      responses:
+        "201":
+          description: Created
+          headers:
+            Content-Type:
+              description: application/json
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/User"
+        "400":
+          description: Bad Request
+  "/users/{id}":
+    get:
+      operationId: getUsersId
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: expand
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: OK
+          headers:
+            Content-Type:
+              description: application/json
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/User"
+        "400":
+          description: Bad Request
+  /v1/items:
+    get:
+      operationId: getV1Items
+      responses:
+        "200":
+          description: OK
+components:
+  schemas:
+    CreateUser:
+      type: object
+      properties:
+        name:
+          type: string
+      required:
+        - name
+    User:
+      type: object
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+      required:
+        - id
+        - name

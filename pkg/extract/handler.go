@@ -38,7 +38,7 @@ func (p *Program) inspectHandler(pkg *packages.Package, expr ast.Expr, schemas m
 			info.body = got.body
 		}
 		info.responses = mergeResponses(info.responses, got.responses)
-		info.methods = unique(append(info.methods, got.methods...))
+		info.methods = sortMethods(append(info.methods, got.methods...))
 	}
 	if len(info.responses) == 0 {
 		info.responses = []Response{{
@@ -78,7 +78,7 @@ func (p *Program) inspectResolved(h resolvedHandler, schemas map[string]*Schema,
 	info.params = in.params
 	info.body = in.reqBody
 	info.responses = in.responses
-	info.methods = unique(in.methods)
+	info.methods = sortMethods(in.methods)
 	return info
 }
 
@@ -232,13 +232,17 @@ func (in *inspector) walkStmt(stmt ast.Stmt) {
 			in.walkStmt(s.Init)
 		}
 		in.walkExpr(s.Tag)
+		methodSwitch := in.isMethodSwitch(s)
 		if s.Body != nil {
 			for _, stmt := range s.Body.List {
 				if cc, ok := stmt.(*ast.CaseClause); ok {
 					for _, e := range cc.List {
-						if m, ok := in.p.methodValue(in.pkg, e); ok {
-							in.methods = append(in.methods, m)
+						if methodSwitch {
+							if m, ok := in.p.methodValue(in.pkg, e); ok && isHTTPMethod(m) {
+								in.methods = append(in.methods, m)
+							}
 						}
+						in.walkExpr(e)
 					}
 					for _, b := range cc.Body {
 						in.walkStmt(b)
@@ -310,7 +314,7 @@ func (in *inspector) mergeChild(child handlerInfo) {
 		in.reqBody = child.body
 	}
 	in.responses = mergeResponses(in.responses, child.responses)
-	in.methods = unique(append(in.methods, child.methods...))
+	in.methods = sortMethods(append(in.methods, child.methods...))
 	if len(child.responses) > 0 {
 		in.sawWrite = true
 	}
@@ -907,18 +911,59 @@ func (in *inspector) isRequestQuery(expr ast.Expr) bool {
 }
 
 func (in *inspector) observeMethodCompare(e *ast.BinaryExpr) {
-	if e.Op != token.EQL && e.Op != token.NEQ {
+	if e.Op != token.EQL {
 		return
 	}
 	check := func(x, y ast.Expr) {
-		if sel, ok := x.(*ast.SelectorExpr); ok && sel.Sel.Name == "Method" && identName(sel.X) == in.rName {
-			if m, ok := in.p.methodValue(in.pkg, y); ok {
-				in.methods = append(in.methods, m)
-			}
+		sel, ok := unparen(x).(*ast.SelectorExpr)
+		if !ok || sel.Sel.Name != "Method" || identName(sel.X) != in.rName {
+			return
+		}
+		if m, ok := in.p.methodValue(in.pkg, y); ok && isHTTPMethod(m) {
+			in.methods = append(in.methods, m)
 		}
 	}
 	check(e.X, e.Y)
 	check(e.Y, e.X)
+}
+
+func (in *inspector) isMethodSwitch(s *ast.SwitchStmt) bool {
+	if in.isRequestMethod(s.Tag) {
+		return true
+	}
+	if s.Init == nil || s.Tag == nil {
+		return false
+	}
+	as, ok := s.Init.(*ast.AssignStmt)
+	if !ok {
+		return false
+	}
+	tagName := identName(s.Tag)
+	if tagName == "" {
+		return false
+	}
+	for i, lhs := range as.Lhs {
+		if identName(lhs) != tagName {
+			continue
+		}
+		var rhs ast.Expr
+		if len(as.Rhs) == 1 {
+			rhs = as.Rhs[0]
+		} else if i < len(as.Rhs) {
+			rhs = as.Rhs[i]
+		} else {
+			continue
+		}
+		if in.isRequestMethod(rhs) {
+			return true
+		}
+	}
+	return false
+}
+
+func (in *inspector) isRequestMethod(expr ast.Expr) bool {
+	sel, ok := unparen(expr).(*ast.SelectorExpr)
+	return ok && sel.Sel.Name == "Method" && identName(sel.X) == in.rName
 }
 
 func (in *inspector) observeSelector(sel *ast.SelectorExpr) {
@@ -1076,6 +1121,9 @@ func (p *Program) resolveCallHandler(pkg *packages.Package, call *ast.CallExpr, 
 	if sc.Name == "HandlerFunc" && (sc.PkgPath == pkgNetHTTP || sc.PkgPath == "") && len(sc.Args) >= 1 {
 		return p.resolveHandler(pkg, sc.Args[0], depth+1)
 	}
+	if sc.Name == "NewServeMux" {
+		return nil
+	}
 
 	// Type conversion to a named handler type: HandlerAlias(func(...){...})
 	if ident, ok := call.Fun.(*ast.Ident); ok && len(call.Args) == 1 {
@@ -1098,36 +1146,57 @@ func (p *Program) resolveCallHandler(pkg *packages.Package, call *ast.CallExpr, 
 		}
 	}
 
+	var out []resolvedHandler
+	seen := map[token.Pos]bool{}
+	add := func(hs []resolvedHandler) {
+		for _, h := range hs {
+			if h.body == nil {
+				continue
+			}
+			if seen[h.body.Pos()] {
+				continue
+			}
+			seen[h.body.Pos()] = true
+			out = append(out, h)
+		}
+	}
+
+	// Unwrap middleware / stdlib wrappers (TimeoutHandler, StripPrefix, …)
+	// by resolving any argument that is itself a handler.
+	for _, a := range sc.Args {
+		add(p.resolveHandler(pkg, a, depth+1))
+	}
+
 	// Factory: search() http.HandlerFunc { return func(...) { ... } }
 	if obj := p.objectOf(pkg, call.Fun); obj != nil {
 		if fn, ok := obj.(*types.Func); ok {
 			if pkg2, decl := p.findFuncDecl(fn); decl != nil && decl.Body != nil {
-				var out []resolvedHandler
+				var fromRet []resolvedHandler
 				ast.Inspect(decl.Body, func(n ast.Node) bool {
 					ret, ok := n.(*ast.ReturnStmt)
 					if !ok {
 						return true
 					}
 					for _, r := range ret.Results {
-						out = append(out, p.resolveHandler(pkg2, r, depth+1)...)
+						fromRet = append(fromRet, p.resolveHandler(pkg2, r, depth+1)...)
 					}
 					return true
 				})
-				if len(out) > 0 {
-					return out
+				if len(fromRet) > 0 {
+					add(fromRet)
+				} else if len(out) == 0 {
+					add([]resolvedHandler{{
+						pkg:  pkg2,
+						file: p.fileContaining(pkg2, decl.Pos()),
+						body: decl.Body,
+						fn:   decl,
+						name: decl.Name.Name,
+					}})
 				}
-				// Fall through: inspect the factory body itself (it may write to w).
-				return []resolvedHandler{{
-					pkg:  pkg2,
-					file: p.fileContaining(pkg2, decl.Pos()),
-					body: decl.Body,
-					fn:   decl,
-					name: decl.Name.Name,
-				}}
 			}
 		}
 	}
-	return nil
+	return out
 }
 
 func (p *Program) resolveObjHandler(pkg *packages.Package, obj types.Object, name string, depth int) []resolvedHandler {

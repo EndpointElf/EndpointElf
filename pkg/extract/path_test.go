@@ -21,6 +21,12 @@ func TestParsePattern(t *testing.T) {
 		{"GET /{$}", "GET", "/{$}"},
 		{"  PUT   /x  ", "PUT", "/x"},
 		{"example.com/foo", "", "/foo"},
+		{"GET api.example.com/v1/items", "GET", "/v1/items"},
+		{"POST api.example.com/", "POST", "/"},
+		{"api.example.com/{$}", "", "/{$}"},
+		{"GET /files/{path...}", "GET", "/files/{path...}"},
+		{"GET /users/{id}/{$}", "GET", "/users/{id}/{$}"},
+		{"DELETE /users/{id}/{$}", "DELETE", "/users/{id}/{$}"},
 	}
 	for _, tc := range cases {
 		m, p := parsePattern(tc.in)
@@ -45,6 +51,8 @@ func TestOpenAPIPath(t *testing.T) {
 		{"/files/{path...}", "/files/{path}", []string{"path"}, []string{""}},
 		{"/{$}", "/", nil, nil},
 		{"/", "/", nil, nil},
+		{"/users/{id}/{$}", "/users/{id}/", []string{"id"}, []string{""}},
+		{"/users/{id}/files/{path...}", "/users/{id}/files/{path}", []string{"id", "path"}, []string{"", ""}},
 	}
 	for _, tc := range cases {
 		path, params := openAPIPath(tc.in)
@@ -66,6 +74,19 @@ func TestJoinPaths(t *testing.T) {
 	require.Equal(t, "/users", joinPaths("", "/users"))
 	require.Equal(t, "/api", joinPaths("/api", ""))
 	require.Equal(t, "/sub/resource", joinPaths("/sub", "/resource"))
+	require.Equal(t, "/api/", joinPaths("/api", "/"))
+	require.Equal(t, "/api/v1/items", joinPaths("/api", "/v1/items"))
+}
+
+func TestStdlibMountPrefix(t *testing.T) {
+	t.Parallel()
+	require.Equal(t, "/api", stdlibMountPrefix("/api/", "/api"))
+	require.Equal(t, "/api", stdlibMountPrefix("/api/", "/api/"))
+	require.Equal(t, "/api", stdlibMountPrefix("/api/", ""))
+	require.Equal(t, "/api", stdlibMountPrefix("/api/{path...}", ""))
+	require.Equal(t, "/admin", stdlibMountPrefix("/admin/", "/admin"))
+	require.Equal(t, "/internal", stdlibMountPrefix("/internal/", ""))
+	require.Equal(t, "", stdlibMountPrefix("/", ""))
 }
 
 func TestPinGoCommandUsesCompiledToolchain(t *testing.T) {
