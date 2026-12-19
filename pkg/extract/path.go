@@ -140,6 +140,35 @@ func looksLikeID(name string) bool {
 	return n == "id" || strings.HasSuffix(n, "id")
 }
 
+// convertGinWildcards rewrites Gin :param and *filepath segments to {param}.
+func convertGinWildcards(path string) string {
+	if path == "" {
+		return path
+	}
+	var b strings.Builder
+	b.Grow(len(path) + 4)
+	i := 0
+	for i < len(path) {
+		if (path[i] == ':' || path[i] == '*') && (i == 0 || path[i-1] == '/') {
+			j := i + 1
+			for j < len(path) && path[j] != '/' {
+				j++
+			}
+			name := sanitizeParamName(path[i+1 : j])
+			if name != "" {
+				b.WriteByte('{')
+				b.WriteString(name)
+				b.WriteByte('}')
+			}
+			i = j
+			continue
+		}
+		b.WriteByte(path[i])
+		i++
+	}
+	return b.String()
+}
+
 func joinPaths(prefix, path string) string {
 	prefix = strings.TrimSuffix(prefix, "/")
 	if path == "" {

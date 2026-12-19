@@ -95,6 +95,7 @@ type Source struct {
 const (
 	FrameworkStdlib  = "stdlib"
 	FrameworkGorilla = "gorilla"
+	FrameworkGin     = "gin"
 )
 
 // Parameter locations.

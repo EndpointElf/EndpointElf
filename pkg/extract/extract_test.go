@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/tools/go/packages"
 
+	_ "github.com/gin-gonic/gin"
 	_ "github.com/gorilla/mux"
 )
 
@@ -688,8 +689,223 @@ func TestGorillaHeadersRegexpFixturesTypeCheck(t *testing.T) {
 	}
 }
 
+func TestExtract_GinBasic(t *testing.T) {
+	spec := mustExtract(t, "gin/basic", extract.Options{Engine: "gin"})
+	got := indexRoutes(spec)
+
+	require.Contains(t, got, "GET /ping")
+	require.Contains(t, got, "GET /users/{id}")
+	require.Contains(t, got, "POST /users")
+	require.Contains(t, got, "PUT /users/{id}")
+	require.Contains(t, got, "PATCH /users/{id}")
+	require.Contains(t, got, "DELETE /users/{id}")
+	require.Contains(t, got, "HEAD /users/{id}")
+	require.Contains(t, got, "OPTIONS /users")
+	require.Contains(t, got, "GET /any")
+	require.Contains(t, got, "POST /any")
+	require.Contains(t, got, "PUT /any")
+	require.Contains(t, got, "PATCH /any")
+	require.Contains(t, got, "HEAD /any")
+	require.Contains(t, got, "OPTIONS /any")
+	require.Contains(t, got, "DELETE /any")
+	require.Contains(t, got, "CONNECT /any")
+	require.Contains(t, got, "TRACE /any")
+	require.Contains(t, got, "GET /handle")
+	require.Contains(t, got, "GET /files/{filepath}")
+	require.Contains(t, got, "GET /assets/{filepath}")
+	require.Contains(t, got, "HEAD /assets/{filepath}")
+	require.Contains(t, got, "GET /favicon.ico")
+	require.Contains(t, got, "HEAD /favicon.ico")
+	require.Contains(t, got, "GET /new")
+
+	require.NotContains(t, got, "GET /users/:id")
+	require.NotContains(t, got, "GET /files/*filepath")
+
+	user := got["GET /users/{id}"]
+	require.Equal(t, extract.FrameworkGin, user.Framework)
+	require.True(t, hasParam(user, extract.InPath, "id"))
+	require.True(t, paramRequired(user, extract.InPath, "id"))
+	require.True(t, hasParam(user, extract.InQuery, "expand"))
+	require.True(t, hasParam(user, extract.InHeader, "X-Request-Id"))
+	require.True(t, hasStatus(user, http.StatusOK))
+	require.True(t, hasStatus(user, http.StatusBadRequest))
+
+	create := got["POST /users"]
+	require.NotNil(t, create.RequestBody)
+	require.Equal(t, "application/json", create.RequestBody.ContentType)
+	require.True(t, hasStatus(create, http.StatusCreated))
+	require.True(t, hasStatus(create, http.StatusBadRequest))
+	require.Contains(t, spec.Schemas, "CreateUser")
+	require.Contains(t, spec.Schemas, "User")
+
+	file := got["GET /files/{filepath}"]
+	require.True(t, hasParam(file, extract.InPath, "filepath"))
+	require.True(t, paramRequired(file, extract.InPath, "filepath"))
+
+	asset := got["GET /assets/{filepath}"]
+	require.True(t, hasParam(asset, extract.InPath, "filepath"))
+	assertRouteOrder(t, spec)
+}
+
+func TestExtract_GinGroups(t *testing.T) {
+	start := time.Now()
+	spec := mustExtract(t, "gin/groups", extract.Options{Engine: "gin"})
+	require.Less(t, time.Since(start), 10*time.Second, "deep Group chain did not finish quickly")
+	got := indexRoutes(spec)
+
+	require.Contains(t, got, "GET /p1/p2/p3/p4/p5/p6/p7/p8/p9/p10/p11/p12/p13/p14/p15/p16/leaf")
+	require.Contains(t, got, "GET /ok")
+	require.Contains(t, got, "GET /api/v1/users")
+	require.Contains(t, got, "GET /api/v1/users/{id}")
+	require.Contains(t, got, "GET /v1/users")
+	require.Contains(t, got, "GET /v1/users/{id}")
+	require.Contains(t, got, "GET /legacy/users")
+	require.Contains(t, got, "GET /legacy/users/{id}")
+	require.Contains(t, got, "GET /svc/status")
+	require.Contains(t, got, "GET /admin/stats")
+	require.Contains(t, got, "GET /rv1/a")
+	require.Contains(t, got, "GET /rv2/b")
+	require.Contains(t, got, "GET /hv1/users")
+	require.Contains(t, got, "GET /okg/built")
+
+	require.NotContains(t, got, "GET /users")
+	require.NotContains(t, got, "GET /status")
+	require.NotContains(t, got, "GET /rv1/b")
+	require.NotContains(t, got, "GET /rv2/a")
+
+	require.True(t, hasParam(got["GET /api/v1/users/{id}"], extract.InPath, "id"))
+	require.True(t, hasStatus(got["GET /p1/p2/p3/p4/p5/p6/p7/p8/p9/p10/p11/p12/p13/p14/p15/p16/leaf"], http.StatusNoContent))
+	assertRouteOrder(t, spec)
+}
+
+func TestExtract_GinBindings(t *testing.T) {
+	spec := mustExtract(t, "gin/bindings", extract.Options{Engine: "gin"})
+	got := indexRoutes(spec)
+
+	for _, key := range []string{
+		"POST /bind-json", "POST /should-bind", "POST /bind", "POST /should-bind-json",
+		"GET /indented/{id}", "GET /pure/{id}", "GET /string", "GET /data",
+		"GET /abort-status", "GET /abort-json", "GET /query", "GET /closure",
+		"GET /struct/{id}", "GET /helper/{id}", "GET /alias/{id}",
+	} {
+		require.Contains(t, got, key, "missing route %s", key)
+	}
+
+	for _, key := range []string{"POST /bind-json", "POST /should-bind", "POST /bind", "POST /should-bind-json"} {
+		require.NotNil(t, got[key].RequestBody, key)
+		require.Equal(t, "application/json", got[key].RequestBody.ContentType, key)
+		require.True(t, hasStatus(got[key], http.StatusBadRequest), key)
+	}
+	require.True(t, hasStatus(got["POST /bind-json"], http.StatusCreated))
+	require.True(t, hasStatus(got["POST /should-bind"], http.StatusAccepted))
+	require.Contains(t, spec.Schemas, "CreateItem")
+	require.Contains(t, spec.Schemas, "Item")
+
+	indented := got["GET /indented/{id}"]
+	require.True(t, hasParam(indented, extract.InPath, "id"))
+	ok := responseByStatus(indented, http.StatusOK)
+	require.NotNil(t, ok)
+	require.NotNil(t, ok.Body)
+	require.Equal(t, "application/json", ok.Body.ContentType)
+
+	strOK := responseByStatus(got["GET /string"], http.StatusOK)
+	require.NotNil(t, strOK.Body)
+	require.Equal(t, "text/plain", strOK.Body.ContentType)
+	require.Equal(t, "hello", strOK.Body.Example)
+
+	dataOK := responseByStatus(got["GET /data"], http.StatusOK)
+	require.NotNil(t, dataOK.Body)
+	require.Equal(t, "application/octet-stream", dataOK.Body.ContentType)
+
+	require.True(t, hasStatus(got["GET /abort-status"], http.StatusTeapot))
+	require.True(t, hasStatus(got["GET /abort-json"], http.StatusConflict))
+
+	q := got["GET /query"]
+	require.True(t, hasParam(q, extract.InQuery, "page"))
+	require.True(t, hasParam(q, extract.InQuery, "q"))
+	require.True(t, hasParam(q, extract.InQuery, "tag"))
+	require.True(t, hasParam(q, extract.InQuery, "extra"))
+	require.True(t, hasParam(q, extract.InHeader, "User-Agent"))
+	require.Equal(t, "1", paramExample(q, extract.InQuery, "page"))
+
+	require.True(t, hasParam(got["GET /helper/{id}"], extract.InPath, "id"))
+	require.True(t, hasStatus(got["GET /helper/{id}"], http.StatusOK))
+	require.True(t, hasParam(got["GET /alias/{id}"], extract.InPath, "id"))
+	require.True(t, hasParam(got["GET /struct/{id}"], extract.InPath, "id"))
+	assertRouteOrder(t, spec)
+}
+
+func TestExtract_GinMiddleware(t *testing.T) {
+	spec := mustExtract(t, "gin/middleware", extract.Options{Engine: "gin"})
+	got := indexRoutes(spec)
+
+	require.Contains(t, got, "GET /secret")
+	require.Contains(t, got, "GET /open")
+	require.Contains(t, got, "GET /inline")
+	require.Contains(t, got, "GET /admin/users")
+	require.Contains(t, got, "GET /gate/ping")
+	require.Contains(t, got, "GET /dup/again")
+	require.Contains(t, got, "GET /factory")
+
+	secret := got["GET /secret"]
+	require.True(t, hasParam(secret, extract.InHeader, "Authorization"))
+	require.True(t, hasStatus(secret, http.StatusUnauthorized))
+	require.True(t, hasStatus(secret, http.StatusOK))
+	ok := responseByStatus(secret, http.StatusOK)
+	require.NotNil(t, ok.Body)
+	require.Equal(t, "application/json", ok.Body.ContentType)
+	require.Equal(t, "Secret", ok.Body.Schema.Ref)
+
+	open := got["GET /open"]
+	require.True(t, hasParam(open, extract.InHeader, "Authorization"))
+	require.True(t, hasStatus(open, http.StatusUnauthorized))
+	require.True(t, hasStatus(open, http.StatusNoContent))
+
+	inline := got["GET /inline"]
+	require.True(t, hasParam(inline, extract.InHeader, "Authorization"))
+	require.True(t, hasStatus(inline, http.StatusUnauthorized))
+	require.True(t, hasStatus(inline, http.StatusOK))
+
+	admin := got["GET /admin/users"]
+	require.True(t, hasParam(admin, extract.InHeader, "Authorization"))
+	require.True(t, hasParam(admin, extract.InHeader, "X-Admin"))
+	require.True(t, hasStatus(admin, http.StatusUnauthorized))
+	require.True(t, hasStatus(admin, http.StatusForbidden))
+	require.True(t, hasStatus(admin, http.StatusOK))
+
+	gate := got["GET /gate/ping"]
+	require.True(t, hasParam(gate, extract.InHeader, "Authorization"))
+	require.True(t, hasStatus(gate, http.StatusUnauthorized))
+	require.True(t, hasStatus(gate, http.StatusNoContent))
+
+	dup := got["GET /dup/again"]
+	require.True(t, hasParam(dup, extract.InHeader, "Authorization"))
+	require.True(t, hasStatus(dup, http.StatusUnauthorized))
+	require.True(t, hasStatus(dup, http.StatusOK))
+
+	factory := got["GET /factory"]
+	require.True(t, hasParam(factory, extract.InHeader, "Authorization"))
+	require.True(t, hasParam(factory, extract.InHeader, "X-Factory"))
+	require.True(t, hasStatus(factory, http.StatusUnauthorized))
+	assertRouteOrder(t, spec)
+}
+
+func TestExtract_GinAutoEngine(t *testing.T) {
+	spec := mustExtract(t, "gin/basic", extract.Options{})
+	got := indexRoutes(spec)
+	require.Contains(t, got, "GET /ping")
+	require.Equal(t, extract.FrameworkGin, got["GET /ping"].Framework)
+}
+
+func TestExtract_GinGroupsDeterministic(t *testing.T) {
+	a := mustExtract(t, "gin/groups", extract.Options{Engine: "gin"})
+	b := mustExtract(t, "gin/groups", extract.Options{Engine: "gin"})
+	require.Equal(t, routeKeys(a), routeKeys(b))
+	require.Equal(t, paramNames(a), paramNames(b))
+}
+
 func TestExtract_UnknownEngine(t *testing.T) {
-	_, err := extract.Extract([]string{testdata(t, "stdlib/basic")}, extract.Options{Engine: "gin"})
+	_, err := extract.Extract([]string{testdata(t, "stdlib/basic")}, extract.Options{Engine: "chi"})
 	require.Error(t, err)
 }
 
@@ -754,6 +970,24 @@ func hasProp(s *extract.Schema, name string) bool {
 		}
 	}
 	return false
+}
+
+func paramRequired(r extract.Route, in, name string) bool {
+	for _, p := range r.Params {
+		if p.In == in && (p.Name == name || http.CanonicalHeaderKey(p.Name) == http.CanonicalHeaderKey(name)) {
+			return p.Required
+		}
+	}
+	return false
+}
+
+func paramExample(r extract.Route, in, name string) string {
+	for _, p := range r.Params {
+		if p.In == in && p.Name == name {
+			return p.Example
+		}
+	}
+	return ""
 }
 
 func paramPattern(r extract.Route, in, name string) string {
@@ -823,6 +1057,8 @@ func methodRank(m string) int {
 		return 7
 	case "TRACE":
 		return 8
+	case "CONNECT":
+		return 9
 	default:
 		return 50
 	}

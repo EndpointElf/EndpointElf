@@ -60,11 +60,12 @@ const (
 	kindRouter
 	kindRoute
 	kindServeMux
+	kindGin
 )
 
 // Options control extraction.
 type Options struct {
-	// Engine selects which detectors to run: "auto" (default), "stdlib", or "gorilla".
+	// Engine selects which detectors to run: "auto" (default), "stdlib", "gorilla", or "gin".
 	Engine string
 	// IncludeTests includes *_test.go files when loading packages.
 	IncludeTests bool
@@ -433,6 +434,8 @@ func (p *Program) indexAssign(pkg *packages.Package, stmt *ast.AssignStmt) bool 
 					st, ok = objectState{kind: kindRoute}, true
 				case isServeMux(t):
 					st, ok = objectState{kind: kindServeMux, muxID: p.objectKey(obj)}, true
+				case isGinRouter(t):
+					st, ok = objectState{kind: kindGin, routerID: p.objectKey(obj)}, true
 				}
 			}
 		}
@@ -495,6 +498,8 @@ func (p *Program) indexValueSpec(pkg *packages.Package, spec *ast.ValueSpec) boo
 					st, ok = objectState{kind: kindRouter}, true
 				case isServeMux(t):
 					st, ok = objectState{kind: kindServeMux, muxID: p.objectKey(obj)}, true
+				case isGinRouter(t):
+					st, ok = objectState{kind: kindGin, routerID: p.objectKey(obj)}, true
 				}
 			}
 		}
@@ -535,6 +540,8 @@ func (p *Program) stateFromExpr(pkg *packages.Package, expr ast.Expr) (objectSta
 				return objectState{kind: kindRoute}, true
 			case isServeMux(t):
 				return objectState{kind: kindServeMux, muxID: p.serveMuxKey(pkg, e)}, true
+			case isGinRouter(t):
+				return objectState{kind: kindGin}, true
 			}
 		}
 	case *ast.UnaryExpr:
@@ -552,6 +559,8 @@ func (p *Program) stateFromExpr(pkg *packages.Package, expr ast.Expr) (objectSta
 			return objectState{kind: kindRoute}, true
 		case isServeMux(t):
 			return objectState{kind: kindServeMux, muxID: p.serveMuxKey(pkg, expr)}, true
+		case isGinRouter(t):
+			return objectState{kind: kindGin}, true
 		}
 	}
 	return objectState{}, false
@@ -559,6 +568,9 @@ func (p *Program) stateFromExpr(pkg *packages.Package, expr ast.Expr) (objectSta
 
 func (p *Program) stateFromCall(pkg *packages.Package, call *ast.CallExpr) (objectState, bool) {
 	sc := p.resolveCall(pkg, call)
+	if st, ok := p.stateFromGinCall(pkg, call, sc); ok {
+		return st, true
+	}
 	switch {
 	case sc.is(pkgGorillaMux, "", "NewRouter") || (sc.Name == "NewRouter" && sc.Recv == ""):
 		return objectState{kind: kindRouter, routerID: p.posKey(call.Pos())}, true
@@ -665,7 +677,7 @@ func (p *Program) indexCallArgs(pkg *packages.Package, call *ast.CallExpr) bool 
 	if !ok {
 		return false
 	}
-	if fn.Pkg() != nil && (fn.Pkg().Path() == pkgGorillaMux || fn.Pkg().Path() == pkgNetHTTP) {
+	if fn.Pkg() != nil && (fn.Pkg().Path() == pkgGorillaMux || fn.Pkg().Path() == pkgNetHTTP || fn.Pkg().Path() == pkgGin) {
 		return false
 	}
 	pkg2, decl := p.findFuncDecl(fn)
@@ -688,7 +700,7 @@ func (p *Program) indexCallArgs(pkg *packages.Package, call *ast.CallExpr) bool 
 			continue
 		}
 		st, ok := p.stateFromExpr(pkg, arg)
-		if !ok || (st.kind != kindRouter && st.kind != kindRoute) {
+		if !ok || !isTrackedRouter(st) {
 			continue
 		}
 		paramObj := pkg2.TypesInfo.Defs[params[i]]
@@ -713,14 +725,18 @@ func (p *Program) indexCallArgs(pkg *packages.Package, call *ast.CallExpr) bool 
 // operation, based on the resolved package or receiver type rather than the
 // method name alone.
 func (p *Program) isResolvedFrameworkCall(pkg *packages.Package, sc staticCall) bool {
-	if sc.PkgPath == pkgGorillaMux || sc.PkgPath == pkgNetHTTP {
+	if sc.PkgPath == pkgGorillaMux || sc.PkgPath == pkgNetHTTP || sc.PkgPath == pkgGin {
 		return true
 	}
 	if sc.RecvExpr == nil {
 		return false
 	}
 	t := p.typeOf(pkg, sc.RecvExpr)
-	return isMuxRouter(t) || isMuxRoute(t) || isServeMux(t)
+	return isMuxRouter(t) || isMuxRoute(t) || isServeMux(t) || isGinRouter(t)
+}
+
+func isTrackedRouter(st objectState) bool {
+	return st.kind == kindRouter || st.kind == kindRoute || st.kind == kindGin
 }
 
 func (p *Program) bindRouterState(obj types.Object, st objectState) bool {
@@ -796,12 +812,12 @@ func hasRouterResults(results [][]objectState) bool {
 // cannot overflow the stack; non-recursive return paths are still collected.
 func (p *Program) returnedRouterStates(pkg *packages.Package, call *ast.CallExpr) [][]objectState {
 	sc := p.resolveCall(pkg, call)
-	if sc.PkgPath == pkgGorillaMux || sc.PkgPath == pkgNetHTTP {
+	if sc.PkgPath == pkgGorillaMux || sc.PkgPath == pkgNetHTTP || sc.PkgPath == pkgGin {
 		return nil
 	}
 	obj := p.objectOf(pkg, call.Fun)
 	fn, ok := obj.(*types.Func)
-	if !ok || !funcReturnsMuxRouter(fn) {
+	if !ok || !funcReturnsRouter(fn) {
 		return nil
 	}
 	if p.inspectingFactories[fn] {
@@ -841,7 +857,7 @@ func (p *Program) returnedRouterStates(pkg *packages.Package, call *ast.CallExpr
 				continue
 			}
 			st, ok := p.stateFromExpr(pkg2, r)
-			if !ok || (st.kind != kindRouter && st.kind != kindRoute) {
+			if !ok || !isTrackedRouter(st) {
 				continue
 			}
 			dup := false
@@ -870,13 +886,16 @@ func (p *Program) safeRouterReturn(pkg *packages.Package, expr ast.Expr) bool {
 		if isMuxChainName(sc.Name) || isMuxRouterOpt(sc.Name) || sc.Name == "NewRouter" {
 			return true
 		}
+		if p.isGinFactoryCall(pkg, e) {
+			return true
+		}
 		return false
 	default:
 		return true
 	}
 }
 
-func funcReturnsMuxRouter(fn *types.Func) bool {
+func funcReturnsRouter(fn *types.Func) bool {
 	if fn == nil {
 		return false
 	}
@@ -885,7 +904,8 @@ func funcReturnsMuxRouter(fn *types.Func) bool {
 		return false
 	}
 	for i := 0; i < sig.Results().Len(); i++ {
-		if isMuxRouter(sig.Results().At(i).Type()) {
+		t := sig.Results().At(i).Type()
+		if isMuxRouter(t) || isGinRouter(t) {
 			return true
 		}
 	}

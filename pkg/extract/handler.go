@@ -65,7 +65,7 @@ func (p *Program) inspectResolved(h resolvedHandler, schemas map[string]*Schema,
 	}
 	visited[key] = true
 
-	wName, rName := writerRequestNames(h.fn)
+	wName, rName, cName := handlerParamNames(h.pkg, h.fn)
 	in := &inspector{
 		p:           p,
 		pkg:         h.pkg,
@@ -74,11 +74,13 @@ func (p *Program) inspectResolved(h resolvedHandler, schemas map[string]*Schema,
 		visited:     visited,
 		wName:       wName,
 		rName:       rName,
+		cName:       cName,
 		depth:       depth,
 		encoderVars: map[string]string{},
 		marshalVars: map[string]*Body{},
 		valueVars:   map[string]ast.Expr{},
 		muxVars:     map[types.Object]bool{},
+		ginCtxVars:  map[types.Object]bool{},
 	}
 	in.walkBlock(h.body)
 	info.params = in.params
@@ -88,7 +90,7 @@ func (p *Program) inspectResolved(h resolvedHandler, schemas map[string]*Schema,
 	return info
 }
 
-func writerRequestNames(fn ast.Node) (wName, rName string) {
+func handlerParamNames(pkg *packages.Package, fn ast.Node) (wName, rName, cName string) {
 	var fields []*ast.Field
 	switch n := fn.(type) {
 	case *ast.FuncDecl:
@@ -115,6 +117,9 @@ func writerRequestNames(fn ast.Node) (wName, rName string) {
 		}
 	}
 	for _, p := range params {
+		if isGinContextParam(pkg, p.typ) && cName == "" {
+			cName = p.name
+		}
 		if isWriterTypeExpr(p.typ) && wName == "" {
 			wName = p.name
 		}
@@ -122,11 +127,17 @@ func writerRequestNames(fn ast.Node) (wName, rName string) {
 			rName = p.name
 		}
 	}
+	if wName == cName {
+		wName = ""
+	}
+	if rName == cName {
+		rName = ""
+	}
 	if wName == "" || rName == "" {
-		// Skip receiver; pick first two remaining names.
+		// Skip receiver; pick first two remaining names that are not gin.Context.
 		names := make([]string, 0, len(params))
 		for _, p := range params {
-			if p.name != "" && p.name != "_" {
+			if p.name != "" && p.name != "_" && p.name != cName {
 				names = append(names, p.name)
 			}
 		}
@@ -143,7 +154,19 @@ func writerRequestNames(fn ast.Node) (wName, rName string) {
 	if rName == "" {
 		rName = "r"
 	}
-	return wName, rName
+	return wName, rName, cName
+}
+
+func isGinContextParam(pkg *packages.Package, typ ast.Expr) bool {
+	if isGinContextTypeExpr(typ) {
+		return true
+	}
+	if pkg != nil && pkg.TypesInfo != nil && typ != nil {
+		if tv, ok := pkg.TypesInfo.Types[typ]; ok && isGinContextType(tv.Type) {
+			return true
+		}
+	}
+	return false
 }
 
 func isWriterTypeExpr(expr ast.Expr) bool {
@@ -176,6 +199,7 @@ type inspector struct {
 	visited map[string]bool
 	wName   string
 	rName   string
+	cName   string
 	depth   int
 
 	headers   []Header
@@ -189,6 +213,7 @@ type inspector struct {
 	marshalVars map[string]*Body
 	valueVars   map[string]ast.Expr
 	muxVars     map[types.Object]bool
+	ginCtxVars  map[types.Object]bool
 }
 
 func (in *inspector) walkBlock(block *ast.BlockStmt) {
@@ -481,6 +506,10 @@ func (in *inspector) handleCall(call *ast.CallExpr) {
 		return
 	}
 
+	if in.handleGinCall(call, sc) {
+		return
+	}
+
 	// fmt.Fprint/Fprintf/Fprintln to w → implicit 200
 	if strings.HasPrefix(sc.Name, "Fprint") && (sc.PkgPath == pkgFmt || sc.PkgPath == "") {
 		if len(sc.Args) > 0 && in.isWriterRecv(sc.Args[0]) {
@@ -527,7 +556,7 @@ func (in *inspector) inspectCallee(call *ast.CallExpr, sc staticCall) {
 		return
 	}
 	// Don't follow well-known stdlib helpers we already handled.
-	if sc.PkgPath == pkgNetHTTP || sc.PkgPath == pkgEncodingJSON || sc.PkgPath == pkgEncodingXML || sc.PkgPath == pkgFmt || sc.PkgPath == pkgIO {
+	if sc.PkgPath == pkgNetHTTP || sc.PkgPath == pkgEncodingJSON || sc.PkgPath == pkgEncodingXML || sc.PkgPath == pkgFmt || sc.PkgPath == pkgIO || sc.PkgPath == pkgGin {
 		return
 	}
 	targets := in.p.resolveHandler(in.pkg, call.Fun, in.depth+1)
@@ -585,6 +614,7 @@ func (in *inspector) recordAssign(stmt *ast.AssignStmt) {
 		}
 	}
 	in.recordMuxVarsAssign(stmt)
+	in.recordGinContextAssign(stmt)
 }
 
 func (in *inspector) recordMuxVarsAssign(stmt *ast.AssignStmt) {
@@ -911,7 +941,11 @@ func (in *inspector) isWriterRecv(expr ast.Expr) bool {
 }
 
 func (in *inspector) isRequestIdent(expr ast.Expr) bool {
-	return identName(expr) == in.rName
+	if identName(expr) == in.rName {
+		return true
+	}
+	sel, ok := unparen(expr).(*ast.SelectorExpr)
+	return ok && sel.Sel.Name == "Request" && in.isGinContext(sel.X)
 }
 
 func (in *inspector) isHeaderSet(call *ast.CallExpr) bool {
@@ -930,14 +964,21 @@ func (in *inspector) isHeaderSet(call *ast.CallExpr) bool {
 }
 
 func (in *inspector) isRequestHeader(expr ast.Expr) bool {
-	// r.Header
-	sel, ok := expr.(*ast.SelectorExpr)
-	return ok && sel.Sel.Name == "Header" && identName(sel.X) == in.rName
+	// r.Header or gin c.Request.Header
+	sel, ok := unparen(expr).(*ast.SelectorExpr)
+	if !ok || sel.Sel.Name != "Header" {
+		return false
+	}
+	if identName(sel.X) == in.rName {
+		return true
+	}
+	reqSel, ok := unparen(sel.X).(*ast.SelectorExpr)
+	return ok && reqSel.Sel.Name == "Request" && in.isGinContext(reqSel.X)
 }
 
 func (in *inspector) isRequestQuery(expr ast.Expr) bool {
-	// r.URL.Query()
-	call, ok := expr.(*ast.CallExpr)
+	// r.URL.Query() or gin c.Request.URL.Query()
+	call, ok := unparen(expr).(*ast.CallExpr)
 	if !ok {
 		return false
 	}
@@ -945,8 +986,15 @@ func (in *inspector) isRequestQuery(expr ast.Expr) bool {
 	if !ok || sel.Sel.Name != "Query" {
 		return false
 	}
-	urlSel, ok := sel.X.(*ast.SelectorExpr)
-	return ok && urlSel.Sel.Name == "URL" && identName(urlSel.X) == in.rName
+	urlSel, ok := unparen(sel.X).(*ast.SelectorExpr)
+	if !ok || urlSel.Sel.Name != "URL" {
+		return false
+	}
+	if identName(urlSel.X) == in.rName {
+		return true
+	}
+	reqSel, ok := unparen(urlSel.X).(*ast.SelectorExpr)
+	return ok && reqSel.Sel.Name == "Request" && in.isGinContext(reqSel.X)
 }
 
 func (in *inspector) observeMethodCompare(e *ast.BinaryExpr) {
