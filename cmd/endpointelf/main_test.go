@@ -36,6 +36,6 @@ func TestUpdate_StdlibAndGorilla(t *testing.T) {
 }
 
 func TestUpdate_MissingEngine(t *testing.T) {
-	err := newApp().Run([]string{"endpointelf", "update", "--engine", "gin", "."})
+	err := newApp().Run([]string{"endpointelf", "update", "--engine", "chi", "."})
 	require.Error(t, err)
 }

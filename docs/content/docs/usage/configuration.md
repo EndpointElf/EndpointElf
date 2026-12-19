@@ -14,7 +14,7 @@ baseDocument: existing.yaml
 # Where to write the generated OpenAPI document
 outputPath: api.yaml
 
-# Which detector to run: auto (default), stdlib, or gorilla
+# Which detector to run: auto (default), stdlib, gorilla, or gin
 engine: auto
 ```
 

@@ -2,6 +2,7 @@ package openapi
 
 import (
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
@@ -50,6 +51,15 @@ func FromSpec(spec *extract.Spec) *openapi3.T {
 }
 
 func addRoute(doc *openapi3.T, route extract.Route) {
+	method := strings.ToUpper(route.Method)
+	if !isOpenAPI30Method(method) {
+		slog.Warn("skipping HTTP method not defined on OpenAPI 3.0 PathItem",
+			"method", method,
+			"path", route.Path,
+		)
+		return
+	}
+
 	path := route.Path
 	if path == "" {
 		path = "/"
@@ -94,7 +104,20 @@ func addRoute(doc *openapi3.T, route extract.Route) {
 		op.Responses.Set(strconv.Itoa(resp.Status), responseRef(resp))
 	}
 
-	item.SetOperation(strings.ToUpper(route.Method), op)
+	item.SetOperation(method, op)
+}
+
+// isOpenAPI30Method reports whether method is a PathItem field in OpenAPI 3.0.
+// CONNECT is not defined by the spec (kin-openapi stores it, but writing it
+// would produce a document that is not valid OpenAPI 3.0).
+func isOpenAPI30Method(method string) bool {
+	switch method {
+	case http.MethodGet, http.MethodPut, http.MethodPost, http.MethodDelete,
+		http.MethodOptions, http.MethodHead, http.MethodPatch, http.MethodTrace:
+		return true
+	default:
+		return false
+	}
 }
 
 func operationID(route extract.Route) string {

@@ -1,6 +1,7 @@
 package extract
 
 import (
+	"path"
 	"strings"
 	"unicode"
 )
@@ -52,6 +53,10 @@ func normalizePath(path string) string {
 // openAPIPath converts a stdlib or gorilla path template to OpenAPI form
 // and returns the path parameters it declares.
 func openAPIPath(path string) (string, []Param) {
+	return openAPIPathNames(path, true)
+}
+
+func openAPIPathNames(path string, sanitize bool) (string, []Param) {
 	if path == "" {
 		return "/", nil
 	}
@@ -82,7 +87,12 @@ func openAPIPath(path string) (string, []Param) {
 			continue
 		}
 
-		name, pattern := splitWildcard(inner)
+		name, pattern := splitWildcardRaw(inner)
+		if sanitize {
+			name = sanitizeParamName(name)
+		} else {
+			name = strings.TrimSpace(name)
+		}
 		if name == "" {
 			continue
 		}
@@ -114,14 +124,19 @@ func openAPIPath(path string) (string, []Param) {
 }
 
 func splitWildcard(inner string) (name, pattern string) {
+	name, pat := splitWildcardRaw(inner)
+	return sanitizeParamName(name), pat
+}
+
+func splitWildcardRaw(inner string) (name, pattern string) {
 	// gorilla: {id:[0-9]+}  stdlib: {id} or {id...}
 	if name, pat, ok := strings.Cut(inner, ":"); ok {
-		return sanitizeParamName(name), pat
+		return strings.TrimSpace(name), pat
 	}
 	if strings.HasSuffix(inner, "...") {
-		return sanitizeParamName(strings.TrimSuffix(inner, "...")), ""
+		return strings.TrimSpace(strings.TrimSuffix(inner, "...")), ""
 	}
-	return sanitizeParamName(inner), ""
+	return strings.TrimSpace(inner), ""
 }
 
 func sanitizeParamName(name string) string {
@@ -138,6 +153,64 @@ func sanitizeParamName(name string) string {
 func looksLikeID(name string) bool {
 	n := strings.ToLower(name)
 	return n == "id" || strings.HasSuffix(n, "id")
+}
+
+// convertGinWildcards rewrites Gin :param and *filepath wildcards to {param}.
+// A wildcard may follow a static prefix in the same segment (/v:version).
+// Parameter names are preserved verbatim, including hyphens.
+func convertGinWildcards(path string) string {
+	if path == "" {
+		return path
+	}
+	var b strings.Builder
+	b.Grow(len(path) + 4)
+	i := 0
+	for i < len(path) {
+		if path[i] == ':' || path[i] == '*' {
+			j := i + 1
+			for j < len(path) && path[j] != '/' {
+				j++
+			}
+			name := path[i+1 : j]
+			if name != "" {
+				b.WriteByte('{')
+				b.WriteString(name)
+				b.WriteByte('}')
+			}
+			i = j
+			continue
+		}
+		b.WriteByte(path[i])
+		i++
+	}
+	return b.String()
+}
+
+// joinGinPaths matches github.com/gin-gonic/gin.joinPaths: empty relative
+// paths keep the absolute prefix (including a trailing slash) and path.Join
+// cleans ".." segments.
+func joinGinPaths(absolutePath, relativePath string) string {
+	if relativePath == "" {
+		if absolutePath == "" {
+			return "/"
+		}
+		return absolutePath
+	}
+	base := absolutePath
+	if base == "" {
+		base = "/"
+	}
+	finalPath := path.Join(base, relativePath)
+	if relativePath[len(relativePath)-1] == '/' && (finalPath == "" || finalPath[len(finalPath)-1] != '/') {
+		finalPath += "/"
+	}
+	if finalPath == "" {
+		return "/"
+	}
+	if !strings.HasPrefix(finalPath, "/") {
+		finalPath = "/" + finalPath
+	}
+	return finalPath
 }
 
 func joinPaths(prefix, path string) string {

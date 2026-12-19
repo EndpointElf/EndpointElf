@@ -97,11 +97,11 @@ func (p *Program) isStdlibRegistration(pkg *packages.Package, call *ast.CallExpr
 	if sc.Name != "HandleFunc" && sc.Name != "Handle" {
 		return false
 	}
-	if sc.PkgPath == pkgGorillaMux || sc.Recv == "Router" || sc.Recv == "Route" {
+	if sc.PkgPath == pkgGorillaMux || sc.PkgPath == pkgGin || sc.Recv == "Router" || sc.Recv == "Route" || sc.Recv == "Engine" || sc.Recv == "RouterGroup" {
 		return false
 	}
 	if t := p.typeOf(pkg, sc.RecvExpr); t != nil {
-		if isMuxRouter(t) || isMuxRoute(t) {
+		if isMuxRouter(t) || isMuxRoute(t) || isGinRouter(t) {
 			return false
 		}
 	}
