@@ -31,6 +31,9 @@ type Program struct {
 	routerParent map[string]string
 	// routerUses maps a gorilla router identity to middleware registered via Use.
 	routerUses map[string][]gorillaMW
+	// inspectingFactories tracks *mux.Router factory functions currently being
+	// inspected so recursive factories cannot overflow the stack.
+	inspectingFactories map[types.Object]bool
 }
 
 type gorillaMW struct {
@@ -110,12 +113,13 @@ func LoadWithOptions(paths []string, opts Options) (*Program, error) {
 	}
 
 	p := &Program{
-		fset:         token.NewFileSet(),
-		roots:        roots,
-		objs:         make(map[types.Object]*objectState),
-		extraRouters: make(map[types.Object][]objectState),
-		routerParent: make(map[string]string),
-		routerUses:   make(map[string][]gorillaMW),
+		fset:                token.NewFileSet(),
+		roots:               roots,
+		objs:                make(map[types.Object]*objectState),
+		extraRouters:        make(map[types.Object][]objectState),
+		routerParent:        make(map[string]string),
+		routerUses:          make(map[string][]gorillaMW),
+		inspectingFactories: make(map[types.Object]bool),
 	}
 	if len(pkgs) > 0 && pkgs[0].Fset != nil {
 		p.fset = pkgs[0].Fset
@@ -385,6 +389,25 @@ func (p *Program) indexObjects() {
 }
 
 func (p *Program) indexAssign(pkg *packages.Package, stmt *ast.AssignStmt) bool {
+	if len(stmt.Rhs) == 1 {
+		if call, ok := unparen(stmt.Rhs[0]).(*ast.CallExpr); ok && len(stmt.Lhs) > 1 {
+			if results := p.returnedRouterStates(pkg, call); hasRouterResults(results) {
+				changed := false
+				for i, lhs := range stmt.Lhs {
+					obj := p.objectOf(pkg, lhs)
+					if obj == nil || i >= len(results) {
+						continue
+					}
+					for _, st := range results[i] {
+						if p.bindRouterState(obj, st) {
+							changed = true
+						}
+					}
+				}
+				return changed
+			}
+		}
+	}
 	changed := false
 	for i, lhs := range stmt.Lhs {
 		var rhs ast.Expr
@@ -421,11 +444,37 @@ func (p *Program) indexAssign(pkg *packages.Package, stmt *ast.AssignStmt) bool 
 			p.setState(obj, st)
 			changed = true
 		}
+		if rhsObj := p.objectOf(pkg, rhs); rhsObj != nil {
+			for _, extra := range p.extraRouters[rhsObj] {
+				if p.bindRouterState(obj, extra) {
+					changed = true
+				}
+			}
+		}
 	}
 	return changed
 }
 
 func (p *Program) indexValueSpec(pkg *packages.Package, spec *ast.ValueSpec) bool {
+	if len(spec.Values) == 1 {
+		if call, ok := unparen(spec.Values[0]).(*ast.CallExpr); ok && len(spec.Names) > 1 {
+			if results := p.returnedRouterStates(pkg, call); hasRouterResults(results) {
+				changed := false
+				for i, name := range spec.Names {
+					obj := pkg.TypesInfo.ObjectOf(name)
+					if obj == nil || i >= len(results) {
+						continue
+					}
+					for _, st := range results[i] {
+						if p.bindRouterState(obj, st) {
+							changed = true
+						}
+					}
+				}
+				return changed
+			}
+		}
+	}
 	changed := false
 	for i, name := range spec.Names {
 		obj := pkg.TypesInfo.ObjectOf(name)
@@ -434,8 +483,10 @@ func (p *Program) indexValueSpec(pkg *packages.Package, spec *ast.ValueSpec) boo
 		}
 		var st objectState
 		var ok bool
+		var rhs ast.Expr
 		if i < len(spec.Values) {
-			st, ok = p.stateFromExpr(pkg, spec.Values[i])
+			rhs = spec.Values[i]
+			st, ok = p.stateFromExpr(pkg, rhs)
 		}
 		if !ok {
 			if t := p.typeOf(pkg, name); t != nil {
@@ -454,6 +505,15 @@ func (p *Program) indexValueSpec(pkg *packages.Package, spec *ast.ValueSpec) boo
 		if prev == nil || *prev != st {
 			p.setState(obj, st)
 			changed = true
+		}
+		if rhs != nil {
+			if rhsObj := p.objectOf(pkg, rhs); rhsObj != nil {
+				for _, extra := range p.extraRouters[rhsObj] {
+					if p.bindRouterState(obj, extra) {
+						changed = true
+					}
+				}
+			}
 		}
 	}
 	return changed
@@ -505,23 +565,25 @@ func (p *Program) stateFromCall(pkg *packages.Package, call *ast.CallExpr) (obje
 	case sc.is(pkgNetHTTP, "", "NewServeMux") || sc.Name == "NewServeMux":
 		return objectState{kind: kindServeMux, muxID: p.posKey(call.Pos())}, true
 	case sc.Name == "Subrouter":
-		prefix := p.templateOfExpr(pkg, sc.RecvExpr)
+		recv, _ := p.stateFromExpr(pkg, sc.RecvExpr)
+		prefix := templateOfState(recv)
 		if prefix == "/" {
 			prefix = ""
 		}
 		id := p.posKey(call.Pos())
-		if parentID := p.routerIDOf(pkg, sc.RecvExpr); parentID != "" && parentID != id {
-			p.routerParent[id] = parentID
+		if recv.routerID != "" && recv.routerID != id {
+			p.routerParent[id] = recv.routerID
 		}
 		return objectState{kind: kindRouter, prefix: prefix, routerID: id}, true
 	case (sc.Name == "PathPrefix" || sc.Name == "Path") && len(sc.Args) > 0:
 		// gorilla concatenates each Path/PathPrefix onto the route template
 		// accumulated so far (including a parent subrouter or PathPrefix).
-		parent := p.templateOfExpr(pkg, sc.RecvExpr)
+		recv, _ := p.stateFromExpr(pkg, sc.RecvExpr)
+		parent := templateOfState(recv)
 		if parent == "/" {
 			parent = ""
 		}
-		parentID := p.routerIDOf(pkg, sc.RecvExpr)
+		parentID := recv.routerID
 		seg, ok := p.stringValue(pkg, sc.Args[0])
 		if !ok || seg == "" {
 			if parent == "" {
@@ -530,6 +592,12 @@ func (p *Program) stateFromCall(pkg *packages.Package, call *ast.CallExpr) (obje
 			return objectState{kind: kindRoute, path: parent, routerID: parentID}, true
 		}
 		return objectState{kind: kindRoute, path: joinPaths(parent, seg), routerID: parentID}, true
+	case sc.Name == "NewRoute":
+		if st, ok := p.stateFromExpr(pkg, sc.RecvExpr); ok {
+			st.kind = kindRoute
+			return st, true
+		}
+		return objectState{kind: kindRoute}, true
 	case sc.Name == "Methods" || sc.Name == "Headers" || sc.Name == "HeadersRegexp" ||
 		sc.Name == "Queries" || sc.Name == "Host" || sc.Name == "Schemes" || sc.Name == "Name" ||
 		sc.Name == "MatcherFunc":
@@ -581,23 +649,15 @@ func templateOfState(st objectState) string {
 	return joinPaths(st.prefix, st.path)
 }
 
-func (p *Program) routerIDOf(pkg *packages.Package, expr ast.Expr) string {
-	st, ok := p.stateFromExpr(pkg, expr)
-	if !ok {
-		return ""
-	}
-	return st.routerID
-}
-
 func (p *Program) indexCallArgs(pkg *packages.Package, call *ast.CallExpr) bool {
 	if call == nil {
 		return false
 	}
 	sc := p.resolveCall(pkg, call)
-	if sc.Name == "" || sc.Name == "NewRouter" || sc.Name == "Use" || isMuxChainName(sc.Name) || isMuxRouterOpt(sc.Name) {
+	if sc.Name == "" {
 		return false
 	}
-	if sc.PkgPath == pkgGorillaMux || sc.PkgPath == pkgNetHTTP {
+	if p.isResolvedFrameworkCall(pkg, sc) {
 		return false
 	}
 	obj := p.objectOf(pkg, call.Fun)
@@ -638,8 +698,29 @@ func (p *Program) indexCallArgs(pkg *packages.Package, call *ast.CallExpr) bool 
 		if p.bindRouterState(paramObj, st) {
 			changed = true
 		}
+		if argObj := p.objectOf(pkg, arg); argObj != nil {
+			for _, extra := range p.extraRouters[argObj] {
+				if p.bindRouterState(paramObj, extra) {
+					changed = true
+				}
+			}
+		}
 	}
 	return changed
+}
+
+// isResolvedFrameworkCall reports whether call is a net/http or gorilla/mux
+// operation, based on the resolved package or receiver type rather than the
+// method name alone.
+func (p *Program) isResolvedFrameworkCall(pkg *packages.Package, sc staticCall) bool {
+	if sc.PkgPath == pkgGorillaMux || sc.PkgPath == pkgNetHTTP {
+		return true
+	}
+	if sc.RecvExpr == nil {
+		return false
+	}
+	t := p.typeOf(pkg, sc.RecvExpr)
+	return isMuxRouter(t) || isMuxRoute(t) || isServeMux(t)
 }
 
 func (p *Program) bindRouterState(obj types.Object, st objectState) bool {
@@ -688,30 +769,74 @@ func sameRouterState(a, b objectState) bool {
 }
 
 func (p *Program) returnedRouterState(pkg *packages.Package, call *ast.CallExpr) (objectState, bool) {
+	results := p.returnedRouterStates(pkg, call)
+	var last objectState
+	found := false
+	for _, sts := range results {
+		for _, st := range sts {
+			last = st
+			found = true
+		}
+	}
+	return last, found
+}
+
+func hasRouterResults(results [][]objectState) bool {
+	for _, sts := range results {
+		if len(sts) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// returnedRouterStates inspects a user router factory and returns the router
+// state found at each result index across return statements. Recursive
+// re-entry into the same factory is ignored so a factory that calls itself
+// cannot overflow the stack; non-recursive return paths are still collected.
+func (p *Program) returnedRouterStates(pkg *packages.Package, call *ast.CallExpr) [][]objectState {
 	sc := p.resolveCall(pkg, call)
 	if sc.PkgPath == pkgGorillaMux || sc.PkgPath == pkgNetHTTP {
-		return objectState{}, false
+		return nil
 	}
 	obj := p.objectOf(pkg, call.Fun)
 	fn, ok := obj.(*types.Func)
 	if !ok || !funcReturnsMuxRouter(fn) {
-		return objectState{}, false
+		return nil
+	}
+	if p.inspectingFactories[fn] {
+		return nil
 	}
 	pkg2, decl := p.findFuncDecl(fn)
 	if decl == nil || decl.Body == nil {
-		return objectState{}, false
+		return nil
 	}
 	if pkg2 == nil {
 		pkg2 = pkg
 	}
-	var last objectState
-	found := false
-	ast.Inspect(decl.Body, func(n ast.Node) bool {
-		ret, ok := n.(*ast.ReturnStmt)
+	if p.inspectingFactories == nil {
+		p.inspectingFactories = make(map[types.Object]bool)
+	}
+	p.inspectingFactories[fn] = true
+	defer delete(p.inspectingFactories, fn)
+
+	n := 0
+	if sig, ok := fn.Type().(*types.Signature); ok && sig.Results() != nil {
+		n = sig.Results().Len()
+	}
+	if n == 0 {
+		return nil
+	}
+	out := make([][]objectState, n)
+	ast.Inspect(decl.Body, func(node ast.Node) bool {
+		ret, ok := node.(*ast.ReturnStmt)
 		if !ok {
 			return true
 		}
-		for _, r := range ret.Results {
+		for i, r := range ret.Results {
+			if i >= n {
+				break
+			}
 			if !p.safeRouterReturn(pkg2, r) {
 				continue
 			}
@@ -719,12 +844,20 @@ func (p *Program) returnedRouterState(pkg *packages.Package, call *ast.CallExpr)
 			if !ok || (st.kind != kindRouter && st.kind != kindRoute) {
 				continue
 			}
-			last = st
-			found = true
+			dup := false
+			for _, ex := range out[i] {
+				if sameRouterState(ex, st) {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				out[i] = append(out[i], st)
+			}
 		}
 		return true
 	})
-	return last, found
+	return out
 }
 
 func (p *Program) safeRouterReturn(pkg *packages.Package, expr ast.Expr) bool {

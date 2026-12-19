@@ -4,7 +4,6 @@ import (
 	"go/ast"
 	"net/http"
 	"sort"
-	"strconv"
 	"strings"
 
 	"golang.org/x/tools/go/packages"
@@ -54,7 +53,7 @@ func isMuxChainName(name string) bool {
 	switch name {
 	case "Handle", "HandleFunc", "Handler", "HandlerFunc",
 		"Methods", "Path", "PathPrefix", "Headers", "HeadersRegexp",
-		"Queries", "Host", "Schemes", "Name", "Subrouter", "MatcherFunc":
+		"Queries", "Host", "Schemes", "Name", "Subrouter", "MatcherFunc", "NewRoute":
 		return true
 	default:
 		return false
@@ -365,7 +364,7 @@ func (p *Program) fillGorillaChain(pkg *packages.Package, expr ast.Expr, chain *
 		if s, ok := strArg(0); ok {
 			chain.name = s
 		}
-	case "Subrouter", "StrictSlash", "UseEncodedPath", "SkipClean", "Host", "Schemes", "MatcherFunc":
+	case "Subrouter", "StrictSlash", "UseEncodedPath", "SkipClean", "Host", "Schemes", "MatcherFunc", "NewRoute":
 		// Matchers that do not contribute OpenAPI path/params. Prefix is
 		// accumulated from Path/PathPrefix; identity is tracked in objectState.
 	}
@@ -536,6 +535,5 @@ func (p *Program) middlewareKey(pkg *packages.Package, expr ast.Expr) string {
 		}
 		return sel.Sel.Name
 	}
-	pos := p.position(expr.Pos())
-	return pos.File + ":" + strconv.Itoa(pos.Line)
+	return p.posKey(expr.Pos())
 }

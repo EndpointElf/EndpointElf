@@ -13,7 +13,7 @@ func setup(r *mux.Router) {
 
 	r.Path("/search").Queries("q", "{q:[a-z]+}").Name("search").Schemes("https").Host("api.example.com").Methods("GET").HandlerFunc(search)
 
-	r.HeadersRegexp("X-Request-Id", "^[0-9a-f]+$").Path("/traced").Methods("GET").HandlerFunc(traced)
+	r.Path("/traced").HeadersRegexp("X-Request-Id", "^[0-9a-f]+$").Methods("GET").HandlerFunc(traced)
 
 	r.PathPrefix("/files").Handler(http.HandlerFunc(files))
 	r.PathPrefix("/hooks").HandlerFunc(hooks)

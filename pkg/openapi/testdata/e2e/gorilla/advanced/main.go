@@ -32,7 +32,7 @@ func main() {
 
 	r.Methods("POST").Path("/items").HandlerFunc(createItem)
 	r.Path("/items/{id:[0-9]+}").Queries("format", "{format}").Headers("X-API-Key", "").Methods("GET").Handler(http.HandlerFunc(getItem))
-	r.HeadersRegexp("X-Request-Id", "^[0-9a-f]+$").Path("/traced").Methods("GET").HandlerFunc(traced)
+	r.Path("/traced").HeadersRegexp("X-Request-Id", "^[0-9a-f]+$").Methods("GET").HandlerFunc(traced)
 	r.PathPrefix("/files").Handler(http.HandlerFunc(files))
 	r.Handle("/wrapped", authMiddleware(http.HandlerFunc(secret)))
 	r.Handle("/struct", &structHandler{})

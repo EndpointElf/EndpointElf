@@ -1,12 +1,15 @@
 package extract_test
 
 import (
+	"go/token"
 	"net/http"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/EndpointElf/EndpointElf/pkg/extract"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/tools/go/packages"
 
 	_ "github.com/gorilla/mux"
 )
@@ -617,6 +620,72 @@ func TestExtract_GorillaHelpersDeterministic(t *testing.T) {
 	b := mustExtract(t, "gorilla/helpers", extract.Options{Engine: "gorilla"})
 	require.Equal(t, routeKeys(a), routeKeys(b))
 	require.Equal(t, paramNames(a), paramNames(b))
+}
+
+func TestExtract_GorillaReviewFixes(t *testing.T) {
+	start := time.Now()
+	spec := mustExtract(t, "gorilla/reviewfixes", extract.Options{Engine: "gorilla"})
+	require.Less(t, time.Since(start), 10*time.Second, "deep PathPrefix.Subrouter chain did not finish quickly")
+	got := indexRoutes(spec)
+
+	require.Contains(t, got, "GET /p1/p2/p3/p4/p5/p6/p7/p8/p9/p10/p11/p12/p13/p14/p15/p16/leaf")
+	require.Contains(t, got, "GET /ok")
+
+	apiUsers := got["GET /api/users"]
+	require.True(t, hasParam(apiUsers, extract.InHeader, "Authorization"))
+	require.True(t, hasStatus(apiUsers, http.StatusUnauthorized))
+
+	both := got["GET /both"]
+	require.True(t, hasParam(both, extract.InHeader, "Authorization"))
+	require.True(t, hasParam(both, extract.InHeader, "X-Audit"))
+	require.True(t, hasStatus(both, http.StatusUnauthorized))
+	require.True(t, hasStatus(both, http.StatusForbidden))
+
+	shadow := got["GET /shadow/{id}"]
+	require.True(t, hasParam(shadow, extract.InPath, "id"))
+	require.False(t, hasParam(shadow, extract.InPath, "leak"))
+
+	reassign := got["GET /reassign/{id}"]
+	require.True(t, hasParam(reassign, extract.InPath, "id"))
+	require.False(t, hasParam(reassign, extract.InPath, "leak"))
+
+	local := got["GET /local"]
+	require.False(t, hasParam(local, extract.InPath, "fake"))
+
+	require.Contains(t, got, "GET /rv1/a")
+	require.Contains(t, got, "GET /rv2/b")
+	require.NotContains(t, got, "GET /rv1/b")
+	require.NotContains(t, got, "GET /rv2/a")
+
+	require.Contains(t, got, "GET /v1/users")
+	require.Contains(t, got, "GET /legacy/users")
+	require.NotContains(t, got, "GET /users")
+
+	require.Contains(t, got, "GET /hv1/users")
+	assertRouteOrder(t, spec)
+}
+
+func TestGorillaHeadersRegexpFixturesTypeCheck(t *testing.T) {
+	paths := []string{
+		testdata(t, "gorilla/matchers"),
+		filepath.Join("..", "openapi", "testdata", "e2e", "gorilla", "advanced"),
+	}
+	cfg := &packages.Config{
+		Mode: packages.NeedName | packages.NeedTypes | packages.NeedTypesInfo | packages.NeedSyntax,
+		Fset: token.NewFileSet(),
+	}
+	pkgs, err := packages.Load(cfg, paths...)
+	require.NoError(t, err)
+	require.NotEmpty(t, pkgs)
+	for _, pkg := range pkgs {
+		var typeErrs []packages.Error
+		for _, e := range pkg.Errors {
+			if e.Kind == packages.TypeError {
+				typeErrs = append(typeErrs, e)
+			}
+		}
+		require.Empty(t, typeErrs, "type errors in %s", pkg.PkgPath)
+	}
 }
 
 func TestExtract_UnknownEngine(t *testing.T) {
