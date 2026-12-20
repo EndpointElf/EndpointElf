@@ -19,6 +19,7 @@ func TestUpdateHelp(t *testing.T) {
 }
 
 func TestUpdate_StdlibAndGorilla(t *testing.T) {
+	isolateLicenseSources(t)
 	dir := t.TempDir()
 	out := filepath.Join(dir, "openapi.yaml")
 	src := filepath.Join("..", "..", "pkg", "extract", "testdata", "gorilla", "comments")
@@ -36,6 +37,25 @@ func TestUpdate_StdlibAndGorilla(t *testing.T) {
 }
 
 func TestUpdate_MissingEngine(t *testing.T) {
+	isolateLicenseSources(t)
 	err := newApp().Run([]string{"endpointelf", "update", "--engine", "chi", "."})
 	require.Error(t, err)
+}
+
+func isolateLicenseSources(t *testing.T) {
+	t.Helper()
+	origHome, err := os.UserHomeDir()
+	require.NoError(t, err)
+	if _, ok := os.LookupEnv("GOPATH"); !ok {
+		t.Setenv("GOPATH", filepath.Join(origHome, "go"))
+	}
+	if _, ok := os.LookupEnv("GOMODCACHE"); !ok {
+		t.Setenv("GOMODCACHE", filepath.Join(origHome, "go", "pkg", "mod"))
+	}
+	if _, ok := os.LookupEnv("GOCACHE"); !ok {
+		t.Setenv("GOCACHE", filepath.Join(origHome, ".cache", "go-build"))
+	}
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("ENDPOINTELF_LICENSE_KEY", "")
+	t.Setenv("ENDPOINTELF_LICENSE_FILE", "")
 }

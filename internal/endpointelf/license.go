@@ -2,30 +2,32 @@ package endpointelf
 
 import (
 	"cmp"
-	"encoding/json"
 	"fmt"
 	"os"
-	"os/user"
 	"path/filepath"
 	"strings"
+	"time"
+
+	"github.com/EndpointElf/EndpointElf/internal/license"
+	"gopkg.in/yaml.v3"
 )
 
 type licenseFile struct {
 	Key string `yaml:"key"`
 }
 
-func determineLicense(conf License) (LicenseLevel, error) {
+func determineLicense(conf License) (License, error) {
 	licenseKey := cmp.Or(
 		strings.TrimSpace(os.Getenv("ENDPOINTELF_LICENSE_KEY")),
 		conf.Key,
 	)
 	if licenseKey != "" {
-		return checkLicenseKey(licenseKey)
+		return applyLicenseKey(conf, licenseKey)
 	}
 
-	usr, err := user.Current()
+	homeDir, err := os.UserHomeDir()
 	if err != nil {
-		return LicenseFree, fmt.Errorf("getting current user: %w", err)
+		return conf, fmt.Errorf("resolving home directory: %w", err)
 	}
 
 	var paths []string
@@ -36,32 +38,59 @@ func determineLicense(conf License) (LicenseLevel, error) {
 		paths = append(paths, path)
 	}
 	paths = append(paths,
-		filepath.Join(usr.HomeDir, ".endpointelf", "license.yml"),
-		filepath.Join(usr.HomeDir, ".endpointelf", "license.yaml"),
+		filepath.Join(homeDir, ".endpointelf", "license.yml"),
+		filepath.Join(homeDir, ".endpointelf", "license.yaml"),
 	)
 	for _, path := range paths {
-		_, err := os.Stat(path)
-		if err == nil {
-			// TODO(adam): implement license check
-			fd, err := os.Open(path)
-			if err != nil {
-				return LicenseFree, fmt.Errorf("opening %s failed: %w", path, err)
-			}
-			defer fd.Close()
-
-			var license licenseFile
-			err = json.NewDecoder(fd).Decode(&license)
-			if err != nil {
-				return LicenseFree, fmt.Errorf("reading %s as license: %w", path, err)
-			}
-
-			return checkLicenseKey(license.Key)
+		if _, err := os.Stat(path); err != nil {
+			continue
 		}
+		key, err := loadLicenseFile(path)
+		if err != nil {
+			return conf, err
+		}
+		return applyLicenseKey(conf, key)
 	}
 
-	return LicenseFree, nil
+	return applyLicenseKey(conf, "")
 }
 
-func checkLicenseKey(key string) (LicenseLevel, error) {
-	return LicenseEnterprise, nil // TODO(adam):
+// ApplyLicenseKey verifies key and returns conf with Status and Level populated.
+func ApplyLicenseKey(conf License, key string) (License, error) {
+	conf.Key = key
+	return applyLicenseKey(conf, key)
+}
+
+func applyLicenseKey(conf License, key string) (License, error) {
+	status, err := license.Resolve(key, time.Now())
+	if err != nil {
+		return conf, err
+	}
+	conf.Status = status
+	if status.Licensed {
+		conf.Level = LicenseEnterprise
+	} else {
+		conf.Level = LicenseFree
+	}
+	return conf, nil
+}
+
+func loadLicenseFile(path string) (string, error) {
+	fd, err := os.Open(path)
+	if err != nil {
+		return "", fmt.Errorf("opening %s failed: %w", path, err)
+	}
+	defer fd.Close()
+
+	var lf licenseFile
+	if err := yaml.NewDecoder(fd).Decode(&lf); err != nil {
+		return "", fmt.Errorf("reading %s as license: %w", path, err)
+	}
+	return lf.Key, nil
+}
+
+// MaxOperations returns the OpenAPI operation cap for this license.
+// A zero-value or unlicensed License yields license.DefaultFreeMaxOperations.
+func (l License) MaxOperations() int {
+	return l.Status.MaxOperations()
 }

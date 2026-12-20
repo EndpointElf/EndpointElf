@@ -40,6 +40,10 @@ var (
 		Usage:       "Route detector: auto, stdlib, gorilla, or gin",
 		DefaultText: "auto",
 	}
+	flagLicenseKey = &cli.StringFlag{
+		Name:  "license-key",
+		Usage: "Offline license key (overrides config license.key; ENDPOINTELF_LICENSE_KEY is also honored)",
+	}
 	flagVerbose = &cli.BoolFlag{
 		Name:  "verbose",
 		Usage: "Verbose logging",
@@ -90,6 +94,7 @@ func newApp() *cli.App {
 					flagOutputFormat,
 					flagConfig,
 					flagEngine,
+					flagLicenseKey,
 				},
 				Action: runUpdate,
 			},
@@ -132,6 +137,13 @@ func runUpdate(ctx *cli.Context) error {
 	}
 	if v := ctx.String(flagEngine.Name); v != "" {
 		config.Engine = v
+	}
+	if v := ctx.String(flagLicenseKey.Name); v != "" {
+		lic, licErr := endpointelf.ApplyLicenseKey(config.License, v)
+		if licErr != nil {
+			return fmt.Errorf("loading license key: %w", licErr)
+		}
+		config.License = lic
 	}
 
 	return update.Run(sourceDirs, update.Options{

@@ -9,12 +9,15 @@ import (
 )
 
 func TestConfigFromFile_EmptyPath(t *testing.T) {
+	isolateLicenseSources(t)
 	cfg, err := ConfigFromFile("")
 	require.NoError(t, err)
 	require.Empty(t, cfg.OutputPath)
+	require.Equal(t, LicenseFree, cfg.License.Level)
 }
 
 func TestConfigFromFile_Basic(t *testing.T) {
+	isolateLicenseSources(t)
 	dir := t.TempDir()
 	path := filepath.Join(dir, "endpointelf.yaml")
 	require.NoError(t, os.WriteFile(path, []byte(`
@@ -31,6 +34,7 @@ engine: gorilla
 }
 
 func TestConfigFromFile_LegacyASTEngine(t *testing.T) {
+	isolateLicenseSources(t)
 	dir := t.TempDir()
 	path := filepath.Join(dir, "endpointelf.yaml")
 	require.NoError(t, os.WriteFile(path, []byte(`

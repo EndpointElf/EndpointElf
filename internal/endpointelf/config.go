@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 
+	"github.com/EndpointElf/EndpointElf/internal/license"
 	"gopkg.in/yaml.v3"
 )
 
@@ -44,29 +45,27 @@ func FindConfigFilepath(flagConfigPath string) string {
 
 func ConfigFromFile(path string) (Config, error) {
 	var config Config
-	if path == "" {
-		return config, nil
+	if path != "" {
+		fd, err := os.Open(path)
+		if err != nil {
+			return config, fmt.Errorf("opening %s: %w", path, err)
+		}
+		defer fd.Close()
+
+		if err := yaml.NewDecoder(fd).Decode(&config); err != nil {
+			return config, fmt.Errorf("reading %s: %w", path, err)
+		}
+
+		if config.Engine == "" && config.AST.Engine != "" {
+			config.Engine = config.AST.Engine
+		}
 	}
 
-	fd, err := os.Open(path)
-	if err != nil {
-		return config, fmt.Errorf("opening %s: %w", path, err)
-	}
-	defer fd.Close()
-
-	dec := yaml.NewDecoder(fd)
-	if err := dec.Decode(&config); err != nil {
-		return config, fmt.Errorf("reading %s: %w", path, err)
-	}
-
-	if config.Engine == "" && config.AST.Engine != "" {
-		config.Engine = config.AST.Engine
-	}
-
-	config.License.Level, err = determineLicense(config.License)
+	lic, err := determineLicense(config.License)
 	if err != nil {
 		return config, fmt.Errorf("loading license key: %w", err)
 	}
+	config.License = lic
 	return config, nil
 }
 
@@ -74,7 +73,8 @@ type License struct {
 	Key      string `yaml:"key"`
 	Filepath string `yaml:"filepath"`
 
-	Level LicenseLevel `yaml:"-"`
+	Level  LicenseLevel   `yaml:"-"`
+	Status license.Status `yaml:"-"`
 }
 
 type LicenseLevel string
