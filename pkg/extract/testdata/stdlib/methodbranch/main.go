@@ -13,6 +13,9 @@ func main() {
 	mux.HandleFunc("/onlypost", onlyPostGuard)
 	mux.HandleFunc("/neqelse", neqElse)
 	mux.HandleFunc("/queryget", queryGet)
+	mux.HandleFunc("/nested", nestedPolarity)
+	mux.HandleFunc("/write405", writeAfter405)
+	mux.HandleFunc("/helper405", rejectHelper)
 	http.ListenAndServe(":8080", mux)
 }
 
@@ -78,4 +81,35 @@ func queryGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Write([]byte("ok"))
+}
+
+func nestedPolarity(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodPost {
+		w.WriteHeader(http.StatusCreated)
+	} else if r.Method != http.MethodPut {
+		http.Error(w, "no", http.StatusMethodNotAllowed)
+	} else {
+		w.WriteHeader(http.StatusOK)
+	}
+}
+
+func writeAfter405(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodPost {
+		w.WriteHeader(http.StatusCreated)
+		return
+	}
+	w.WriteHeader(http.StatusMethodNotAllowed)
+	w.Write([]byte("no"))
+}
+
+func rejectHelper(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodPost {
+		w.WriteHeader(http.StatusCreated)
+		return
+	}
+	methodNotAllowed(w)
+}
+
+func methodNotAllowed(w http.ResponseWriter) {
+	http.Error(w, "no", http.StatusMethodNotAllowed)
 }

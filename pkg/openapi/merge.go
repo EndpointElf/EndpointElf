@@ -40,24 +40,44 @@ func MergePreserving(base, generated *openapi3.T) *openapi3.T {
 	}
 
 	out.Paths = openapi3.NewPaths()
-	seen := map[string]bool{}
+	seenShape := map[string]bool{}
 
 	if generated.Paths != nil {
 		for path, genItem := range generated.Paths.Map() {
-			seen[path] = true
+			canonical := canonicalPathKey(&out, path)
+			if canonical != path {
+				genItem = rewritePathItemTemplateNames(genItem, path, canonical)
+			}
+			var basePath string
 			var baseItem *openapi3.PathItem
 			if base.Paths != nil {
-				baseItem = base.Paths.Find(path)
+				basePath, baseItem = findPathByTemplate(base.Paths, canonical)
+				if baseItem == nil && path != canonical {
+					basePath, baseItem = findPathByTemplate(base.Paths, path)
+				}
 			}
-			out.Paths.Set(path, mergePathItem(baseItem, genItem))
+			if baseItem != nil && basePath != canonical {
+				baseItem = rewritePathItemTemplateNames(baseItem, basePath, canonical)
+			}
+			merged := mergePathItem(baseItem, genItem)
+			if existing := out.Paths.Value(canonical); existing != nil {
+				merged = mergePathItem(existing, merged)
+			}
+			out.Paths.Set(canonical, merged)
+			seenShape[templatedPathShape(canonical)] = true
 		}
 	}
 	if base.Paths != nil {
 		for path, baseItem := range base.Paths.Map() {
-			if seen[path] {
+			shape := templatedPathShape(path)
+			if seenShape[shape] {
+				continue
+			}
+			if out.Paths.Value(path) != nil {
 				continue
 			}
 			out.Paths.Set(path, baseItem)
+			seenShape[shape] = true
 		}
 	}
 
@@ -103,6 +123,83 @@ func mergeTags(base, gen openapi3.Tags) openapi3.Tags {
 		}
 		seen[t.Name] = true
 		out = append(out, t)
+	}
+	return out
+}
+
+func findPathByTemplate(paths *openapi3.Paths, path string) (string, *openapi3.PathItem) {
+	if paths == nil {
+		return "", nil
+	}
+	if item := paths.Value(path); item != nil {
+		return path, item
+	}
+	shape := templatedPathShape(path)
+	if shape == "" {
+		return "", nil
+	}
+	match := ""
+	for _, key := range paths.Keys() {
+		if templatedPathShape(key) != shape {
+			continue
+		}
+		if match == "" || key < match {
+			match = key
+		}
+	}
+	if match == "" {
+		return "", nil
+	}
+	return match, paths.Value(match)
+}
+
+func rewritePathItemTemplateNames(item *openapi3.PathItem, fromPath, toPath string) *openapi3.PathItem {
+	if item == nil || pathParamNameMapping(fromPath, toPath) == nil {
+		return item
+	}
+	out := *item
+	out.Parameters = rewriteOpenAPIParameters(item.Parameters, fromPath, toPath)
+	for method, op := range item.Operations() {
+		if op == nil {
+			continue
+		}
+		cp := *op
+		cp.Parameters = rewriteOpenAPIParameters(op.Parameters, fromPath, toPath)
+		out.SetOperation(method, &cp)
+	}
+	return &out
+}
+
+func rewriteOpenAPIParameters(params openapi3.Parameters, fromPath, toPath string) openapi3.Parameters {
+	mapping := pathParamNameMapping(fromPath, toPath)
+	if len(mapping) == 0 || len(params) == 0 {
+		return params
+	}
+	out := make(openapi3.Parameters, 0, len(params))
+	seen := make(map[string]int, len(params))
+	for _, p := range params {
+		if p == nil || p.Value == nil {
+			out = append(out, p)
+			continue
+		}
+		name := p.Value.Name
+		if p.Value.In == openapi3.ParameterInPath {
+			if next, ok := mapping[name]; ok {
+				ref := *p
+				val := *p.Value
+				val.Name = next
+				ref.Value = &val
+				p = &ref
+				name = next
+			}
+		}
+		key := p.Value.In + "\x00" + name
+		if i, ok := seen[key]; ok {
+			out[i] = p
+			continue
+		}
+		seen[key] = len(out)
+		out = append(out, p)
 	}
 	return out
 }

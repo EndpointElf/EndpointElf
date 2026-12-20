@@ -424,6 +424,38 @@ func TestExtract_StdlibQueryParams(t *testing.T) {
 	require.True(t, hasParam(inline, extract.InQuery, "inline"))
 	require.True(t, hasParam(inline, extract.InQuery, "flag"))
 
+	varDecl := got["GET /var-decl"]
+	require.True(t, hasParam(varDecl, extract.InQuery, "varSize"))
+	require.True(t, hasParam(varDecl, extract.InQuery, "varURL"))
+	require.True(t, hasParam(varDecl, extract.InQuery, "varReq"))
+
+	swap := got["GET /swap"]
+	require.True(t, hasParam(swap, extract.InQuery, "swapped"))
+	require.False(t, hasParam(swap, extract.InQuery, "notQuery"))
+
+	branch := got["GET /branch"]
+	require.True(t, hasParam(branch, extract.InQuery, "size"))
+
+	sw := got["GET /switch-reassign"]
+	require.True(t, hasParam(sw, extract.InQuery, "swSize"))
+
+	sel := got["GET /select-reassign"]
+	require.True(t, hasParam(sel, extract.InQuery, "selSize"))
+
+	reassignReq := got["GET /reassign-req"]
+	require.False(t, hasParam(reassignReq, extract.InQuery, "ghost"))
+
+	shadow := got["GET /shadow-req"]
+	require.True(t, hasParam(shadow, extract.InQuery, "real"))
+	require.False(t, hasParam(shadow, extract.InQuery, "shadow"))
+
+	dual := got["GET /dual-helper"]
+	require.True(t, hasParam(dual, extract.InQuery, "first"))
+	require.True(t, hasParam(dual, extract.InQuery, "second"))
+
+	expr := got["GET /method-expr"]
+	require.True(t, hasParam(expr, extract.InQuery, "viaExpr"))
+
 	assertRouteOrder(t, spec)
 }
 
@@ -461,6 +493,20 @@ func TestExtract_StdlibMethodBranching(t *testing.T) {
 	require.Contains(t, got, "POST /queryget")
 	require.False(t, got["GET /queryget"].MethodDefaulted)
 	require.False(t, got["POST /queryget"].MethodDefaulted)
+
+	require.Contains(t, got, "POST /nested")
+	require.Contains(t, got, "PUT /nested")
+	require.NotContains(t, got, "GET /nested")
+	require.False(t, got["POST /nested"].MethodDefaulted)
+	require.False(t, got["PUT /nested"].MethodDefaulted)
+
+	require.Contains(t, got, "POST /write405")
+	require.NotContains(t, got, "GET /write405")
+	require.False(t, got["POST /write405"].MethodDefaulted)
+
+	require.Contains(t, got, "POST /helper405")
+	require.NotContains(t, got, "GET /helper405")
+	require.False(t, got["POST /helper405"].MethodDefaulted)
 
 	assertRouteOrder(t, spec)
 }

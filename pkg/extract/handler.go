@@ -87,6 +87,7 @@ func (p *Program) inspectResolved(h resolvedHandler, schemas map[string]*Schema,
 		reqVars:      map[types.Object]bool{},
 		queryVisited: map[string]bool{},
 	}
+	in.seedIncomingRequest(h.fn)
 	in.walkBlock(h.body)
 	info.params = in.params
 	info.body = in.reqBody
@@ -252,63 +253,19 @@ func (in *inspector) walkStmt(stmt ast.Stmt) {
 		}
 		in.recordAssign(s)
 	case *ast.DeclStmt:
-		if gd, ok := s.Decl.(*ast.GenDecl); ok && gd.Tok == token.VAR {
-			for _, spec := range gd.Specs {
-				if vs, ok := spec.(*ast.ValueSpec); ok {
-					for _, v := range vs.Values {
-						in.walkExpr(v)
-					}
-				}
-			}
-		}
+		in.walkDeclStmt(s)
 	case *ast.ReturnStmt:
 		for _, r := range s.Results {
 			in.walkExpr(r)
 		}
 	case *ast.IfStmt:
-		if s.Init != nil {
-			in.walkStmt(s.Init)
-		}
-		in.walkExpr(s.Cond)
-		in.walkBlock(s.Body)
-		if s.Else != nil {
-			in.walkStmt(s.Else)
-		}
-		in.inferMethodsFromIfElse(s)
+		in.walkIfStmt(s)
 	case *ast.BlockStmt:
 		in.walkBlock(s)
 	case *ast.SwitchStmt:
-		if s.Init != nil {
-			in.walkStmt(s.Init)
-		}
-		in.walkExpr(s.Tag)
-		methodSwitch := in.isMethodSwitch(s)
-		var defaultBody []ast.Stmt
-		if s.Body != nil {
-			for _, stmt := range s.Body.List {
-				if cc, ok := stmt.(*ast.CaseClause); ok {
-					if cc.List == nil {
-						defaultBody = cc.Body
-					}
-					for _, e := range cc.List {
-						if methodSwitch {
-							if m, ok := in.p.methodValue(in.pkg, e); ok && isHTTPMethod(m) {
-								in.methods = append(in.methods, m)
-							}
-						} else if _, _, ok := in.methodEquality(e); ok {
-							methodSwitch = true
-						}
-						in.walkExpr(e)
-					}
-					for _, b := range cc.Body {
-						in.walkStmt(b)
-					}
-				}
-			}
-		}
-		if methodSwitch && defaultBody != nil && !in.isMethodRejectStmts(defaultBody) {
-			in.methods = append(in.methods, http.MethodGet)
-		}
+		in.walkSwitchStmt(s)
+	case *ast.SelectStmt:
+		in.walkSelectStmt(s)
 	case *ast.TypeSwitchStmt:
 		if s.Init != nil {
 			in.walkStmt(s.Init)
@@ -330,6 +287,136 @@ func (in *inspector) walkStmt(stmt ast.Stmt) {
 		in.walkExpr(s.Call)
 	case *ast.DeferStmt:
 		in.walkExpr(s.Call)
+	}
+}
+
+func (in *inspector) walkDeclStmt(s *ast.DeclStmt) {
+	if s == nil {
+		return
+	}
+	gd, ok := s.Decl.(*ast.GenDecl)
+	if !ok || gd.Tok != token.VAR {
+		return
+	}
+	for _, spec := range gd.Specs {
+		vs, ok := spec.(*ast.ValueSpec)
+		if !ok {
+			continue
+		}
+		for _, v := range vs.Values {
+			in.walkExpr(v)
+		}
+		in.recordQueryValueSpec(vs)
+	}
+}
+
+func (in *inspector) walkIfStmt(s *ast.IfStmt) {
+	if s == nil {
+		return
+	}
+	if s.Init != nil {
+		in.walkStmt(s.Init)
+	}
+	in.walkExpr(s.Cond)
+	snap := in.snapshotTrack()
+	in.walkBlock(s.Body)
+	body := in.snapshotTrack()
+	in.restoreTrack(snap)
+	if s.Else != nil {
+		in.walkStmt(s.Else)
+	}
+	in.restoreTrack(unionTrack(body, in.snapshotTrack()))
+	in.inferMethodsFromIfElse(s)
+}
+
+func (in *inspector) walkSwitchStmt(s *ast.SwitchStmt) {
+	if s == nil {
+		return
+	}
+	if s.Init != nil {
+		in.walkStmt(s.Init)
+	}
+	in.walkExpr(s.Tag)
+	methodSwitch := in.isMethodSwitch(s)
+	var defaultBody []ast.Stmt
+	snap := in.snapshotTrack()
+	acc := emptyTrack()
+	hasCase := false
+	hasDefault := false
+	if s.Body != nil {
+		for _, stmt := range s.Body.List {
+			cc, ok := stmt.(*ast.CaseClause)
+			if !ok {
+				continue
+			}
+			if cc.List == nil {
+				defaultBody = cc.Body
+				hasDefault = true
+			}
+			in.restoreTrack(snap)
+			for _, e := range cc.List {
+				if methodSwitch {
+					if m, ok := in.p.methodValue(in.pkg, e); ok && isHTTPMethod(m) {
+						in.methods = append(in.methods, m)
+					}
+				} else if _, _, ok := in.methodEquality(e); ok {
+					methodSwitch = true
+				}
+				in.walkExpr(e)
+			}
+			for _, b := range cc.Body {
+				in.walkStmt(b)
+			}
+			acc = unionTrack(acc, in.snapshotTrack())
+			hasCase = true
+		}
+	}
+	if !hasDefault {
+		acc = unionTrack(acc, snap)
+	}
+	if hasCase || hasDefault {
+		in.restoreTrack(acc)
+	} else {
+		in.restoreTrack(snap)
+	}
+	if methodSwitch && defaultBody != nil && in.branchDocumentsDefaultGET(defaultBody) {
+		in.methods = append(in.methods, http.MethodGet)
+	}
+}
+
+func (in *inspector) walkSelectStmt(s *ast.SelectStmt) {
+	if s == nil || s.Body == nil {
+		return
+	}
+	snap := in.snapshotTrack()
+	acc := emptyTrack()
+	hasDefault := false
+	hasCase := false
+	for _, stmt := range s.Body.List {
+		cc, ok := stmt.(*ast.CommClause)
+		if !ok {
+			continue
+		}
+		if cc.Comm == nil {
+			hasDefault = true
+		}
+		in.restoreTrack(snap)
+		if cc.Comm != nil {
+			in.walkStmt(cc.Comm)
+		}
+		for _, b := range cc.Body {
+			in.walkStmt(b)
+		}
+		acc = unionTrack(acc, in.snapshotTrack())
+		hasCase = true
+	}
+	if !hasDefault {
+		acc = unionTrack(acc, snap)
+	}
+	if hasCase {
+		in.restoreTrack(acc)
+	} else {
+		in.restoreTrack(snap)
 	}
 }
 
@@ -645,6 +732,103 @@ func (in *inspector) recordAssign(stmt *ast.AssignStmt) {
 	in.recordMuxVarsAssign(stmt)
 	in.recordGinContextAssign(stmt)
 	in.recordQueryAssign(stmt)
+}
+
+type queryTrackKind int
+
+const (
+	trackNone queryTrackKind = iota
+	trackQuery
+	trackURL
+	trackReq
+)
+
+type objTrack struct {
+	query map[types.Object]bool
+	url   map[types.Object]bool
+	req   map[types.Object]bool
+}
+
+func emptyTrack() objTrack {
+	return objTrack{}
+}
+
+func cloneObjBoolMap(m map[types.Object]bool) map[types.Object]bool {
+	if m == nil {
+		return nil
+	}
+	out := make(map[types.Object]bool, len(m))
+	for k, v := range m {
+		if v {
+			out[k] = true
+		}
+	}
+	return out
+}
+
+func unionObjBoolMap(a, b map[types.Object]bool) map[types.Object]bool {
+	if a == nil && b == nil {
+		return nil
+	}
+	out := cloneObjBoolMap(a)
+	for k, v := range b {
+		if !v {
+			continue
+		}
+		if out == nil {
+			out = map[types.Object]bool{}
+		}
+		out[k] = true
+	}
+	return out
+}
+
+func (in *inspector) snapshotTrack() objTrack {
+	return objTrack{
+		query: cloneObjBoolMap(in.queryVars),
+		url:   cloneObjBoolMap(in.urlVars),
+		req:   cloneObjBoolMap(in.reqVars),
+	}
+}
+
+func (in *inspector) restoreTrack(t objTrack) {
+	in.queryVars = cloneObjBoolMap(t.query)
+	in.urlVars = cloneObjBoolMap(t.url)
+	in.reqVars = cloneObjBoolMap(t.req)
+}
+
+func unionTrack(a, b objTrack) objTrack {
+	return objTrack{
+		query: unionObjBoolMap(a.query, b.query),
+		url:   unionObjBoolMap(a.url, b.url),
+		req:   unionObjBoolMap(a.req, b.req),
+	}
+}
+
+func (in *inspector) seedIncomingRequest(fn ast.Node) {
+	if in.rName == "" || in.rName == "_" {
+		return
+	}
+	seed := func(obj types.Object) bool {
+		if obj == nil || obj.Name() != in.rName {
+			return false
+		}
+		if in.reqVars == nil {
+			in.reqVars = map[types.Object]bool{}
+		}
+		in.reqVars[obj] = true
+		return true
+	}
+	for _, obj := range funcParamObjects(in.pkg, fn) {
+		if seed(obj) {
+			return
+		}
+	}
+	for _, obj := range astParamObjects(in.pkg, fn) {
+		if seed(obj) {
+			return
+		}
+	}
 }
 
 func (in *inspector) recordMuxVarsAssign(stmt *ast.AssignStmt) {
@@ -999,7 +1183,7 @@ func (in *inspector) isRequestHeader(expr ast.Expr) bool {
 	if !ok || sel.Sel.Name != "Header" {
 		return false
 	}
-	if identName(sel.X) == in.rName {
+	if in.isTrackedRequest(sel.X) {
 		return true
 	}
 	reqSel, ok := unparen(sel.X).(*ast.SelectorExpr)
@@ -1025,7 +1209,7 @@ func (in *inspector) observeMethodCompare(e *ast.BinaryExpr) {
 	}
 	check := func(x, y ast.Expr) {
 		sel, ok := unparen(x).(*ast.SelectorExpr)
-		if !ok || sel.Sel.Name != "Method" || identName(sel.X) != in.rName {
+		if !ok || sel.Sel.Name != "Method" || !in.isTrackedRequest(sel.X) {
 			return
 		}
 		if m, ok := in.p.methodValue(in.pkg, y); ok && isHTTPMethod(m) {
@@ -1072,7 +1256,7 @@ func (in *inspector) isMethodSwitch(s *ast.SwitchStmt) bool {
 
 func (in *inspector) isRequestMethod(expr ast.Expr) bool {
 	sel, ok := unparen(expr).(*ast.SelectorExpr)
-	return ok && sel.Sel.Name == "Method" && identName(sel.X) == in.rName
+	return ok && sel.Sel.Name == "Method" && in.isTrackedRequest(sel.X)
 }
 
 func (in *inspector) observeSelector(sel *ast.SelectorExpr) {
@@ -1128,11 +1312,34 @@ func (in *inspector) addQueryParam(name string) {
 }
 
 func (in *inspector) recordQueryAssign(stmt *ast.AssignStmt) {
-	if in.pkg == nil || in.pkg.TypesInfo == nil {
+	if stmt == nil {
 		return
 	}
-	for i, lhs := range stmt.Lhs {
-		ident, ok := lhs.(*ast.Ident)
+	in.recordQueryTracking(stmt.Lhs, stmt.Rhs)
+}
+
+func (in *inspector) recordQueryValueSpec(vs *ast.ValueSpec) {
+	if vs == nil || len(vs.Values) == 0 {
+		return
+	}
+	lhs := make([]ast.Expr, len(vs.Names))
+	for i, n := range vs.Names {
+		lhs[i] = n
+	}
+	in.recordQueryTracking(lhs, vs.Values)
+}
+
+func (in *inspector) recordQueryTracking(lhs, rhs []ast.Expr) {
+	if in.pkg == nil || in.pkg.TypesInfo == nil || len(lhs) == 0 || len(rhs) == 0 {
+		return
+	}
+	type pending struct {
+		obj  types.Object
+		kind queryTrackKind
+	}
+	updates := make([]pending, 0, len(lhs))
+	for i, lhsExpr := range lhs {
+		ident, ok := lhsExpr.(*ast.Ident)
 		if !ok || ident.Name == "_" {
 			continue
 		}
@@ -1140,62 +1347,65 @@ func (in *inspector) recordQueryAssign(stmt *ast.AssignStmt) {
 		if obj == nil {
 			continue
 		}
-		var rhs ast.Expr
-		if len(stmt.Rhs) == 1 {
-			rhs = stmt.Rhs[0]
-		} else if i < len(stmt.Rhs) {
-			rhs = stmt.Rhs[i]
+		var rhsExpr ast.Expr
+		if len(rhs) == 1 {
+			rhsExpr = rhs[0]
+		} else if i < len(rhs) {
+			rhsExpr = rhs[i]
 		} else {
 			continue
 		}
-		if in.isQueryValues(rhs) {
-			if in.queryVars == nil {
-				in.queryVars = map[types.Object]bool{}
-			}
-			in.queryVars[obj] = true
-			if in.urlVars != nil {
-				delete(in.urlVars, obj)
-			}
-			if in.reqVars != nil {
-				delete(in.reqVars, obj)
-			}
-			continue
+		updates = append(updates, pending{obj: obj, kind: in.classifyQueryTrack(rhsExpr)})
+	}
+	for _, u := range updates {
+		in.applyQueryTrack(u.obj, u.kind)
+	}
+}
+
+func (in *inspector) classifyQueryTrack(expr ast.Expr) queryTrackKind {
+	if in.isQueryValues(expr) {
+		return trackQuery
+	}
+	if in.isTrackedURL(expr) {
+		return trackURL
+	}
+	if in.isTrackedRequest(expr) {
+		return trackReq
+	}
+	return trackNone
+}
+
+func (in *inspector) applyQueryTrack(obj types.Object, kind queryTrackKind) {
+	if obj == nil {
+		return
+	}
+	if in.queryVars != nil {
+		delete(in.queryVars, obj)
+	}
+	if in.urlVars != nil {
+		delete(in.urlVars, obj)
+	}
+	if in.reqVars != nil {
+		delete(in.reqVars, obj)
+	}
+	switch kind {
+	case trackNone:
+		return
+	case trackQuery:
+		if in.queryVars == nil {
+			in.queryVars = map[types.Object]bool{}
 		}
-		if in.isTrackedURL(rhs) {
-			if in.urlVars == nil {
-				in.urlVars = map[types.Object]bool{}
-			}
-			in.urlVars[obj] = true
-			if in.queryVars != nil {
-				delete(in.queryVars, obj)
-			}
-			if in.reqVars != nil {
-				delete(in.reqVars, obj)
-			}
-			continue
+		in.queryVars[obj] = true
+	case trackURL:
+		if in.urlVars == nil {
+			in.urlVars = map[types.Object]bool{}
 		}
-		if in.isTrackedRequest(rhs) {
-			if in.reqVars == nil {
-				in.reqVars = map[types.Object]bool{}
-			}
-			in.reqVars[obj] = true
-			if in.queryVars != nil {
-				delete(in.queryVars, obj)
-			}
-			if in.urlVars != nil {
-				delete(in.urlVars, obj)
-			}
-			continue
+		in.urlVars[obj] = true
+	case trackReq:
+		if in.reqVars == nil {
+			in.reqVars = map[types.Object]bool{}
 		}
-		if in.queryVars != nil {
-			delete(in.queryVars, obj)
-		}
-		if in.urlVars != nil {
-			delete(in.urlVars, obj)
-		}
-		if in.reqVars != nil {
-			delete(in.reqVars, obj)
-		}
+		in.reqVars[obj] = true
 	}
 }
 
@@ -1214,15 +1424,16 @@ func (in *inspector) isQueryValues(expr ast.Expr) bool {
 
 func (in *inspector) isTrackedRequest(expr ast.Expr) bool {
 	expr = unparen(expr)
-	if identName(expr) == in.rName {
-		return true
-	}
 	ident, ok := expr.(*ast.Ident)
-	if !ok || in.pkg == nil || in.pkg.TypesInfo == nil || in.reqVars == nil {
+	if !ok {
 		return false
 	}
-	obj := in.pkg.TypesInfo.ObjectOf(ident)
-	return obj != nil && in.reqVars[obj]
+	if in.pkg != nil && in.pkg.TypesInfo != nil {
+		if obj := in.pkg.TypesInfo.ObjectOf(ident); obj != nil {
+			return in.reqVars != nil && in.reqVars[obj]
+		}
+	}
+	return ident.Name == in.rName
 }
 
 func (in *inspector) isTrackedURL(expr ast.Expr) bool {
@@ -1254,20 +1465,70 @@ func (in *inspector) followQueryHelper(call *ast.CallExpr, sc staticCall) {
 	if in.queryVisited == nil {
 		in.queryVisited = map[string]bool{}
 	}
+	offset := in.methodExprArgOffset(call)
 	for _, h := range in.calleeTargets(call, sc) {
 		if h.body == nil {
 			continue
 		}
-		key := h.pkg.PkgPath + ":query:" + h.name + ":" + strconv.Itoa(int(h.body.Pos()))
+		key := in.queryHelperVisitKey(h, sc.Args, offset)
 		if in.queryVisited[key] {
 			continue
 		}
 		in.queryVisited[key] = true
 		child := in.newQueryChild(h)
-		in.seedQueryTracking(child, h, sc.Args)
+		in.seedQueryTracking(child, h, sc.Args, offset)
 		child.walkBlock(h.body)
 		in.params = mergeParams(in.params, child.params)
 	}
+}
+
+func (in *inspector) methodExprArgOffset(call *ast.CallExpr) int {
+	if call == nil || in.pkg == nil || in.pkg.TypesInfo == nil {
+		return 0
+	}
+	sel, ok := unparen(call.Fun).(*ast.SelectorExpr)
+	if !ok {
+		return 0
+	}
+	seln, ok := in.pkg.TypesInfo.Selections[sel]
+	if !ok || seln.Kind() != types.MethodExpr {
+		return 0
+	}
+	return 1
+}
+
+func (in *inspector) queryHelperVisitKey(h resolvedHandler, args []ast.Expr, argOffset int) string {
+	var b strings.Builder
+	b.WriteString(h.pkg.PkgPath)
+	b.WriteString(":query:")
+	b.WriteString(h.name)
+	b.WriteByte(':')
+	b.WriteString(strconv.Itoa(int(h.body.Pos())))
+	b.WriteByte(':')
+	b.WriteString(strconv.Itoa(maxQueryHelperDepth - in.queryDepth))
+	b.WriteByte(':')
+	mapped := args
+	if argOffset > 0 && argOffset <= len(args) {
+		mapped = args[argOffset:]
+	}
+	objs := funcParamObjects(h.pkg, h.fn)
+	for i := range objs {
+		var arg ast.Expr
+		if i < len(mapped) {
+			arg = mapped[i]
+		}
+		switch {
+		case arg != nil && in.isQueryValues(arg):
+			b.WriteByte('Q')
+		case arg != nil && in.isTrackedURL(arg):
+			b.WriteByte('U')
+		case arg != nil && in.isTrackedRequest(arg):
+			b.WriteByte('R')
+		default:
+			b.WriteByte('-')
+		}
+	}
+	return b.String()
 }
 
 func (in *inspector) callPassesTrackedQuerySource(sc staticCall) bool {
@@ -1304,18 +1565,22 @@ func (in *inspector) newQueryChild(h resolvedHandler) *inspector {
 	}
 }
 
-func (in *inspector) seedQueryTracking(child *inspector, h resolvedHandler, args []ast.Expr) {
+func (in *inspector) seedQueryTracking(child *inspector, h resolvedHandler, args []ast.Expr, argOffset int) {
 	objs := funcParamObjects(h.pkg, h.fn)
+	mapped := args
+	if argOffset > 0 && argOffset <= len(args) {
+		mapped = args[argOffset:]
+	}
 	n := len(objs)
-	if len(args) < n {
-		n = len(args)
+	if len(mapped) < n {
+		n = len(mapped)
 	}
 	for i := 0; i < n; i++ {
 		obj := objs[i]
 		if obj == nil {
 			continue
 		}
-		arg := args[i]
+		arg := mapped[i]
 		switch {
 		case in.isQueryValues(arg):
 			child.queryVars[obj] = true
@@ -1421,12 +1686,12 @@ func (in *inspector) inferMethodsFromIfElse(s *ast.IfStmt) {
 		return
 	}
 	if eq {
-		if s.Else != nil && !in.isMethodRejectStmts(elseStmts(s.Else)) {
+		if s.Else != nil && in.branchDocumentsDefaultGET(elseStmts(s.Else)) {
 			in.methods = append(in.methods, http.MethodGet)
 		}
 		return
 	}
-	if in.isMethodRejectStmts(s.Body.List) {
+	if in.isMethodRejectStmts(s.Body.List, http.MethodGet) {
 		in.methods = append(in.methods, method)
 	}
 	// The else of `r.Method != POST` is the POST path, not GET.
@@ -1437,7 +1702,7 @@ func (in *inspector) inferMethodsFromIfFallthrough(s *ast.IfStmt, rest []ast.Stm
 	if !ok || !eq || len(rest) == 0 {
 		return
 	}
-	if in.isMethodRejectStmts(rest) {
+	if !in.branchDocumentsDefaultGET(rest) {
 		return
 	}
 	in.methods = append(in.methods, http.MethodGet)
@@ -1454,81 +1719,215 @@ func elseStmts(elseStmt ast.Stmt) []ast.Stmt {
 	}
 }
 
-func (in *inspector) isMethodRejectStmts(stmts []ast.Stmt) bool {
-	var has2xx, hasReject bool
-	in.scanStmtStatuses(stmts, &has2xx, &hasReject)
-	return hasReject && !has2xx
+type statusScan struct {
+	has2xx    bool
+	hasReject bool
+	sawStatus bool
+	committed int
 }
 
-func (in *inspector) scanStmtStatuses(stmts []ast.Stmt, has2xx, hasReject *bool) {
-	for _, stmt := range stmts {
-		in.scanStmtStatus(stmt, has2xx, hasReject)
+func (s *statusScan) classifyCommitted() {
+	if s.committed >= 200 && s.committed < 300 {
+		s.has2xx = true
+	}
+	if s.committed == http.StatusMethodNotAllowed {
+		s.hasReject = true
 	}
 }
 
-func (in *inspector) scanStmtStatus(stmt ast.Stmt, has2xx, hasReject *bool) {
+func (s *statusScan) noteCode(code int) {
+	if code <= 0 {
+		return
+	}
+	s.sawStatus = true
+	if s.committed == 0 {
+		s.committed = code
+	}
+	s.classifyCommitted()
+}
+
+func (s *statusScan) noteImplicitOK() {
+	s.sawStatus = true
+	if s.committed == 0 {
+		s.committed = http.StatusOK
+	}
+	s.classifyCommitted()
+}
+
+func (s *statusScan) mergeFlags(other statusScan) {
+	s.has2xx = s.has2xx || other.has2xx
+	s.hasReject = s.hasReject || other.hasReject
+	s.sawStatus = s.sawStatus || other.sawStatus
+}
+
+func (s statusScan) documentsDefaultGET() bool {
+	if s.has2xx {
+		return true
+	}
+	if s.hasReject {
+		return false
+	}
+	return s.sawStatus
+}
+
+func methodBranchTaken(condMethod string, eq bool, candidate string) bool {
+	if eq {
+		return condMethod == candidate
+	}
+	return condMethod != candidate
+}
+
+func (in *inspector) scanStmts(stmts []ast.Stmt, candidate string) statusScan {
+	var scan statusScan
+	in.scanStmtStatuses(stmts, &scan, candidate)
+	return scan
+}
+
+func (in *inspector) isMethodRejectStmts(stmts []ast.Stmt, candidate string) bool {
+	scan := in.scanStmts(stmts, candidate)
+	return scan.hasReject && !scan.has2xx
+}
+
+func (in *inspector) branchDocumentsDefaultGET(stmts []ast.Stmt) bool {
+	return in.scanStmts(stmts, http.MethodGet).documentsDefaultGET()
+}
+
+func (in *inspector) scanStmtStatuses(stmts []ast.Stmt, scan *statusScan, candidate string) {
+	for _, stmt := range stmts {
+		in.scanStmtStatus(stmt, scan, candidate)
+	}
+}
+
+func (in *inspector) scanStmtStatus(stmt ast.Stmt, scan *statusScan, candidate string) {
 	switch s := stmt.(type) {
 	case *ast.BlockStmt:
-		in.scanStmtStatuses(s.List, has2xx, hasReject)
+		in.scanStmtStatuses(s.List, scan, candidate)
 	case *ast.IfStmt:
-		if _, _, ok := in.methodEquality(s.Cond); ok {
-			if s.Else != nil {
-				in.scanStmtStatus(s.Else, has2xx, hasReject)
+		if s.Init != nil {
+			in.scanStmtStatus(s.Init, scan, candidate)
+		}
+		if method, eq, ok := in.methodEquality(s.Cond); ok {
+			if methodBranchTaken(method, eq, candidate) {
+				in.scanStmtStatus(s.Body, scan, candidate)
+			} else if s.Else != nil {
+				in.scanStmtStatus(s.Else, scan, candidate)
 			}
 			return
 		}
-		in.scanStmtStatus(s.Body, has2xx, hasReject)
+		before := *scan
+		in.scanStmtStatus(s.Body, scan, candidate)
+		thenScan := *scan
+		*scan = before
 		if s.Else != nil {
-			in.scanStmtStatus(s.Else, has2xx, hasReject)
+			in.scanStmtStatus(s.Else, scan, candidate)
+		}
+		scan.mergeFlags(thenScan)
+		if scan.committed != thenScan.committed {
+			scan.committed = 0
 		}
 	case *ast.SwitchStmt:
-		if s.Body == nil {
-			return
-		}
-		methodSwitch := in.isMethodSwitch(s)
-		for _, stmt := range s.Body.List {
-			cc, ok := stmt.(*ast.CaseClause)
-			if !ok {
-				continue
-			}
-			if cc.List == nil {
-				in.scanStmtStatuses(cc.Body, has2xx, hasReject)
-				continue
-			}
-			if !methodSwitch {
-				for _, e := range cc.List {
-					if _, _, ok := in.methodEquality(e); ok {
-						methodSwitch = true
-						break
-					}
-				}
-			}
-			if methodSwitch {
-				continue
-			}
-			in.scanStmtStatuses(cc.Body, has2xx, hasReject)
-		}
+		in.scanSwitchStatus(s, scan, candidate)
 	case *ast.ExprStmt:
-		in.scanExprStatus(s.X, has2xx, hasReject)
+		in.scanExprStatus(s.X, scan)
 	case *ast.ReturnStmt:
 		for _, r := range s.Results {
-			in.scanExprStatus(r, has2xx, hasReject)
+			in.scanExprStatus(r, scan)
 		}
 	case *ast.AssignStmt:
 		for _, rhs := range s.Rhs {
-			in.scanExprStatus(rhs, has2xx, hasReject)
+			in.scanExprStatus(rhs, scan)
 		}
 	}
 }
 
-func (in *inspector) scanExprStatus(expr ast.Expr, has2xx, hasReject *bool) {
+func (in *inspector) scanSwitchStatus(s *ast.SwitchStmt, scan *statusScan, candidate string) {
+	if s == nil || s.Body == nil {
+		return
+	}
+	if s.Init != nil {
+		in.scanStmtStatus(s.Init, scan, candidate)
+	}
+	methodSwitch := in.isMethodSwitch(s)
+	var defaultBody []ast.Stmt
+	matched := false
+	before := *scan
+	var union statusScan
+	unionSet := false
+	mergeCase := func(after statusScan) {
+		if !unionSet {
+			union = after
+			unionSet = true
+			return
+		}
+		union.mergeFlags(after)
+		if union.committed != after.committed {
+			union.committed = 0
+		}
+	}
+	for _, stmt := range s.Body.List {
+		cc, ok := stmt.(*ast.CaseClause)
+		if !ok {
+			continue
+		}
+		if cc.List == nil {
+			defaultBody = cc.Body
+			continue
+		}
+		if !methodSwitch {
+			for _, e := range cc.List {
+				if _, _, ok := in.methodEquality(e); ok {
+					methodSwitch = true
+					break
+				}
+			}
+		}
+		if methodSwitch {
+			take := false
+			for _, e := range cc.List {
+				if m, ok := in.p.methodValue(in.pkg, e); ok && m == candidate {
+					take = true
+					break
+				}
+				if m, eq, ok := in.methodEquality(e); ok && methodBranchTaken(m, eq, candidate) {
+					take = true
+					break
+				}
+			}
+			if !take {
+				continue
+			}
+			matched = true
+			tmp := before
+			in.scanStmtStatuses(cc.Body, &tmp, candidate)
+			mergeCase(tmp)
+			continue
+		}
+		tmp := before
+		in.scanStmtStatuses(cc.Body, &tmp, candidate)
+		mergeCase(tmp)
+	}
+	if methodSwitch && !matched && defaultBody != nil {
+		tmp := before
+		in.scanStmtStatuses(defaultBody, &tmp, candidate)
+		mergeCase(tmp)
+	} else if !methodSwitch && defaultBody != nil {
+		tmp := before
+		in.scanStmtStatuses(defaultBody, &tmp, candidate)
+		mergeCase(tmp)
+	}
+	if unionSet {
+		*scan = union
+	}
+}
+
+func (in *inspector) scanExprStatus(expr ast.Expr, scan *statusScan) {
 	call, ok := unparen(expr).(*ast.CallExpr)
 	if !ok {
 		return
 	}
 	sc := in.p.resolveCall(in.pkg, call)
 	if in.isImplicitOKWrite(sc) {
-		*has2xx = true
+		scan.noteImplicitOK()
 		return
 	}
 	var code int
@@ -1542,12 +1941,7 @@ func (in *inspector) scanExprStatus(expr ast.Expr, has2xx, hasReject *bool) {
 	if !okCode {
 		return
 	}
-	if code >= 200 && code < 300 {
-		*has2xx = true
-	}
-	if code == http.StatusMethodNotAllowed {
-		*hasReject = true
-	}
+	scan.noteCode(code)
 }
 
 func (in *inspector) isImplicitOKWrite(sc staticCall) bool {

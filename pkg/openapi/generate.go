@@ -235,14 +235,14 @@ func pathTemplateNames(path string) []string {
 	return names
 }
 
-func rewritePathParamNames(params []extract.Param, fromPath, toPath string) []extract.Param {
-	if fromPath == toPath || len(params) == 0 {
-		return params
+func pathParamNameMapping(fromPath, toPath string) map[string]string {
+	if fromPath == toPath {
+		return nil
 	}
 	from := pathTemplateNames(fromPath)
 	to := pathTemplateNames(toPath)
 	if len(from) != len(to) {
-		return params
+		return nil
 	}
 	mapping := make(map[string]string, len(from))
 	for i, name := range from {
@@ -251,6 +251,14 @@ func rewritePathParamNames(params []extract.Param, fromPath, toPath string) []ex
 		}
 	}
 	if len(mapping) == 0 {
+		return nil
+	}
+	return mapping
+}
+
+func rewritePathParamNames(params []extract.Param, fromPath, toPath string) []extract.Param {
+	mapping := pathParamNameMapping(fromPath, toPath)
+	if len(mapping) == 0 || len(params) == 0 {
 		return params
 	}
 	out := make([]extract.Param, 0, len(params))
