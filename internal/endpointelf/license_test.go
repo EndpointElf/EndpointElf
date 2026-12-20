@@ -109,6 +109,24 @@ func TestConfigFromFile_InvalidKeyNoPublicKey(t *testing.T) {
 	require.Contains(t, err.Error(), "public key")
 }
 
+func TestConfigFromFileWithoutLicense_SkipsInvalidAmbientKey(t *testing.T) {
+	isolateLicenseSources(t)
+	dir := t.TempDir()
+	path := filepath.Join(dir, "endpointelf.yaml")
+	require.NoError(t, os.WriteFile(path, []byte("license:\n  key: not-a-valid-token\nengine: gorilla\n"), 0o644))
+	t.Setenv("ENDPOINTELF_LICENSE_KEY", "also-not-a-valid-token")
+
+	cfg, err := ConfigFromFileWithoutLicense(path)
+	require.NoError(t, err)
+	require.Equal(t, "not-a-valid-token", cfg.License.Key)
+	require.False(t, cfg.License.Status.Licensed)
+	require.Equal(t, "gorilla", cfg.Engine)
+
+	_, err = ConfigFromFile(path)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "loading license key")
+}
+
 func TestApplyLicenseKey(t *testing.T) {
 	isolateLicenseSources(t)
 	pub, priv := mustLicenseKey(t)

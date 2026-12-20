@@ -1,6 +1,7 @@
 package openapi
 
 import (
+	"strconv"
 	"strings"
 
 	"github.com/getkin/kin-openapi/openapi3"
@@ -140,9 +141,14 @@ func (p *schemaPruner) walkSchemaRef(ref *openapi3.SchemaRef) {
 	}
 	p.markRef(ref.Ref)
 	if ref.Value == nil {
-		if name := schemaNameFromRef(ref.Ref); name != "" {
-			if sr, ok := p.schemas[name]; ok && sr != nil {
-				ref.Value = sr.Value
+		owner, pointer := schemaRefParts(ref.Ref)
+		if owner != "" {
+			if sr, ok := p.schemas[owner]; ok && sr != nil {
+				if pointer == "" {
+					ref.Value = sr.Value
+				} else {
+					ref.Value = resolveNestedSchema(sr.Value, pointer)
+				}
 			}
 		}
 	}
@@ -210,11 +216,155 @@ func (p *schemaPruner) markRef(ref string) {
 }
 
 func schemaNameFromRef(ref string) string {
-	if ref == "" {
-		return ""
+	owner, _ := schemaRefParts(ref)
+	return owner
+}
+
+func schemaRefParts(ref string) (owner, pointer string) {
+	if ref == "" || !strings.HasPrefix(ref, componentsSchemasPrefix) {
+		return "", ""
 	}
-	if strings.HasPrefix(ref, componentsSchemasPrefix) {
-		return ref[len(componentsSchemasPrefix):]
+	rest := ref[len(componentsSchemasPrefix):]
+	if rest == "" {
+		return "", ""
 	}
-	return ""
+	ownerPart, extra, found := strings.Cut(rest, "/")
+	owner = unescapeJSONPointerToken(ownerPart)
+	if owner == "" {
+		return "", ""
+	}
+	if found {
+		pointer = extra
+	}
+	return owner, pointer
+}
+
+func unescapeJSONPointerToken(s string) string {
+	s = strings.ReplaceAll(s, "~1", "/")
+	s = strings.ReplaceAll(s, "~0", "~")
+	return s
+}
+
+func resolveNestedSchema(root *openapi3.Schema, pointer string) *openapi3.Schema {
+	if root == nil {
+		return nil
+	}
+	if pointer == "" {
+		return root
+	}
+	cur := root
+	tokens := strings.Split(pointer, "/")
+	for i := 0; i < len(tokens); {
+		if cur == nil {
+			return nil
+		}
+		tok := unescapeJSONPointerToken(tokens[i])
+		i++
+		switch tok {
+		case "properties", "patternProperties", "dependentSchemas", "$defs":
+			if i >= len(tokens) {
+				return nil
+			}
+			name := unescapeJSONPointerToken(tokens[i])
+			i++
+			var m openapi3.Schemas
+			switch tok {
+			case "properties":
+				m = cur.Properties
+			case "patternProperties":
+				m = cur.PatternProperties
+			case "dependentSchemas":
+				m = cur.DependentSchemas
+			case "$defs":
+				m = cur.Defs
+			}
+			ref, ok := m[name]
+			if !ok || ref == nil {
+				return nil
+			}
+			cur = ref.Value
+		case "allOf", "oneOf", "anyOf", "prefixItems":
+			if i >= len(tokens) {
+				return nil
+			}
+			idx, err := strconv.Atoi(unescapeJSONPointerToken(tokens[i]))
+			i++
+			if err != nil || idx < 0 {
+				return nil
+			}
+			var refs openapi3.SchemaRefs
+			switch tok {
+			case "allOf":
+				refs = cur.AllOf
+			case "oneOf":
+				refs = cur.OneOf
+			case "anyOf":
+				refs = cur.AnyOf
+			case "prefixItems":
+				refs = cur.PrefixItems
+			}
+			if idx >= len(refs) || refs[idx] == nil {
+				return nil
+			}
+			cur = refs[idx].Value
+		case "items":
+			if cur.Items == nil {
+				return nil
+			}
+			cur = cur.Items.Value
+		case "additionalProperties":
+			if cur.AdditionalProperties.Schema == nil {
+				return nil
+			}
+			cur = cur.AdditionalProperties.Schema.Value
+		case "not":
+			if cur.Not == nil {
+				return nil
+			}
+			cur = cur.Not.Value
+		case "contains":
+			if cur.Contains == nil {
+				return nil
+			}
+			cur = cur.Contains.Value
+		case "propertyNames":
+			if cur.PropertyNames == nil {
+				return nil
+			}
+			cur = cur.PropertyNames.Value
+		case "if":
+			if cur.If == nil {
+				return nil
+			}
+			cur = cur.If.Value
+		case "then":
+			if cur.Then == nil {
+				return nil
+			}
+			cur = cur.Then.Value
+		case "else":
+			if cur.Else == nil {
+				return nil
+			}
+			cur = cur.Else.Value
+		case "contentSchema":
+			if cur.ContentSchema == nil {
+				return nil
+			}
+			cur = cur.ContentSchema.Value
+		case "unevaluatedItems":
+			if cur.UnevaluatedItems.Schema == nil {
+				return nil
+			}
+			cur = cur.UnevaluatedItems.Schema.Value
+		case "unevaluatedProperties":
+			if cur.UnevaluatedProperties.Schema == nil {
+				return nil
+			}
+			cur = cur.UnevaluatedProperties.Schema.Value
+		default:
+			return nil
+		}
+	}
+	return cur
 }

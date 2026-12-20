@@ -44,6 +44,24 @@ func FindConfigFilepath(flagConfigPath string) string {
 }
 
 func ConfigFromFile(path string) (Config, error) {
+	config, err := ConfigFromFileWithoutLicense(path)
+	if err != nil {
+		return config, err
+	}
+
+	lic, err := determineLicense(config.License)
+	if err != nil {
+		return config, fmt.Errorf("loading license key: %w", err)
+	}
+	config.License = lic
+	return config, nil
+}
+
+// ConfigFromFileWithoutLicense loads YAML from path without resolving or
+// verifying ambient license sources (ENDPOINTELF_LICENSE_KEY, license.key,
+// license files). License.Key and License.Filepath are the raw file values.
+// Call ApplyLicenseKey to install a selected key.
+func ConfigFromFileWithoutLicense(path string) (Config, error) {
 	var config Config
 	if path != "" {
 		fd, err := os.Open(path)
@@ -60,12 +78,6 @@ func ConfigFromFile(path string) (Config, error) {
 			config.Engine = config.AST.Engine
 		}
 	}
-
-	lic, err := determineLicense(config.License)
-	if err != nil {
-		return config, fmt.Errorf("loading license key: %w", err)
-	}
-	config.License = lic
 	return config, nil
 }
 

@@ -63,8 +63,17 @@ func Run(sourceDirs []string, options Options) error {
 	}
 
 	if res.Truncated {
-		msg := fmt.Sprintf("Generated %d of %d detected operations (free tier limit). Set ENDPOINTELF_LICENSE_KEY to unlock all %d.",
-			res.EmittedOperations, res.TotalOperations, res.TotalOperations)
+		var msg string
+		if options.Config.License.Status.Licensed {
+			msg = fmt.Sprintf("Generated %d of %d detected operations (license operation limit %d).",
+				res.EmittedOperations, res.TotalOperations, options.Config.License.MaxOperations())
+		} else {
+			msg = fmt.Sprintf("Generated %d of %d detected operations (free tier limit). Set ENDPOINTELF_LICENSE_KEY to unlock all %d.",
+				res.EmittedOperations, res.TotalOperations, res.TotalOperations)
+		}
+		if res.RetainedOperations > 0 {
+			msg += fmt.Sprintf(" %d operation(s) from the existing document were kept without being refreshed.", res.RetainedOperations)
+		}
 		w := options.Stderr
 		if w == nil {
 			w = os.Stderr
@@ -76,7 +85,11 @@ func Run(sourceDirs []string, options Options) error {
 	}
 
 	if options.Logger != nil {
-		options.Logger.Info("wrote %d operation(s) to %s", countOpenAPIRoutes(res.Document), outputFilename)
+		wrote := res.DocumentOperations
+		if wrote == 0 {
+			wrote = countOpenAPIRoutes(res.Document)
+		}
+		options.Logger.Info("wrote %d operation(s) to %s", wrote, outputFilename)
 	}
 	return nil
 }

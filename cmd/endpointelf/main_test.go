@@ -1,10 +1,17 @@
 package main
 
 import (
+	"bytes"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
+	"github.com/EndpointElf/EndpointElf/internal/license"
 	"github.com/stretchr/testify/require"
 )
 
@@ -60,4 +67,150 @@ func isolateLicenseSources(t *testing.T) {
 	t.Setenv("USERPROFILE", home)
 	t.Setenv("ENDPOINTELF_LICENSE_KEY", "")
 	t.Setenv("ENDPOINTELF_LICENSE_FILE", "")
+	t.Setenv("ENDPOINTELF_CONFIG", "")
+}
+
+func TestUpdate_VerboseRedactsLicenseKey(t *testing.T) {
+	isolateLicenseSources(t)
+	secret := "eelf1.test-secret-token-do-not-leak.signature"
+	dir := t.TempDir()
+	out := filepath.Join(dir, "openapi.yaml")
+	src := filepath.Join("..", "..", "pkg", "extract", "testdata", "gorilla", "comments")
+
+	stdout := captureStdout(t, func() {
+		_ = newApp().Run([]string{
+			"endpointelf", "--verbose", "update",
+			"--license-key", secret,
+			"--output", out,
+			"--engine", "gorilla",
+			src,
+		})
+	})
+	require.NotContains(t, stdout, secret)
+	require.Contains(t, stdout, "<redacted>")
+}
+
+func TestUpdate_LicenseKeyFlagOverridesAmbient(t *testing.T) {
+	src := filepath.Join("..", "..", "pkg", "extract", "testdata", "gorilla", "comments")
+
+	t.Run("overrides expired config key", func(t *testing.T) {
+		isolateLicenseSources(t)
+		pub, priv := mustLicenseKey(t)
+		installPublicKey(t, pub)
+		expired := mustSign(t, priv, license.Payload{Plan: "pro", MaxOperations: 0, ExpiresAt: time.Now().Add(-time.Hour).Unix()})
+		valid := mustSign(t, priv, license.Payload{Plan: "pro", MaxOperations: 0})
+		dir := t.TempDir()
+		cfg := writeConfig(t, dir, "license:\n  key: "+expired+"\nengine: gorilla\n")
+		out := filepath.Join(dir, "openapi.yaml")
+		err := newApp().Run([]string{"endpointelf", "update", "--config", cfg, "--license-key", valid, "--output", out, "--engine", "gorilla", src})
+		require.NoError(t, err)
+	})
+
+	t.Run("overrides malformed config key", func(t *testing.T) {
+		isolateLicenseSources(t)
+		pub, priv := mustLicenseKey(t)
+		installPublicKey(t, pub)
+		valid := mustSign(t, priv, license.Payload{Plan: "pro", MaxOperations: 0})
+		dir := t.TempDir()
+		cfg := writeConfig(t, dir, "license:\n  key: not-a-valid-token\nengine: gorilla\n")
+		out := filepath.Join(dir, "openapi.yaml")
+		err := newApp().Run([]string{"endpointelf", "update", "--config", cfg, "--license-key", valid, "--output", out, "--engine", "gorilla", src})
+		require.NoError(t, err)
+	})
+
+	t.Run("overrides malformed env key", func(t *testing.T) {
+		isolateLicenseSources(t)
+		pub, priv := mustLicenseKey(t)
+		installPublicKey(t, pub)
+		valid := mustSign(t, priv, license.Payload{Plan: "pro", MaxOperations: 0})
+		t.Setenv("ENDPOINTELF_LICENSE_KEY", "not-a-valid-token")
+		dir := t.TempDir()
+		out := filepath.Join(dir, "openapi.yaml")
+		err := newApp().Run([]string{"endpointelf", "update", "--license-key", valid, "--output", out, "--engine", "gorilla", src})
+		require.NoError(t, err)
+	})
+
+	t.Run("overrides expired env key", func(t *testing.T) {
+		isolateLicenseSources(t)
+		pub, priv := mustLicenseKey(t)
+		installPublicKey(t, pub)
+		expired := mustSign(t, priv, license.Payload{Plan: "pro", MaxOperations: 0, ExpiresAt: time.Now().Add(-time.Hour).Unix()})
+		valid := mustSign(t, priv, license.Payload{Plan: "pro", MaxOperations: 0})
+		t.Setenv("ENDPOINTELF_LICENSE_KEY", expired)
+		dir := t.TempDir()
+		out := filepath.Join(dir, "openapi.yaml")
+		err := newApp().Run([]string{"endpointelf", "update", "--license-key", valid, "--output", out, "--engine", "gorilla", src})
+		require.NoError(t, err)
+	})
+
+	t.Run("invalid flag key is rejected", func(t *testing.T) {
+		isolateLicenseSources(t)
+		pub, _ := mustLicenseKey(t)
+		installPublicKey(t, pub)
+		dir := t.TempDir()
+		out := filepath.Join(dir, "openapi.yaml")
+		err := newApp().Run([]string{"endpointelf", "update", "--license-key", "not-a-valid-token", "--output", out, "--engine", "gorilla", src})
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "loading license key")
+	})
+
+	t.Run("invalid config key without flag still errors", func(t *testing.T) {
+		isolateLicenseSources(t)
+		pub, _ := mustLicenseKey(t)
+		installPublicKey(t, pub)
+		dir := t.TempDir()
+		cfg := writeConfig(t, dir, "license:\n  key: not-a-valid-token\nengine: gorilla\n")
+		out := filepath.Join(dir, "openapi.yaml")
+		err := newApp().Run([]string{"endpointelf", "update", "--config", cfg, "--output", out, "--engine", "gorilla", src})
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "loading license key")
+	})
+}
+
+func captureStdout(t *testing.T, fn func()) string {
+	t.Helper()
+	r, w, err := os.Pipe()
+	require.NoError(t, err)
+	orig := os.Stdout
+	os.Stdout = w
+	var buf bytes.Buffer
+	done := make(chan struct{})
+	go func() {
+		_, _ = io.Copy(&buf, r)
+		close(done)
+	}()
+	fn()
+	_ = w.Close()
+	os.Stdout = orig
+	<-done
+	_ = r.Close()
+	return buf.String()
+}
+
+func writeConfig(t *testing.T, dir, contents string) string {
+	t.Helper()
+	path := filepath.Join(dir, "endpointelf.yaml")
+	require.NoError(t, os.WriteFile(path, []byte(contents), 0o644))
+	return path
+}
+
+func installPublicKey(t *testing.T, pub ed25519.PublicKey) {
+	t.Helper()
+	prev := license.DefaultPublicKeyBase64
+	license.DefaultPublicKeyBase64 = base64.StdEncoding.EncodeToString(pub)
+	t.Cleanup(func() { license.DefaultPublicKeyBase64 = prev })
+}
+
+func mustLicenseKey(t *testing.T) (ed25519.PublicKey, ed25519.PrivateKey) {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	return pub, priv
+}
+
+func mustSign(t *testing.T, priv ed25519.PrivateKey, payload license.Payload) string {
+	t.Helper()
+	tok, err := license.Sign(payload, priv)
+	require.NoError(t, err)
+	return tok
 }
