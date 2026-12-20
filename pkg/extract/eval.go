@@ -234,6 +234,8 @@ func constantGoValue(v constant.Value) any {
 		if f, exact := constant.Float64Val(v); exact {
 			return f
 		}
+	case constant.Unknown, constant.Complex:
+		// Not usable in route paths.
 	}
 	return nil
 }
