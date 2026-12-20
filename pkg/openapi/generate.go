@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -44,7 +45,7 @@ func FromSpec(spec *extract.Spec) *openapi3.T {
 		doc.Components.Schemas[name] = &openapi3.SchemaRef{Value: toOpenAPISchema(schema)}
 	}
 
-	for _, route := range spec.Routes {
+	for _, route := range sortRoutes(spec.Routes) {
 		addRoute(doc, route)
 	}
 	return doc
@@ -64,10 +65,11 @@ func addRoute(doc *openapi3.T, route extract.Route) {
 	if path == "" {
 		path = "/"
 	}
-	item := doc.Paths.Find(path)
+	canonical := canonicalPathKey(doc, path)
+	item := doc.Paths.Value(canonical)
 	if item == nil {
 		item = &openapi3.PathItem{}
-		doc.Paths.Set(path, item)
+		doc.Paths.Set(canonical, item)
 	}
 
 	op := &openapi3.Operation{
@@ -88,7 +90,7 @@ func addRoute(doc *openapi3.T, route extract.Route) {
 		}
 	}
 
-	for _, p := range route.Params {
+	for _, p := range rewritePathParamNames(route.Params, path, canonical) {
 		op.Parameters = append(op.Parameters, paramRef(p))
 	}
 	if route.RequestBody != nil {
@@ -118,6 +120,162 @@ func isOpenAPI30Method(method string) bool {
 	default:
 		return false
 	}
+}
+
+func sortRoutes(routes []extract.Route) []extract.Route {
+	out := append([]extract.Route(nil), routes...)
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].Path != out[j].Path {
+			return out[i].Path < out[j].Path
+		}
+		oi, oj := openAPIMethodOrder(out[i].Method), openAPIMethodOrder(out[j].Method)
+		if oi != oj {
+			return oi < oj
+		}
+		return out[i].Method < out[j].Method
+	})
+	return out
+}
+
+func openAPIMethodOrder(m string) int {
+	switch strings.ToUpper(m) {
+	case http.MethodGet:
+		return 1
+	case http.MethodHead:
+		return 2
+	case http.MethodPost:
+		return 3
+	case http.MethodPut:
+		return 4
+	case http.MethodPatch:
+		return 5
+	case http.MethodDelete:
+		return 6
+	case http.MethodOptions:
+		return 7
+	case http.MethodTrace:
+		return 8
+	default:
+		return 50
+	}
+}
+
+// canonicalPathKey returns the path key already stored on doc.Paths that has
+// the same templated shape as path. kin-openapi Paths.Find treats
+// "/files/{fileID}" and "/files/{id}" as equal, which would merge operations
+// onto a path key whose placeholder names do not match the operation
+// parameters. The first sorted route's template wins and later equivalent
+// templates are rewritten to match it.
+func canonicalPathKey(doc *openapi3.T, path string) string {
+	if doc == nil || doc.Paths == nil {
+		return path
+	}
+	if item := doc.Paths.Value(path); item != nil {
+		return path
+	}
+	shape := templatedPathShape(path)
+	if shape == "" {
+		return path
+	}
+	match := ""
+	for _, key := range doc.Paths.Keys() {
+		if templatedPathShape(key) != shape {
+			continue
+		}
+		if match == "" || key < match {
+			match = key
+		}
+	}
+	if match == "" {
+		return path
+	}
+	return match
+}
+
+func templatedPathShape(path string) string {
+	var b strings.Builder
+	i := 0
+	for i < len(path) {
+		if path[i] != '{' {
+			b.WriteByte(path[i])
+			i++
+			continue
+		}
+		end := strings.IndexByte(path[i:], '}')
+		if end < 0 {
+			b.WriteString(path[i:])
+			break
+		}
+		b.WriteString("{}")
+		i += end + 1
+	}
+	return b.String()
+}
+
+func pathTemplateNames(path string) []string {
+	var names []string
+	i := 0
+	for i < len(path) {
+		if path[i] != '{' {
+			i++
+			continue
+		}
+		end := strings.IndexByte(path[i:], '}')
+		if end < 0 {
+			break
+		}
+		inner := path[i+1 : i+end]
+		name := inner
+		if colon := strings.IndexByte(inner, ':'); colon >= 0 {
+			name = inner[:colon]
+		}
+		names = append(names, name)
+		i += end + 1
+	}
+	return names
+}
+
+func rewritePathParamNames(params []extract.Param, fromPath, toPath string) []extract.Param {
+	if fromPath == toPath || len(params) == 0 {
+		return params
+	}
+	from := pathTemplateNames(fromPath)
+	to := pathTemplateNames(toPath)
+	if len(from) != len(to) {
+		return params
+	}
+	mapping := make(map[string]string, len(from))
+	for i, name := range from {
+		if name != to[i] {
+			mapping[name] = to[i]
+		}
+	}
+	if len(mapping) == 0 {
+		return params
+	}
+	out := make([]extract.Param, 0, len(params))
+	seen := make(map[string]int, len(params))
+	for _, p := range params {
+		if p.In == extract.InPath || p.In == openapi3.ParameterInPath {
+			if next, ok := mapping[p.Name]; ok {
+				p.Name = next
+			}
+		}
+		key := p.In + "\x00" + p.Name
+		if i, ok := seen[key]; ok {
+			if out[i].Pattern == "" && p.Pattern != "" {
+				out[i].Pattern = p.Pattern
+			}
+			if out[i].Schema == nil {
+				out[i].Schema = p.Schema
+			}
+			out[i].Required = out[i].Required || p.Required
+			continue
+		}
+		seen[key] = len(out)
+		out = append(out, p)
+	}
+	return out
 }
 
 func operationID(route extract.Route) string {
