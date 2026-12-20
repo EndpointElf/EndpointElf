@@ -16,6 +16,8 @@ type licenseFile struct {
 	Key string `yaml:"key"`
 }
 
+var userHomeDir = os.UserHomeDir
+
 func determineLicense(conf License) (License, error) {
 	licenseKey := cmp.Or(
 		strings.TrimSpace(os.Getenv("ENDPOINTELF_LICENSE_KEY")),
@@ -25,11 +27,6 @@ func determineLicense(conf License) (License, error) {
 		return applyLicenseKey(conf, licenseKey)
 	}
 
-	homeDir, err := os.UserHomeDir()
-	if err != nil {
-		return conf, fmt.Errorf("resolving home directory: %w", err)
-	}
-
 	var paths []string
 	if conf.Filepath != "" {
 		paths = append(paths, conf.Filepath)
@@ -37,10 +34,12 @@ func determineLicense(conf License) (License, error) {
 	if path := strings.TrimSpace(os.Getenv("ENDPOINTELF_LICENSE_FILE")); path != "" {
 		paths = append(paths, path)
 	}
-	paths = append(paths,
-		filepath.Join(homeDir, ".endpointelf", "license.yml"),
-		filepath.Join(homeDir, ".endpointelf", "license.yaml"),
-	)
+	if homeDir, err := userHomeDir(); err == nil && homeDir != "" {
+		paths = append(paths,
+			filepath.Join(homeDir, ".endpointelf", "license.yml"),
+			filepath.Join(homeDir, ".endpointelf", "license.yaml"),
+		)
+	}
 	for _, path := range paths {
 		if _, err := os.Stat(path); err != nil {
 			continue

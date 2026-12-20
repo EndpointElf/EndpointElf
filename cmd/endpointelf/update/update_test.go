@@ -123,7 +123,9 @@ func TestRun_UnlockedLicenseKey(t *testing.T) {
 	if _, ok := os.LookupEnv("GOCACHE"); !ok {
 		t.Setenv("GOCACHE", filepath.Join(origHome, ".cache", "go-build"))
 	}
-	t.Setenv("HOME", t.TempDir())
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	t.Setenv("ENDPOINTELF_LICENSE_FILE", "")
 	t.Setenv("ENDPOINTELF_LICENSE_KEY", tok)
 

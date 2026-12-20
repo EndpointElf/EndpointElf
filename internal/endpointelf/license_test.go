@@ -132,7 +132,8 @@ func TestDetermineLicense_HomeYAML(t *testing.T) {
 	tok, err := license.Sign(license.Payload{Plan: "pro", MaxOperations: 0}, priv)
 	require.NoError(t, err)
 
-	home := os.Getenv("HOME")
+	home, err := os.UserHomeDir()
+	require.NoError(t, err)
 	require.NoError(t, os.MkdirAll(filepath.Join(home, ".endpointelf"), 0o755))
 	require.NoError(t, os.WriteFile(filepath.Join(home, ".endpointelf", "license.yml"), []byte("key: "+tok+"\n"), 0o644))
 
@@ -156,7 +157,9 @@ func isolateLicenseSources(t *testing.T) {
 	if _, ok := os.LookupEnv("GOCACHE"); !ok {
 		t.Setenv("GOCACHE", filepath.Join(origHome, ".cache", "go-build"))
 	}
-	t.Setenv("HOME", t.TempDir())
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	t.Setenv("ENDPOINTELF_LICENSE_KEY", "")
 	t.Setenv("ENDPOINTELF_LICENSE_FILE", "")
 }
@@ -173,6 +176,27 @@ func mustLicenseKey(t *testing.T) (ed25519.PublicKey, ed25519.PrivateKey) {
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	require.NoError(t, err)
 	return pub, priv
+}
+
+func TestDetermineLicense_NoHomeDir(t *testing.T) {
+	isolateLicenseSources(t)
+	prev := userHomeDir
+	userHomeDir = func() (string, error) {
+		return "", os.ErrNotExist
+	}
+	t.Cleanup(func() { userHomeDir = prev })
+
+	cfg, err := ConfigFromFile("")
+	require.NoError(t, err)
+	require.Equal(t, LicenseFree, cfg.License.Level)
+	require.Equal(t, license.DefaultFreeMaxOperations, cfg.License.MaxOperations())
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "license.yml")
+	require.NoError(t, os.WriteFile(path, []byte("key: not-a-token\n"), 0o644))
+	t.Setenv("ENDPOINTELF_LICENSE_FILE", path)
+	_, err = ConfigFromFile("")
+	require.Error(t, err, "ENDPOINTELF_LICENSE_FILE must still be checked when home lookup fails")
 }
 
 func TestLicenseExpiredFile(t *testing.T) {
