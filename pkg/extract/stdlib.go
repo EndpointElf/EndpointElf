@@ -41,13 +41,10 @@ func (p *Program) detectStdlib(schemas map[string]*Schema) []Route {
 				if len(sc.Args) < 2 {
 					return true
 				}
-				pattern, ok := p.stringValue(pkg, sc.Args[0])
+				pattern, ok := p.resolveRoutePath(pkg, file, sc.Args[0], call.Pos())
 				if !ok {
-					env := localEnvAround(pkg, file, call.Pos())
-					pattern, ok = p.stringValueEnv(pkg, sc.Args[0], env)
-					if !ok {
-						return true
-					}
+					p.warnUnresolvedPath(call.Pos(), sc.Args[0])
+					return true
 				}
 				mux := p.stdlibMuxKey(pkg, call)
 				handler := sc.Args[1]

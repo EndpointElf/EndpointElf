@@ -11,8 +11,10 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/tools/go/packages"
 
+	_ "github.com/alecthomas/kingpin/v2"
 	_ "github.com/gin-gonic/gin"
 	_ "github.com/gorilla/mux"
+	_ "github.com/spf13/pflag"
 )
 
 func TestExtract_StdlibBasic(t *testing.T) {

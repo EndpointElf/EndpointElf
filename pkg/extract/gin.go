@@ -102,6 +102,12 @@ func (p *Program) routesFromGinCall(pkg *packages.Package, file *ast.File, call 
 		}
 		return p.stringValueEnv(pkg, sc.Args[i], env)
 	}
+	pathArg := func(i int) ast.Expr {
+		if i >= len(sc.Args) {
+			return nil
+		}
+		return sc.Args[i]
+	}
 
 	var (
 		methods  []string
@@ -114,6 +120,7 @@ func (p *Program) routesFromGinCall(pkg *packages.Package, file *ast.File, call 
 	case "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS":
 		relPath, ok = strArg(0)
 		if !ok {
+			p.warnUnresolvedPath(call.Pos(), pathArg(0))
 			return nil
 		}
 		methods = []string{sc.Name}
@@ -123,6 +130,7 @@ func (p *Program) routesFromGinCall(pkg *packages.Package, file *ast.File, call 
 	case "Any":
 		relPath, ok = strArg(0)
 		if !ok {
+			p.warnUnresolvedPath(call.Pos(), pathArg(0))
 			return nil
 		}
 		methods = append([]string(nil), ginAnyMethods...)
@@ -135,7 +143,11 @@ func (p *Program) routesFromGinCall(pkg *packages.Package, file *ast.File, call 
 		}
 		method, mok := p.methodValue(pkg, sc.Args[0])
 		relPath, ok = strArg(1)
-		if !mok || !ok || method == "" {
+		if !ok {
+			p.warnUnresolvedPath(call.Pos(), pathArg(1))
+			return nil
+		}
+		if !mok || method == "" {
 			return nil
 		}
 		methods = []string{method}
@@ -148,7 +160,11 @@ func (p *Program) routesFromGinCall(pkg *packages.Package, file *ast.File, call 
 		}
 		methods = p.ginMatchMethods(pkg, sc.Args[0])
 		relPath, ok = strArg(1)
-		if !ok || len(methods) == 0 {
+		if !ok {
+			p.warnUnresolvedPath(call.Pos(), pathArg(1))
+			return nil
+		}
+		if len(methods) == 0 {
 			return nil
 		}
 		if len(sc.Args) > 2 {
@@ -157,6 +173,7 @@ func (p *Program) routesFromGinCall(pkg *packages.Package, file *ast.File, call 
 	case "Static", "StaticFS":
 		relPath, ok = strArg(0)
 		if !ok {
+			p.warnUnresolvedPath(call.Pos(), pathArg(0))
 			return nil
 		}
 		methods = []string{http.MethodGet, http.MethodHead}
@@ -164,6 +181,7 @@ func (p *Program) routesFromGinCall(pkg *packages.Package, file *ast.File, call 
 	case "StaticFile", "StaticFileFS":
 		relPath, ok = strArg(0)
 		if !ok {
+			p.warnUnresolvedPath(call.Pos(), pathArg(0))
 			return nil
 		}
 		methods = []string{http.MethodGet, http.MethodHead}
@@ -184,6 +202,7 @@ func (p *Program) routesFromGinCall(pkg *packages.Package, file *ast.File, call 
 	var routes []Route
 	for _, ref := range p.routerRefsOf(pkg, sc.RecvExpr) {
 		if ref.unresolved {
+			p.warnUnresolvedPath(call.Pos(), sc.RecvExpr)
 			continue
 		}
 		full := joinGinPaths(ginTemplateOfState(ref), relPath)
@@ -218,6 +237,7 @@ func (p *Program) ginStaticRoutes(pkg *packages.Package, file *ast.File, call *a
 	var routes []Route
 	for _, ref := range p.routerRefsOf(pkg, recv) {
 		if ref.unresolved {
+			p.warnUnresolvedPath(call.Pos(), recv)
 			continue
 		}
 		base := joinGinPaths(ginTemplateOfState(ref), relPath)

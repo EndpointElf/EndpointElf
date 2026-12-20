@@ -80,6 +80,7 @@ func FromSpecWithOptions(spec *extract.Spec, maxOperations int) GenerateResult {
 		EmittedOperations:  emitted,
 		Truncated:          truncated,
 		DocumentOperations: emitted,
+		Warnings:           append([]string(nil), spec.Warnings...),
 	}
 }
 

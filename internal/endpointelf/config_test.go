@@ -33,6 +33,24 @@ engine: gorilla
 	require.Equal(t, "gorilla", cfg.Engine)
 }
 
+func TestConfigFromFile_ExcludeIncludePaths(t *testing.T) {
+	isolateLicenseSources(t)
+	dir := t.TempDir()
+	path := filepath.Join(dir, "endpointelf.yaml")
+	require.NoError(t, os.WriteFile(path, []byte(`
+excludePaths:
+  - vendor
+  - third_party
+includePaths:
+  - e2e/production
+`), 0o644))
+
+	cfg, err := ConfigFromFile(path)
+	require.NoError(t, err)
+	require.Equal(t, []string{"vendor", "third_party"}, cfg.ExcludePaths)
+	require.Equal(t, []string{"e2e/production"}, cfg.IncludePaths)
+}
+
 func TestConfigFromFile_LegacyASTEngine(t *testing.T) {
 	isolateLicenseSources(t)
 	dir := t.TempDir()

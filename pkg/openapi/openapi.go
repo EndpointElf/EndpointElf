@@ -43,6 +43,7 @@ type GenerateResult struct {
 	DocumentOperations  int
 	RetainedOperations  int
 	RefreshedOperations int
+	Warnings            []string
 }
 
 // Generate extracts routes from sourceDirs and returns an OpenAPI document.

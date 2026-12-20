@@ -1,24 +1,40 @@
 package extract
 
 import (
+	"fmt"
 	"go/ast"
 	"go/constant"
+	"go/printer"
 	"go/token"
 	"go/types"
+	"path"
+	"path/filepath"
 	"strconv"
 	"strings"
 
 	"golang.org/x/tools/go/packages"
 )
 
+const maxStringDepth = 32
+
 func (p *Program) stringValue(pkg *packages.Package, expr ast.Expr) (string, bool) {
 	return p.stringValueEnv(pkg, expr, nil)
 }
 
 func (p *Program) stringValueEnv(pkg *packages.Package, expr ast.Expr, env map[string]string) (string, bool) {
-	if expr == nil {
+	return p.evalString(pkg, expr, env, nil, 0)
+}
+
+func (p *Program) resolveRoutePath(pkg *packages.Package, file *ast.File, expr ast.Expr, pos token.Pos) (string, bool) {
+	env := localEnvAround(pkg, file, pos)
+	return p.stringValueEnv(pkg, expr, env)
+}
+
+func (p *Program) evalString(pkg *packages.Package, expr ast.Expr, env map[string]string, visiting map[types.Object]bool, depth int) (string, bool) {
+	if expr == nil || pkg == nil || depth > maxStringDepth {
 		return "", false
 	}
+	expr = unparen(expr)
 	if tv, ok := pkg.TypesInfo.Types[expr]; ok && tv.Value != nil && tv.Value.Kind() == constant.String {
 		return constant.StringVal(tv.Value), true
 	}
@@ -29,57 +45,390 @@ func (p *Program) stringValueEnv(pkg *packages.Package, expr ast.Expr, env map[s
 			return s, err == nil
 		}
 	case *ast.Ident:
-		if env != nil {
-			if s, ok := env[e.Name]; ok {
-				return s, true
-			}
-		}
-		if obj := pkg.TypesInfo.ObjectOf(e); obj != nil {
-			if c, ok := obj.(*types.Const); ok && c.Val().Kind() == constant.String {
-				return constant.StringVal(c.Val()), true
-			}
-		}
+		return p.evalIdentString(pkg, e, env, visiting, depth)
 	case *ast.SelectorExpr:
-		if obj := pkg.TypesInfo.ObjectOf(e.Sel); obj != nil {
-			if c, ok := obj.(*types.Const); ok && c.Val().Kind() == constant.String {
-				return constant.StringVal(c.Val()), true
-			}
-		}
+		return p.evalObjectString(pkg, p.objectOf(pkg, e), env, visiting, depth)
 	case *ast.BinaryExpr:
 		if e.Op == token.ADD {
-			left, ok1 := p.stringValueEnv(pkg, e.X, env)
-			right, ok2 := p.stringValueEnv(pkg, e.Y, env)
+			left, ok1 := p.evalString(pkg, e.X, env, visiting, depth+1)
+			right, ok2 := p.evalString(pkg, e.Y, env, visiting, depth+1)
 			if ok1 && ok2 {
 				return left + right, true
 			}
 		}
-	case *ast.CallExpr:
-		if p.isFmtSprintf(pkg, e) && len(e.Args) >= 1 {
-			// Only fold sprintf when every arg after the format is a known string.
-			format, ok := p.stringValueEnv(pkg, e.Args[0], env)
-			if !ok || strings.Contains(format, "%") && !sprintfAllLiteral(format) {
-				return "", false
-			}
-			if !strings.Contains(format, "%") && len(e.Args) == 1 {
-				return format, true
-			}
+	case *ast.StarExpr:
+		return p.evalString(pkg, e.X, env, visiting, depth+1)
+	case *ast.UnaryExpr:
+		if e.Op == token.MUL {
+			return p.evalString(pkg, e.X, env, visiting, depth+1)
 		}
+	case *ast.CallExpr:
+		return p.evalCallString(pkg, e, env, visiting, depth)
 	case *ast.ParenExpr:
-		return p.stringValueEnv(pkg, e.X, env)
+		return p.evalString(pkg, e.X, env, visiting, depth)
 	}
 	return "", false
 }
 
-func (p *Program) isFmtSprintf(pkg *packages.Package, call *ast.CallExpr) bool {
-	sel, ok := call.Fun.(*ast.SelectorExpr)
-	if !ok || sel.Sel.Name != "Sprintf" {
-		return false
+func (p *Program) evalIdentString(pkg *packages.Package, id *ast.Ident, env map[string]string, visiting map[types.Object]bool, depth int) (string, bool) {
+	if env != nil {
+		if s, ok := env[id.Name]; ok {
+			return s, true
+		}
 	}
-	return p.isPkgName(pkg, sel.X, "fmt")
+	obj := pkg.TypesInfo.ObjectOf(id)
+	return p.evalObjectString(pkg, obj, env, visiting, depth)
 }
 
-func sprintfAllLiteral(format string) bool {
-	return !strings.ContainsRune(format, '%')
+func (p *Program) evalObjectString(pkg *packages.Package, obj types.Object, env map[string]string, visiting map[types.Object]bool, depth int) (string, bool) {
+	if obj == nil {
+		return "", false
+	}
+	if c, ok := obj.(*types.Const); ok && c.Val().Kind() == constant.String {
+		return constant.StringVal(c.Val()), true
+	}
+	if s, ok := p.flagDefaults[obj]; ok {
+		return s, true
+	}
+	rhs, ok := p.varInits[obj]
+	if !ok {
+		return "", false
+	}
+	if visiting == nil {
+		visiting = make(map[types.Object]bool)
+	}
+	if visiting[obj] {
+		return "", false
+	}
+	visiting[obj] = true
+	initPkg := pkg
+	if op := p.pkgOf(obj); op != nil {
+		initPkg = op
+	}
+	s, ok := p.evalString(initPkg, rhs, nil, visiting, depth+1)
+	delete(visiting, obj)
+	return s, ok
+}
+
+func (p *Program) evalCallString(pkg *packages.Package, call *ast.CallExpr, env map[string]string, visiting map[types.Object]bool, depth int) (string, bool) {
+	sc := p.resolveCall(pkg, call)
+	if s, ok := p.evalKnownStringCall(pkg, call, sc, env, visiting, depth); ok {
+		return s, true
+	}
+	if s, ok := p.evalFlagStringCall(pkg, call, sc, env, visiting, depth); ok {
+		return s, true
+	}
+	if s, ok := p.evalKingpinStringCall(pkg, call, sc, env, visiting, depth); ok {
+		return s, true
+	}
+	return p.evalHelperStringCall(pkg, call, env, visiting, depth)
+}
+
+func (p *Program) evalKnownStringCall(pkg *packages.Package, call *ast.CallExpr, sc staticCall, env map[string]string, visiting map[types.Object]bool, depth int) (string, bool) {
+	switch {
+	case p.callIs(pkg, call, sc, pkgStdPath, "Join") || p.callIs(pkg, call, sc, pkgFilepath, "Join"):
+		parts := make([]string, 0, len(call.Args))
+		for _, a := range call.Args {
+			s, ok := p.evalString(pkg, a, env, visiting, depth+1)
+			if !ok {
+				return "", false
+			}
+			parts = append(parts, s)
+		}
+		return path.Join(parts...), true
+	case p.callIs(pkg, call, sc, pkgFilepath, "ToSlash"):
+		if len(call.Args) != 1 {
+			return "", false
+		}
+		s, ok := p.evalString(pkg, call.Args[0], env, visiting, depth+1)
+		if !ok {
+			return "", false
+		}
+		return filepath.ToSlash(s), true
+	case p.callIs(pkg, call, sc, pkgStrings, "TrimRight") ||
+		p.callIs(pkg, call, sc, pkgStrings, "TrimLeft") ||
+		p.callIs(pkg, call, sc, pkgStrings, "Trim") ||
+		p.callIs(pkg, call, sc, pkgStrings, "TrimSuffix") ||
+		p.callIs(pkg, call, sc, pkgStrings, "TrimPrefix"):
+		if len(call.Args) < 2 {
+			return "", false
+		}
+		s, ok1 := p.evalString(pkg, call.Args[0], env, visiting, depth+1)
+		cut, ok2 := p.evalString(pkg, call.Args[1], env, visiting, depth+1)
+		if !ok1 || !ok2 {
+			return "", false
+		}
+		switch sc.Name {
+		case "TrimRight":
+			return strings.TrimRight(s, cut), true
+		case "TrimLeft":
+			return strings.TrimLeft(s, cut), true
+		case "Trim":
+			return strings.Trim(s, cut), true
+		case "TrimSuffix":
+			return strings.TrimSuffix(s, cut), true
+		case "TrimPrefix":
+			return strings.TrimPrefix(s, cut), true
+		}
+	case p.callIs(pkg, call, sc, pkgFmt, "Sprintf"):
+		return p.evalSprintf(pkg, call, env, visiting, depth)
+	}
+	return "", false
+}
+
+func (p *Program) evalSprintf(pkg *packages.Package, call *ast.CallExpr, env map[string]string, visiting map[types.Object]bool, depth int) (string, bool) {
+	if len(call.Args) < 1 {
+		return "", false
+	}
+	format, ok := p.evalString(pkg, call.Args[0], env, visiting, depth+1)
+	if !ok {
+		return "", false
+	}
+	args := make([]any, 0, len(call.Args)-1)
+	for _, a := range call.Args[1:] {
+		if tv, ok := pkg.TypesInfo.Types[a]; ok && tv.Value != nil {
+			if v := constantGoValue(tv.Value); v != nil {
+				args = append(args, v)
+				continue
+			}
+		}
+		if s, ok := p.evalString(pkg, a, env, visiting, depth+1); ok {
+			args = append(args, s)
+			continue
+		}
+		if n, ok := p.intValue(pkg, a); ok {
+			args = append(args, n)
+			continue
+		}
+		return "", false
+	}
+	return sprintfSafe(format, args)
+}
+
+func sprintfSafe(format string, args []any) (out string, ok bool) {
+	defer func() {
+		if recover() != nil {
+			out, ok = "", false
+		}
+	}()
+	return fmt.Sprintf(format, args...), true
+}
+
+func constantGoValue(v constant.Value) any {
+	if v == nil {
+		return nil
+	}
+	switch v.Kind() {
+	case constant.String:
+		return constant.StringVal(v)
+	case constant.Bool:
+		return constant.BoolVal(v)
+	case constant.Int:
+		if n, ok := constantToInt(v); ok {
+			return n
+		}
+		if i, exact := constant.Int64Val(v); exact {
+			return i
+		}
+	case constant.Float:
+		if f, exact := constant.Float64Val(v); exact {
+			return f
+		}
+	}
+	return nil
+}
+
+func (p *Program) evalFlagStringCall(pkg *packages.Package, call *ast.CallExpr, sc staticCall, env map[string]string, visiting map[types.Object]bool, depth int) (string, bool) {
+	if !isFlagOrPflagPkg(sc.PkgPath) && sc.PkgPath != "" {
+		return "", false
+	}
+	if sc.Name != "String" {
+		return "", false
+	}
+	if sc.PkgPath == "" && !p.callIs(pkg, call, sc, pkgFlag, "String") && !p.callIs(pkg, call, sc, pkgPflag, "String") {
+		return "", false
+	}
+	if len(call.Args) < 2 {
+		return "", false
+	}
+	return p.evalString(pkg, call.Args[1], env, visiting, depth+1)
+}
+
+func (p *Program) evalKingpinStringCall(pkg *packages.Package, call *ast.CallExpr, sc staticCall, env map[string]string, visiting map[types.Object]bool, depth int) (string, bool) {
+	if sc.Name != "String" || !isKingpinPkg(sc.PkgPath) {
+		return "", false
+	}
+	return p.kingpinDefault(pkg, call, env, visiting, depth)
+}
+
+func (p *Program) kingpinDefault(pkg *packages.Package, call *ast.CallExpr, env map[string]string, visiting map[types.Object]bool, depth int) (string, bool) {
+	var (
+		def         string
+		seenDefault bool
+		defaultOK   = true
+		sawKingpin  bool
+	)
+	for call != nil {
+		sc := p.resolveCall(pkg, call)
+		if isKingpinPkg(sc.PkgPath) {
+			sawKingpin = true
+		}
+		if sc.Name == "Default" {
+			seenDefault = true
+			if len(sc.Args) < 1 {
+				defaultOK = false
+			} else if s, ok := p.evalString(pkg, sc.Args[0], env, visiting, depth+1); ok {
+				def = s
+			} else {
+				defaultOK = false
+			}
+		}
+		recv := unparen(sc.RecvExpr)
+		next, ok := recv.(*ast.CallExpr)
+		if !ok {
+			break
+		}
+		call = next
+	}
+	if !sawKingpin {
+		return "", false
+	}
+	if seenDefault && !defaultOK {
+		return "", false
+	}
+	return def, true
+}
+
+func (p *Program) evalHelperStringCall(pkg *packages.Package, call *ast.CallExpr, env map[string]string, visiting map[types.Object]bool, depth int) (string, bool) {
+	obj := p.objectOf(pkg, call.Fun)
+	fn, ok := obj.(*types.Func)
+	if !ok {
+		return "", false
+	}
+	sig, ok := fn.Type().(*types.Signature)
+	if !ok || sig.Recv() != nil || sig.Results() == nil || sig.Results().Len() != 1 {
+		return "", false
+	}
+	if !isStringType(sig.Results().At(0).Type()) {
+		return "", false
+	}
+	if fn.Pkg() != nil {
+		switch fn.Pkg().Path() {
+		case pkgStdPath, pkgFilepath, pkgStrings, pkgFmt, pkgFlag, pkgPflag:
+			return "", false
+		}
+		if isKingpinPkg(fn.Pkg().Path()) {
+			return "", false
+		}
+	}
+	if visiting == nil {
+		visiting = make(map[types.Object]bool)
+	}
+	if visiting[fn] {
+		return "", false
+	}
+	pkg2, decl := p.findFuncDecl(fn)
+	if decl == nil || decl.Body == nil {
+		return "", false
+	}
+	if pkg2 == nil {
+		pkg2 = pkg
+	}
+	visiting[fn] = true
+	defer delete(visiting, fn)
+
+	newEnv := copyEnv(env)
+	var names []string
+	if decl.Type != nil && decl.Type.Params != nil {
+		for _, field := range decl.Type.Params.List {
+			for _, n := range field.Names {
+				names = append(names, n.Name)
+			}
+		}
+	}
+	for i, arg := range call.Args {
+		if i >= len(names) {
+			break
+		}
+		if names[i] == "" || names[i] == "_" {
+			continue
+		}
+		if s, ok := p.evalString(pkg, arg, env, visiting, depth+1); ok {
+			newEnv[names[i]] = s
+		}
+	}
+
+	var (
+		result    string
+		have      bool
+		failed    bool
+		different bool
+	)
+	forEachTopReturn(decl.Body, func(ret *ast.ReturnStmt) {
+		if failed || different || len(ret.Results) != 1 {
+			if len(ret.Results) != 1 {
+				failed = true
+			}
+			return
+		}
+		s, ok := p.evalString(pkg2, ret.Results[0], newEnv, visiting, depth+1)
+		if !ok {
+			failed = true
+			return
+		}
+		if !have {
+			result = s
+			have = true
+			return
+		}
+		if s != result {
+			different = true
+		}
+	})
+	if failed || different || !have {
+		return "", false
+	}
+	return result, true
+}
+
+func forEachTopReturn(body *ast.BlockStmt, fn func(*ast.ReturnStmt)) {
+	if body == nil {
+		return
+	}
+	ast.Inspect(body, func(n ast.Node) bool {
+		switch x := n.(type) {
+		case *ast.FuncLit:
+			return false
+		case *ast.ReturnStmt:
+			fn(x)
+		}
+		return true
+	})
+}
+
+func copyEnv(env map[string]string) map[string]string {
+	out := make(map[string]string, len(env)+4)
+	for k, v := range env {
+		out[k] = v
+	}
+	return out
+}
+
+func (p *Program) callIs(pkg *packages.Package, call *ast.CallExpr, sc staticCall, pkgPath, name string) bool {
+	if sc.Name != name {
+		return false
+	}
+	if sc.PkgPath == pkgPath {
+		return true
+	}
+	if sc.PkgPath != "" {
+		return false
+	}
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok {
+		return false
+	}
+	return p.isPkgName(pkg, sel.X, pkgPath)
 }
 
 func localStringEnv(fn ast.Node) map[string]string {
@@ -130,6 +479,17 @@ func localStringEnv(fn ast.Node) map[string]string {
 		return true
 	})
 	return env
+}
+
+func exprString(fset *token.FileSet, expr ast.Expr) string {
+	if expr == nil || fset == nil {
+		return ""
+	}
+	var buf strings.Builder
+	if err := printer.Fprint(&buf, fset, expr); err != nil {
+		return ""
+	}
+	return strings.Join(strings.Fields(buf.String()), " ")
 }
 
 func commentBefore(file *ast.File, pos token.Pos, fset *token.FileSet) string {

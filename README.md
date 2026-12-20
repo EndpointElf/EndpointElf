@@ -37,6 +37,12 @@ If the output file already exists it is used as the base document so hand-edited
 baseDocument: existing.yaml
 outputPath: api.yaml
 engine: auto   # auto | stdlib | gorilla | gin
+
+# Directories to skip, relative to the analyzed path (prefixes or globs).
+excludePaths: []
+# Directories to keep even if default skip rules would omit them
+# (e2e/, test/, tests/, testing/, testutil/, examples/, ...).
+includePaths: []
 ```
 
 ## How it works

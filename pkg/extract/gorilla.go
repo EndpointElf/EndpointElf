@@ -157,18 +157,24 @@ func (p *Program) looksLikeMuxRecv(pkg *packages.Package, expr ast.Expr) bool {
 }
 
 type gorillaChain struct {
-	methods []string
-	path    string
-	headers []Param
-	queries []Param
-	name    string
-	handler ast.Expr
+	methods  []string
+	path     string
+	pathOK   bool
+	pathExpr ast.Expr
+	headers  []Param
+	queries  []Param
+	name     string
+	handler  ast.Expr
 }
 
 func (p *Program) routesFromGorillaCall(pkg *packages.Package, file *ast.File, call *ast.CallExpr, schemas map[string]*Schema) []Route {
-	var chain gorillaChain
+	chain := gorillaChain{pathOK: true}
 	p.fillGorillaChain(pkg, call, &chain)
 	if chain.handler == nil {
+		return nil
+	}
+	if !chain.pathOK {
+		p.warnUnresolvedPath(call.Pos(), chain.pathExpr)
 		return nil
 	}
 
@@ -178,6 +184,10 @@ func (p *Program) routesFromGorillaCall(pkg *packages.Package, file *ast.File, c
 
 	var routes []Route
 	for _, ref := range p.routerRefsOf(pkg, p.muxChainRoot(pkg, call)) {
+		if ref.unresolved {
+			p.warnUnresolvedPath(call.Pos(), chain.pathExpr)
+			continue
+		}
 		full := joinPaths(templateOfState(ref), chain.path)
 		if full == "" {
 			full = "/"
@@ -283,6 +293,9 @@ func (p *Program) fillGorillaChain(pkg *packages.Package, expr ast.Expr, chain *
 		// already stored on the route (subrouter prefix or an earlier segment).
 		if s, ok := strArg(0); ok {
 			chain.path = joinPaths(chain.path, s)
+		} else if len(sc.Args) > 0 {
+			chain.pathOK = false
+			chain.pathExpr = sc.Args[0]
 		}
 	case "HandleFunc", "Handle":
 		// Router.HandleFunc(path, handler) / Router.Handle(path, handler).
@@ -290,6 +303,9 @@ func (p *Program) fillGorillaChain(pkg *packages.Package, expr ast.Expr, chain *
 		if len(sc.Args) >= 2 {
 			if s, ok := strArg(0); ok {
 				chain.path = joinPaths(chain.path, s)
+			} else {
+				chain.pathOK = false
+				chain.pathExpr = sc.Args[0]
 			}
 			chain.handler = sc.Args[1]
 		} else if len(sc.Args) == 1 && chain.handler == nil {

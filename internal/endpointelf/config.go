@@ -19,6 +19,13 @@ type Config struct {
 
 	License License `yaml:"license"`
 
+	// ExcludePaths are prefixes or globs relative to the analyzed directory.
+	// Matching packages are skipped during extraction.
+	ExcludePaths []string `yaml:"excludePaths"`
+	// IncludePaths re-includes directories that default skip rules would omit
+	// (for example e2e/, examples/, or testutil/).
+	IncludePaths []string `yaml:"includePaths"`
+
 	// Deprecated fields are accepted so older config files still parse.
 	AI     yaml.Node `yaml:"ai,omitempty"`
 	AST    AST       `yaml:"ast,omitempty"`
