@@ -13,7 +13,16 @@ import (
 )
 
 // FromSpec converts an extracted route spec into an OpenAPI 3 document.
+// Operation emission is unlimited (MaxOperations: 0).
 func FromSpec(spec *extract.Spec) *openapi3.T {
+	return FromSpecWithOptions(spec, 0).Document
+}
+
+// FromSpecWithOptions converts an extracted route spec into an OpenAPI 3
+// document, optionally emitting only the first maxOperations unique valid
+// operations after deterministic sorting and canonical path deduplication.
+// maxOperations <= 0 means unlimited and preserves FromSpec behavior.
+func FromSpecWithOptions(spec *extract.Spec, maxOperations int) GenerateResult {
 	if spec == nil {
 		spec = &extract.Spec{}
 	}
@@ -45,10 +54,73 @@ func FromSpec(spec *extract.Spec) *openapi3.T {
 		doc.Components.Schemas[name] = &openapi3.SchemaRef{Value: toOpenAPISchema(schema)}
 	}
 
-	for _, route := range sortRoutes(spec.Routes) {
-		addRoute(doc, route)
+	sorted := sortRoutes(spec.Routes)
+	unique := uniqueValidOperations(sorted)
+	total := len(unique)
+
+	truncated := maxOperations > 0 && total > maxOperations
+	emitted := total
+	if truncated {
+		emitted = maxOperations
+		for _, op := range unique[:maxOperations] {
+			if doc.Paths.Value(op.canonical) == nil {
+				doc.Paths.Set(op.canonical, &openapi3.PathItem{})
+			}
+			addRoute(doc, op.route)
+		}
+		pruneUnusedSchemas(doc)
+	} else {
+		for _, route := range sorted {
+			addRoute(doc, route)
+		}
 	}
-	return doc
+	return GenerateResult{
+		Document:           doc,
+		TotalOperations:    total,
+		EmittedOperations:  emitted,
+		Truncated:          truncated,
+		DocumentOperations: emitted,
+	}
+}
+
+// uniqueOperation is one canonical path+method after dedup. Order is first
+// occurrence; route is the last duplicate so capped emission matches unlimited
+// PathItem.SetOperation last-wins. canonical is the first occurrence's path key.
+type uniqueOperation struct {
+	route     extract.Route
+	canonical string
+}
+
+// uniqueValidOperations returns the first occurrence of each unique canonical
+// path+method pair, in sorted order, skipping methods that are not valid
+// OpenAPI 3.0 PathItem operations. Later duplicates replace the stored route
+// so the last duplicate's content wins.
+func uniqueValidOperations(sorted []extract.Route) []uniqueOperation {
+	scratch := &openapi3.T{Paths: openapi3.NewPaths()}
+	seen := make(map[string]int, len(sorted))
+	out := make([]uniqueOperation, 0, len(sorted))
+	for _, route := range sorted {
+		method := strings.ToUpper(route.Method)
+		if !isOpenAPI30Method(method) {
+			continue
+		}
+		path := route.Path
+		if path == "" {
+			path = "/"
+		}
+		canonical := canonicalPathKey(scratch, path)
+		id := canonical + "\x00" + method
+		if i, ok := seen[id]; ok {
+			out[i].route = route
+			continue
+		}
+		seen[id] = len(out)
+		if scratch.Paths.Value(canonical) == nil {
+			scratch.Paths.Set(canonical, &openapi3.PathItem{})
+		}
+		out = append(out, uniqueOperation{route: route, canonical: canonical})
+	}
+	return out
 }
 
 func addRoute(doc *openapi3.T, route extract.Route) {

@@ -40,9 +40,14 @@ examples:
 clean:
 	@rm -rf ./bin/ ./tmp/ coverage.txt misspell* staticcheck lint-project.sh
 
+LICENSE_PUBLIC_KEY_LDFLAGS :=
+ifneq ($(ENDPOINTELF_LICENSE_PUBLIC_KEY),)
+LICENSE_PUBLIC_KEY_LDFLAGS := -X github.com/EndpointElf/EndpointElf/internal/license.DefaultPublicKeyBase64=$(ENDPOINTELF_LICENSE_PUBLIC_KEY)
+endif
+
 .PHONY: dist
 dist: clean
-	go build -ldflags "-X github.com/EndpointElf/EndpointElf.GitTag=$(GIT_TAG)" -o ./bin/endpointelf github.com/EndpointElf/EndpointElf/cmd/endpointelf
+	go build -ldflags "-X github.com/EndpointElf/EndpointElf.GitTag=$(GIT_TAG) $(LICENSE_PUBLIC_KEY_LDFLAGS)" -o ./bin/endpointelf github.com/EndpointElf/EndpointElf/cmd/endpointelf
 	zip ./bin/EndpointElf_$(OS)_$(ARCH)_$(TAG).zip ./bin/endpointelf
 	rm -f ./bin/endpointelf
 

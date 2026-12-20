@@ -4,37 +4,147 @@ package openapi
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/EndpointElf/EndpointElf/pkg/extract"
 	"github.com/getkin/kin-openapi/openapi3"
 )
 
+// GenerateOptions controls extraction, merge, and the operation cap.
+// MaxOperations 0 means unlimited (backwards compatible with Generate).
+//
+// The operation cap limits operations generated from source in this run.
+// Operations preserved from a base document by MergePreserving are retained
+// as-is and are not refreshed; they do not count against the cap.
+type GenerateOptions struct {
+	Extract       extract.Options
+	BaseFilename  string
+	MaxOperations int
+}
+
+// GenerateResult is the document produced by GenerateWithOptions plus cap and
+// merge metadata.
+//
+// TotalOperations is the number of unique valid operations detected from
+// source. EmittedOperations is the number generated from source this run
+// (after the cap). Truncated is true when some detected source operations
+// were not regenerated because of the cap.
+//
+// After a merge, DocumentOperations is the number of operations in the final
+// document, which can exceed EmittedOperations when base-only operations are
+// retained. RetainedOperations counts operations carried over from the base
+// and not regenerated this run. RefreshedOperations counts operations that
+// existed in the base and were regenerated from source this run.
+type GenerateResult struct {
+	Document            *openapi3.T
+	TotalOperations     int
+	EmittedOperations   int
+	Truncated           bool
+	DocumentOperations  int
+	RetainedOperations  int
+	RefreshedOperations int
+}
+
 // Generate extracts routes from sourceDirs and returns an OpenAPI document.
 // If baseFilename is not empty, hand-edited fields from that document are kept.
+// Operation emission is unlimited (MaxOperations: 0).
 func Generate(sourceDirs []string, opts extract.Options, baseFilename string) (*openapi3.T, error) {
-	spec, err := extract.Extract(sourceDirs, opts)
+	res, err := GenerateWithOptions(sourceDirs, GenerateOptions{
+		Extract:      opts,
+		BaseFilename: baseFilename,
+	})
 	if err != nil {
 		return nil, err
 	}
-	generated := FromSpec(spec)
-	if baseFilename == "" {
-		return generated, nil
-	}
-	base, err := OpenDocument(baseFilename)
+	return res.Document, nil
+}
+
+// GenerateWithOptions extracts routes and optionally caps the number of
+// operations generated from source this run. Cap application happens after
+// route sorting and canonical path deduplication. Operations preserved from
+// a base document by the merge are retained and not refreshed.
+func GenerateWithOptions(sourceDirs []string, opts GenerateOptions) (GenerateResult, error) {
+	spec, err := extract.Extract(sourceDirs, opts.Extract)
 	if err != nil {
-		return nil, fmt.Errorf("opening base document: %w", err)
+		return GenerateResult{}, err
 	}
-	return MergePreserving(base, generated), nil
+	res := FromSpecWithOptions(spec, opts.MaxOperations)
+	if opts.BaseFilename == "" {
+		return res, nil
+	}
+	base, err := OpenDocument(opts.BaseFilename)
+	if err != nil {
+		return GenerateResult{}, fmt.Errorf("opening base document: %w", err)
+	}
+	generated := res.Document
+	res.Document = MergePreserving(base, generated)
+	reconcileMergeMetadata(&res, base, generated)
+	return res, nil
+}
+
+func reconcileMergeMetadata(res *GenerateResult, base, generated *openapi3.T) {
+	if res == nil {
+		return
+	}
+	mergedKeys := operationIdentities(res.Document)
+	genKeys := operationIdentities(generated)
+	baseKeys := operationIdentities(base)
+	res.DocumentOperations = len(mergedKeys)
+	retained := 0
+	refreshed := 0
+	for k := range mergedKeys {
+		_, inGen := genKeys[k]
+		_, inBase := baseKeys[k]
+		if inBase && !inGen {
+			retained++
+		}
+		if inBase && inGen {
+			refreshed++
+		}
+	}
+	res.RetainedOperations = retained
+	res.RefreshedOperations = refreshed
+}
+
+func operationIdentities(doc *openapi3.T) map[string]struct{} {
+	out := make(map[string]struct{})
+	if doc == nil || doc.Paths == nil {
+		return out
+	}
+	for path, item := range doc.Paths.Map() {
+		if item == nil {
+			continue
+		}
+		shape := templatedPathShape(path)
+		for method := range item.Operations() {
+			out[shape+"\x00"+strings.ToUpper(method)] = struct{}{}
+		}
+	}
+	return out
 }
 
 // GenerateFile extracts routes and writes the OpenAPI document to outputFilename.
+// Operation emission is unlimited (MaxOperations: 0).
 func GenerateFile(sourceDirs []string, opts extract.Options, baseFilename, outputFilename string) (*openapi3.T, error) {
-	doc, err := Generate(sourceDirs, opts, baseFilename)
+	res, err := GenerateFileWithOptions(sourceDirs, GenerateOptions{
+		Extract:      opts,
+		BaseFilename: baseFilename,
+	}, outputFilename)
 	if err != nil {
 		return nil, err
 	}
-	if err := WriteDocument(doc, outputFilename); err != nil {
-		return nil, err
+	return res.Document, nil
+}
+
+// GenerateFileWithOptions extracts routes, optionally caps operations, and
+// writes the OpenAPI document to outputFilename.
+func GenerateFileWithOptions(sourceDirs []string, opts GenerateOptions, outputFilename string) (GenerateResult, error) {
+	res, err := GenerateWithOptions(sourceDirs, opts)
+	if err != nil {
+		return GenerateResult{}, err
 	}
-	return doc, nil
+	if err := WriteDocument(res.Document, outputFilename); err != nil {
+		return GenerateResult{}, err
+	}
+	return res, nil
 }

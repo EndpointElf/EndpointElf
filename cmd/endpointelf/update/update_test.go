@@ -1,13 +1,21 @@
 package update
 
 import (
+	"bytes"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/EndpointElf/EndpointElf/internal/endpointelf"
+	"github.com/EndpointElf/EndpointElf/internal/license"
 	"github.com/EndpointElf/EndpointElf/internal/syncbuf"
+	"github.com/EndpointElf/EndpointElf/pkg/extract"
+	"github.com/EndpointElf/EndpointElf/pkg/openapi"
 	"github.com/stretchr/testify/require"
 )
 
@@ -71,6 +79,151 @@ func TestRun_GorillaAndMerge(t *testing.T) {
 func TestRun_NoDirs(t *testing.T) {
 	err := Run(nil, Options{})
 	require.Error(t, err)
+}
+
+func TestRun_FreeTierCapsOperations(t *testing.T) {
+	dir := t.TempDir()
+	out := filepath.Join(dir, "openapi.yaml")
+	src := filepath.Join("..", "..", "..", "pkg", "openapi", "testdata", "e2e", "stdlib", "basic")
+
+	var stderr bytes.Buffer
+	err := Run([]string{src}, Options{
+		Config: endpointelf.Config{OutputPath: out, Engine: "stdlib"},
+		Logger: syncbuf.NewTestLogger(),
+		Stderr: &stderr,
+	})
+	require.NoError(t, err)
+
+	doc, err := openapi.OpenDocument(out)
+	require.NoError(t, err)
+	require.Equal(t, 5, countOpenAPIRoutes(doc))
+	require.Nil(t, doc.Paths.Find("/items/{id}").Delete, "6th operation must be dropped under the free-tier cap")
+
+	notice := stderr.String()
+	require.Contains(t, notice, "Generated 5 of")
+	require.Contains(t, notice, "detected operations (free tier limit)")
+	require.Contains(t, notice, "Set ENDPOINTELF_LICENSE_KEY to unlock all")
+}
+
+func TestRun_LicensedFiniteLimitMessage(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	prev := license.DefaultPublicKeyBase64
+	license.DefaultPublicKeyBase64 = base64.StdEncoding.EncodeToString(pub)
+	t.Cleanup(func() { license.DefaultPublicKeyBase64 = prev })
+
+	tok, err := license.Sign(license.Payload{Plan: "team", MaxOperations: 5}, priv)
+	require.NoError(t, err)
+	lic, err := endpointelf.ApplyLicenseKey(endpointelf.License{}, tok)
+	require.NoError(t, err)
+	require.True(t, lic.Status.Licensed)
+	require.Equal(t, 5, lic.MaxOperations())
+
+	dir := t.TempDir()
+	out := filepath.Join(dir, "openapi.yaml")
+	src := filepath.Join("..", "..", "..", "pkg", "openapi", "testdata", "e2e", "stdlib", "basic")
+
+	var stderr bytes.Buffer
+	err = Run([]string{src}, Options{
+		Config: endpointelf.Config{OutputPath: out, Engine: "stdlib", License: lic},
+		Logger: syncbuf.NewTestLogger(),
+		Stderr: &stderr,
+	})
+	require.NoError(t, err)
+
+	doc, err := openapi.OpenDocument(out)
+	require.NoError(t, err)
+	require.Equal(t, 5, countOpenAPIRoutes(doc))
+
+	notice := stderr.String()
+	require.Contains(t, notice, "Generated 5 of")
+	require.Contains(t, notice, "license operation limit 5")
+	require.NotContains(t, notice, "free tier limit")
+	require.NotContains(t, notice, "ENDPOINTELF_LICENSE_KEY")
+}
+
+func TestRun_TruncatedRetainedBaseNotice(t *testing.T) {
+	src := filepath.Join("..", "..", "..", "pkg", "openapi", "testdata", "e2e", "stdlib", "basic")
+	unlimited, err := openapi.GenerateWithOptions([]string{src}, openapi.GenerateOptions{
+		Extract: extract.Options{Engine: "stdlib"},
+	})
+	require.NoError(t, err)
+	require.Greater(t, unlimited.TotalOperations, 5)
+
+	dir := t.TempDir()
+	out := filepath.Join(dir, "openapi.yaml")
+	require.NoError(t, openapi.WriteDocument(unlimited.Document, out))
+
+	var stderr bytes.Buffer
+	var logBuf bytes.Buffer
+	err = Run([]string{src}, Options{
+		Config: endpointelf.Config{OutputPath: out, Engine: "stdlib"},
+		Logger: syncbuf.New(&logBuf, &syncbuf.Options{Level: syncbuf.LevelTrace}),
+		Stderr: &stderr,
+	})
+	require.NoError(t, err)
+
+	doc, err := openapi.OpenDocument(out)
+	require.NoError(t, err)
+	require.Equal(t, countOpenAPIRoutes(unlimited.Document), countOpenAPIRoutes(doc))
+	require.Greater(t, countOpenAPIRoutes(doc), 5)
+
+	notice := stderr.String()
+	require.Contains(t, notice, "free tier limit")
+	require.Contains(t, notice, "kept without being refreshed")
+	require.Contains(t, logBuf.String(), "wrote "+strconv.Itoa(countOpenAPIRoutes(doc))+" operation(s)")
+}
+
+func TestRun_UnlockedLicenseKey(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	prev := license.DefaultPublicKeyBase64
+	license.DefaultPublicKeyBase64 = base64.StdEncoding.EncodeToString(pub)
+	t.Cleanup(func() { license.DefaultPublicKeyBase64 = prev })
+
+	tok, err := license.Sign(license.Payload{Plan: "pro", MaxOperations: 0}, priv)
+	require.NoError(t, err)
+	origHome, err := os.UserHomeDir()
+	require.NoError(t, err)
+	if _, ok := os.LookupEnv("GOPATH"); !ok {
+		t.Setenv("GOPATH", filepath.Join(origHome, "go"))
+	}
+	if _, ok := os.LookupEnv("GOMODCACHE"); !ok {
+		t.Setenv("GOMODCACHE", filepath.Join(origHome, "go", "pkg", "mod"))
+	}
+	if _, ok := os.LookupEnv("GOCACHE"); !ok {
+		t.Setenv("GOCACHE", filepath.Join(origHome, ".cache", "go-build"))
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("ENDPOINTELF_LICENSE_FILE", "")
+	t.Setenv("ENDPOINTELF_LICENSE_KEY", tok)
+
+	cfg, err := endpointelf.ConfigFromFile("")
+	require.NoError(t, err)
+	require.True(t, cfg.License.Status.Licensed)
+	require.Equal(t, 0, cfg.License.MaxOperations())
+
+	dir := t.TempDir()
+	out := filepath.Join(dir, "openapi.yaml")
+	src := filepath.Join("..", "..", "..", "pkg", "openapi", "testdata", "e2e", "stdlib", "basic")
+
+	var stderr bytes.Buffer
+	cfg.OutputPath = out
+	cfg.Engine = "stdlib"
+	err = Run([]string{src}, Options{
+		Config: cfg,
+		Logger: syncbuf.NewTestLogger(),
+		Stderr: &stderr,
+	})
+	require.NoError(t, err)
+
+	doc, err := openapi.OpenDocument(out)
+	require.NoError(t, err)
+	require.Greater(t, countOpenAPIRoutes(doc), 5)
+	require.NotNil(t, doc.Paths.Find("/items/{id}").Delete)
+	require.NotContains(t, stderr.String(), "free tier limit")
 }
 
 func replaceTitle(yamlText, title string) string {

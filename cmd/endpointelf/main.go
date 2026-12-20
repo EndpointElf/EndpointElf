@@ -40,6 +40,10 @@ var (
 		Usage:       "Route detector: auto, stdlib, gorilla, or gin",
 		DefaultText: "auto",
 	}
+	flagLicenseKey = &cli.StringFlag{
+		Name:  "license-key",
+		Usage: "Offline license key (overrides config license.key; ENDPOINTELF_LICENSE_KEY is also honored)",
+	}
 	flagVerbose = &cli.BoolFlag{
 		Name:  "verbose",
 		Usage: "Verbose logging",
@@ -90,6 +94,7 @@ func newApp() *cli.App {
 					flagOutputFormat,
 					flagConfig,
 					flagEngine,
+					flagLicenseKey,
 				},
 				Action: runUpdate,
 			},
@@ -111,7 +116,17 @@ func runUpdate(ctx *cli.Context) error {
 	logger := setupLogger(ctx.Bool(flagDebug.Name), ctx.Bool(flagTrace.Name), ctx.Bool(flagVerbose.Name))
 
 	configFilepath := endpointelf.FindConfigFilepath(ctx.String(flagConfig.Name))
-	config, err := endpointelf.ConfigFromFile(configFilepath)
+	flagKey := ctx.String(flagLicenseKey.Name)
+
+	// An explicit --license-key is selected before ambient license sources are
+	// resolved, so an expired or malformed env/config key cannot block it.
+	var config endpointelf.Config
+	var err error
+	if flagKey != "" {
+		config, err = endpointelf.ConfigFromFileWithoutLicense(configFilepath)
+	} else {
+		config, err = endpointelf.ConfigFromFile(configFilepath)
+	}
 	if err != nil {
 		return err
 	}
@@ -133,6 +148,13 @@ func runUpdate(ctx *cli.Context) error {
 	if v := ctx.String(flagEngine.Name); v != "" {
 		config.Engine = v
 	}
+	if flagKey != "" {
+		lic, licErr := endpointelf.ApplyLicenseKey(config.License, flagKey)
+		if licErr != nil {
+			return fmt.Errorf("loading license key: %w", licErr)
+		}
+		config.License = lic
+	}
 
 	return update.Run(sourceDirs, update.Options{
 		Config: config,
@@ -146,7 +168,13 @@ func debugFlags(ctx *cli.Context) {
 	fmt.Println("CLI flags")
 	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
 	for _, flag := range ctx.FlagNames() {
-		fmt.Fprintf(w, "%s\t%v\n", flag, ctx.Value(flag))
+		val := ctx.Value(flag)
+		if flag == flagLicenseKey.Name {
+			if s, ok := val.(string); ok && s != "" {
+				val = "<redacted>"
+			}
+		}
+		fmt.Fprintf(w, "%s\t%v\n", flag, val)
 	}
 	w.Flush()
 	fmt.Println()

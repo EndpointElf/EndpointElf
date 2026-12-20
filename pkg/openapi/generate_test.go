@@ -271,3 +271,459 @@ func mustOpen(t *testing.T, path string) *openapi3.T {
 	require.NoError(t, err)
 	return doc
 }
+
+func TestFromSpecWithOptions_CapsAtFive(t *testing.T) {
+	spec := manyRouteSpec(t, 12)
+	res := openapi.FromSpecWithOptions(spec, 5)
+	require.True(t, res.Truncated)
+	require.Equal(t, 12, res.TotalOperations)
+	require.Equal(t, 5, res.EmittedOperations)
+	require.Equal(t, 5, countOperations(res.Document))
+
+	require.NotNil(t, res.Document.Paths.Find("/a"))
+	require.NotNil(t, res.Document.Paths.Find("/b"))
+	require.NotNil(t, res.Document.Paths.Find("/c"))
+	require.NotNil(t, res.Document.Paths.Find("/d"))
+	require.NotNil(t, res.Document.Paths.Find("/e"))
+	require.Nil(t, res.Document.Paths.Find("/f"))
+	require.Nil(t, res.Document.Paths.Find("/l"))
+}
+
+func TestFromSpecWithOptions_DeterministicFirstFive(t *testing.T) {
+	// Unsorted input: selection must follow path ascending then method order.
+	spec := &extract.Spec{
+		Title: "cap",
+		Routes: []extract.Route{
+			okRoute(http.MethodDelete, "/z"),
+			okRoute(http.MethodPost, "/a"),
+			okRoute(http.MethodGet, "/m"),
+			okRoute(http.MethodGet, "/a"),
+			okRoute(http.MethodPut, "/a"),
+			okRoute(http.MethodPatch, "/b"),
+			okRoute(http.MethodGet, "/b"),
+			okRoute(http.MethodHead, "/a"),
+		},
+	}
+	res := openapi.FromSpecWithOptions(spec, 5)
+	require.True(t, res.Truncated)
+	require.Equal(t, 8, res.TotalOperations)
+	require.Equal(t, 5, res.EmittedOperations)
+
+	// Sorted: GET /a, HEAD /a, POST /a, PUT /a, GET /b, PATCH /b, GET /m, DELETE /z
+	a := res.Document.Paths.Find("/a")
+	require.NotNil(t, a)
+	require.NotNil(t, a.Get)
+	require.NotNil(t, a.Head)
+	require.NotNil(t, a.Post)
+	require.NotNil(t, a.Put)
+	b := res.Document.Paths.Find("/b")
+	require.NotNil(t, b)
+	require.NotNil(t, b.Get)
+	require.Nil(t, b.Patch)
+	require.Nil(t, res.Document.Paths.Find("/m"))
+	require.Nil(t, res.Document.Paths.Find("/z"))
+}
+
+func TestFromSpecWithOptions_CanonicalPathDedupBeforeCount(t *testing.T) {
+	stringParam := func(name string) extract.Param {
+		return extract.Param{
+			Name:     name,
+			In:       extract.InPath,
+			Required: true,
+			Schema:   &extract.Schema{Type: "string"},
+		}
+	}
+	ok := []extract.Response{{Status: http.StatusOK, Description: "OK"}}
+	spec := &extract.Spec{
+		Title: "dedup",
+		Routes: []extract.Route{
+			{Method: http.MethodGet, Path: "/files/{fileID}", Params: []extract.Param{stringParam("fileID")}, Responses: ok},
+			{Method: http.MethodGet, Path: "/files/{id}", Params: []extract.Param{stringParam("id")}, Responses: ok},
+			{Method: http.MethodPost, Path: "/files/{id}", Params: []extract.Param{stringParam("id")}, Responses: ok},
+			{Method: http.MethodGet, Path: "/a", Responses: ok},
+			{Method: http.MethodGet, Path: "/b", Responses: ok},
+			{Method: http.MethodGet, Path: "/c", Responses: ok},
+			{Method: http.MethodGet, Path: "/d", Responses: ok},
+		},
+	}
+
+	unlimited := openapi.FromSpecWithOptions(spec, 0)
+	require.False(t, unlimited.Truncated)
+	require.Equal(t, 6, unlimited.TotalOperations, "identical canonical GET /files/{...} must count once")
+	require.Equal(t, 6, unlimited.EmittedOperations)
+	keys := unlimited.Document.Paths.Map()
+	require.Contains(t, keys, "/files/{fileID}")
+	require.NotContains(t, keys, "/files/{id}")
+
+	capped := openapi.FromSpecWithOptions(spec, 5)
+	require.True(t, capped.Truncated)
+	require.Equal(t, 6, capped.TotalOperations)
+	require.Equal(t, 5, capped.EmittedOperations)
+	require.Equal(t, 5, countOperations(capped.Document))
+}
+
+func TestFromSpecWithOptions_SchemaPruningAndValidate(t *testing.T) {
+	schemas := map[string]*extract.Schema{
+		"NestedA": {
+			Type: "object",
+			Properties: []extract.Prop{
+				{Name: "id", Schema: &extract.Schema{Type: "string"}},
+			},
+		},
+		"SchemaA": {
+			Type: "object",
+			Properties: []extract.Prop{
+				{Name: "nested", Schema: &extract.Schema{Ref: "NestedA"}},
+			},
+		},
+		"Item": {Type: "object", Properties: []extract.Prop{{Name: "n", Schema: &extract.Schema{Type: "string"}}}},
+		"SchemaList": {
+			Type:  "array",
+			Items: &extract.Schema{Ref: "Item"},
+		},
+		"Extra": {Type: "object"},
+		"SchemaMap": {
+			Type:       "object",
+			Additional: &extract.Schema{Ref: "Extra"},
+		},
+		"Unused":   {Type: "object"},
+		"DroppedF": {Type: "object"},
+	}
+	// GET /a uses SchemaA -> NestedA; GET /b uses SchemaList -> Item; GET /c uses SchemaMap -> Extra.
+	// GET /f uses DroppedF and is past the cap. Unused is never referenced.
+	spec := &extract.Spec{
+		Title:   "prune",
+		Schemas: schemas,
+		Routes: []extract.Route{
+			bodyRoute(http.MethodGet, "/a", "SchemaA"),
+			bodyRoute(http.MethodGet, "/b", "SchemaList"),
+			bodyRoute(http.MethodGet, "/c", "SchemaMap"),
+			okRoute(http.MethodGet, "/d"),
+			okRoute(http.MethodGet, "/e"),
+			bodyRoute(http.MethodGet, "/f", "DroppedF"),
+			okRoute(http.MethodGet, "/g"),
+		},
+	}
+
+	res := openapi.FromSpecWithOptions(spec, 5)
+	require.True(t, res.Truncated)
+	require.Equal(t, 7, res.TotalOperations)
+	require.NoError(t, res.Document.Validate(context.Background()))
+
+	require.NotNil(t, res.Document.Components.Schemas["SchemaA"])
+	require.NotNil(t, res.Document.Components.Schemas["NestedA"])
+	require.NotNil(t, res.Document.Components.Schemas["SchemaList"])
+	require.NotNil(t, res.Document.Components.Schemas["Item"])
+	require.NotNil(t, res.Document.Components.Schemas["SchemaMap"])
+	require.NotNil(t, res.Document.Components.Schemas["Extra"])
+	require.Nil(t, res.Document.Components.Schemas["Unused"])
+	require.Nil(t, res.Document.Components.Schemas["DroppedF"])
+	require.Nil(t, res.Document.Paths.Find("/f"))
+}
+
+func TestFromSpecWithOptions_UnlimitedEmitsAll(t *testing.T) {
+	spec := manyRouteSpec(t, 12)
+	spec.Schemas = map[string]*extract.Schema{
+		"Unused": {Type: "object"},
+	}
+	res := openapi.FromSpecWithOptions(spec, 0)
+	require.False(t, res.Truncated)
+	require.Equal(t, 12, res.TotalOperations)
+	require.Equal(t, 12, res.EmittedOperations)
+	require.Equal(t, 12, countOperations(res.Document))
+	require.NotNil(t, res.Document.Paths.Find("/l"))
+	// Unlimited keeps all schemas, matching FromSpec.
+	require.NotNil(t, res.Document.Components.Schemas["Unused"])
+
+	fromSpec := openapi.FromSpec(spec)
+	require.Equal(t, countOperations(fromSpec), countOperations(res.Document))
+	require.NotNil(t, fromSpec.Components.Schemas["Unused"])
+}
+
+func TestFromSpecWithOptions_SkipsCONNECTInCount(t *testing.T) {
+	spec := &extract.Spec{
+		Title: "any",
+		Routes: []extract.Route{
+			okRoute(http.MethodConnect, "/any"),
+			okRoute(http.MethodGet, "/any"),
+			okRoute(http.MethodPost, "/any"),
+		},
+	}
+	res := openapi.FromSpecWithOptions(spec, 0)
+	require.Equal(t, 2, res.TotalOperations)
+	require.Equal(t, 2, res.EmittedOperations)
+	require.Nil(t, res.Document.Paths.Find("/any").Connect)
+}
+
+func TestFromSpecWithOptions_CappedDuplicateMatchesUnlimited(t *testing.T) {
+	stringParam := func(name string) extract.Param {
+		return extract.Param{
+			Name:     name,
+			In:       extract.InPath,
+			Required: true,
+			Schema:   &extract.Schema{Type: "string"},
+		}
+	}
+	ok := []extract.Response{{Status: http.StatusOK, Description: "OK"}}
+	spec := &extract.Spec{
+		Title: "dup",
+		Routes: []extract.Route{
+			{Method: http.MethodGet, Path: "/a", Responses: ok},
+			{Method: http.MethodGet, Path: "/files/{fileID}", Params: []extract.Param{stringParam("fileID")}, Responses: ok, Summary: "first"},
+			{Method: http.MethodGet, Path: "/files/{id}", Params: []extract.Param{stringParam("id")}, Responses: ok, Summary: "last-wins"},
+			{Method: http.MethodGet, Path: "/g", Responses: ok},
+			{Method: http.MethodGet, Path: "/h", Responses: ok},
+			{Method: http.MethodGet, Path: "/i", Responses: ok},
+			{Method: http.MethodGet, Path: "/z", Responses: ok},
+		},
+	}
+
+	unlimited := openapi.FromSpecWithOptions(spec, 0)
+	require.False(t, unlimited.Truncated)
+	require.Equal(t, 6, unlimited.TotalOperations)
+
+	capped := openapi.FromSpecWithOptions(spec, 5)
+	require.True(t, capped.Truncated)
+	require.Equal(t, 6, capped.TotalOperations)
+	require.Equal(t, 5, capped.EmittedOperations)
+	require.Nil(t, capped.Document.Paths.Find("/z"))
+	require.NotNil(t, unlimited.Document.Paths.Find("/z"))
+
+	uFiles := unlimited.Document.Paths.Find("/files/{fileID}")
+	cFiles := capped.Document.Paths.Find("/files/{fileID}")
+	require.NotNil(t, uFiles)
+	require.NotNil(t, cFiles)
+	require.NotNil(t, uFiles.Get)
+	require.NotNil(t, cFiles.Get)
+	require.Equal(t, "last-wins", uFiles.Get.Summary)
+	require.Equal(t, uFiles.Get.Summary, cFiles.Get.Summary)
+	require.Equal(t, uFiles.Get.OperationID, cFiles.Get.OperationID)
+	require.Equal(t, pathParamNames(t, uFiles.Get), pathParamNames(t, cFiles.Get))
+	_, capHasID := capped.Document.Paths.Map()["/files/{id}"]
+	_, unlimHasID := unlimited.Document.Paths.Map()["/files/{id}"]
+	require.False(t, capHasID)
+	require.False(t, unlimHasID)
+	_, capHasFileID := capped.Document.Paths.Map()["/files/{fileID}"]
+	_, unlimHasFileID := unlimited.Document.Paths.Map()["/files/{fileID}"]
+	require.True(t, capHasFileID)
+	require.True(t, unlimHasFileID)
+}
+
+func TestFromSpecWithOptions_NestedComponentSchemaRef(t *testing.T) {
+	spec := &extract.Spec{
+		Title: "nested-ref",
+		Schemas: map[string]*extract.Schema{
+			"Envelope": {
+				Type: "object",
+				Properties: []extract.Prop{
+					{Name: "item", Schema: &extract.Schema{
+						Type: "object",
+						Properties: []extract.Prop{
+							{Name: "id", Schema: &extract.Schema{Type: "string"}},
+						},
+					}},
+				},
+			},
+			"Dropped": {Type: "object"},
+		},
+		Routes: []extract.Route{
+			{
+				Method: http.MethodGet,
+				Path:   "/wrap",
+				Responses: []extract.Response{{
+					Status: http.StatusOK,
+					Body: &extract.Body{
+						ContentType: "application/json",
+						Schema:      &extract.Schema{Ref: "#/components/schemas/Envelope/properties/item"},
+					},
+				}},
+			},
+			okRoute(http.MethodGet, "/a"),
+			okRoute(http.MethodGet, "/b"),
+			okRoute(http.MethodGet, "/c"),
+			okRoute(http.MethodGet, "/d"),
+			bodyRoute(http.MethodGet, "/z", "Dropped"),
+		},
+	}
+
+	res := openapi.FromSpecWithOptions(spec, 5)
+	require.True(t, res.Truncated)
+	require.NotNil(t, res.Document.Components.Schemas["Envelope"])
+	require.Nil(t, res.Document.Components.Schemas["Dropped"])
+	require.Nil(t, res.Document.Paths.Find("/z"))
+
+	wrap := res.Document.Paths.Find("/wrap")
+	require.NotNil(t, wrap)
+	require.NotNil(t, wrap.Get)
+	schemaRef := wrap.Get.Responses.Value("200").Value.Content["application/json"].Schema
+	require.NotNil(t, schemaRef)
+	require.Equal(t, "#/components/schemas/Envelope/properties/item", schemaRef.Ref)
+	require.NotNil(t, schemaRef.Value, "nested pointer must bind to the nested subschema")
+	require.Contains(t, schemaRef.Value.Properties, "id")
+	env := res.Document.Components.Schemas["Envelope"]
+	require.NotNil(t, env)
+	require.NotNil(t, env.Value)
+	require.NotNil(t, env.Value.Properties["item"])
+	require.Equal(t, env.Value.Properties["item"].Value, schemaRef.Value)
+
+	require.NoError(t, res.Document.Validate(context.Background()))
+}
+
+func TestFromSpecWithOptions_UnresolvedNestedSchemaRefLeavesValueNil(t *testing.T) {
+	spec := &extract.Spec{
+		Title: "nested-missing",
+		Schemas: map[string]*extract.Schema{
+			"Envelope": {
+				Type: "object",
+				Properties: []extract.Prop{
+					{Name: "item", Schema: &extract.Schema{Type: "string"}},
+				},
+			},
+		},
+		Routes: []extract.Route{
+			{
+				Method: http.MethodGet,
+				Path:   "/wrap",
+				Responses: []extract.Response{{
+					Status: http.StatusOK,
+					Body: &extract.Body{
+						ContentType: "application/json",
+						Schema:      &extract.Schema{Ref: "#/components/schemas/Envelope/properties/missing"},
+					},
+				}},
+			},
+			okRoute(http.MethodGet, "/a"),
+			okRoute(http.MethodGet, "/b"),
+			okRoute(http.MethodGet, "/c"),
+			okRoute(http.MethodGet, "/d"),
+			okRoute(http.MethodGet, "/z"),
+		},
+	}
+
+	res := openapi.FromSpecWithOptions(spec, 5)
+	require.True(t, res.Truncated)
+	require.NotNil(t, res.Document.Components.Schemas["Envelope"])
+	schemaRef := res.Document.Paths.Find("/wrap").Get.Responses.Value("200").Value.Content["application/json"].Schema
+	require.Equal(t, "#/components/schemas/Envelope/properties/missing", schemaRef.Ref)
+	require.Nil(t, schemaRef.Value, "unresolvable nested pointer must not bind the owner schema")
+}
+
+func TestGenerateWithOptions_MergeMetadata(t *testing.T) {
+	dir := filepath.Join("testdata", "e2e", "stdlib", "basic")
+
+	t.Run("without base document equals emitted", func(t *testing.T) {
+		res, err := openapi.GenerateWithOptions([]string{dir}, openapi.GenerateOptions{
+			Extract:       extract.Options{Engine: "stdlib"},
+			MaxOperations: 5,
+		})
+		require.NoError(t, err)
+		require.True(t, res.Truncated)
+		require.Equal(t, 5, res.EmittedOperations)
+		require.Equal(t, res.EmittedOperations, res.DocumentOperations)
+		require.Equal(t, 0, res.RetainedOperations)
+		require.Equal(t, 0, res.RefreshedOperations)
+		require.Equal(t, 5, countOperations(res.Document))
+	})
+
+	t.Run("unlimited metadata meaning unchanged", func(t *testing.T) {
+		res, err := openapi.GenerateWithOptions([]string{dir}, openapi.GenerateOptions{
+			Extract: extract.Options{Engine: "stdlib"},
+		})
+		require.NoError(t, err)
+		require.False(t, res.Truncated)
+		require.Equal(t, res.TotalOperations, res.EmittedOperations)
+		require.Equal(t, res.EmittedOperations, res.DocumentOperations)
+		require.Equal(t, 0, res.RetainedOperations)
+		require.Greater(t, res.TotalOperations, 5)
+		require.Equal(t, res.EmittedOperations, countOperations(res.Document))
+	})
+
+	t.Run("capped with base retains extra operations", func(t *testing.T) {
+		unlimited, err := openapi.GenerateWithOptions([]string{dir}, openapi.GenerateOptions{
+			Extract: extract.Options{Engine: "stdlib"},
+		})
+		require.NoError(t, err)
+		basePath := filepath.Join(t.TempDir(), "base.yaml")
+		require.NoError(t, openapi.WriteDocument(unlimited.Document, basePath))
+		baseCount := countOperations(unlimited.Document)
+
+		capped, err := openapi.GenerateWithOptions([]string{dir}, openapi.GenerateOptions{
+			Extract:       extract.Options{Engine: "stdlib"},
+			BaseFilename:  basePath,
+			MaxOperations: 5,
+		})
+		require.NoError(t, err)
+		require.True(t, capped.Truncated)
+		require.Equal(t, 5, capped.EmittedOperations)
+		require.Equal(t, countOperations(capped.Document), capped.DocumentOperations)
+		require.Equal(t, baseCount, capped.DocumentOperations)
+		require.Greater(t, capped.RetainedOperations, 0)
+		require.Equal(t, capped.EmittedOperations+capped.RetainedOperations, capped.DocumentOperations)
+	})
+}
+
+func TestGenerateWithOptions_Cap(t *testing.T) {
+	dir := filepath.Join("testdata", "e2e", "stdlib", "basic")
+	res, err := openapi.GenerateWithOptions([]string{dir}, openapi.GenerateOptions{
+		Extract:       extract.Options{Engine: "stdlib"},
+		MaxOperations: 5,
+	})
+	require.NoError(t, err)
+	require.True(t, res.Truncated)
+	require.Greater(t, res.TotalOperations, 5)
+	require.Equal(t, 5, res.EmittedOperations)
+	require.Equal(t, 5, countOperations(res.Document))
+	require.NoError(t, res.Document.Validate(context.Background()))
+}
+
+func TestGenerateFileWithOptions_WritesCappedDoc(t *testing.T) {
+	out := filepath.Join(t.TempDir(), "openapi.yaml")
+	res, err := openapi.GenerateFileWithOptions(
+		[]string{filepath.Join("testdata", "e2e", "stdlib", "basic")},
+		openapi.GenerateOptions{Extract: extract.Options{Engine: "stdlib"}, MaxOperations: 5},
+		out,
+	)
+	require.NoError(t, err)
+	require.True(t, res.Truncated)
+	raw, err := os.ReadFile(out)
+	require.NoError(t, err)
+	require.Contains(t, string(raw), "/health:")
+	require.NotContains(t, string(raw), "deleteItemsId")
+}
+
+func manyRouteSpec(t *testing.T, n int) *extract.Spec {
+	t.Helper()
+	spec := &extract.Spec{Title: "many", Version: "1.0.0"}
+	for i := 0; i < n; i++ {
+		spec.Routes = append(spec.Routes, okRoute(http.MethodGet, "/"+string(rune('a'+i))))
+	}
+	return spec
+}
+
+func okRoute(method, path string) extract.Route {
+	return extract.Route{
+		Method:    method,
+		Path:      path,
+		Responses: []extract.Response{{Status: http.StatusOK, Description: "OK"}},
+	}
+}
+
+func bodyRoute(method, path, schema string) extract.Route {
+	r := okRoute(method, path)
+	r.Responses[0].Body = &extract.Body{
+		ContentType: "application/json",
+		Schema:      &extract.Schema{Ref: schema},
+	}
+	return r
+}
+
+func countOperations(doc *openapi3.T) int {
+	if doc == nil || doc.Paths == nil {
+		return 0
+	}
+	n := 0
+	for _, item := range doc.Paths.Map() {
+		n += len(item.Operations())
+	}
+	return n
+}

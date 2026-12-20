@@ -2,6 +2,7 @@ package update
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"strings"
 
@@ -20,6 +21,7 @@ type Options struct {
 	Trace   bool
 
 	Logger syncbuf.Logger
+	Stderr io.Writer
 }
 
 func Run(sourceDirs []string, options Options) error {
@@ -51,13 +53,43 @@ func Run(sourceDirs []string, options Options) error {
 		options.Logger.Info("extracting HTTP routes from %s (engine=%s)", strings.Join(sourceDirs, ", "), orDefault(engine, "auto"))
 	}
 
-	doc, err := openapi.GenerateFile(sourceDirs, extract.Options{Engine: engine}, base, outputFilename)
+	res, err := openapi.GenerateFileWithOptions(sourceDirs, openapi.GenerateOptions{
+		Extract:       extract.Options{Engine: engine},
+		BaseFilename:  base,
+		MaxOperations: options.Config.License.MaxOperations(),
+	}, outputFilename)
 	if err != nil {
 		return err
 	}
 
+	if res.Truncated {
+		var msg string
+		if options.Config.License.Status.Licensed {
+			msg = fmt.Sprintf("Generated %d of %d detected operations (license operation limit %d).",
+				res.EmittedOperations, res.TotalOperations, options.Config.License.MaxOperations())
+		} else {
+			msg = fmt.Sprintf("Generated %d of %d detected operations (free tier limit). Set ENDPOINTELF_LICENSE_KEY to unlock all %d.",
+				res.EmittedOperations, res.TotalOperations, res.TotalOperations)
+		}
+		if res.RetainedOperations > 0 {
+			msg += fmt.Sprintf(" %d operation(s) from the existing document were kept without being refreshed.", res.RetainedOperations)
+		}
+		w := options.Stderr
+		if w == nil {
+			w = os.Stderr
+		}
+		fmt.Fprintln(w, msg)
+		if options.Logger != nil {
+			options.Logger.Info("%s", msg)
+		}
+	}
+
 	if options.Logger != nil {
-		options.Logger.Info("wrote %d operation(s) to %s", countOpenAPIRoutes(doc), outputFilename)
+		wrote := res.DocumentOperations
+		if wrote == 0 {
+			wrote = countOpenAPIRoutes(res.Document)
+		}
+		options.Logger.Info("wrote %d operation(s) to %s", wrote, outputFilename)
 	}
 	return nil
 }
