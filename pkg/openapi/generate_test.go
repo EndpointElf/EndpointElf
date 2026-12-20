@@ -2,6 +2,7 @@ package openapi_test
 
 import (
 	"bytes"
+	"context"
 	"log/slog"
 	"net/http"
 	"os"
@@ -189,6 +190,79 @@ func TestFromSpec_GinAnyOmitsCONNECT(t *testing.T) {
 		require.Nil(t, item.Connect)
 		require.NotNil(t, item.Get)
 	}
+}
+
+func TestFromSpec_MergesEquivalentPathTemplates(t *testing.T) {
+	stringParam := func(name string) extract.Param {
+		return extract.Param{
+			Name:     name,
+			In:       extract.InPath,
+			Required: true,
+			Schema:   &extract.Schema{Type: "string"},
+		}
+	}
+	ok := []extract.Response{{Status: http.StatusOK, Description: "OK"}}
+
+	// moov-io/ach-style: POST uses {fileID} while GET/DELETE use {id}.
+	// Multi-segment routes similarly disagree on placeholder names.
+	routes := []extract.Route{
+		{Method: http.MethodPost, Path: "/files/{fileID}", Params: []extract.Param{stringParam("fileID")}, Responses: ok},
+		{Method: http.MethodGet, Path: "/files/{id}", Params: []extract.Param{stringParam("id")}, Responses: ok},
+		{Method: http.MethodDelete, Path: "/files/{id}", Params: []extract.Param{stringParam("id")}, Responses: ok},
+		{Method: http.MethodGet, Path: "/files/{fileID}/batches/{batchID}", Params: []extract.Param{stringParam("fileID"), stringParam("batchID")}, Responses: ok},
+		{Method: http.MethodPost, Path: "/files/{id}/batches/{bID}", Params: []extract.Param{stringParam("id"), stringParam("bID")}, Responses: ok},
+	}
+
+	reversed := append([]extract.Route(nil), routes...)
+	for i, j := 0, len(reversed)-1; i < j; i, j = i+1, j-1 {
+		reversed[i], reversed[j] = reversed[j], reversed[i]
+	}
+
+	assertMerged := func(t *testing.T, specRoutes []extract.Route) {
+		t.Helper()
+		doc := openapi.FromSpec(&extract.Spec{Title: "ach", Version: "1.0.0", Routes: specRoutes})
+		keys := doc.Paths.Map()
+
+		require.Contains(t, keys, "/files/{fileID}")
+		require.NotContains(t, keys, "/files/{id}")
+		require.Contains(t, keys, "/files/{fileID}/batches/{batchID}")
+		require.NotContains(t, keys, "/files/{id}/batches/{bID}")
+
+		files := keys["/files/{fileID}"]
+		require.NotNil(t, files)
+		require.NotNil(t, files.Post)
+		require.NotNil(t, files.Get)
+		require.NotNil(t, files.Delete)
+		require.Equal(t, []string{"fileID"}, pathParamNames(t, files.Post))
+		require.Equal(t, []string{"fileID"}, pathParamNames(t, files.Get))
+		require.Equal(t, []string{"fileID"}, pathParamNames(t, files.Delete))
+
+		batches := keys["/files/{fileID}/batches/{batchID}"]
+		require.NotNil(t, batches)
+		require.NotNil(t, batches.Get)
+		require.NotNil(t, batches.Post)
+		require.Equal(t, []string{"fileID", "batchID"}, pathParamNames(t, batches.Get))
+		require.Equal(t, []string{"fileID", "batchID"}, pathParamNames(t, batches.Post))
+
+		require.NoError(t, doc.Validate(context.Background()))
+	}
+
+	t.Run("source order", func(t *testing.T) { assertMerged(t, routes) })
+	t.Run("reversed order", func(t *testing.T) { assertMerged(t, reversed) })
+}
+
+func pathParamNames(t *testing.T, op *openapi3.Operation) []string {
+	t.Helper()
+	require.NotNil(t, op)
+	var names []string
+	for _, p := range op.Parameters {
+		require.NotNil(t, p)
+		require.NotNil(t, p.Value)
+		if p.Value.In == openapi3.ParameterInPath {
+			names = append(names, p.Value.Name)
+		}
+	}
+	return names
 }
 
 func mustOpen(t *testing.T, path string) *openapi3.T {

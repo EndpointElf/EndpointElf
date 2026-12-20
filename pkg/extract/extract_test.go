@@ -384,6 +384,133 @@ func TestExtract_StdlibMethodDispatch(t *testing.T) {
 	assertRouteOrder(t, spec)
 }
 
+func TestExtract_StdlibQueryParams(t *testing.T) {
+	spec := mustExtract(t, "stdlib/query", extract.Options{Engine: "stdlib"})
+	got := indexRoutes(spec)
+
+	whoami := got["GET /whoami"]
+	require.True(t, hasParam(whoami, extract.InQuery, "size"))
+	require.True(t, hasParam(whoami, extract.InQuery, "debug"))
+	require.True(t, hasParam(whoami, extract.InQuery, "foo"))
+
+	stored := got["GET /stored-url"]
+	require.True(t, hasParam(stored, extract.InQuery, "x"))
+	require.True(t, hasParam(stored, extract.InQuery, "y"))
+
+	reassign := got["GET /reassign"]
+	require.True(t, hasParam(reassign, extract.InQuery, "kept"))
+	require.True(t, hasParam(reassign, extract.InQuery, "urlKept"))
+	require.False(t, hasParam(reassign, extract.InQuery, "dropped"))
+	require.False(t, hasParam(reassign, extract.InQuery, "urlDropped"))
+
+	fed := got["GET /fed"]
+	require.True(t, hasParam(fed, extract.InQuery, "name"))
+
+	values := got["GET /values"]
+	require.True(t, hasParam(values, extract.InQuery, "routingNumber"))
+	require.True(t, hasParam(values, extract.InQuery, "limit"))
+	require.True(t, hasParam(values, extract.InQuery, "offset"))
+
+	req := got["GET /req"]
+	require.True(t, hasParam(req, extract.InQuery, "fromHelper"))
+
+	method := got["GET /method"]
+	require.True(t, hasParam(method, extract.InQuery, "viaMethod"))
+
+	cycle := got["GET /cycle"]
+	require.True(t, hasParam(cycle, extract.InQuery, "loop"))
+
+	inline := got["GET /inline-index"]
+	require.True(t, hasParam(inline, extract.InQuery, "inline"))
+	require.True(t, hasParam(inline, extract.InQuery, "flag"))
+
+	varDecl := got["GET /var-decl"]
+	require.True(t, hasParam(varDecl, extract.InQuery, "varSize"))
+	require.True(t, hasParam(varDecl, extract.InQuery, "varURL"))
+	require.True(t, hasParam(varDecl, extract.InQuery, "varReq"))
+
+	swap := got["GET /swap"]
+	require.True(t, hasParam(swap, extract.InQuery, "swapped"))
+	require.False(t, hasParam(swap, extract.InQuery, "notQuery"))
+
+	branch := got["GET /branch"]
+	require.True(t, hasParam(branch, extract.InQuery, "size"))
+
+	sw := got["GET /switch-reassign"]
+	require.True(t, hasParam(sw, extract.InQuery, "swSize"))
+
+	sel := got["GET /select-reassign"]
+	require.True(t, hasParam(sel, extract.InQuery, "selSize"))
+
+	reassignReq := got["GET /reassign-req"]
+	require.False(t, hasParam(reassignReq, extract.InQuery, "ghost"))
+
+	shadow := got["GET /shadow-req"]
+	require.True(t, hasParam(shadow, extract.InQuery, "real"))
+	require.False(t, hasParam(shadow, extract.InQuery, "shadow"))
+
+	dual := got["GET /dual-helper"]
+	require.True(t, hasParam(dual, extract.InQuery, "first"))
+	require.True(t, hasParam(dual, extract.InQuery, "second"))
+
+	expr := got["GET /method-expr"]
+	require.True(t, hasParam(expr, extract.InQuery, "viaExpr"))
+
+	assertRouteOrder(t, spec)
+}
+
+func TestExtract_StdlibMethodBranching(t *testing.T) {
+	spec := mustExtract(t, "stdlib/methodbranch", extract.Options{Engine: "stdlib"})
+	got := indexRoutes(spec)
+
+	require.Contains(t, got, "GET /health")
+	require.Contains(t, got, "POST /health")
+	require.False(t, got["GET /health"].MethodDefaulted)
+	require.False(t, got["POST /health"].MethodDefaulted)
+
+	require.Contains(t, got, "GET /health2")
+	require.Contains(t, got, "POST /health2")
+	require.False(t, got["GET /health2"].MethodDefaulted)
+
+	require.Contains(t, got, "GET /switchok")
+	require.Contains(t, got, "POST /switchok")
+	require.False(t, got["GET /switchok"].MethodDefaulted)
+
+	require.Contains(t, got, "PUT /switch405")
+	require.Contains(t, got, "PATCH /switch405")
+	require.NotContains(t, got, "GET /switch405")
+	require.NotContains(t, got, "POST /switch405")
+
+	require.Contains(t, got, "POST /onlypost")
+	require.NotContains(t, got, "GET /onlypost")
+	require.False(t, got["POST /onlypost"].MethodDefaulted)
+
+	require.Contains(t, got, "POST /neqelse")
+	require.NotContains(t, got, "GET /neqelse")
+	require.False(t, got["POST /neqelse"].MethodDefaulted)
+
+	require.Contains(t, got, "GET /queryget")
+	require.Contains(t, got, "POST /queryget")
+	require.False(t, got["GET /queryget"].MethodDefaulted)
+	require.False(t, got["POST /queryget"].MethodDefaulted)
+
+	require.Contains(t, got, "POST /nested")
+	require.Contains(t, got, "PUT /nested")
+	require.NotContains(t, got, "GET /nested")
+	require.False(t, got["POST /nested"].MethodDefaulted)
+	require.False(t, got["PUT /nested"].MethodDefaulted)
+
+	require.Contains(t, got, "POST /write405")
+	require.NotContains(t, got, "GET /write405")
+	require.False(t, got["POST /write405"].MethodDefaulted)
+
+	require.Contains(t, got, "POST /helper405")
+	require.NotContains(t, got, "GET /helper405")
+	require.False(t, got["POST /helper405"].MethodDefaulted)
+
+	assertRouteOrder(t, spec)
+}
+
 func TestExtract_StdlibPatternsDeterministic(t *testing.T) {
 	a := mustExtract(t, "stdlib/patterns", extract.Options{Engine: "stdlib"})
 	b := mustExtract(t, "stdlib/patterns", extract.Options{Engine: "stdlib"})

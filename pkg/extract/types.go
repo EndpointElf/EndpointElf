@@ -10,6 +10,7 @@ import (
 
 const (
 	pkgNetHTTP      = "net/http"
+	pkgNetURL       = "net/url"
 	pkgGorillaMux   = "github.com/gorilla/mux"
 	pkgGin          = "github.com/gin-gonic/gin"
 	pkgEncodingJSON = "encoding/json"
