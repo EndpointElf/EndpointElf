@@ -3,6 +3,7 @@ package typespec
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -50,7 +51,9 @@ func TestWriteDocument_CreatesParentAndMode(t *testing.T) {
 	require.Contains(t, string(raw), "namespace Demo;")
 	st, err := os.Stat(path)
 	require.NoError(t, err)
-	require.Equal(t, os.FileMode(0o644), st.Mode().Perm())
+	if runtime.GOOS != "windows" {
+		require.Equal(t, os.FileMode(0o644), st.Mode().Perm())
+	}
 }
 
 func TestMarshal_Deterministic(t *testing.T) {
@@ -186,11 +189,39 @@ func TestMarshal_InterfaceRoutes2Collision(t *testing.T) {
 	require.Contains(t, text, "interface HealthRoutes2 {")
 }
 
+func TestMarshal_RecordComponentRenamed(t *testing.T) {
+	t.Parallel()
+	doc := &openapi3.T{
+		Info: &openapi3.Info{Title: "API"},
+		Components: &openapi3.Components{
+			Schemas: openapi3.Schemas{
+				"Record": {Value: &openapi3.Schema{
+					Type: &openapi3.Types{openapi3.TypeObject},
+					Properties: openapi3.Schemas{
+						"id": &openapi3.SchemaRef{Value: openapi3.NewStringSchema()},
+					},
+					AdditionalProperties: openapi3.AdditionalProperties{
+						Schema: &openapi3.SchemaRef{Value: openapi3.NewStringSchema()},
+					},
+				}},
+			},
+		},
+	}
+	got, err := Marshal(doc)
+	require.NoError(t, err)
+	text := string(got)
+	require.Contains(t, text, "model Record2 {")
+	require.Contains(t, text, "...Record<string>;")
+	require.NotContains(t, text, "model Record {")
+	compileTSP(t, got)
+}
+
 func TestMarshal_Golden(t *testing.T) {
 	t.Parallel()
 	got, err := Marshal(representativeDoc())
 	require.NoError(t, err)
 	goldentest.Compare(t, filepath.Join("testdata", "golden.tsp"), got)
+	compileTSP(t, got)
 }
 
 func TestMarshal_NamespaceFromTitle(t *testing.T) {

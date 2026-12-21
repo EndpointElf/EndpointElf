@@ -11,6 +11,15 @@ import (
 
 var methodOrder = []string{"get", "put", "post", "delete", "options", "head", "patch", "trace"}
 
+func httpVerbDecorator(method string) (string, bool) {
+	switch method {
+	case "get", "put", "post", "delete", "head", "patch":
+		return method, true
+	default:
+		return "", false
+	}
+}
+
 type pathOp struct {
 	path       string
 	method     string
@@ -114,9 +123,14 @@ func (g *generator) assignOpNames(ops []pathOp) {
 }
 
 func (g *generator) writeOp(b *strings.Builder, indent string, po pathOp) {
+	if _, ok := httpVerbDecorator(po.method); !ok {
+		fmt.Fprintf(b, "%s// HTTP %s operation %s: omitted because @typespec/http has no verb decorator for %s.\n",
+			indent, strings.ToUpper(po.method), quote(po.name), strings.ToUpper(po.method))
+		return
+	}
 	op := po.op
 	if op.Deprecated {
-		b.WriteString(indent + "#deprecated\n")
+		b.WriteString(indent + "#deprecated \"Deprecated.\"\n")
 	}
 	if op.Description != "" {
 		fmt.Fprintf(b, "%s@doc(%s)\n", indent, quote(op.Description))
@@ -131,34 +145,52 @@ func (g *generator) writeOp(b *strings.Builder, indent string, po pathOp) {
 		}
 		fmt.Fprintf(b, "%s// tags: %s\n", indent, strings.Join(tags, ", "))
 	}
+	g.writeOperationAuth(b, indent, op)
+
+	params := g.opParams(po.item, op, po.tmplParams)
+	placeholders := pathPlaceholderSet(po.tmplParams)
+	kept := params[:0]
+	for _, p := range params {
+		if queryCollidesWithPathPlaceholder(p, placeholders) {
+			g.writeOmittedQueryComment(b, indent, p)
+			continue
+		}
+		kept = append(kept, p)
+	}
+	params = kept
+
 	fmt.Fprintf(b, "%s@%s", indent, po.method)
 	if po.rest != "" {
 		fmt.Fprintf(b, " @route(%s)", quote(po.rest))
 	}
 	fmt.Fprintf(b, " op %s(", ident(po.name))
 
-	params := g.opParams(po.item, op, po.tmplParams)
+	named := allocateParamNames(params)
+	taken := map[string]struct{}{}
+	for _, np := range named {
+		taken[np.prop] = struct{}{}
+	}
 	bodyType, bodyReq, hasBody := g.requestBody(op.RequestBody)
-	nfields := len(params)
+	nfields := len(named)
 	if hasBody {
 		nfields++
 	}
 	if nfields == 0 {
 		b.WriteString(")")
 	} else if nfields == 1 {
-		if len(params) == 1 {
-			b.WriteString(g.paramSig(params[0]))
+		if len(named) == 1 {
+			b.WriteString(g.paramSig(named[0]))
 		} else {
-			b.WriteString(bodySig(bodyType, bodyReq, paramNames(params)))
+			b.WriteString(bodySig(bodyType, bodyReq, taken))
 		}
 		b.WriteString(")")
 	} else {
 		b.WriteByte('\n')
-		for _, p := range params {
-			fmt.Fprintf(b, "%s  %s,\n", indent, g.paramSig(p))
+		for _, np := range named {
+			fmt.Fprintf(b, "%s  %s,\n", indent, g.paramSig(np))
 		}
 		if hasBody {
-			fmt.Fprintf(b, "%s  %s,\n", indent, bodySig(bodyType, bodyReq, paramNames(params)))
+			fmt.Fprintf(b, "%s  %s,\n", indent, bodySig(bodyType, bodyReq, taken))
 		}
 		fmt.Fprintf(b, "%s)", indent)
 	}
@@ -230,6 +262,39 @@ func (g *generator) opParams(item *openapi3.PathItem, op *openapi3.Operation, tm
 	return out
 }
 
+func pathPlaceholderSet(names []string) map[string]struct{} {
+	m := make(map[string]struct{}, len(names))
+	for _, n := range names {
+		m[n] = struct{}{}
+	}
+	return m
+}
+
+func queryCollidesWithPathPlaceholder(p *openapi3.Parameter, placeholders map[string]struct{}) bool {
+	if p == nil || p.In != openapi3.ParameterInQuery || p.Name == "" {
+		return false
+	}
+	_, ok := placeholders[p.Name]
+	return ok
+}
+
+func (g *generator) writeOmittedQueryComment(b *strings.Builder, indent string, p *openapi3.Parameter) {
+	req := "optional"
+	if p.Required {
+		req = "required"
+	}
+	typ := flattenTypeForComment(g.paramType(p))
+	fmt.Fprintf(b, "%s// query parameter %s (%s, %s): omitted because @typespec/http treats a query parameter whose name matches a path placeholder as the path parameter.\n",
+		indent, quote(p.Name), req, typ)
+}
+
+func flattenTypeForComment(typ string) string {
+	typ = strings.ReplaceAll(typ, "\n", " ")
+	typ = strings.ReplaceAll(typ, "\r", " ")
+	typ = strings.ReplaceAll(typ, "\t", " ")
+	return strings.Join(strings.Fields(typ), " ")
+}
+
 func (g *generator) collectParams(item *openapi3.PathItem, op *openapi3.Operation) []*openapi3.Parameter {
 	type key struct{ in, name string }
 	seen := map[key]int{}
@@ -260,14 +325,76 @@ func (g *generator) collectParams(item *openapi3.PathItem, op *openapi3.Operatio
 	return out
 }
 
-func (g *generator) paramSig(p *openapi3.Parameter) string {
+type namedParam struct {
+	p    *openapi3.Parameter
+	prop string
+}
+
+func allocateParamNames(params []*openapi3.Parameter) []namedParam {
+	used := map[string]struct{}{}
+	out := make([]namedParam, 0, len(params))
+	for _, p := range params {
+		if p == nil {
+			continue
+		}
+		out = append(out, namedParam{p: p, prop: uniqueParamProp(p.Name, p.In, used)})
+	}
+	return out
+}
+
+func uniqueParamProp(wire, in string, used map[string]struct{}) string {
+	if wire == "" {
+		wire = "param"
+	}
+	if _, exists := used[wire]; !exists {
+		used[wire] = struct{}{}
+		return wire
+	}
+	base := wire
+	if !isValidIdent(base) || isReserved(base) {
+		if p := toPascal(wire); p != "" {
+			base = lowerFirst(p)
+		} else {
+			base = "param"
+		}
+	}
+	return uniqueIdent(base+paramLocSuffix(in), "param", used)
+}
+
+func paramLocSuffix(in string) string {
+	switch in {
+	case openapi3.ParameterInPath:
+		return "Path"
+	case openapi3.ParameterInQuery:
+		return "Query"
+	case openapi3.ParameterInHeader:
+		return "Header"
+	case openapi3.ParameterInCookie:
+		return "Cookie"
+	default:
+		return "Param"
+	}
+}
+
+func (g *generator) paramSig(np namedParam) string {
+	p := np.p
 	dec := paramDecorator(p.In)
+	if paramNeedsExplicitName(p.In, p.Name, np.prop) {
+		dec += "(" + quote(p.Name) + ")"
+	}
 	opt := "?"
 	if p.Required || p.In == openapi3.ParameterInPath {
 		opt = ""
 	}
 	typ := g.paramType(p)
-	return dec + " " + ident(p.Name) + opt + ": " + typ
+	return dec + " " + ident(np.prop) + opt + ": " + typ
+}
+
+func paramNeedsExplicitName(in, wire, prop string) bool {
+	if in == openapi3.ParameterInHeader {
+		return true
+	}
+	return wire != prop
 }
 
 func paramDecorator(in string) string {
@@ -310,16 +437,6 @@ func bodySig(typ string, required bool, taken map[string]struct{}) string {
 	return "@body " + ident(name) + opt + ": " + typ
 }
 
-func paramNames(params []*openapi3.Parameter) map[string]struct{} {
-	out := map[string]struct{}{}
-	for _, p := range params {
-		if p != nil && p.Name != "" {
-			out[p.Name] = struct{}{}
-		}
-	}
-	return out
-}
-
 func (g *generator) requestBody(ref *openapi3.RequestBodyRef) (typ string, required bool, ok bool) {
 	b := g.resolveRequestBody(ref)
 	if b == nil {
@@ -344,7 +461,11 @@ func (g *generator) responseType(op *openapi3.Operation) string {
 		keys = append(keys, k)
 	}
 	sort.Slice(keys, func(i, j int) bool {
-		return statusSortKey(keys[i]) < statusSortKey(keys[j])
+		si, sj := statusSortKey(keys[i]), statusSortKey(keys[j])
+		if si != sj {
+			return si < sj
+		}
+		return keys[i] < keys[j]
 	})
 	parts := make([]string, 0, len(keys))
 	for _, status := range keys {
@@ -359,11 +480,16 @@ func (g *generator) responseType(op *openapi3.Operation) string {
 func (g *generator) responseModel(ref *openapi3.ResponseRef, status string) string {
 	r := g.resolveResponse(ref)
 	var fields []string
+	used := map[string]struct{}{"statusCode": {}}
 	if status == "default" {
+		if !responseHasPayload(r) {
+			return ident(g.ensureDefaultResponseName())
+		}
 		fields = append(fields, "@doc("+quote("default response")+")")
-		fields = append(fields, "@statusCode statusCode: int32;")
 	} else if n, err := strconv.Atoi(status); err == nil {
 		fields = append(fields, fmt.Sprintf("@statusCode statusCode: %d;", n))
+	} else if min, max, ok := statusRangeBounds(status); ok {
+		fields = append(fields, fmt.Sprintf("@minValue(%d) @maxValue(%d) @statusCode statusCode: int32;", min, max))
 	} else {
 		fields = append(fields, "@doc("+quote("status "+status)+")")
 	}
@@ -387,10 +513,12 @@ func (g *generator) responseModel(ref *openapi3.ResponseRef, status string) stri
 			if h != nil && h.Required {
 				opt = ""
 			}
-			fields = append(fields, "@header "+ident(k)+opt+": "+typ+";")
+			prop := uniqueIdent(k, "header", used)
+			fields = append(fields, "@header("+quote(k)+") "+ident(prop)+opt+": "+typ+";")
 		}
 		if mt := preferredMedia(r.Content); mt != nil && mt.Schema != nil {
-			fields = append(fields, "@body body: "+g.typeExpr(mt.Schema)+";")
+			name := uniqueIdent("body", "body", used)
+			fields = append(fields, "@body "+ident(name)+": "+g.typeExpr(mt.Schema)+";")
 		}
 	}
 	if len(fields) == 1 && strings.HasPrefix(fields[0], "@statusCode") {
@@ -405,6 +533,40 @@ func (g *generator) responseModel(ref *openapi3.ResponseRef, status string) stri
 	return b.String()
 }
 
+func responseHasPayload(r *openapi3.Response) bool {
+	if r == nil {
+		return false
+	}
+	if len(r.Headers) > 0 {
+		return true
+	}
+	mt := preferredMedia(r.Content)
+	return mt != nil && mt.Schema != nil
+}
+
+func (g *generator) prepareDefaultResponse() {
+	for _, po := range g.collectOps() {
+		if po.op == nil || po.op.Responses == nil {
+			continue
+		}
+		ref, ok := po.op.Responses.Map()["default"]
+		if !ok {
+			continue
+		}
+		if !responseHasPayload(g.resolveResponse(ref)) {
+			g.ensureDefaultResponseName()
+			return
+		}
+	}
+}
+
+func (g *generator) ensureDefaultResponseName() string {
+	if g.defaultResponseName == "" {
+		g.defaultResponseName = uniqueIdent("DefaultResponse", "DefaultResponse", g.used)
+	}
+	return g.defaultResponseName
+}
+
 func statusSortKey(s string) int {
 	if s == "default" {
 		return 9999
@@ -414,6 +576,24 @@ func statusSortKey(s string) int {
 		return 5000
 	}
 	return n
+}
+
+func statusRangeBounds(s string) (min, max int, ok bool) {
+	if len(s) != 3 {
+		return 0, 0, false
+	}
+	if !isStatusX(s[1]) || !isStatusX(s[2]) {
+		return 0, 0, false
+	}
+	if s[0] < '1' || s[0] > '5' {
+		return 0, 0, false
+	}
+	n := int(s[0]-'0') * 100
+	return n, n + 99, true
+}
+
+func isStatusX(c byte) bool {
+	return c == 'X' || c == 'x'
 }
 
 func (g *generator) resolveParameter(ref *openapi3.ParameterRef) *openapi3.Parameter {
@@ -562,7 +742,10 @@ func rewritePath(path string) (formatted string, params []string) {
 		name := uniqueIdent(pathParamName(path[i+1:i+end]), "param", used)
 		params = append(params, name)
 		b.WriteByte('{')
-		b.WriteString(ident(name))
+		// Write the raw placeholder. TypeSpec route strings treat backticks as
+		// literal characters, and @typespec/http accepts hyphenated names
+		// such as {pet-id} and reserved words such as {model}.
+		b.WriteString(name)
 		b.WriteByte('}')
 		i += end + 1
 	}

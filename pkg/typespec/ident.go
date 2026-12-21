@@ -72,6 +72,14 @@ func backtickIdent(name string) string {
 // toPascal maps an arbitrary string to a PascalCase identifier.
 // Non-alphanumeric characters are treated as word boundaries. A leading
 // digit is prefixed with "N". Empty input yields "".
+func lowerFirst(s string) string {
+	if s == "" {
+		return s
+	}
+	r, size := utf8.DecodeRuneInString(s)
+	return string(unicode.ToLower(r)) + s[size:]
+}
+
 func toPascal(s string) string {
 	var b strings.Builder
 	capNext := true
@@ -118,12 +126,12 @@ func quote(s string) string {
 		case c == '$' && i+1 < len(s) && s[i+1] == '{':
 			b.WriteString(`\${`)
 			i++
-		case c < 0x20:
-			const hex = "0123456789abcdef"
-			b.WriteString(`\u00`)
-			b.WriteByte(hex[c>>4])
-			b.WriteByte(hex[c&0x0f])
+		case c == '@':
+			b.WriteString(`\@`)
 		default:
+			// TypeSpec string literals only allow \r \n \t \" \\ \$ \@ and
+			// backtick escapes. Control characters are written raw; \uXXXX
+			// is an invalid-escape-sequence error.
 			b.WriteByte(c)
 		}
 	}

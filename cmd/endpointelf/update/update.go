@@ -80,10 +80,8 @@ func Run(sourceDirs []string, options Options) error {
 	}
 
 	base := options.Config.BaseDocument
-	if base == "" {
-		if st, statErr := os.Stat(outputFilename); statErr == nil && !st.IsDir() && !isTypeSpecFilename(outputFilename) {
-			base = outputFilename
-		}
+	if base == "" && format != endpointelf.FormatTypeSpec {
+		base = implicitOpenAPIBase(outputFilename)
 	}
 	opts.BaseFilename = base
 
@@ -152,6 +150,47 @@ func orDefault(v, fallback string) string {
 
 func isTypeSpecFilename(path string) bool {
 	return strings.EqualFold(filepath.Ext(path), ".tsp")
+}
+
+// implicitOpenAPIBase returns path when it exists as a file whose contents are
+// not TypeSpec source, so a re-run of OpenAPI output can merge into the
+// existing document. Selection is by content, not suffix: an OpenAPI document
+// stored at a .tsp path is selected, and TypeSpec source at any path is not.
+//
+// A missing path or a directory yields no base. If the file exists but cannot
+// be read, path is still returned so the OpenAPI loader reports the read error.
+func implicitOpenAPIBase(path string) string {
+	st, err := os.Stat(path)
+	if err != nil || st.IsDir() {
+		return ""
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return path
+	}
+	if looksLikeTypeSpecSource(data) {
+		return ""
+	}
+	return path
+}
+
+func looksLikeTypeSpecSource(data []byte) bool {
+	s := strings.TrimSpace(string(data))
+	s = strings.TrimPrefix(s, "\ufeff")
+	for _, line := range strings.Split(s, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "//") || strings.HasPrefix(line, "/*") {
+			continue
+		}
+		if strings.HasPrefix(line, "import ") && strings.Contains(line, "@typespec/") {
+			return true
+		}
+		if strings.HasPrefix(line, "using TypeSpec.") {
+			return true
+		}
+		return false
+	}
+	return false
 }
 
 func countOpenAPIRoutes(doc *openapi3.T) int {

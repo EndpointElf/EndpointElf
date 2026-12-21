@@ -274,6 +274,98 @@ func TestSchemaSortedDeclarations(t *testing.T) {
 	require.Less(t, strings.Index(text, "alias Alpha"), strings.Index(text, "alias Zed"))
 }
 
+func TestSchemaAllOfOneOfDistributed(t *testing.T) {
+	t.Parallel()
+	base := &openapi3.Schema{
+		Type: &openapi3.Types{openapi3.TypeObject},
+		Properties: openapi3.Schemas{
+			"id": &openapi3.SchemaRef{Value: openapi3.NewStringSchema()},
+		},
+		Required: []string{"id"},
+	}
+	cat := &openapi3.Schema{
+		Type: &openapi3.Types{openapi3.TypeObject},
+		Properties: openapi3.Schemas{
+			"meow": &openapi3.SchemaRef{Value: &openapi3.Schema{Type: &openapi3.Types{openapi3.TypeBoolean}}},
+		},
+		Required: []string{"meow"},
+	}
+	dog := &openapi3.Schema{
+		Type: &openapi3.Types{openapi3.TypeObject},
+		Properties: openapi3.Schemas{
+			"bark": &openapi3.SchemaRef{Value: &openapi3.Schema{Type: &openapi3.Types{openapi3.TypeBoolean}}},
+		},
+		Required: []string{"bark"},
+	}
+	doc := &openapi3.T{
+		Info: &openapi3.Info{Title: "Pets"},
+		Components: &openapi3.Components{
+			Schemas: openapi3.Schemas{
+				"Base": {Value: base},
+				"Cat":  {Value: cat},
+				"Dog":  {Value: dog},
+				"Pet": {Value: &openapi3.Schema{
+					AllOf: openapi3.SchemaRefs{{Ref: "#/components/schemas/Base"}},
+					OneOf: openapi3.SchemaRefs{
+						{Ref: "#/components/schemas/Cat"},
+						{Ref: "#/components/schemas/Dog"},
+					},
+				}},
+				"PetAny": {Value: &openapi3.Schema{
+					AllOf: openapi3.SchemaRefs{{Ref: "#/components/schemas/Base"}},
+					AnyOf: openapi3.SchemaRefs{
+						{Ref: "#/components/schemas/Cat"},
+						{Ref: "#/components/schemas/Dog"},
+					},
+				}},
+			},
+		},
+	}
+	got, err := Marshal(doc)
+	require.NoError(t, err)
+	text := string(got)
+	require.Contains(t, text, "alias Pet = (Base & Cat) | (Base & Dog);")
+	require.Contains(t, text, "alias PetAny = (Base & Cat) | (Base & Dog);")
+	require.NotContains(t, text, "Base | Cat | Dog")
+	compileTSP(t, got)
+}
+
+func TestSchemaAllOfNonModelDropped(t *testing.T) {
+	t.Parallel()
+	cat := &openapi3.Schema{
+		Type: &openapi3.Types{openapi3.TypeObject},
+		Properties: openapi3.Schemas{
+			"meow": &openapi3.SchemaRef{Value: &openapi3.Schema{Type: &openapi3.Types{openapi3.TypeBoolean}}},
+		},
+	}
+	dog := &openapi3.Schema{
+		Type: &openapi3.Types{openapi3.TypeObject},
+		Properties: openapi3.Schemas{
+			"bark": &openapi3.SchemaRef{Value: &openapi3.Schema{Type: &openapi3.Types{openapi3.TypeBoolean}}},
+		},
+	}
+	doc := &openapi3.T{
+		Info: &openapi3.Info{Title: "S"},
+		Components: &openapi3.Components{
+			Schemas: openapi3.Schemas{
+				"Cat": {Value: cat},
+				"Dog": {Value: dog},
+				"Pet": {Value: &openapi3.Schema{
+					AllOf: openapi3.SchemaRefs{{Value: openapi3.NewStringSchema()}},
+					OneOf: openapi3.SchemaRefs{
+						{Ref: "#/components/schemas/Cat"},
+						{Ref: "#/components/schemas/Dog"},
+					},
+				}},
+			},
+		},
+	}
+	got, err := Marshal(doc)
+	require.NoError(t, err)
+	require.Contains(t, string(got), "alias Pet = Cat | Dog;")
+	compileTSP(t, got)
+}
+
 func schemaDoc(name string, s *openapi3.Schema) *openapi3.T {
 	return &openapi3.T{
 		Info: &openapi3.Info{Title: "S"},

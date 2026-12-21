@@ -211,22 +211,7 @@ func (g *generator) renderSchemaCore(s *openapi3.Schema, anyOf, oneOf openapi3.S
 		if hasObjectShape(s) {
 			inter = append(inter, g.objectExpr(s))
 		}
-		left := joinInter(inter)
-		right := ""
-		if len(unions) > 0 {
-			right = joinUnion(unions)
-		}
-		switch {
-		case left != "" && right != "":
-			if isTopLevelUnion(left) || isTopLevelIntersect(left) {
-				left = "(" + left + ")"
-			}
-			return left + " | " + right
-		case left != "":
-			return left
-		case right != "":
-			return right
-		}
+		return combineAllOfOneOf(inter, unions)
 	}
 
 	types := nonNullTypes(s.Type)
@@ -535,6 +520,14 @@ func joinUnion(parts []string) string {
 	if len(parts) == 0 {
 		return unknownType
 	}
+	if len(parts) == 1 {
+		return parts[0]
+	}
+	for i, p := range parts {
+		if isTopLevelIntersect(p) {
+			parts[i] = "(" + p + ")"
+		}
+	}
 	return strings.Join(parts, " | ")
 }
 
@@ -549,6 +542,194 @@ func joinInter(parts []string) string {
 		}
 	}
 	return strings.Join(parts, " & ")
+}
+
+// combineAllOfOneOf renders OpenAPI allOf combined with anyOf/oneOf.
+// TypeSpec `&` requires model operands, so a conjunction of allOf models is
+// distributed over each union member: (Base & Cat) | (Base & Dog). Nested
+// unions in allOf parts are flattened the same way.
+//
+// Non-model allOf operands (primitives, arrays, literals, and unions of
+// those) cannot be intersected. They are dropped so the result still
+// compiles; if nothing model-like remains, the leftover expressions are
+// joined with `|` as a last-resort approximation.
+func combineAllOfOneOf(inter, unions []string) string {
+	unions = compactParts(unions)
+	if len(unions) == 0 {
+		return intersectExprs(inter)
+	}
+	var parts []string
+	for _, u := range unions {
+		for _, m := range splitTopLevel(u, '|') {
+			m = strings.TrimSpace(m)
+			if m == "" {
+				continue
+			}
+			parts = append(parts, intersectExprs(append(append([]string{}, inter...), m)))
+		}
+	}
+	return joinUnion(parts)
+}
+
+func intersectExprs(parts []string) string {
+	parts = compactParts(parts)
+	var groups [][]string
+	var dropped []string
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		members := splitTopLevel(p, '|')
+		allModel := true
+		trimmed := make([]string, 0, len(members))
+		for _, m := range members {
+			m = strings.TrimSpace(m)
+			if m == "" {
+				continue
+			}
+			if !isModelExpr(m) {
+				allModel = false
+				break
+			}
+			trimmed = append(trimmed, m)
+		}
+		if !allModel || len(trimmed) == 0 {
+			dropped = append(dropped, p)
+			continue
+		}
+		groups = append(groups, trimmed)
+	}
+	if len(groups) == 0 {
+		return joinUnion(dropped)
+	}
+	combos := [][]string{{}}
+	for _, g := range groups {
+		var next [][]string
+		for _, c := range combos {
+			for _, m := range g {
+				next = append(next, append(append([]string{}, c...), m))
+			}
+		}
+		combos = next
+	}
+	out := make([]string, 0, len(combos))
+	for _, c := range combos {
+		out = append(out, joinInter(c))
+	}
+	return joinUnion(out)
+}
+
+func isModelExpr(s string) bool {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return false
+	}
+	for len(s) >= 2 && s[0] == '(' && s[len(s)-1] == ')' && balancedParens(s) {
+		inner := strings.TrimSpace(s[1 : len(s)-1])
+		if isTopLevelUnion(inner) || isTopLevelIntersect(inner) {
+			break
+		}
+		s = inner
+	}
+	if isTopLevelUnion(s) {
+		return false
+	}
+	if isTopLevelIntersect(s) {
+		for _, p := range splitTopLevel(s, '&') {
+			if !isModelExpr(p) {
+				return false
+			}
+		}
+		return true
+	}
+	if strings.HasPrefix(s, "{") || strings.HasPrefix(s, "Record<") {
+		return true
+	}
+	switch s {
+	case "string", "int32", "int64", "float32", "float64", "boolean", "bytes",
+		"utcDateTime", "plainDate", "null", "never", "unknown", "void",
+		"numeric", "integer", "decimal", "decimal128":
+		return false
+	}
+	if strings.HasSuffix(s, "[]") {
+		return false
+	}
+	if s == "true" || s == "false" {
+		return false
+	}
+	switch s[0] {
+	case '"', '\'', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '-':
+		return false
+	}
+	return true
+}
+
+func balancedParens(s string) bool {
+	if len(s) < 2 || s[0] != '(' || s[len(s)-1] != ')' {
+		return false
+	}
+	depth := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 {
+				return i == len(s)-1
+			}
+			if depth < 0 {
+				return false
+			}
+		}
+	}
+	return depth == 0
+}
+
+func splitTopLevel(s string, op byte) []string {
+	var parts []string
+	depth, angle := 0, 0
+	start := 0
+	var q byte
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if q != 0 {
+			if c == '\\' && i+1 < len(s) {
+				i++
+				continue
+			}
+			if c == q {
+				q = 0
+			}
+			continue
+		}
+		if c == '"' || c == '`' {
+			q = c
+			continue
+		}
+		switch c {
+		case '(', '{', '[':
+			depth++
+		case ')', '}', ']':
+			if depth > 0 {
+				depth--
+			}
+		case '<':
+			angle++
+		case '>':
+			if angle > 0 {
+				angle--
+			}
+		case op:
+			if depth == 0 && angle == 0 {
+				parts = append(parts, strings.TrimSpace(s[start:i]))
+				start = i + 1
+			}
+		}
+	}
+	parts = append(parts, strings.TrimSpace(s[start:]))
+	return parts
 }
 
 func compactParts(parts []string) []string {
@@ -578,8 +759,24 @@ func isTopLevelIntersect(s string) bool {
 func hasTopLevel(s string, op byte) bool {
 	depth := 0
 	angle := 0
+	var q byte
 	for i := 0; i < len(s); i++ {
-		switch s[i] {
+		c := s[i]
+		if q != 0 {
+			if c == '\\' && i+1 < len(s) {
+				i++
+				continue
+			}
+			if c == q {
+				q = 0
+			}
+			continue
+		}
+		if c == '"' || c == '`' {
+			q = c
+			continue
+		}
+		switch c {
 		case '(', '{', '[':
 			depth++
 		case ')', '}', ']':

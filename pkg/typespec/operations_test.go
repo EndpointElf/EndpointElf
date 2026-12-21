@@ -85,7 +85,7 @@ func TestOperations_ParamsAndBody(t *testing.T) {
 	text := string(got)
 	require.Contains(t, text, "@path id: string")
 	require.Contains(t, text, "@query page?: int32")
-	require.Contains(t, text, "@header `X-Trace`?: string")
+	require.Contains(t, text, `@header("X-Trace") `+"`X-Trace`?: string")
 	require.Contains(t, text, "@cookie session?: string")
 	require.Contains(t, text, "@query filter?: {}")
 	require.Contains(t, text, "@body body: { name?: string }")
@@ -171,11 +171,12 @@ func TestOperations_SingleAndMultipleResponses(t *testing.T) {
 	require.Contains(t, text, "op only200(): { @statusCode statusCode: 200; };")
 	require.Contains(t, text, "@statusCode statusCode: 200;")
 	require.Contains(t, text, "@statusCode statusCode: 404;")
-	require.Contains(t, text, "@header `X-Count`?: int32;")
+	require.Contains(t, text, `@header("X-Count") `+"`X-Count`?: int32;")
 	require.Contains(t, text, "@body body: string;")
 	require.Contains(t, text, `@doc("default response")`)
-	require.Contains(t, text, "@statusCode statusCode: int32;")
+	require.NotContains(t, text, "@statusCode statusCode: int32;")
 	require.Contains(t, text, "|")
+	compileTSP(t, got)
 }
 
 func TestOperations_DeprecatedTagsSummaryDoc(t *testing.T) {
@@ -197,7 +198,8 @@ func TestOperations_DeprecatedTagsSummaryDoc(t *testing.T) {
 	got, err := Marshal(doc)
 	require.NoError(t, err)
 	text := string(got)
-	require.Contains(t, text, "#deprecated")
+	require.Contains(t, text, `#deprecated "Deprecated."`)
+	require.NotContains(t, text, "#deprecated\n")
 	require.Contains(t, text, `@doc("do not use")`)
 	require.Contains(t, text, `@summary("old thing")`)
 	require.Contains(t, text, "// tags: legacy, admin")
@@ -469,8 +471,339 @@ func TestOperations_ResponseHeaderHyphens(t *testing.T) {
 	got, err := Marshal(doc)
 	require.NoError(t, err)
 	text := string(got)
-	require.Contains(t, text, "@header `Content-Type`?: string;")
-	require.Contains(t, text, "@header `X-Request-Id`?: string;")
+	require.Contains(t, text, `@header("Content-Type") `+"`Content-Type`?: string;")
+	require.Contains(t, text, `@header("X-Request-Id") `+"`X-Request-Id`?: string;")
+}
+
+func TestOperations_HeaderAlwaysExplicitName(t *testing.T) {
+	t.Parallel()
+	doc := &openapi3.T{
+		Info:  &openapi3.Info{Title: "API"},
+		Paths: openapi3.NewPaths(),
+	}
+	doc.Paths.Set("/x", &openapi3.PathItem{
+		Get: &openapi3.Operation{
+			OperationID: "getX",
+			Parameters: openapi3.Parameters{
+				{Value: &openapi3.Parameter{
+					Name:   "apiKey",
+					In:     openapi3.ParameterInHeader,
+					Schema: &openapi3.SchemaRef{Value: openapi3.NewStringSchema()},
+				}},
+			},
+			Responses: okResponse(),
+		},
+	})
+	got, err := Marshal(doc)
+	require.NoError(t, err)
+	require.Contains(t, string(got), `@header("apiKey") apiKey?: string`)
+	compileTSP(t, got)
+}
+
+func TestOperations_ParamNameCollisions(t *testing.T) {
+	t.Parallel()
+	doc := &openapi3.T{
+		Info:  &openapi3.Info{Title: "API"},
+		Paths: openapi3.NewPaths(),
+	}
+	doc.Paths.Set("/items/{id}", &openapi3.PathItem{
+		Get: &openapi3.Operation{
+			OperationID: "getItem",
+			Parameters: openapi3.Parameters{
+				{Value: openapi3.NewPathParameter("id").WithSchema(openapi3.NewStringSchema())},
+				{Value: &openapi3.Parameter{
+					Name:   "id",
+					In:     openapi3.ParameterInQuery,
+					Schema: &openapi3.SchemaRef{Value: openapi3.NewStringSchema()},
+				}},
+				{Value: &openapi3.Parameter{
+					Name:   "id",
+					In:     openapi3.ParameterInHeader,
+					Schema: &openapi3.SchemaRef{Value: openapi3.NewStringSchema()},
+				}},
+			},
+			RequestBody: &openapi3.RequestBodyRef{Value: &openapi3.RequestBody{
+				Required: true,
+				Content:  openapi3.NewContentWithJSONSchema(openapi3.NewStringSchema()),
+			}},
+			Responses: okResponse(),
+		},
+	})
+	doc.Paths.Set("/search", &openapi3.PathItem{
+		Get: &openapi3.Operation{
+			OperationID: "search",
+			Parameters: openapi3.Parameters{
+				{Value: &openapi3.Parameter{
+					Name:   "id",
+					In:     openapi3.ParameterInQuery,
+					Schema: &openapi3.SchemaRef{Value: openapi3.NewStringSchema()},
+				}},
+				{Value: &openapi3.Parameter{
+					Name:   "id",
+					In:     openapi3.ParameterInHeader,
+					Schema: &openapi3.SchemaRef{Value: openapi3.NewStringSchema()},
+				}},
+			},
+			Responses: okResponse(),
+		},
+	})
+	got, err := Marshal(doc)
+	require.NoError(t, err)
+	text := string(got)
+	require.Contains(t, text, "@path id: string")
+	require.Contains(t, text, `// query parameter "id" (optional, string): omitted because @typespec/http treats a query parameter whose name matches a path placeholder as the path parameter.`)
+	require.NotContains(t, text, `@query("id")`)
+	require.NotContains(t, text, "idQuery")
+	require.Contains(t, text, `@header("id") idHeader?: string`)
+	require.Contains(t, text, "@body body: string")
+	require.Contains(t, text, "@query id?: string")
+	require.NotContains(t, text, "@query id?: string, @query id?:")
+	compileTSP(t, got)
+}
+
+func TestOperations_BodyNameCollisionUsesAllocatedProps(t *testing.T) {
+	t.Parallel()
+	doc := &openapi3.T{
+		Info:  &openapi3.Info{Title: "API"},
+		Paths: openapi3.NewPaths(),
+	}
+	doc.Paths.Set("/x", &openapi3.PathItem{
+		Post: &openapi3.Operation{
+			OperationID: "postX",
+			Parameters: openapi3.Parameters{
+				{Value: &openapi3.Parameter{
+					Name:   "body",
+					In:     openapi3.ParameterInQuery,
+					Schema: &openapi3.SchemaRef{Value: openapi3.NewStringSchema()},
+				}},
+			},
+			RequestBody: &openapi3.RequestBodyRef{Value: &openapi3.RequestBody{
+				Required: true,
+				Content:  openapi3.NewContentWithJSONSchema(openapi3.NewStringSchema()),
+			}},
+			Responses: okResponse(),
+		},
+	})
+	got, err := Marshal(doc)
+	require.NoError(t, err)
+	text := string(got)
+	require.Contains(t, text, "@query body?: string")
+	require.Contains(t, text, "@body requestBody: string")
+	compileTSP(t, got)
+}
+
+func TestOperations_StatusRangeNXX(t *testing.T) {
+	t.Parallel()
+	doc := &openapi3.T{
+		Info:  &openapi3.Info{Title: "API"},
+		Paths: openapi3.NewPaths(),
+	}
+	doc.Paths.Set("/x", &openapi3.PathItem{
+		Get: &openapi3.Operation{
+			OperationID: "getX",
+			Responses: openapi3.NewResponses(
+				openapi3.WithStatus(200, &openapi3.ResponseRef{Value: &openapi3.Response{}}),
+				openapi3.WithName("4XX", &openapi3.Response{}),
+				openapi3.WithName("5xx", &openapi3.Response{}),
+			),
+		},
+	})
+	got, err := Marshal(doc)
+	require.NoError(t, err)
+	text := string(got)
+	require.Contains(t, text, "@minValue(400) @maxValue(499) @statusCode statusCode: int32;")
+	require.Contains(t, text, "@minValue(500) @maxValue(599) @statusCode statusCode: int32;")
+	compileTSP(t, got)
+}
+
+func TestOperations_StatusKeyTieBreakDeterministic(t *testing.T) {
+	t.Parallel()
+	doc := &openapi3.T{
+		Info:  &openapi3.Info{Title: "API"},
+		Paths: openapi3.NewPaths(),
+	}
+	doc.Paths.Set("/x", &openapi3.PathItem{
+		Get: &openapi3.Operation{
+			OperationID: "getX",
+			Responses: openapi3.NewResponses(
+				openapi3.WithName("5XX", &openapi3.Response{}),
+				openapi3.WithName("4XX", &openapi3.Response{}),
+				openapi3.WithName("0200", &openapi3.Response{}),
+				openapi3.WithStatus(200, &openapi3.ResponseRef{Value: &openapi3.Response{}}),
+			),
+		},
+	})
+	first, err := Marshal(doc)
+	require.NoError(t, err)
+	text := string(first)
+	idx0200 := strings.Index(text, "@statusCode statusCode: 200;")
+	require.Greater(t, idx0200, 0)
+	idx4 := strings.Index(text, "@minValue(400)")
+	idx5 := strings.Index(text, "@minValue(500)")
+	require.Greater(t, idx4, 0)
+	require.Greater(t, idx5, idx4)
+	require.Greater(t, idx4, idx0200)
+	for i := 0; i < 25; i++ {
+		again, err := Marshal(doc)
+		require.NoError(t, err)
+		require.Equal(t, string(first), string(again), "iteration %d", i)
+	}
+}
+
+func TestOperations_HyphenatedAndReservedPathParams(t *testing.T) {
+	t.Parallel()
+	doc := &openapi3.T{
+		Info:  &openapi3.Info{Title: "API"},
+		Paths: openapi3.NewPaths(),
+	}
+	doc.Paths.Set("/pets/{pet-id}", &openapi3.PathItem{
+		Get: &openapi3.Operation{
+			OperationID: "getPet",
+			Parameters: openapi3.Parameters{
+				{Value: openapi3.NewPathParameter("pet-id").WithSchema(openapi3.NewStringSchema())},
+			},
+			Responses: okResponse(),
+		},
+	})
+	doc.Paths.Set("/x/{model}", &openapi3.PathItem{
+		Get: &openapi3.Operation{
+			OperationID: "getModel",
+			Parameters: openapi3.Parameters{
+				{Value: openapi3.NewPathParameter("model").WithSchema(openapi3.NewStringSchema())},
+			},
+			Responses: okResponse(),
+		},
+	})
+	got, err := Marshal(doc)
+	require.NoError(t, err)
+	text := string(got)
+	require.Contains(t, text, `@route("/{pet-id}")`)
+	require.NotContains(t, text, "{`pet-id`}")
+	require.Contains(t, text, "@path `pet-id`: string")
+	require.Contains(t, text, `@route("/{model}")`)
+	require.NotContains(t, text, "{`model`}")
+	require.Contains(t, text, "@path `model`: string")
+	compileTSP(t, got)
+}
+
+func TestRewritePathKeepsRawHyphenAndReserved(t *testing.T) {
+	t.Parallel()
+	formatted, params := rewritePath("/pets/{pet-id}")
+	require.Equal(t, "/pets/{pet-id}", formatted)
+	require.Equal(t, []string{"pet-id"}, params)
+
+	formatted, params = rewritePath("/x/{model}")
+	require.Equal(t, "/x/{model}", formatted)
+	require.Equal(t, []string{"model"}, params)
+}
+
+func TestOperations_OptionsAndTraceOmitted(t *testing.T) {
+	t.Parallel()
+	doc := &openapi3.T{
+		Info:  &openapi3.Info{Title: "API"},
+		Paths: openapi3.NewPaths(),
+	}
+	doc.Paths.Set("/x", &openapi3.PathItem{
+		Get:     &openapi3.Operation{OperationID: "getX", Responses: okResponse()},
+		Options: &openapi3.Operation{OperationID: "optionsX", Responses: okResponse()},
+		Trace:   &openapi3.Operation{OperationID: "traceX", Responses: okResponse()},
+		Head:    &openapi3.Operation{OperationID: "headX", Responses: okResponse()},
+	})
+	got, err := Marshal(doc)
+	require.NoError(t, err)
+	text := string(got)
+	require.Contains(t, text, "@get op getX()")
+	require.Contains(t, text, "@head op headX()")
+	require.Contains(t, text, `// HTTP OPTIONS operation "optionsX": omitted because @typespec/http has no verb decorator for OPTIONS.`)
+	require.Contains(t, text, `// HTTP TRACE operation "traceX": omitted because @typespec/http has no verb decorator for TRACE.`)
+	require.NotContains(t, text, "@options")
+	require.NotContains(t, text, "@trace")
+	require.NotContains(t, text, "op optionsX")
+	require.NotContains(t, text, "op traceX")
+	compileTSP(t, got)
+}
+
+func TestOperations_QueryMatchingPathPlaceholderOmitted(t *testing.T) {
+	t.Parallel()
+	doc := &openapi3.T{
+		Info:  &openapi3.Info{Title: "API"},
+		Paths: openapi3.NewPaths(),
+	}
+	doc.Paths.Set("/pets/{id}", &openapi3.PathItem{
+		Get: &openapi3.Operation{
+			OperationID: "getPet",
+			Parameters: openapi3.Parameters{
+				{Value: &openapi3.Parameter{
+					Name:     "id",
+					In:       openapi3.ParameterInQuery,
+					Required: true,
+					Schema:   &openapi3.SchemaRef{Value: openapi3.NewIntegerSchema()},
+				}},
+			},
+			Responses: okResponse(),
+		},
+	})
+	got, err := Marshal(doc)
+	require.NoError(t, err)
+	text := string(got)
+	require.Contains(t, text, "@path id: string")
+	require.Contains(t, text, `// query parameter "id" (required, int32): omitted because @typespec/http treats a query parameter whose name matches a path placeholder as the path parameter.`)
+	require.NotContains(t, text, "@query")
+	require.Contains(t, text, `@route("/{id}")`)
+	compileTSP(t, got)
+}
+
+func TestOperations_EmptyDefaultResponseModel(t *testing.T) {
+	t.Parallel()
+	doc := &openapi3.T{
+		Info:  &openapi3.Info{Title: "API"},
+		Paths: openapi3.NewPaths(),
+		Components: &openapi3.Components{
+			Schemas: openapi3.Schemas{
+				"DefaultResponse": {Value: &openapi3.Schema{
+					Type: &openapi3.Types{openapi3.TypeObject},
+					Properties: openapi3.Schemas{
+						"ok": &openapi3.SchemaRef{Value: openapi3.NewBoolSchema()},
+					},
+				}},
+			},
+		},
+	}
+	doc.Paths.Set("/empty", &openapi3.PathItem{
+		Get: &openapi3.Operation{
+			OperationID: "emptyDefault",
+			Responses: openapi3.NewResponses(
+				openapi3.WithName("default", &openapi3.Response{}),
+			),
+		},
+	})
+	doc.Paths.Set("/payload", &openapi3.PathItem{
+		Get: &openapi3.Operation{
+			OperationID: "payloadDefault",
+			Responses: openapi3.NewResponses(
+				openapi3.WithName("default", &openapi3.Response{
+					Headers: openapi3.Headers{
+						"X-Request-Id": {Value: &openapi3.Header{Parameter: openapi3.Parameter{
+							Schema: &openapi3.SchemaRef{Value: openapi3.NewStringSchema()},
+						}}},
+					},
+					Content: openapi3.NewContentWithJSONSchema(openapi3.NewStringSchema()),
+				}),
+			),
+		},
+	})
+	got, err := Marshal(doc)
+	require.NoError(t, err)
+	text := string(got)
+	require.Contains(t, text, "model DefaultResponse {")
+	require.Contains(t, text, "@doc(\"default response\")")
+	require.Contains(t, text, "model DefaultResponse2 {}")
+	require.Contains(t, text, "op emptyDefault(): DefaultResponse2;")
+	require.NotContains(t, text, "op emptyDefault(): {")
+	require.Contains(t, text, `@header("X-Request-Id")`)
+	require.Contains(t, text, "@body body: string;")
+	require.NotContains(t, text, "@statusCode statusCode: int32;")
+	compileTSP(t, got)
 }
 
 func okResponse() *openapi3.Responses {

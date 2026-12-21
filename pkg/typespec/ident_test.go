@@ -3,6 +3,7 @@ package typespec
 import (
 	"testing"
 
+	"github.com/getkin/kin-openapi/openapi3"
 	"github.com/stretchr/testify/require"
 )
 
@@ -36,7 +37,21 @@ func TestQuoteEscapes(t *testing.T) {
 	require.Equal(t, `"a\nb\tc"`, quote("a\nb\tc"))
 	require.Equal(t, `"cost \${x}"`, quote("cost ${x}"))
 	require.Equal(t, `"just $ dollars"`, quote("just $ dollars"))
-	require.Equal(t, `"\u0001"`, quote("\x01"))
+	require.Equal(t, `"see \@param"`, quote("see @param"))
+	require.Equal(t, "\"\x01\"", quote("\x01"))
+	require.Equal(t, "\"\x01\x07\"", quote("\x01\x07"))
+}
+
+func TestQuoteControlCharactersCompile(t *testing.T) {
+	t.Parallel()
+	doc := &openapi3.T{
+		Info: &openapi3.Info{Title: "API", Description: "a\x01b\x07c"},
+	}
+	got, err := Marshal(doc)
+	require.NoError(t, err)
+	require.Contains(t, string(got), "a\x01b\x07c")
+	require.NotContains(t, string(got), `\u00`)
+	compileTSP(t, got)
 }
 
 func TestPathParamName(t *testing.T) {

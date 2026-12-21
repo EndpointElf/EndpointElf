@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -413,8 +414,149 @@ func TestRun_TypeSpecLogsWrite(t *testing.T) {
 		Logger: syncbuf.New(&logBuf, &syncbuf.Options{Level: syncbuf.LevelTrace}),
 	})
 	require.NoError(t, err)
-	require.Contains(t, logBuf.String(), "wrote ")
-	require.Contains(t, logBuf.String(), "operation(s) to "+out)
+	logText := logBuf.String()
+	require.Contains(t, logText, strconv.Quote("wrote 5 operation(s) to "+out))
+	_, err = os.Stat(out)
+	require.NoError(t, err)
+}
+
+func TestRun_OpenAPIFormatPreservesExistingAtTspPath(t *testing.T) {
+	src := filepath.Join("..", "..", "..", "pkg", "extract", "testdata", "stdlib", "basic")
+	dir := t.TempDir()
+	out := filepath.Join(dir, "api.tsp")
+
+	err := Run([]string{src}, Options{
+		Config: endpointelf.Config{OutputPath: out, OutputFormat: "openapi", Engine: "stdlib"},
+		Logger: syncbuf.NewTestLogger(),
+	})
+	require.NoError(t, err)
+	raw, err := os.ReadFile(out)
+	require.NoError(t, err)
+	require.True(t, strings.HasPrefix(string(raw), "openapi:"))
+	patched := strings.Replace(string(raw), "version: 1.0.0", "version: 1.0.0\n  description: Kept by merge at tsp path", 1)
+	patched = replaceTitle(patched, "Hand Edited API")
+	require.NoError(t, os.WriteFile(out, []byte(patched), 0o644))
+
+	err = Run([]string{src}, Options{
+		Config: endpointelf.Config{OutputPath: out, OutputFormat: "openapi", Engine: "stdlib"},
+		Logger: syncbuf.NewTestLogger(),
+	})
+	require.NoError(t, err)
+	raw, err = os.ReadFile(out)
+	require.NoError(t, err)
+	text := string(raw)
+	require.Contains(t, text, "openapi:")
+	require.Contains(t, text, "Hand Edited API")
+	require.Contains(t, text, "Kept by merge at tsp path")
+}
+
+func TestRun_TypeSpecToNonTspPathTwice(t *testing.T) {
+	src := filepath.Join("..", "..", "..", "pkg", "extract", "testdata", "stdlib", "basic")
+	dir := t.TempDir()
+	out := filepath.Join(dir, "api.yaml")
+
+	err := Run([]string{src}, Options{
+		Config: endpointelf.Config{OutputPath: out, OutputFormat: "typespec", Engine: "stdlib"},
+		Logger: syncbuf.NewTestLogger(),
+	})
+	require.NoError(t, err)
+	raw, err := os.ReadFile(out)
+	require.NoError(t, err)
+	require.Contains(t, string(raw), `import "@typespec/http";`)
+
+	err = Run([]string{src}, Options{
+		Config: endpointelf.Config{OutputPath: out, OutputFormat: "typespec", Engine: "stdlib"},
+		Logger: syncbuf.NewTestLogger(),
+	})
+	require.NoError(t, err)
+	raw, err = os.ReadFile(out)
+	require.NoError(t, err)
+	require.Contains(t, string(raw), `import "@typespec/http";`)
+	require.NotContains(t, string(raw), "openapi:")
+}
+
+func TestRun_TypeSpecWithExplicitOpenAPIBase(t *testing.T) {
+	src := filepath.Join("..", "..", "..", "pkg", "extract", "testdata", "stdlib", "basic")
+	dir := t.TempDir()
+	base := filepath.Join(dir, "base.yaml")
+	out := filepath.Join(dir, "main.tsp")
+	require.NoError(t, os.WriteFile(base, []byte(`openapi: 3.0.3
+info:
+  title: Base API
+  version: 9.9.9
+  description: Explicit base description
+paths:
+  /legacy:
+    get:
+      operationId: getLegacy
+      responses:
+        "200":
+          description: ok
+`), 0o644))
+
+	err := Run([]string{src}, Options{
+		Config: endpointelf.Config{
+			OutputPath:   out,
+			OutputFormat: "typespec",
+			BaseDocument: base,
+			Engine:       "stdlib",
+		},
+		Logger: syncbuf.NewTestLogger(),
+	})
+	require.NoError(t, err)
+	raw, err := os.ReadFile(out)
+	require.NoError(t, err)
+	text := string(raw)
+	require.Contains(t, text, `import "@typespec/http";`)
+	require.Contains(t, text, `@doc("Explicit base description")`)
+	require.Contains(t, text, `@route("/legacy")`)
+	require.Contains(t, text, "op getLegacy")
+}
+
+func TestImplicitOpenAPIBase(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+
+	require.Equal(t, "", implicitOpenAPIBase(filepath.Join(dir, "missing.yaml")))
+
+	sub := filepath.Join(dir, "subdir")
+	require.NoError(t, os.Mkdir(sub, 0o755))
+	require.Equal(t, "", implicitOpenAPIBase(sub))
+
+	tsp := filepath.Join(dir, "main.tsp")
+	require.NoError(t, os.WriteFile(tsp, []byte("import \"@typespec/http\";\nnamespace X;\n"), 0o644))
+	require.Equal(t, "", implicitOpenAPIBase(tsp))
+
+	openapiAtTsp := filepath.Join(dir, "spec.tsp")
+	require.NoError(t, os.WriteFile(openapiAtTsp, []byte("openapi: 3.0.3\ninfo:\n  title: API\n  version: 1.0.0\n"), 0o644))
+	require.Equal(t, openapiAtTsp, implicitOpenAPIBase(openapiAtTsp))
+
+	yaml := filepath.Join(dir, "openapi.yaml")
+	require.NoError(t, os.WriteFile(yaml, []byte("openapi: 3.0.3\ninfo:\n  title: API\n  version: 1.0.0\n"), 0o644))
+	require.Equal(t, yaml, implicitOpenAPIBase(yaml))
+}
+
+func TestImplicitOpenAPIBase_UnreadableFile(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("file permission bits are not enforced the same way on Windows")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "openapi.yaml")
+	require.NoError(t, os.WriteFile(path, []byte("openapi: 3.0.3\n"), 0o644))
+	require.NoError(t, os.Chmod(path, 0))
+	t.Cleanup(func() { _ = os.Chmod(path, 0o644) })
+	if _, err := os.ReadFile(path); err == nil {
+		t.Skip("process can read mode-0 files")
+	}
+	require.Equal(t, path, implicitOpenAPIBase(path))
+}
+
+func TestLooksLikeTypeSpecSource(t *testing.T) {
+	t.Parallel()
+	require.True(t, looksLikeTypeSpecSource([]byte("import \"@typespec/http\";\nnamespace X;\n")))
+	require.True(t, looksLikeTypeSpecSource([]byte("\n// comment\nusing TypeSpec.Http;\n")))
+	require.False(t, looksLikeTypeSpecSource([]byte("openapi: 3.0.3\ninfo:\n  title: API\n")))
+	require.False(t, looksLikeTypeSpecSource([]byte("")))
 }
 
 func replaceTitle(yamlText, title string) string {

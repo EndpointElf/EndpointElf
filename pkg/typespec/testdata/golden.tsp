@@ -21,6 +21,9 @@ model Widget {
 
 alias WidgetMap = Record<string>;
 
+@doc("default response")
+model DefaultResponse {}
+
 @route("/widgets")
 interface Widgets {
   @summary("List widgets")
@@ -36,8 +39,5 @@ interface Widgets {
   @get @route("/{id}") op getWidget(@path id: string): {
     @statusCode statusCode: 200;
     @body body: Widget;
-  } | {
-    @doc("default response")
-    @statusCode statusCode: int32;
-  };
+  } | DefaultResponse;
 }

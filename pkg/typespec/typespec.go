@@ -56,11 +56,13 @@ func WriteDocument(doc *openapi3.T, filename string) error {
 }
 
 type generator struct {
-	doc         *openapi3.T
-	schemaNames map[string]string
-	visiting    map[*openapi3.Schema]int
-	used        map[string]struct{}
-	namespace   string
+	doc                 *openapi3.T
+	schemaNames         map[string]string
+	visiting            map[*openapi3.Schema]int
+	used                map[string]struct{}
+	namespace           string
+	authWarned          map[string]struct{}
+	defaultResponseName string
 }
 
 func newGenerator(doc *openapi3.T) *generator {
@@ -68,7 +70,10 @@ func newGenerator(doc *openapi3.T) *generator {
 		doc:         doc,
 		schemaNames: map[string]string{},
 		visiting:    map[*openapi3.Schema]int{},
-		used:        map[string]struct{}{},
+		// Record is a TypeSpec built-in used for additionalProperties
+		// (Record<T>). A component of that name is renamed so the spread
+		// does not hit invalid-template-args.
+		used: map[string]struct{}{"Record": {}},
 	}
 	g.assignSchemaNames()
 	g.assignNamespace()
@@ -100,6 +105,8 @@ func (g *generator) assignNamespace() {
 }
 
 func (g *generator) marshal() []byte {
+	g.prepareDefaultResponse()
+
 	var b strings.Builder
 	b.WriteString("import \"@typespec/http\";\n\n")
 	b.WriteString("using TypeSpec.Http;\n\n")
@@ -116,6 +123,7 @@ func (g *generator) marshal() []byte {
 	if desc != "" {
 		b.WriteString("@doc(" + quote(desc) + ")\n")
 	}
+	g.writeDocumentAuth(&b)
 	b.WriteString("namespace " + ident(g.namespace) + ";\n")
 
 	models := g.schemaDecls()
@@ -123,6 +131,11 @@ func (g *generator) marshal() []byte {
 	if models != "" {
 		b.WriteByte('\n')
 		b.WriteString(models)
+	}
+	if g.defaultResponseName != "" {
+		b.WriteByte('\n')
+		b.WriteString("@doc(" + quote("default response") + ")\n")
+		b.WriteString("model " + ident(g.defaultResponseName) + " {}\n")
 	}
 	if ops != "" {
 		b.WriteByte('\n')
