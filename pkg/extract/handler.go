@@ -15,10 +15,11 @@ const maxHandlerDepth = 8
 const maxQueryHelperDepth = 4
 
 type handlerInfo struct {
-	params    []Param
-	body      *Body
-	responses []Response
-	methods   []string
+	params        []Param
+	body          *Body
+	responses     []Response
+	methods       []string
+	unknownStatus bool
 }
 
 type resolvedHandler struct {
@@ -53,6 +54,9 @@ func (p *Program) inspectHandlerRawFilter(pkg *packages.Package, expr ast.Expr, 
 		}
 		info.responses = mergeResponses(info.responses, got.responses)
 		info.methods = sortMethods(append(info.methods, got.methods...))
+		if got.unknownStatus {
+			info.unknownStatus = true
+		}
 	}
 	return info
 }
@@ -95,6 +99,7 @@ func (p *Program) inspectResolved(h resolvedHandler, schemas map[string]*Schema,
 	info.body = in.reqBody
 	info.responses = in.responses
 	info.methods = sortMethods(in.methods)
+	info.unknownStatus = in.unknownStatus
 	return info
 }
 
@@ -238,9 +243,17 @@ type inspector struct {
 	depth   int
 
 	// filterMethod, when set, restricts walking to r.Method branches
-	// reachable for that HTTP method.
+	// reachable for that HTTP method. It is the registered method and
+	// stays fixed even if the handler mutates r.Method.
 	filterMethod string
 	unreachable  bool
+	// methodKnown/knownMethod are the current value of r.Method during
+	// inspection. methodInvalid means r.Method was written to an
+	// unresolvable value, so later comparisons must not prune.
+	methodKnown   bool
+	knownMethod   string
+	methodInvalid bool
+	unknownStatus bool
 
 	headers   []Header
 	params    []Param
@@ -311,22 +324,11 @@ func (in *inspector) walkStmt(stmt ast.Stmt) {
 	case *ast.SelectStmt:
 		in.walkSelectStmt(s)
 	case *ast.TypeSwitchStmt:
-		if s.Init != nil {
-			in.walkStmt(s.Init)
-		}
-		if s.Body != nil {
-			for _, stmt := range s.Body.List {
-				if cc, ok := stmt.(*ast.CaseClause); ok {
-					for _, b := range cc.Body {
-						in.walkStmt(b)
-					}
-				}
-			}
-		}
+		in.walkTypeSwitchStmt(s)
 	case *ast.RangeStmt:
-		in.walkBlock(s.Body)
+		in.walkRangeStmt(s)
 	case *ast.ForStmt:
-		in.walkBlock(s.Body)
+		in.walkForStmt(s)
 	case *ast.GoStmt:
 		in.walkExpr(s.Call)
 	case *ast.DeferStmt:
@@ -364,10 +366,11 @@ func (in *inspector) walkIfStmt(s *ast.IfStmt) {
 	if in.filterMethod != "" {
 		switch in.condReachable(s.Cond) {
 		case triTrue:
-			in.walkExpr(s.Cond)
+			in.walkCondEffects(s.Cond)
 			in.walkBlock(s.Body)
 			return
 		case triFalse:
+			in.walkCondEffects(s.Cond)
 			if s.Else != nil {
 				in.walkStmt(s.Else)
 			}
@@ -376,23 +379,27 @@ func (in *inspector) walkIfStmt(s *ast.IfStmt) {
 			// Method does not decide this condition; walk both branches.
 		}
 	}
-	in.walkExpr(s.Cond)
+	in.walkCondEffects(s.Cond)
 	snap := in.snapshotTrack()
+	methodBefore := in.snapshotMethodKnow()
 	unreachBefore := in.unreachable
 	sawBefore := in.sawWrite
 	in.walkBlock(s.Body)
 	body := in.snapshotTrack()
+	bodyMethod := in.snapshotMethodKnow()
 	bodyUnreach := in.unreachable
 	bodySaw := in.sawWrite
 	in.unreachable = unreachBefore
 	in.sawWrite = sawBefore
 	in.restoreTrack(snap)
+	in.restoreMethodKnow(methodBefore)
 	if s.Else != nil {
 		in.walkStmt(s.Else)
 	}
 	elseUnreach := in.unreachable
 	elseSaw := in.sawWrite
-	in.restoreTrack(unionTrack(body, in.snapshotTrack()))
+	in.restoreTrack(joinTrack(body, in.snapshotTrack()))
+	in.restoreMethodKnow(joinMethodKnow(bodyMethod, in.snapshotMethodKnow()))
 	if s.Else == nil {
 		if bodyUnreach {
 			// Then returned; later statements are the implicit else path.
@@ -430,7 +437,13 @@ func (in *inspector) walkSwitchStmt(s *ast.SwitchStmt) {
 	}
 	var defaultBody []ast.Stmt
 	snap := in.snapshotTrack()
+	methodBefore := in.snapshotMethodKnow()
+	unreachBefore := in.unreachable
+	sawBefore := in.sawWrite
 	acc := emptyTrack()
+	accValid := false
+	methodAcc := methodBefore
+	allUnreach := true
 	hasCase := false
 	hasDefault := false
 	if s.Body != nil {
@@ -444,6 +457,9 @@ func (in *inspector) walkSwitchStmt(s *ast.SwitchStmt) {
 				hasDefault = true
 			}
 			in.restoreTrack(snap)
+			in.restoreMethodKnow(methodBefore)
+			in.unreachable = unreachBefore
+			in.sawWrite = sawBefore
 			for _, e := range cc.List {
 				if methodSwitch {
 					if m, ok := in.p.methodValue(in.pkg, e); ok && isHTTPMethod(m) {
@@ -457,17 +473,43 @@ func (in *inspector) walkSwitchStmt(s *ast.SwitchStmt) {
 			for _, b := range cc.Body {
 				in.walkStmt(b)
 			}
-			acc = unionTrack(acc, in.snapshotTrack())
+			if accValid {
+				acc = joinTrack(acc, in.snapshotTrack())
+				methodAcc = joinMethodKnow(methodAcc, in.snapshotMethodKnow())
+			} else {
+				acc = in.snapshotTrack()
+				methodAcc = in.snapshotMethodKnow()
+				accValid = true
+			}
+			allUnreach = allUnreach && in.unreachable
 			hasCase = true
 		}
 	}
 	if !hasDefault {
-		acc = unionTrack(acc, snap)
+		if accValid {
+			acc = joinTrack(acc, snap)
+			methodAcc = joinMethodKnow(methodAcc, methodBefore)
+		} else {
+			acc = snap
+			methodAcc = methodBefore
+		}
+		allUnreach = false
 	}
 	if hasCase || hasDefault {
 		in.restoreTrack(acc)
+		in.restoreMethodKnow(methodAcc)
 	} else {
 		in.restoreTrack(snap)
+		in.restoreMethodKnow(methodBefore)
+	}
+	if in.filterMethod != "" && (hasCase || hasDefault) {
+		if hasDefault {
+			in.unreachable = unreachBefore || allUnreach
+		} else {
+			in.unreachable = unreachBefore
+		}
+	} else {
+		in.unreachable = unreachBefore
 	}
 	if in.filterMethod == "" && methodSwitch && defaultBody != nil && in.branchDocumentsDefaultGET(defaultBody) {
 		in.methods = append(in.methods, http.MethodGet)
@@ -478,19 +520,20 @@ func (in *inspector) walkMethodSwitchFiltered(s *ast.SwitchStmt) {
 	if s.Body == nil {
 		return
 	}
-	var defaultBody []ast.Stmt
+	var cases []*ast.CaseClause
+	for _, stmt := range s.Body.List {
+		if cc, ok := stmt.(*ast.CaseClause); ok {
+			cases = append(cases, cc)
+		}
+	}
 	matched := false
 	snap := in.snapshotTrack()
+	methodBefore := in.snapshotMethodKnow()
 	unreachBefore := in.unreachable
 	caseUnreach := false
 	sawCase := false
-	for _, stmt := range s.Body.List {
-		cc, ok := stmt.(*ast.CaseClause)
-		if !ok {
-			continue
-		}
+	for i, cc := range cases {
 		if cc.List == nil {
-			defaultBody = cc.Body
 			continue
 		}
 		if !in.caseMatchesMethod(cc, in.filterMethod) {
@@ -498,13 +541,9 @@ func (in *inspector) walkMethodSwitchFiltered(s *ast.SwitchStmt) {
 		}
 		matched = true
 		in.restoreTrack(snap)
+		in.restoreMethodKnow(methodBefore)
 		in.unreachable = unreachBefore
-		for _, e := range cc.List {
-			in.walkExpr(e)
-		}
-		for _, b := range cc.Body {
-			in.walkStmt(b)
-		}
+		in.walkSwitchCasesFrom(cases, i)
 		if !sawCase {
 			caseUnreach = in.unreachable
 			sawCase = true
@@ -512,20 +551,26 @@ func (in *inspector) walkMethodSwitchFiltered(s *ast.SwitchStmt) {
 			caseUnreach = caseUnreach && in.unreachable
 		}
 	}
-	if !matched && defaultBody != nil {
-		in.restoreTrack(snap)
-		in.unreachable = unreachBefore
-		for _, b := range defaultBody {
-			in.walkStmt(b)
+	if !matched {
+		for i, cc := range cases {
+			if cc.List != nil {
+				continue
+			}
+			in.restoreTrack(snap)
+			in.restoreMethodKnow(methodBefore)
+			in.unreachable = unreachBefore
+			in.walkSwitchCasesFrom(cases, i)
+			caseUnreach = in.unreachable
+			sawCase = true
+			break
 		}
-		caseUnreach = in.unreachable
-		sawCase = true
 	}
 	if sawCase {
 		in.unreachable = caseUnreach
 	} else {
 		in.unreachable = unreachBefore
 		in.restoreTrack(snap)
+		in.restoreMethodKnow(methodBefore)
 	}
 }
 
@@ -533,20 +578,25 @@ func (in *inspector) walkTaglessSwitchFiltered(s *ast.SwitchStmt) {
 	if s.Body == nil {
 		return
 	}
+	var cases []*ast.CaseClause
+	for _, stmt := range s.Body.List {
+		if cc, ok := stmt.(*ast.CaseClause); ok {
+			cases = append(cases, cc)
+		}
+	}
 	snap := in.snapshotTrack()
+	methodBefore := in.snapshotMethodKnow()
 	unreachBefore := in.unreachable
 	acc := emptyTrack()
+	accValid := false
+	methodAcc := methodBefore
 	hasCase := false
-	var defaultBody []ast.Stmt
 	matchedTrue := false
+	hasDefault := false
 	caseUnreach := false
-	for _, stmt := range s.Body.List {
-		cc, ok := stmt.(*ast.CaseClause)
-		if !ok {
-			continue
-		}
+	for i, cc := range cases {
 		if cc.List == nil {
-			defaultBody = cc.Body
+			hasDefault = true
 			continue
 		}
 		reach := triFalse
@@ -560,14 +610,17 @@ func (in *inspector) walkTaglessSwitchFiltered(s *ast.SwitchStmt) {
 			matchedTrue = true
 		}
 		in.restoreTrack(snap)
+		in.restoreMethodKnow(methodBefore)
 		in.unreachable = unreachBefore
-		for _, e := range cc.List {
-			in.walkExpr(e)
+		in.walkSwitchCasesFrom(cases, i)
+		if accValid {
+			acc = joinTrack(acc, in.snapshotTrack())
+			methodAcc = joinMethodKnow(methodAcc, in.snapshotMethodKnow())
+		} else {
+			acc = in.snapshotTrack()
+			methodAcc = in.snapshotMethodKnow()
+			accValid = true
 		}
-		for _, b := range cc.Body {
-			in.walkStmt(b)
-		}
-		acc = unionTrack(acc, in.snapshotTrack())
 		if !hasCase {
 			caseUnreach = in.unreachable
 		} else {
@@ -575,27 +628,84 @@ func (in *inspector) walkTaglessSwitchFiltered(s *ast.SwitchStmt) {
 		}
 		hasCase = true
 	}
-	if !matchedTrue && defaultBody != nil {
-		in.restoreTrack(snap)
-		in.unreachable = unreachBefore
-		for _, b := range defaultBody {
-			in.walkStmt(b)
+	if !matchedTrue && hasDefault {
+		for i, cc := range cases {
+			if cc.List != nil {
+				continue
+			}
+			in.restoreTrack(snap)
+			in.restoreMethodKnow(methodBefore)
+			in.unreachable = unreachBefore
+			in.walkSwitchCasesFrom(cases, i)
+			if accValid {
+				acc = joinTrack(acc, in.snapshotTrack())
+				methodAcc = joinMethodKnow(methodAcc, in.snapshotMethodKnow())
+			} else {
+				acc = in.snapshotTrack()
+				methodAcc = in.snapshotMethodKnow()
+				accValid = true
+			}
+			if !hasCase {
+				caseUnreach = in.unreachable
+			} else {
+				caseUnreach = caseUnreach && in.unreachable
+			}
+			hasCase = true
+			break
 		}
-		acc = unionTrack(acc, in.snapshotTrack())
-		if !hasCase {
-			caseUnreach = in.unreachable
+	}
+	if !matchedTrue && !hasDefault {
+		if accValid {
+			acc = joinTrack(acc, snap)
+			methodAcc = joinMethodKnow(methodAcc, methodBefore)
 		} else {
-			caseUnreach = caseUnreach && in.unreachable
+			acc = snap
+			methodAcc = methodBefore
+		}
+		if hasCase {
+			caseUnreach = caseUnreach && unreachBefore
+		} else {
+			caseUnreach = unreachBefore
 		}
 		hasCase = true
 	}
 	if hasCase {
 		in.restoreTrack(acc)
+		in.restoreMethodKnow(methodAcc)
 		in.unreachable = caseUnreach
 	} else {
 		in.restoreTrack(snap)
+		in.restoreMethodKnow(methodBefore)
 		in.unreachable = unreachBefore
 	}
+}
+
+func (in *inspector) walkSwitchCasesFrom(cases []*ast.CaseClause, start int) {
+	for i := start; i < len(cases); i++ {
+		cc := cases[i]
+		for _, e := range cc.List {
+			in.walkCondEffects(e)
+		}
+		body := cc.Body
+		ft := caseEndsWithFallthrough(body)
+		if ft {
+			body = body[:len(body)-1]
+		}
+		for _, b := range body {
+			in.walkStmt(b)
+		}
+		if !ft {
+			return
+		}
+	}
+}
+
+func caseEndsWithFallthrough(body []ast.Stmt) bool {
+	if len(body) == 0 {
+		return false
+	}
+	br, ok := body[len(body)-1].(*ast.BranchStmt)
+	return ok && br.Tok == token.FALLTHROUGH
 }
 
 func (in *inspector) caseMatchesMethod(cc *ast.CaseClause, method string) bool {
@@ -618,7 +728,13 @@ func (in *inspector) walkSelectStmt(s *ast.SelectStmt) {
 		return
 	}
 	snap := in.snapshotTrack()
+	methodBefore := in.snapshotMethodKnow()
+	unreachBefore := in.unreachable
+	sawBefore := in.sawWrite
 	acc := emptyTrack()
+	accValid := false
+	methodAcc := methodBefore
+	allUnreach := true
 	hasDefault := false
 	hasCase := false
 	for _, stmt := range s.Body.List {
@@ -630,22 +746,179 @@ func (in *inspector) walkSelectStmt(s *ast.SelectStmt) {
 			hasDefault = true
 		}
 		in.restoreTrack(snap)
+		in.restoreMethodKnow(methodBefore)
+		in.unreachable = unreachBefore
+		in.sawWrite = sawBefore
 		if cc.Comm != nil {
 			in.walkStmt(cc.Comm)
 		}
 		for _, b := range cc.Body {
 			in.walkStmt(b)
 		}
-		acc = unionTrack(acc, in.snapshotTrack())
+		if accValid {
+			acc = joinTrack(acc, in.snapshotTrack())
+			methodAcc = joinMethodKnow(methodAcc, in.snapshotMethodKnow())
+		} else {
+			acc = in.snapshotTrack()
+			methodAcc = in.snapshotMethodKnow()
+			accValid = true
+		}
+		allUnreach = allUnreach && in.unreachable
 		hasCase = true
 	}
 	if !hasDefault {
-		acc = unionTrack(acc, snap)
+		if accValid {
+			acc = joinTrack(acc, snap)
+			methodAcc = joinMethodKnow(methodAcc, methodBefore)
+		} else {
+			acc = snap
+			methodAcc = methodBefore
+		}
+		allUnreach = false
 	}
 	if hasCase {
 		in.restoreTrack(acc)
+		in.restoreMethodKnow(methodAcc)
 	} else {
 		in.restoreTrack(snap)
+		in.restoreMethodKnow(methodBefore)
+	}
+	if in.filterMethod != "" && hasCase {
+		if hasDefault {
+			in.unreachable = unreachBefore || allUnreach
+		} else {
+			in.unreachable = unreachBefore
+		}
+	} else {
+		in.unreachable = unreachBefore
+	}
+}
+
+func (in *inspector) walkTypeSwitchStmt(s *ast.TypeSwitchStmt) {
+	if s == nil {
+		return
+	}
+	if s.Init != nil {
+		in.walkStmt(s.Init)
+	}
+	if s.Assign != nil {
+		in.walkStmt(s.Assign)
+	}
+	if s.Body == nil {
+		return
+	}
+	snap := in.snapshotTrack()
+	methodBefore := in.snapshotMethodKnow()
+	unreachBefore := in.unreachable
+	sawBefore := in.sawWrite
+	acc := emptyTrack()
+	accValid := false
+	methodAcc := methodBefore
+	allUnreach := true
+	hasDefault := false
+	hasCase := false
+	for _, stmt := range s.Body.List {
+		cc, ok := stmt.(*ast.CaseClause)
+		if !ok {
+			continue
+		}
+		if cc.List == nil {
+			hasDefault = true
+		}
+		in.restoreTrack(snap)
+		in.restoreMethodKnow(methodBefore)
+		in.unreachable = unreachBefore
+		in.sawWrite = sawBefore
+		for _, b := range cc.Body {
+			in.walkStmt(b)
+		}
+		if accValid {
+			acc = joinTrack(acc, in.snapshotTrack())
+			methodAcc = joinMethodKnow(methodAcc, in.snapshotMethodKnow())
+		} else {
+			acc = in.snapshotTrack()
+			methodAcc = in.snapshotMethodKnow()
+			accValid = true
+		}
+		allUnreach = allUnreach && in.unreachable
+		hasCase = true
+	}
+	if !hasDefault {
+		if accValid {
+			acc = joinTrack(acc, snap)
+			methodAcc = joinMethodKnow(methodAcc, methodBefore)
+		} else {
+			acc = snap
+			methodAcc = methodBefore
+		}
+		allUnreach = false
+	}
+	if hasCase {
+		in.restoreTrack(acc)
+		in.restoreMethodKnow(methodAcc)
+	} else {
+		in.restoreTrack(snap)
+		in.restoreMethodKnow(methodBefore)
+	}
+	if in.filterMethod != "" && hasCase {
+		if hasDefault {
+			in.unreachable = unreachBefore || allUnreach
+		} else {
+			in.unreachable = unreachBefore
+		}
+	} else {
+		in.unreachable = unreachBefore
+	}
+}
+
+func (in *inspector) walkRangeStmt(s *ast.RangeStmt) {
+	if s == nil {
+		return
+	}
+	in.walkExpr(s.X)
+	unreachBefore := in.unreachable
+	snap := in.snapshotTrack()
+	methodBefore := in.snapshotMethodKnow()
+	sawBefore := in.sawWrite
+	in.walkBlock(s.Body)
+	body := in.snapshotTrack()
+	bodyMethod := in.snapshotMethodKnow()
+	in.restoreTrack(joinTrack(body, snap))
+	in.restoreMethodKnow(joinMethodKnow(bodyMethod, methodBefore))
+	in.unreachable = unreachBefore
+	in.sawWrite = sawBefore || in.sawWrite
+}
+
+func (in *inspector) walkForStmt(s *ast.ForStmt) {
+	if s == nil {
+		return
+	}
+	if s.Init != nil {
+		in.walkStmt(s.Init)
+	}
+	if s.Cond != nil {
+		in.walkCondEffects(s.Cond)
+	}
+	unreachBefore := in.unreachable
+	snap := in.snapshotTrack()
+	methodBefore := in.snapshotMethodKnow()
+	sawBefore := in.sawWrite
+	in.walkBlock(s.Body)
+	if s.Post != nil && !in.unreachable {
+		in.walkStmt(s.Post)
+	}
+	bodyUnreach := in.unreachable
+	body := in.snapshotTrack()
+	bodyMethod := in.snapshotMethodKnow()
+	if s.Cond != nil {
+		in.restoreTrack(joinTrack(body, snap))
+		in.restoreMethodKnow(joinMethodKnow(bodyMethod, methodBefore))
+		in.unreachable = unreachBefore
+		in.sawWrite = sawBefore || in.sawWrite
+		return
+	}
+	if !bodyUnreach {
+		in.unreachable = unreachBefore
 	}
 }
 
@@ -690,6 +963,9 @@ func (in *inspector) mergeChild(child handlerInfo) {
 	}
 	in.responses = mergeResponses(in.responses, child.responses)
 	in.methods = sortMethods(append(in.methods, child.methods...))
+	if child.unknownStatus {
+		in.unknownStatus = true
+	}
 	if len(child.responses) > 0 {
 		in.sawWrite = true
 	}
@@ -716,6 +992,9 @@ func (in *inspector) handleCall(call *ast.CallExpr) {
 	if sc.Name == "WriteHeader" && in.isWriterRecv(sc.RecvExpr) && len(sc.Args) == 1 {
 		if code, ok := in.p.intValue(in.pkg, sc.Args[0]); ok && code > 0 {
 			in.addResponse(code, nil)
+		} else {
+			in.unknownStatus = true
+			in.sawWrite = true
 		}
 		return
 	}
@@ -743,6 +1022,9 @@ func (in *inspector) handleCall(call *ast.CallExpr) {
 				Schema:      &Schema{Type: "string"},
 				Example:     nonempty(msg),
 			})
+		} else {
+			in.unknownStatus = true
+			in.sawWrite = true
 		}
 		return
 	}
@@ -980,6 +1262,7 @@ func (in *inspector) recordAssign(stmt *ast.AssignStmt) {
 	in.recordMuxVarsAssign(stmt)
 	in.recordGinContextAssign(stmt)
 	in.recordQueryAssign(stmt)
+	in.recordMethodMutation(stmt)
 }
 
 type queryTrackKind int
@@ -1059,6 +1342,62 @@ func unionTrack(a, b objTrack) objTrack {
 		method: unionObjBoolMap(a.method, b.method),
 		path:   unionObjBoolMap(a.path, b.path),
 	}
+}
+
+func joinTrack(a, b objTrack) objTrack {
+	return objTrack{
+		query:  unionObjBoolMap(a.query, b.query),
+		url:    unionObjBoolMap(a.url, b.url),
+		req:    unionObjBoolMap(a.req, b.req),
+		method: intersectObjBoolMap(a.method, b.method),
+		path:   intersectObjBoolMap(a.path, b.path),
+	}
+}
+
+func intersectObjBoolMap(a, b map[types.Object]bool) map[types.Object]bool {
+	if a == nil || b == nil {
+		return nil
+	}
+	var out map[types.Object]bool
+	for k, v := range a {
+		if !v || !b[k] {
+			continue
+		}
+		if out == nil {
+			out = map[types.Object]bool{}
+		}
+		out[k] = true
+	}
+	return out
+}
+
+type methodKnow struct {
+	known   bool
+	value   string
+	invalid bool
+}
+
+func (in *inspector) snapshotMethodKnow() methodKnow {
+	return methodKnow{known: in.methodKnown, value: in.knownMethod, invalid: in.methodInvalid}
+}
+
+func (in *inspector) restoreMethodKnow(k methodKnow) {
+	in.methodKnown = k.known
+	in.knownMethod = k.value
+	in.methodInvalid = k.invalid
+}
+
+func joinMethodKnow(a, b methodKnow) methodKnow {
+	if a.invalid || b.invalid {
+		return methodKnow{invalid: true}
+	}
+	if a.known && b.known && a.value == b.value {
+		return a
+	}
+	if !a.known && !b.known {
+		return methodKnow{}
+	}
+	return methodKnow{invalid: true}
 }
 
 func (in *inspector) seedIncomingRequest(fn ast.Node) {
@@ -1618,9 +1957,10 @@ func (in *inspector) recordQueryTracking(lhs, rhs []ast.Expr) {
 		return
 	}
 	type pending struct {
-		obj  types.Object
-		kind queryTrackKind
-		rhs  ast.Expr
+		obj         types.Object
+		kind        queryTrackKind
+		methodAlias bool
+		pathAlias   bool
 	}
 	updates := make([]pending, 0, len(lhs))
 	for i, lhsExpr := range lhs {
@@ -1640,19 +1980,28 @@ func (in *inspector) recordQueryTracking(lhs, rhs []ast.Expr) {
 		} else {
 			continue
 		}
-		updates = append(updates, pending{obj: obj, kind: in.classifyQueryTrack(rhsExpr), rhs: rhsExpr})
+		updates = append(updates, pending{
+			obj:         obj,
+			kind:        in.classifyQueryTrack(rhsExpr),
+			methodAlias: in.isRequestMethod(rhsExpr),
+			pathAlias:   in.isRequestPath(rhsExpr),
+		})
 	}
 	for _, u := range updates {
 		in.applyQueryTrack(u.obj, u.kind)
-		in.applyAliasTrack(u.obj, u.rhs)
+		in.applyAliasTrackClassified(u.obj, u.methodAlias, u.pathAlias)
 	}
 }
 
 func (in *inspector) applyAliasTrack(obj types.Object, rhs ast.Expr) {
+	in.applyAliasTrackClassified(obj, in.isRequestMethod(rhs), in.isRequestPath(rhs))
+}
+
+func (in *inspector) applyAliasTrackClassified(obj types.Object, methodAlias, pathAlias bool) {
 	if obj == nil {
 		return
 	}
-	if in.isRequestMethod(rhs) {
+	if methodAlias {
 		if in.methodVars == nil {
 			in.methodVars = map[types.Object]bool{}
 		}
@@ -1660,13 +2009,42 @@ func (in *inspector) applyAliasTrack(obj types.Object, rhs ast.Expr) {
 	} else if in.methodVars != nil {
 		delete(in.methodVars, obj)
 	}
-	if in.isRequestPath(rhs) {
+	if pathAlias {
 		if in.pathVars == nil {
 			in.pathVars = map[types.Object]bool{}
 		}
 		in.pathVars[obj] = true
 	} else if in.pathVars != nil {
 		delete(in.pathVars, obj)
+	}
+}
+
+func (in *inspector) recordMethodMutation(stmt *ast.AssignStmt) {
+	if stmt == nil {
+		return
+	}
+	for i, lhs := range stmt.Lhs {
+		sel, ok := unparen(lhs).(*ast.SelectorExpr)
+		if !ok || sel.Sel.Name != "Method" || !in.isTrackedRequest(sel.X) {
+			continue
+		}
+		var rhs ast.Expr
+		if len(stmt.Rhs) == 1 {
+			rhs = stmt.Rhs[0]
+		} else if i < len(stmt.Rhs) {
+			rhs = stmt.Rhs[i]
+		} else {
+			continue
+		}
+		if m, mok := in.p.methodValue(in.pkg, rhs); mok && isHTTPMethod(m) {
+			in.methodKnown = true
+			in.knownMethod = m
+			in.methodInvalid = false
+			continue
+		}
+		in.methodKnown = false
+		in.knownMethod = ""
+		in.methodInvalid = true
 	}
 }
 
@@ -2030,8 +2408,22 @@ func triNot(a tribool) tribool {
 	return triUnknown
 }
 
+func (in *inspector) effectiveMethod() (string, bool) {
+	if in.methodInvalid {
+		return "", false
+	}
+	if in.methodKnown {
+		return in.knownMethod, true
+	}
+	if in.filterMethod != "" {
+		return in.filterMethod, true
+	}
+	return "", false
+}
+
 func (in *inspector) condReachable(expr ast.Expr) tribool {
-	if expr == nil || in.filterMethod == "" {
+	method, ok := in.effectiveMethod()
+	if expr == nil || !ok {
 		return triUnknown
 	}
 	expr = unparen(expr)
@@ -2043,8 +2435,8 @@ func (in *inspector) condReachable(expr ast.Expr) tribool {
 		case e.Op == token.LOR:
 			return triOr(in.condReachable(e.X), in.condReachable(e.Y))
 		case e.Op == token.EQL || e.Op == token.NEQ:
-			if method, eq, ok := in.methodEquality(e); ok {
-				if methodBranchTaken(method, eq, in.filterMethod) {
+			if m, eq, mok := in.methodEquality(e); mok {
+				if methodBranchTaken(m, eq, method) {
 					return triTrue
 				}
 				return triFalse
@@ -2056,6 +2448,39 @@ func (in *inspector) condReachable(expr ast.Expr) tribool {
 		}
 	}
 	return triUnknown
+}
+
+func (in *inspector) walkCondEffects(expr ast.Expr) {
+	in.walkCondEffectsSkip(expr, false)
+}
+
+func (in *inspector) walkCondEffectsSkip(expr ast.Expr, skip bool) {
+	if skip || expr == nil {
+		return
+	}
+	expr = unparen(expr)
+	switch e := expr.(type) {
+	case *ast.BinaryExpr:
+		if e.Op == token.LAND {
+			in.walkCondEffectsSkip(e.X, false)
+			in.walkCondEffectsSkip(e.Y, in.condReachable(e.X) == triFalse)
+			return
+		}
+		if e.Op == token.LOR {
+			in.walkCondEffectsSkip(e.X, false)
+			in.walkCondEffectsSkip(e.Y, in.condReachable(e.X) == triTrue)
+			return
+		}
+	case *ast.UnaryExpr:
+		if e.Op == token.NOT {
+			in.walkCondEffectsSkip(e.X, false)
+			return
+		}
+	case *ast.ParenExpr:
+		in.walkCondEffectsSkip(e.X, false)
+		return
+	}
+	in.walkExpr(expr)
 }
 
 func (in *inspector) inferMethodsFromIfElse(s *ast.IfStmt) {

@@ -201,7 +201,7 @@ func (p *Program) routesFromGorillaCall(pkg *packages.Package, file *ast.File, c
 			return p.applyRouterMiddleware(ref.routerID, info, schemas)
 		}
 
-		if chain.isPrefix || isCatchAllOrPrefix(path) || isCatchAllOrPrefix(chain.path) {
+		if chain.isPrefix {
 			if expanded := p.expandDispatchRoutes(pkg, chain.handler, schemas, expandOpts{
 				framework:      FrameworkGorilla,
 				summary:        summary,

@@ -8,7 +8,7 @@ import (
 
 func main() {
 	r := mux.NewRouter()
-	r.HandleFunc("/", dispatch)
+	r.PathPrefix("/").HandlerFunc(dispatch)
 	http.ListenAndServe(":8080", r)
 }
 

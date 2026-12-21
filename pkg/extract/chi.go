@@ -747,7 +747,11 @@ func (p *Program) stdlibRoutesOnChiMounts(schemas map[string]*Schema, byChild ma
 			if !ok {
 				continue
 			}
-			routes = append(routes, p.routesFromStdlibLeafPath(l, pub, site.mwIDs, schemas)...)
+			strip := ""
+			if !site.raw {
+				strip = site.strip
+			}
+			routes = append(routes, p.routesFromStdlibLeafPath(l, pub, site.mwIDs, schemas, strip)...)
 		}
 	}
 	return routes

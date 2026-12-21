@@ -14,6 +14,7 @@ import (
 type dispatchArm struct {
 	path    string
 	methods []string
+	neq     []string
 	stmts   []ast.Stmt
 	pos     token.Pos
 	host    resolvedHandler
@@ -31,6 +32,7 @@ type expandOpts struct {
 	regSrc         Source
 	registeredPath string
 	allowedMethods []string
+	stripPrefix    string
 	applyMW        func(handlerInfo) handlerInfo
 }
 
@@ -87,14 +89,15 @@ func (p *Program) expandDispatchRoutes(pkg *packages.Package, handler ast.Expr, 
 	}
 
 	var routes []Route
-	seen := map[string]bool{}
+	seen := map[string]int{}
 	add := func(rs []Route) {
 		for _, r := range rs {
 			key := r.Method + "\x00" + r.Path
-			if seen[key] {
+			if i, ok := seen[key]; ok {
+				routes[i] = mergeRoute(routes[i], r)
 				continue
 			}
-			seen[key] = true
+			seen[key] = len(routes)
 			routes = append(routes, r)
 		}
 	}
@@ -130,11 +133,22 @@ func (p *Program) collectDispatchDeep(h resolvedHandler, schemas map[string]*Sch
 		return got, true
 	}
 
+	var acc dispatchResult
+	foundNested := false
 	for _, callee := range in.dispatchFollowTargets(h.body) {
 		nested, ok := p.collectDispatchDeep(callee, schemas, visited, depth+1)
-		if ok {
-			return nested, true
+		if !ok {
+			continue
 		}
+		acc.arms = append(acc.arms, nested.arms...)
+		acc.fallback = append(acc.fallback, nested.fallback...)
+		if acc.host.body == nil {
+			acc.host = nested.host
+		}
+		foundNested = true
+	}
+	if foundNested {
+		return acc, true
 	}
 	return dispatchResult{}, false
 }
@@ -163,8 +177,18 @@ func (p *Program) routesFromDispatchArm(h resolvedHandler, arm dispatchArm, sche
 			defaulted = true
 		}
 	}
+	methods = subtractMethods(methods, arm.neq)
+	if len(methods) == 0 {
+		return nil
+	}
 	methods = sortMethods(methods)
-	path, pathParams := openAPIPath(arm.path)
+	path := arm.path
+	if path == "" {
+		path = opts.registeredPath
+	} else if opts.stripPrefix != "" {
+		path = joinPaths(opts.stripPrefix, path)
+	}
+	path, pathParams := openAPIPath(path)
 	src := p.position(arm.pos)
 	if src.File == "" {
 		src = opts.regSrc
@@ -251,11 +275,14 @@ func (p *Program) fallbackDispatchRoutes(h resolvedHandler, stmts []ast.Stmt, sc
 }
 
 func isErrorOnlyInfo(info handlerInfo) bool {
+	if info.unknownStatus {
+		return false
+	}
 	if len(info.responses) == 0 {
 		return true
 	}
 	for _, r := range info.responses {
-		if r.Status > 0 && r.Status < 400 {
+		if r.Status < 400 {
 			return false
 		}
 	}
@@ -277,6 +304,7 @@ func (p *Program) inspectStmts(h resolvedHandler, stmts []ast.Stmt, schemas map[
 	info.body = in.reqBody
 	info.responses = in.responses
 	info.methods = sortMethods(in.methods)
+	info.unknownStatus = in.unknownStatus
 	return info
 }
 
@@ -421,6 +449,8 @@ func (in *inspector) collectDispatch(stmts []ast.Stmt) dispatchResult {
 
 func (in *inspector) collectDispatchStmts(stmts []ast.Stmt, inherited []string) dispatchResult {
 	var res dispatchResult
+	var prelude []ast.Stmt
+	var continuation []ast.Stmt
 	found := false
 	for i, stmt := range stmts {
 		if found {
@@ -433,6 +463,7 @@ func (in *inspector) collectDispatchStmts(stmts []ast.Stmt, inherited []string) 
 						stmts:   append([]ast.Stmt(nil), stmts[i+1:]...),
 						pos:     s.Pos(),
 					})
+					finishDispatchResult(&res, prelude, nil)
 					return res
 				}
 			}
@@ -441,7 +472,7 @@ func (in *inspector) collectDispatchStmts(stmts []ast.Stmt, inherited []string) 
 				res.fallback = append(res.fallback, fb...)
 				continue
 			}
-			res.fallback = append(res.fallback, stmt)
+			continuation = append(continuation, stmt)
 			continue
 		}
 		switch s := stmt.(type) {
@@ -456,8 +487,109 @@ func (in *inspector) collectDispatchStmts(stmts []ast.Stmt, inherited []string) 
 			res.fallback = append(res.fallback, fb...)
 			continue
 		}
+		prelude = append(prelude, stmt)
 	}
+	finishDispatchResult(&res, prelude, continuation)
 	return res
+}
+
+func finishDispatchResult(res *dispatchResult, prelude, continuation []ast.Stmt) {
+	if res == nil {
+		return
+	}
+	for i := range res.arms {
+		stmts := res.arms[i].stmts
+		if !stmtsDefinitelyReturn(stmts) {
+			stmts = concatStmts(stmts, continuation)
+		}
+		res.arms[i].stmts = concatStmts(prelude, stmts)
+	}
+	fb := res.fallback
+	if !stmtsDefinitelyReturn(fb) {
+		fb = concatStmts(fb, continuation)
+	}
+	res.fallback = concatStmts(prelude, fb)
+}
+
+func concatStmts(a, b []ast.Stmt) []ast.Stmt {
+	if len(a) == 0 {
+		return append([]ast.Stmt(nil), b...)
+	}
+	if len(b) == 0 {
+		return append([]ast.Stmt(nil), a...)
+	}
+	out := make([]ast.Stmt, 0, len(a)+len(b))
+	out = append(out, a...)
+	out = append(out, b...)
+	return out
+}
+
+func stmtsDefinitelyReturn(stmts []ast.Stmt) bool {
+	for _, stmt := range stmts {
+		if stmtDefinitelyReturns(stmt) {
+			return true
+		}
+	}
+	return false
+}
+
+func stmtDefinitelyReturns(stmt ast.Stmt) bool {
+	switch s := stmt.(type) {
+	case *ast.ReturnStmt:
+		return true
+	case *ast.BlockStmt:
+		return stmtsDefinitelyReturn(s.List)
+	case *ast.IfStmt:
+		if s == nil || s.Else == nil {
+			return false
+		}
+		return stmtsDefinitelyReturn(s.Body.List) && stmtDefinitelyReturns(s.Else)
+	case *ast.SwitchStmt:
+		return switchDefinitelyReturns(s)
+	case *ast.TypeSwitchStmt:
+		return typeSwitchDefinitelyReturns(s)
+	}
+	return false
+}
+
+func switchDefinitelyReturns(s *ast.SwitchStmt) bool {
+	if s == nil || s.Body == nil {
+		return false
+	}
+	hasDefault := false
+	for _, stmt := range s.Body.List {
+		cc, ok := stmt.(*ast.CaseClause)
+		if !ok {
+			continue
+		}
+		if cc.List == nil {
+			hasDefault = true
+		}
+		if !stmtsDefinitelyReturn(cc.Body) {
+			return false
+		}
+	}
+	return hasDefault
+}
+
+func typeSwitchDefinitelyReturns(s *ast.TypeSwitchStmt) bool {
+	if s == nil || s.Body == nil {
+		return false
+	}
+	hasDefault := false
+	for _, stmt := range s.Body.List {
+		cc, ok := stmt.(*ast.CaseClause)
+		if !ok {
+			continue
+		}
+		if cc.List == nil {
+			hasDefault = true
+		}
+		if !stmtsDefinitelyReturn(cc.Body) {
+			return false
+		}
+	}
+	return hasDefault
 }
 
 func (in *inspector) dispatchFromStmt(stmt ast.Stmt, inherited []string) ([]dispatchArm, []ast.Stmt, bool) {
@@ -493,10 +625,10 @@ func (in *inspector) dispatchFromIf(s *ast.IfStmt, inherited []string) ([]dispat
 				continue
 			}
 			methods := mergeMethodLists(alt.methods, inherited)
-			methods = subtractMethods(methods, alt.neq)
 			arms = append(arms, dispatchArm{
 				path:    path,
 				methods: methods,
+				neq:     append([]string(nil), alt.neq...),
 				stmts:   s.Body.List,
 				pos:     s.Pos(),
 			})
@@ -532,6 +664,13 @@ func (in *inspector) dispatchFromIf(s *ast.IfStmt, inherited []string) ([]dispat
 	elseArms, elseFb := in.dispatchFromElse(s.Else, inherited)
 	if !ok && len(elseArms) == 0 {
 		return nil, nil, false
+	}
+	if !ok && len(methods) > 0 {
+		nested = []dispatchArm{{
+			methods: append([]string(nil), methods...),
+			stmts:   s.Body.List,
+			pos:     s.Pos(),
+		}}
 	}
 	return append(nested, elseArms...), append(fb, elseFb...), true
 }
@@ -611,6 +750,7 @@ func (in *inspector) dispatchFromSwitch(s *ast.SwitchStmt, inherited []string) (
 	}
 	if in.isMethodSwitch(s) {
 		var arms []dispatchArm
+		var methodArms []dispatchArm
 		var fb []ast.Stmt
 		found := false
 		for _, stmt := range s.Body.List {
@@ -638,7 +778,18 @@ func (in *inspector) dispatchFromSwitch(s *ast.SwitchStmt, inherited []string) (
 				arms = append(arms, nested...)
 				fb = append(fb, nfb...)
 				found = true
+				continue
 			}
+			if len(methods) > 0 {
+				methodArms = append(methodArms, dispatchArm{
+					methods: append([]string(nil), methods...),
+					stmts:   cc.Body,
+					pos:     cc.Pos(),
+				})
+			}
+		}
+		if found {
+			arms = append(arms, methodArms...)
 		}
 		return arms, fb, found
 	}
@@ -661,10 +812,10 @@ func (in *inspector) dispatchFromSwitch(s *ast.SwitchStmt, inherited []string) (
 						continue
 					}
 					methods := mergeMethodLists(alt.methods, inherited)
-					methods = subtractMethods(methods, alt.neq)
 					arms = append(arms, dispatchArm{
 						path:    path,
 						methods: methods,
+						neq:     append([]string(nil), alt.neq...),
 						stmts:   cc.Body,
 						pos:     cc.Pos(),
 					})

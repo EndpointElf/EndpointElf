@@ -236,6 +236,15 @@ func TestExtract_GorillaDispatch(t *testing.T) {
 	assertRouteOrder(t, spec)
 }
 
+func TestExtract_GorillaDispatchExactHandleFuncDoesNotExpand(t *testing.T) {
+	spec := mustExtract(t, "gorilla/dispatchexact", extract.Options{Engine: "gorilla"})
+	got := indexRoutes(spec)
+
+	require.NotContains(t, got, "GET /v1/health")
+	require.NotContains(t, got, "POST /v1/users")
+	require.Contains(t, got, "GET /")
+}
+
 func TestExtract_WhoamiReal(t *testing.T) {
 	spec := mustExtract(t, "stdlib/whoamireal", extract.Options{Engine: "stdlib"})
 	got := indexRoutes(spec)
