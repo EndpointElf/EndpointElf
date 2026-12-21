@@ -211,7 +211,7 @@ func (g *generator) renderSchemaCore(s *openapi3.Schema, anyOf, oneOf openapi3.S
 		if hasObjectShape(s) {
 			inter = append(inter, g.objectExpr(s))
 		}
-		return combineAllOfOneOf(inter, unions)
+		return g.combineAllOfOneOf(inter, unions)
 	}
 
 	types := nonNullTypes(s.Type)
@@ -549,14 +549,15 @@ func joinInter(parts []string) string {
 // distributed over each union member: (Base & Cat) | (Base & Dog). Nested
 // unions in allOf parts are flattened the same way.
 //
-// Non-model allOf operands (primitives, arrays, literals, and unions of
-// those) cannot be intersected. They are dropped so the result still
-// compiles; if nothing model-like remains, the leftover expressions are
-// joined with `|` as a last-resort approximation.
-func combineAllOfOneOf(inter, unions []string) string {
+// Non-model allOf operands (primitives, arrays, literals, unions of
+// those, and named aliases to them) cannot be intersected. They are
+// dropped so the result still compiles; if nothing model-like remains,
+// the leftover expressions are joined with `|` as a last-resort
+// approximation.
+func (g *generator) combineAllOfOneOf(inter, unions []string) string {
 	unions = compactParts(unions)
 	if len(unions) == 0 {
-		return intersectExprs(inter)
+		return g.intersectExprs(inter)
 	}
 	var parts []string
 	for _, u := range unions {
@@ -565,13 +566,13 @@ func combineAllOfOneOf(inter, unions []string) string {
 			if m == "" {
 				continue
 			}
-			parts = append(parts, intersectExprs(append(append([]string{}, inter...), m)))
+			parts = append(parts, g.intersectExprs(append(append([]string{}, inter...), m)))
 		}
 	}
 	return joinUnion(parts)
 }
 
-func intersectExprs(parts []string) string {
+func (g *generator) intersectExprs(parts []string) string {
 	parts = compactParts(parts)
 	var groups [][]string
 	var dropped []string
@@ -588,7 +589,7 @@ func intersectExprs(parts []string) string {
 			if m == "" {
 				continue
 			}
-			if !isModelExpr(m) {
+			if !g.isModelExpr(m) {
 				allModel = false
 				break
 			}
@@ -604,10 +605,10 @@ func intersectExprs(parts []string) string {
 		return joinUnion(dropped)
 	}
 	combos := [][]string{{}}
-	for _, g := range groups {
+	for _, grp := range groups {
 		var next [][]string
 		for _, c := range combos {
-			for _, m := range g {
+			for _, m := range grp {
 				next = append(next, append(append([]string{}, c...), m))
 			}
 		}
@@ -620,7 +621,7 @@ func intersectExprs(parts []string) string {
 	return joinUnion(out)
 }
 
-func isModelExpr(s string) bool {
+func (g *generator) isModelExpr(s string) bool {
 	s = strings.TrimSpace(s)
 	if s == "" {
 		return false
@@ -637,7 +638,7 @@ func isModelExpr(s string) bool {
 	}
 	if isTopLevelIntersect(s) {
 		for _, p := range splitTopLevel(s, '&') {
-			if !isModelExpr(p) {
+			if !g.isModelExpr(p) {
 				return false
 			}
 		}
@@ -662,7 +663,52 @@ func isModelExpr(s string) bool {
 	case '"', '\'', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '-':
 		return false
 	}
-	return true
+	return g.identIsModelOperand(s)
+}
+
+// identIsModelOperand reports whether a TypeSpec identifier is a valid `&`
+// operand. Named components are classified from the definition that would be
+// emitted for them: `model X { ... }` and aliases that resolve to a model
+// (including Record<T> and `{ ... }`) count; aliases to primitives, arrays,
+// unions, or enums do not. Cycles are treated as non-models.
+func (g *generator) identIsModelOperand(emitted string) bool {
+	if v, ok := g.modelIdent[emitted]; ok {
+		return v
+	}
+	ref, ok := g.identSchema[emitted]
+	if !ok {
+		return true
+	}
+	if g.visitingIdent[emitted] {
+		return false
+	}
+	g.visitingIdent[emitted] = true
+	defer delete(g.visitingIdent, emitted)
+
+	result, complete := g.componentDeclIsModel(ref)
+	if complete {
+		g.modelIdent[emitted] = result
+	}
+	return result
+}
+
+func (g *generator) componentDeclIsModel(ref *openapi3.SchemaRef) (isModel bool, complete bool) {
+	if ref == nil || (ref.Ref == "" && ref.Value == nil) {
+		return false, true
+	}
+	if ref.Ref != "" {
+		return g.isModelExpr(g.typeExpr(ref)), true
+	}
+	if isPlainObjectModel(ref.Value) {
+		return true, true
+	}
+	s := ref.Value
+	if g.visiting[s] > 0 {
+		// Currently rendering this schema; renderSchema would return
+		// unknown. Do not cache that as the component's classification.
+		return false, false
+	}
+	return g.isModelExpr(g.renderSchema(s)), true
 }
 
 func balancedParens(s string) bool {

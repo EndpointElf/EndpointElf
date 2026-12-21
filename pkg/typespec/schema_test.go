@@ -366,6 +366,120 @@ func TestSchemaAllOfNonModelDropped(t *testing.T) {
 	compileTSP(t, got)
 }
 
+func TestSchemaNamedNonModelAliasInComposition(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name  string
+		extra *openapi3.Schema
+	}{
+		{"primitive alias", openapi3.NewIntegerSchema()},
+		{"array alias", &openapi3.Schema{
+			Type:  &openapi3.Types{openapi3.TypeArray},
+			Items: &openapi3.SchemaRef{Value: openapi3.NewStringSchema()},
+		}},
+		{"enum alias", &openapi3.Schema{
+			Type: &openapi3.Types{openapi3.TypeString},
+			Enum: []any{"a", "b"},
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			doc := compositionDoc(map[string]*openapi3.SchemaRef{
+				"Count": {Value: tc.extra},
+				"Pet": {Value: &openapi3.Schema{
+					AllOf: openapi3.SchemaRefs{{Ref: "#/components/schemas/Count"}},
+					OneOf: openapi3.SchemaRefs{
+						{Ref: "#/components/schemas/Cat"},
+						{Ref: "#/components/schemas/Dog"},
+					},
+				}},
+				"Mix": {Value: &openapi3.Schema{
+					AllOf: openapi3.SchemaRefs{
+						{Ref: "#/components/schemas/Base"},
+						{Ref: "#/components/schemas/Count"},
+					},
+					OneOf: openapi3.SchemaRefs{
+						{Ref: "#/components/schemas/Cat"},
+						{Ref: "#/components/schemas/Dog"},
+					},
+				}},
+				"Only": {Value: &openapi3.Schema{
+					AllOf: openapi3.SchemaRefs{
+						{Ref: "#/components/schemas/Base"},
+						{Ref: "#/components/schemas/Count"},
+					},
+				}},
+			})
+			got, err := Marshal(doc)
+			require.NoError(t, err)
+			text := string(got)
+			require.Contains(t, text, "alias Pet = Cat | Dog;")
+			require.Contains(t, text, "alias Mix = (Base & Cat) | (Base & Dog);")
+			require.Contains(t, text, "alias Only = Base;")
+			require.NotContains(t, text, "Base & Count")
+			require.NotContains(t, text, "Count &")
+			compileTSP(t, got)
+		})
+	}
+}
+
+func TestSchemaNamedModelAliasInComposition(t *testing.T) {
+	t.Parallel()
+	doc := compositionDoc(map[string]*openapi3.SchemaRef{
+		"UserAlias": {Ref: "#/components/schemas/Base"},
+		"Mix": {Value: &openapi3.Schema{
+			AllOf: openapi3.SchemaRefs{
+				{Ref: "#/components/schemas/Base"},
+				{Ref: "#/components/schemas/UserAlias"},
+			},
+			OneOf: openapi3.SchemaRefs{
+				{Ref: "#/components/schemas/Cat"},
+				{Ref: "#/components/schemas/Dog"},
+			},
+		}},
+	})
+	got, err := Marshal(doc)
+	require.NoError(t, err)
+	text := string(got)
+	require.Contains(t, text, "alias UserAlias = Base;")
+	require.Contains(t, text, "alias Mix = (Base & UserAlias & Cat) | (Base & UserAlias & Dog);")
+	compileTSP(t, got)
+}
+
+func TestSchemaCyclicComponentRefInComposition(t *testing.T) {
+	t.Parallel()
+	doc := compositionDoc(map[string]*openapi3.SchemaRef{
+		"Ping": {Ref: "#/components/schemas/Pong"},
+		"Pong": {Ref: "#/components/schemas/Ping"},
+		"LoopA": {Value: &openapi3.Schema{
+			AllOf: openapi3.SchemaRefs{{Ref: "#/components/schemas/LoopB"}},
+		}},
+		"LoopB": {Value: &openapi3.Schema{
+			AllOf: openapi3.SchemaRefs{{Ref: "#/components/schemas/LoopA"}},
+		}},
+		"Mix": {Value: &openapi3.Schema{
+			AllOf: openapi3.SchemaRefs{
+				{Ref: "#/components/schemas/Base"},
+				{Ref: "#/components/schemas/Ping"},
+				{Ref: "#/components/schemas/LoopA"},
+			},
+			OneOf: openapi3.SchemaRefs{
+				{Ref: "#/components/schemas/Cat"},
+				{Ref: "#/components/schemas/Dog"},
+			},
+		}},
+	})
+	got, err := Marshal(doc)
+	require.NoError(t, err)
+	text := string(got)
+	require.Contains(t, text, "alias Mix = (Base & Cat) | (Base & Dog);")
+	require.NotContains(t, text, "Base & Ping")
+	require.NotContains(t, text, "Base & LoopA")
+	// Circular aliases (Ping/Pong, LoopA/LoopB) are dropped from Mix; tsp
+	// rejects those alias cycles, so this case does not compileTSP.
+}
+
 func schemaDoc(name string, s *openapi3.Schema) *openapi3.T {
 	return &openapi3.T{
 		Info: &openapi3.Info{Title: "S"},
@@ -374,5 +488,41 @@ func schemaDoc(name string, s *openapi3.Schema) *openapi3.T {
 				name: &openapi3.SchemaRef{Value: s},
 			},
 		},
+	}
+}
+
+func compositionDoc(extra openapi3.Schemas) *openapi3.T {
+	base := &openapi3.Schema{
+		Type: &openapi3.Types{openapi3.TypeObject},
+		Properties: openapi3.Schemas{
+			"id": &openapi3.SchemaRef{Value: openapi3.NewStringSchema()},
+		},
+		Required: []string{"id"},
+	}
+	cat := &openapi3.Schema{
+		Type: &openapi3.Types{openapi3.TypeObject},
+		Properties: openapi3.Schemas{
+			"meow": &openapi3.SchemaRef{Value: &openapi3.Schema{Type: &openapi3.Types{openapi3.TypeBoolean}}},
+		},
+		Required: []string{"meow"},
+	}
+	dog := &openapi3.Schema{
+		Type: &openapi3.Types{openapi3.TypeObject},
+		Properties: openapi3.Schemas{
+			"bark": &openapi3.SchemaRef{Value: &openapi3.Schema{Type: &openapi3.Types{openapi3.TypeBoolean}}},
+		},
+		Required: []string{"bark"},
+	}
+	schemas := openapi3.Schemas{
+		"Base": {Value: base},
+		"Cat":  {Value: cat},
+		"Dog":  {Value: dog},
+	}
+	for name, ref := range extra {
+		schemas[name] = ref
+	}
+	return &openapi3.T{
+		Info:       &openapi3.Info{Title: "S"},
+		Components: &openapi3.Components{Schemas: schemas},
 	}
 }

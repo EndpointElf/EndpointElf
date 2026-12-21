@@ -58,6 +58,9 @@ func WriteDocument(doc *openapi3.T, filename string) error {
 type generator struct {
 	doc                 *openapi3.T
 	schemaNames         map[string]string
+	identSchema         map[string]*openapi3.SchemaRef
+	modelIdent          map[string]bool
+	visitingIdent       map[string]bool
 	visiting            map[*openapi3.Schema]int
 	used                map[string]struct{}
 	namespace           string
@@ -67,9 +70,12 @@ type generator struct {
 
 func newGenerator(doc *openapi3.T) *generator {
 	g := &generator{
-		doc:         doc,
-		schemaNames: map[string]string{},
-		visiting:    map[*openapi3.Schema]int{},
+		doc:           doc,
+		schemaNames:   map[string]string{},
+		identSchema:   map[string]*openapi3.SchemaRef{},
+		modelIdent:    map[string]bool{},
+		visitingIdent: map[string]bool{},
+		visiting:      map[*openapi3.Schema]int{},
 		// Record is a TypeSpec built-in used for additionalProperties
 		// (Record<T>). A component of that name is renamed so the spread
 		// does not hit invalid-template-args.
@@ -90,7 +96,9 @@ func (g *generator) assignSchemaNames() {
 	}
 	sort.Strings(keys)
 	for _, raw := range keys {
-		g.schemaNames[raw] = uniqueIdent(toPascal(raw), "Model", g.used)
+		id := uniqueIdent(toPascal(raw), "Model", g.used)
+		g.schemaNames[raw] = id
+		g.identSchema[ident(id)] = g.doc.Components.Schemas[raw]
 	}
 }
 
