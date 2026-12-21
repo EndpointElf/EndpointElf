@@ -203,12 +203,13 @@ func (p *Program) routesFromGorillaCall(pkg *packages.Package, file *ast.File, c
 
 		if chain.isPrefix {
 			if expanded := p.expandDispatchRoutes(pkg, chain.handler, schemas, expandOpts{
-				framework:      FrameworkGorilla,
-				summary:        summary,
-				regSrc:         src,
-				registeredPath: path,
-				allowedMethods: chain.methods,
-				applyMW:        applyMW,
+				framework:          FrameworkGorilla,
+				summary:            summary,
+				regSrc:             src,
+				registeredPath:     path,
+				registeredTemplate: full,
+				allowedMethods:     chain.methods,
+				applyMW:            applyMW,
 			}); expanded != nil {
 				for i := range expanded {
 					expanded[i].Name = chain.name

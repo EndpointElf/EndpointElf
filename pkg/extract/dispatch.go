@@ -5,6 +5,7 @@ import (
 	"go/token"
 	"go/types"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -34,9 +35,12 @@ type expandOpts struct {
 	summary        string
 	regSrc         Source
 	registeredPath string
-	allowedMethods []string
-	stripPrefix    string
-	applyMW        func(handlerInfo) handlerInfo
+	// registeredTemplate is the original registration path before openAPIPath
+	// strips gorilla {name:regex} constraints. Matching uses this when set.
+	registeredTemplate string
+	allowedMethods     []string
+	stripPrefix        string
+	applyMW            func(handlerInfo) handlerInfo
 }
 
 func methodList(method string) []string {
@@ -62,20 +66,98 @@ func isCatchAllOrPrefix(path string) bool {
 	return strings.HasSuffix(path, "/")
 }
 
-// dispatchPathAllowed reports whether a reconstructed public arm path can
+// applyDispatchPath reports whether a reconstructed public arm path can
 // actually be received by the enclosing registration (HandleFunc prefix,
 // gorilla PathPrefix, or raw mount). Absolute request paths are not rewritten
-// by prepending the registration path.
-func dispatchPathAllowed(publicPath, registeredPath, framework string) bool {
+// by prepending the registration path. Parameterized gorilla PathPrefix
+// templates rewrite matched variable segments back onto the template so joined
+// prefixes and path parameters are preserved.
+func applyDispatchPath(publicPath string, opts expandOpts) (string, bool) {
+	registeredPath := opts.registeredPath
 	if publicPath == "" || registeredPath == "" || registeredPath == "/" {
+		return publicPath, true
+	}
+	if opts.framework == FrameworkGorilla {
+		tmpl := opts.registeredTemplate
+		if tmpl == "" {
+			tmpl = registeredPath
+		}
+		// The empty-arm fallback uses the OpenAPI registration path, which
+		// is reachable by construction and must not be checked as a public
+		// request path against {name:regex} constraints.
+		if publicPath == registeredPath || publicPath == tmpl {
+			return registeredPath, true
+		}
+		return gorillaPrefixMatch(publicPath, tmpl)
+	}
+	if pathReachableUnderMount(publicPath, registeredPath) {
+		return publicPath, true
+	}
+	return "", false
+}
+
+// gorillaPrefixMatch implements gorilla mux PathPrefix reachability.
+// A literal prefix is strings.HasPrefix with no slash boundary, so
+// PathPrefix("/api") matches "/apix". A template treats {name} and
+// {name:regex} as one path segment; the unmatched suffix is joined back
+// onto the template.
+func gorillaPrefixMatch(publicPath, tmpl string) (string, bool) {
+	if !strings.Contains(tmpl, "{") {
+		if strings.HasPrefix(publicPath, tmpl) {
+			return publicPath, true
+		}
+		return "", false
+	}
+	rest, ok := consumeGorillaPrefixTemplate(publicPath, tmpl)
+	if !ok {
+		return "", false
+	}
+	if rest == "" {
+		return tmpl, true
+	}
+	return joinPaths(tmpl, rest), true
+}
+
+func consumeGorillaPrefixTemplate(public, tmpl string) (rest string, ok bool) {
+	i, j := 0, 0
+	for j < len(tmpl) {
+		if tmpl[j] == '{' {
+			end := scanParamEnd(tmpl, j)
+			if end < 0 {
+				return "", false
+			}
+			if i >= len(public) || public[i] == '/' {
+				return "", false
+			}
+			start := i
+			for i < len(public) && public[i] != '/' {
+				i++
+			}
+			_, pattern := splitWildcardRaw(tmpl[j+1 : end])
+			if !gorillaSegmentMatches(pattern, public[start:i]) {
+				return "", false
+			}
+			j = end + 1
+			continue
+		}
+		if i >= len(public) || public[i] != tmpl[j] {
+			return "", false
+		}
+		i++
+		j++
+	}
+	return public[i:], true
+}
+
+func gorillaSegmentMatches(pattern, seg string) bool {
+	if pattern == "" {
 		return true
 	}
-	if framework == FrameworkGorilla {
-		// gorilla mux PathPrefix is a plain strings.HasPrefix match; it does
-		// not require a slash boundary, so PathPrefix("/api") matches "/apix".
-		return strings.HasPrefix(publicPath, registeredPath)
+	re, err := regexp.Compile("^(?:" + pattern + ")$")
+	if err != nil {
+		return true
 	}
-	return pathReachableUnderMount(publicPath, registeredPath)
+	return re.MatchString(seg)
 }
 
 func prefixToOpenAPI(prefix string) string {
@@ -105,7 +187,7 @@ func (p *Program) expandDispatchRoutes(pkg *packages.Package, handler ast.Expr, 
 			continue
 		}
 		all.arms = append(all.arms, got.arms...)
-		if fb, hasFB := p.dispatchFallbackArm(got.host, got.fallback, nil, nil, schemas); hasFB {
+		if fb, hasFB := p.dispatchFallbackArm(got.host, got.fallback, opts.allowedMethods, nil, schemas); hasFB {
 			all.arms = append(all.arms, fb)
 		}
 		host = got.host
@@ -185,7 +267,7 @@ func (p *Program) collectDispatchDeep(h resolvedHandler, schemas map[string]*Sch
 	}
 	cache := map[string]nestedCache{}
 	for _, follow := range in.dispatchFollowTargets(h.body) {
-		if follow.handler.body == nil {
+		if follow.handler.body == nil || isImpossibleMethods(follow.methods) {
 			continue
 		}
 		ck := dispatchFollowKey(follow.handler.body.Pos(), follow.methods, follow.neq)
@@ -223,8 +305,29 @@ func (p *Program) dispatchFallbackArm(host resolvedHandler, stmts []ast.Stmt, me
 	if len(stmts) == 0 || host.body == nil {
 		return dispatchArm{}, false
 	}
-	info := p.inspectStmts(host, stmts, schemas, "")
-	if isErrorOnlyInfo(info) {
+	if isImpossibleMethods(methods) {
+		return dispatchArm{}, false
+	}
+	effective := subtractMethods(append([]string(nil), methods...), neq)
+	if isImpossibleMethods(effective) {
+		return dispatchArm{}, false
+	}
+	if len(effective) > 0 {
+		var kept []string
+		for _, m := range effective {
+			if isImpossibleMethod(m) {
+				continue
+			}
+			if !isErrorOnlyInfo(p.inspectStmts(host, stmts, schemas, m)) {
+				kept = append(kept, m)
+			}
+		}
+		if len(kept) == 0 {
+			return dispatchArm{}, false
+		}
+		methods = kept
+		neq = nil
+	} else if isErrorOnlyInfo(p.inspectStmts(host, stmts, schemas, "")) {
 		return dispatchArm{}, false
 	}
 	pos := host.body.Pos()
@@ -253,7 +356,7 @@ func (p *Program) routesFromDispatchArm(h resolvedHandler, arm dispatchArm, sche
 			methods = append([]string(nil), opts.allowedMethods...)
 		} else {
 			methods = intersectMethods(methods, opts.allowedMethods)
-			if len(methods) == 0 {
+			if len(methods) == 0 || isImpossibleMethods(methods) {
 				return nil
 			}
 		}
@@ -267,8 +370,11 @@ func (p *Program) routesFromDispatchArm(h resolvedHandler, arm dispatchArm, sche
 			defaulted = true
 		}
 	}
+	if isImpossibleMethods(methods) {
+		return nil
+	}
 	methods = subtractMethods(methods, arm.neq)
-	if len(methods) == 0 {
+	if len(methods) == 0 || isImpossibleMethods(methods) {
 		return nil
 	}
 	methods = sortMethods(methods)
@@ -278,7 +384,9 @@ func (p *Program) routesFromDispatchArm(h resolvedHandler, arm dispatchArm, sche
 	} else if opts.stripPrefix != "" {
 		path = joinPaths(opts.stripPrefix, path)
 	}
-	if !dispatchPathAllowed(path, opts.registeredPath, opts.framework) {
+	var ok bool
+	path, ok = applyDispatchPath(path, opts)
+	if !ok {
 		return nil
 	}
 	path, pathParams := openAPIPath(path)
@@ -295,11 +403,15 @@ func (p *Program) routesFromDispatchArm(h resolvedHandler, arm dispatchArm, sche
 	needSplit := len(info.methods) > 0
 	var routes []Route
 	for _, m := range methods {
-		scoped := info
-		if needSplit {
-			scoped = finalizeHandlerInfo(p.inspectStmts(h, arm.stmts, schemas, m))
+		if isImpossibleMethod(m) {
+			continue
 		}
-		scoped = apply(scoped)
+		raw := info
+		if needSplit {
+			raw = p.inspectStmts(h, arm.stmts, schemas, m)
+			raw = finalizeHandlerInfo(raw)
+		}
+		scoped := apply(raw)
 		routes = append(routes, Route{
 			Method:          m,
 			Path:            path,
@@ -347,9 +459,16 @@ func (p *Program) fallbackDispatchRoutes(h resolvedHandler, stmts []ast.Stmt, sc
 	needSplit := len(info.methods) > 0 && len(opts.allowedMethods) != 1
 	var routes []Route
 	for _, m := range methods {
+		if isImpossibleMethod(m) {
+			continue
+		}
+		raw := p.inspectStmts(h, stmts, schemas, m)
+		if isErrorOnlyInfo(raw) {
+			continue
+		}
 		scoped := info
-		if needSplit {
-			scoped = finalizeHandlerInfo(p.inspectStmts(h, stmts, schemas, m))
+		if needSplit || len(opts.allowedMethods) == 1 {
+			scoped = finalizeHandlerInfo(raw)
 		}
 		scoped = apply(scoped)
 		routes = append(routes, Route{
@@ -407,27 +526,119 @@ type dispatchFollow struct {
 	neq     []string
 }
 
+// dispatchFollowState separates the incoming request method (used to attribute
+// recovered routes) from the live value of r.Method after a write.
+type dispatchFollowState struct {
+	incoming    []string
+	incomingNeq []string
+	live        []string
+	liveNeq     []string
+	rewritten   bool
+}
+
+func (s dispatchFollowState) constrain(methods, neq []string) dispatchFollowState {
+	if s.rewritten {
+		s.live = mergeMethodLists(s.live, methods)
+		s.liveNeq = concatNeq(s.liveNeq, neq)
+		return s
+	}
+	s.incoming = mergeMethodLists(s.incoming, methods)
+	s.incomingNeq = concatNeq(s.incomingNeq, neq)
+	s.live = s.incoming
+	s.liveNeq = s.incomingNeq
+	return s
+}
+
+func (s dispatchFollowState) withMethodWrite(assigned string, known bool) dispatchFollowState {
+	s.rewritten = true
+	if known {
+		s.live = []string{assigned}
+		s.liveNeq = nil
+		return s
+	}
+	s.live = nil
+	s.liveNeq = nil
+	return s
+}
+
 func (in *inspector) dispatchFollowTargets(body *ast.BlockStmt) []dispatchFollow {
 	if body == nil {
 		return nil
 	}
 	var out []dispatchFollow
 	seen := map[string]bool{}
-	in.collectDispatchFollowsBlock(body, nil, nil, &out, seen)
+	in.collectDispatchFollowsBlock(body, dispatchFollowState{}, &out, seen)
 	return out
 }
 
-func (in *inspector) collectDispatchFollowsBlock(body *ast.BlockStmt, methods, neq []string, out *[]dispatchFollow, seen map[string]bool) {
+func (in *inspector) collectDispatchFollowsBlock(body *ast.BlockStmt, st dispatchFollowState, out *[]dispatchFollow, seen map[string]bool) {
 	if body == nil {
 		return
 	}
 	for _, stmt := range body.List {
-		in.collectDispatchFollowsStmt(stmt, methods, neq, out, seen)
+		in.collectDispatchFollowsStmt(stmt, st, out, seen)
+		st = in.applyFollowMethodWrite(stmt, st)
 		if m, n, ok := in.methodGuardRemainder(stmt); ok {
-			methods = mergeMethodLists(methods, m)
-			neq = concatNeq(neq, n)
+			st = st.constrain(m, n)
 		}
 	}
+}
+
+func (in *inspector) applyFollowMethodWrite(stmt ast.Stmt, st dispatchFollowState) dispatchFollowState {
+	assigned, known, wrote := in.stmtMethodFieldWrite(stmt)
+	if !wrote {
+		return st
+	}
+	return st.withMethodWrite(assigned, known)
+}
+
+func (in *inspector) stmtMethodFieldWrite(stmt ast.Stmt) (assigned string, known, wrote bool) {
+	as, ok := stmt.(*ast.AssignStmt)
+	if !ok {
+		return "", false, false
+	}
+	wroteAny := false
+	knownVal := ""
+	allKnown := true
+	sawVal := false
+	for i, lhs := range as.Lhs {
+		sel, isSel := unparen(lhs).(*ast.SelectorExpr)
+		if !isSel || sel.Sel.Name != "Method" || !in.isTrackedRequest(sel.X) {
+			continue
+		}
+		wroteAny = true
+		if as.Tok != token.ASSIGN {
+			allKnown = false
+			continue
+		}
+		var rhs ast.Expr
+		if len(as.Rhs) == 1 {
+			rhs = as.Rhs[0]
+		} else if i < len(as.Rhs) {
+			rhs = as.Rhs[i]
+		} else {
+			allKnown = false
+			continue
+		}
+		m, aok := in.p.assignedMethodString(in.pkg, rhs)
+		if !aok || m == "" || !isHTTPMethod(m) {
+			allKnown = false
+			continue
+		}
+		if sawVal && knownVal != m {
+			allKnown = false
+			continue
+		}
+		knownVal = m
+		sawVal = true
+	}
+	if !wroteAny {
+		return "", false, false
+	}
+	if allKnown && sawVal {
+		return knownVal, true, true
+	}
+	return "", false, true
 }
 
 func (in *inspector) methodGuardRemainder(stmt ast.Stmt) (methods, neq []string, ok bool) {
@@ -460,84 +671,85 @@ func (in *inspector) methodGuardRemainder(stmt ast.Stmt) (methods, neq []string,
 	return nil, nil, false
 }
 
-func (in *inspector) collectDispatchFollowsStmt(stmt ast.Stmt, methods, neq []string, out *[]dispatchFollow, seen map[string]bool) {
+func (in *inspector) collectDispatchFollowsStmt(stmt ast.Stmt, st dispatchFollowState, out *[]dispatchFollow, seen map[string]bool) {
 	if stmt == nil {
 		return
 	}
 	switch s := stmt.(type) {
 	case *ast.IfStmt:
 		if s.Init != nil {
-			in.collectDispatchFollowsStmt(s.Init, methods, neq, out, seen)
+			in.collectDispatchFollowsStmt(s.Init, st, out, seen)
+			st = in.applyFollowMethodWrite(s.Init, st)
 		}
-		in.collectDispatchFollowsExpr(s.Cond, methods, neq, out, seen)
+		in.collectDispatchFollowsExpr(s.Cond, st, out, seen)
 		bm, bn := followConstraintsFromAlts(in.parseCond(s.Cond))
-		in.collectDispatchFollowsBlock(s.Body, mergeMethodLists(methods, bm), concatNeq(neq, bn), out, seen)
-		elseMethods, elseNeq := methods, neq
+		in.collectDispatchFollowsBlock(s.Body, st.constrain(bm, bn), out, seen)
+		elseState := st
 		if in.isPureMethodCond(s.Cond) {
 			im, ineq := invertFollowConstraints(bm, bn)
-			elseMethods = mergeMethodLists(methods, im)
-			elseNeq = concatNeq(neq, ineq)
+			elseState = st.constrain(im, ineq)
 		}
-		in.collectDispatchFollowsStmt(s.Else, elseMethods, elseNeq, out, seen)
+		in.collectDispatchFollowsStmt(s.Else, elseState, out, seen)
 	case *ast.SwitchStmt:
-		in.collectDispatchFollowsSwitch(s, methods, neq, out, seen)
+		in.collectDispatchFollowsSwitch(s, st, out, seen)
 	case *ast.BlockStmt:
-		in.collectDispatchFollowsBlock(s, methods, neq, out, seen)
+		in.collectDispatchFollowsBlock(s, st, out, seen)
 	case *ast.RangeStmt:
-		in.collectDispatchFollowsExpr(s.X, methods, neq, out, seen)
-		in.collectDispatchFollowsBlock(s.Body, methods, neq, out, seen)
+		in.collectDispatchFollowsExpr(s.X, st, out, seen)
+		in.collectDispatchFollowsBlock(s.Body, st, out, seen)
 	case *ast.ForStmt:
 		if s.Init != nil {
-			in.collectDispatchFollowsStmt(s.Init, methods, neq, out, seen)
+			in.collectDispatchFollowsStmt(s.Init, st, out, seen)
+			st = in.applyFollowMethodWrite(s.Init, st)
 		}
-		in.collectDispatchFollowsExpr(s.Cond, methods, neq, out, seen)
+		in.collectDispatchFollowsExpr(s.Cond, st, out, seen)
 		if s.Post != nil {
-			in.collectDispatchFollowsStmt(s.Post, methods, neq, out, seen)
+			in.collectDispatchFollowsStmt(s.Post, st, out, seen)
 		}
-		in.collectDispatchFollowsBlock(s.Body, methods, neq, out, seen)
+		in.collectDispatchFollowsBlock(s.Body, st, out, seen)
 	case *ast.TypeSwitchStmt:
 		if s.Init != nil {
-			in.collectDispatchFollowsStmt(s.Init, methods, neq, out, seen)
+			in.collectDispatchFollowsStmt(s.Init, st, out, seen)
+			st = in.applyFollowMethodWrite(s.Init, st)
 		}
 		if s.Assign != nil {
-			in.collectDispatchFollowsStmt(s.Assign, methods, neq, out, seen)
+			in.collectDispatchFollowsStmt(s.Assign, st, out, seen)
+			st = in.applyFollowMethodWrite(s.Assign, st)
 		}
-		in.collectDispatchFollowsBlock(s.Body, methods, neq, out, seen)
+		in.collectDispatchFollowsBlock(s.Body, st, out, seen)
 	case *ast.SelectStmt:
-		in.collectDispatchFollowsBlock(s.Body, methods, neq, out, seen)
+		in.collectDispatchFollowsBlock(s.Body, st, out, seen)
 	case *ast.CommClause:
 		if s.Comm != nil {
-			in.collectDispatchFollowsStmt(s.Comm, methods, neq, out, seen)
+			in.collectDispatchFollowsStmt(s.Comm, st, out, seen)
+			st = in.applyFollowMethodWrite(s.Comm, st)
 		}
-		for _, b := range s.Body {
-			in.collectDispatchFollowsStmt(b, methods, neq, out, seen)
-		}
+		in.collectDispatchFollowsBlock(&ast.BlockStmt{List: s.Body}, st, out, seen)
 	case *ast.CaseClause:
 		for _, e := range s.List {
-			in.collectDispatchFollowsExpr(e, methods, neq, out, seen)
+			in.collectDispatchFollowsExpr(e, st, out, seen)
 		}
-		for _, b := range s.Body {
-			in.collectDispatchFollowsStmt(b, methods, neq, out, seen)
-		}
+		in.collectDispatchFollowsBlock(&ast.BlockStmt{List: s.Body}, st, out, seen)
 	default:
 		ast.Inspect(stmt, func(n ast.Node) bool {
 			call, ok := n.(*ast.CallExpr)
 			if ok {
-				in.recordDispatchFollow(call, methods, neq, out, seen)
+				in.recordDispatchFollow(call, st, out, seen)
 			}
 			return true
 		})
 	}
 }
 
-func (in *inspector) collectDispatchFollowsSwitch(s *ast.SwitchStmt, methods, neq []string, out *[]dispatchFollow, seen map[string]bool) {
+func (in *inspector) collectDispatchFollowsSwitch(s *ast.SwitchStmt, st dispatchFollowState, out *[]dispatchFollow, seen map[string]bool) {
 	if s == nil {
 		return
 	}
 	if s.Init != nil {
-		in.collectDispatchFollowsStmt(s.Init, methods, neq, out, seen)
+		in.collectDispatchFollowsStmt(s.Init, st, out, seen)
+		st = in.applyFollowMethodWrite(s.Init, st)
 	}
-	in.collectDispatchFollowsExpr(s.Tag, methods, neq, out, seen)
+	in.collectDispatchFollowsExpr(s.Tag, st, out, seen)
 	if s.Body == nil {
 		return
 	}
@@ -552,15 +764,15 @@ func (in *inspector) collectDispatchFollowsSwitch(s *ast.SwitchStmt, methods, ne
 	for _, stmt := range s.Body.List {
 		cc, ok := stmt.(*ast.CaseClause)
 		if !ok {
-			in.collectDispatchFollowsStmt(stmt, methods, neq, out, seen)
+			in.collectDispatchFollowsStmt(stmt, st, out, seen)
 			continue
 		}
-		cm, cn := methods, neq
+		caseState := st
 		if cc.List != nil {
 			switch {
 			case methodSwitch:
 				if ms := in.caseMethods(cc); len(ms) > 0 {
-					cm = mergeMethodLists(methods, ms)
+					caseState = st.constrain(ms, nil)
 				}
 			case tagless:
 				var alts []condAlt
@@ -568,38 +780,37 @@ func (in *inspector) collectDispatchFollowsSwitch(s *ast.SwitchStmt, methods, ne
 					alts = append(alts, in.parseCond(e)...)
 				}
 				bm, bn := followConstraintsFromAlts(alts)
-				cm = mergeMethodLists(methods, bm)
-				cn = concatNeq(neq, bn)
+				caseState = st.constrain(bm, bn)
 			}
 		} else if len(defaultNeq) > 0 {
-			cn = concatNeq(neq, defaultNeq)
+			caseState = st.constrain(nil, defaultNeq)
 		}
 		for _, e := range cc.List {
-			in.collectDispatchFollowsExpr(e, methods, neq, out, seen)
+			in.collectDispatchFollowsExpr(e, st, out, seen)
 		}
-		for _, b := range cc.Body {
-			in.collectDispatchFollowsStmt(b, cm, cn, out, seen)
-		}
+		in.collectDispatchFollowsBlock(&ast.BlockStmt{List: cc.Body}, caseState, out, seen)
 	}
 }
 
-func (in *inspector) collectDispatchFollowsExpr(expr ast.Expr, methods, neq []string, out *[]dispatchFollow, seen map[string]bool) {
+func (in *inspector) collectDispatchFollowsExpr(expr ast.Expr, st dispatchFollowState, out *[]dispatchFollow, seen map[string]bool) {
 	if expr == nil {
 		return
 	}
 	ast.Inspect(expr, func(n ast.Node) bool {
 		call, ok := n.(*ast.CallExpr)
 		if ok {
-			in.recordDispatchFollow(call, methods, neq, out, seen)
+			in.recordDispatchFollow(call, st, out, seen)
 		}
 		return true
 	})
 }
 
-func (in *inspector) recordDispatchFollow(call *ast.CallExpr, methods, neq []string, out *[]dispatchFollow, seen map[string]bool) {
-	if call == nil || !in.callPassesHTTPRequest(call) {
+func (in *inspector) recordDispatchFollow(call *ast.CallExpr, st dispatchFollowState, out *[]dispatchFollow, seen map[string]bool) {
+	if call == nil || !in.callPassesHTTPRequest(call) || isImpossibleMethods(st.live) {
 		return
 	}
+	methods := st.incoming
+	neq := st.incomingNeq
 	for _, h := range in.resolveDispatchFollow(call) {
 		if h.body == nil {
 			continue
@@ -628,12 +839,15 @@ func constrainDispatchArms(arms []dispatchArm, methods, neq []string) []dispatch
 	out := make([]dispatchArm, 0, len(arms))
 	for _, arm := range arms {
 		a := arm
+		if isImpossibleMethods(methods) {
+			continue
+		}
 		if len(methods) > 0 {
 			if len(a.methods) == 0 {
 				a.methods = append([]string(nil), methods...)
 			} else {
 				merged := intersectMethods(a.methods, methods)
-				if len(merged) == 0 {
+				if len(merged) == 0 || isImpossibleMethods(merged) {
 					continue
 				}
 				a.methods = merged
@@ -656,11 +870,16 @@ func followConstraintsFromAlts(alts []condAlt) (methods, neq []string) {
 		hasPos        bool
 		unionNeg      []string
 		hasComplement bool
+		anyImpossible bool
 	)
 	for _, a := range alts {
 		pos, complement, unconstrained := altPermittedMethods(a)
 		if unconstrained {
 			return nil, nil
+		}
+		if isImpossibleMethods(pos) && !complement {
+			anyImpossible = true
+			continue
 		}
 		if complement {
 			if !hasComplement {
@@ -692,12 +911,19 @@ func followConstraintsFromAlts(alts []condAlt) (methods, neq []string) {
 	case hasPos:
 		return unionPos, nil
 	}
+	if anyImpossible {
+		return impossibleMethodSet(), nil
+	}
 	return nil, nil
 }
 
 func altPermittedMethods(a condAlt) (methods []string, complement, unconstrained bool) {
 	if len(a.methods) > 0 {
-		return subtractMethods(append([]string(nil), a.methods...), a.neq), false, false
+		got := subtractMethods(append([]string(nil), a.methods...), a.neq)
+		if len(got) == 0 {
+			return impossibleMethodSet(), false, false
+		}
+		return got, false, false
 	}
 	if len(a.neq) > 0 {
 		return append([]string(nil), a.neq...), true, false
@@ -706,6 +932,9 @@ func altPermittedMethods(a condAlt) (methods []string, complement, unconstrained
 }
 
 func invertFollowConstraints(methods, neq []string) (invMethods, invNeq []string) {
+	if isImpossibleMethods(methods) {
+		return nil, nil
+	}
 	if len(methods) > 0 && len(neq) == 0 {
 		return nil, append([]string(nil), methods...)
 	}
@@ -885,6 +1114,9 @@ func (in *inspector) collectDispatch(stmts []ast.Stmt) dispatchResult {
 }
 
 func (in *inspector) collectDispatchStmts(stmts []ast.Stmt, inherited []string) dispatchResult {
+	if isImpossibleMethods(inherited) {
+		return dispatchResult{}
+	}
 	var res dispatchResult
 	var prelude []ast.Stmt
 	var continuation []ast.Stmt
@@ -902,13 +1134,15 @@ func (in *inspector) collectDispatchStmts(stmts []ast.Stmt, inherited []string) 
 					res.fallback = append(res.fallback, elseStmts(s.Body)...)
 					// Same for the matching path: continuation ran before
 					// post-guard statements, which may themselves return.
-					res.arms = append(res.arms, dispatchArm{
-						path:    neq,
-						methods: append([]string(nil), inherited...),
-						stmts:   concatStmts(continuation, stmts[i+1:]),
-						pos:     s.Pos(),
-						gotCont: true,
-					})
+					if !isImpossibleMethods(inherited) {
+						res.arms = append(res.arms, dispatchArm{
+							path:    neq,
+							methods: append([]string(nil), inherited...),
+							stmts:   concatStmts(continuation, stmts[i+1:]),
+							pos:     s.Pos(),
+							gotCont: true,
+						})
+					}
 					finishDispatchResult(&res, prelude, continuation)
 					return res
 				}
@@ -1071,6 +1305,9 @@ func (in *inspector) dispatchFromIf(s *ast.IfStmt, inherited []string) ([]dispat
 				continue
 			}
 			methods := mergeMethodLists(alt.methods, inherited)
+			if isImpossibleMethods(methods) {
+				continue
+			}
 			arms = append(arms, dispatchArm{
 				path:    path,
 				methods: methods,
@@ -1087,7 +1324,7 @@ func (in *inspector) dispatchFromIf(s *ast.IfStmt, inherited []string) ([]dispat
 	}
 	if neq, ok := singlePathNeq(alts); ok {
 		elseArms, elseFb := in.dispatchFromElse(s.Else, inherited)
-		if s.Else != nil && len(elseArms) == 0 && len(elseFb) > 0 {
+		if s.Else != nil && len(elseArms) == 0 && len(elseFb) > 0 && !isImpossibleMethods(inherited) {
 			elseArms = []dispatchArm{{
 				path:    neq,
 				methods: append([]string(nil), inherited...),
@@ -1111,7 +1348,7 @@ func (in *inspector) dispatchFromIf(s *ast.IfStmt, inherited []string) ([]dispat
 	if !ok && len(elseArms) == 0 {
 		return nil, nil, false
 	}
-	if !ok && len(methods) > 0 {
+	if !ok && len(methods) > 0 && !isImpossibleMethods(methods) {
 		nested = []dispatchArm{{
 			methods: append([]string(nil), methods...),
 			stmts:   s.Body.List,
@@ -1184,6 +1421,9 @@ func (in *inspector) dispatchFromSwitch(s *ast.SwitchStmt, inherited []string) (
 				if !ok || path == "" || !strings.HasPrefix(path, "/") {
 					continue
 				}
+				if isImpossibleMethods(inherited) {
+					continue
+				}
 				arms = append(arms, dispatchArm{
 					path:    path,
 					methods: append([]string(nil), inherited...),
@@ -1226,7 +1466,7 @@ func (in *inspector) dispatchFromSwitch(s *ast.SwitchStmt, inherited []string) (
 				found = true
 				continue
 			}
-			if len(methods) > 0 {
+			if len(methods) > 0 && !isImpossibleMethods(methods) {
 				methodArms = append(methodArms, dispatchArm{
 					methods: append([]string(nil), methods...),
 					stmts:   cc.Body,
@@ -1258,6 +1498,9 @@ func (in *inspector) dispatchFromSwitch(s *ast.SwitchStmt, inherited []string) (
 						continue
 					}
 					methods := mergeMethodLists(alt.methods, inherited)
+					if isImpossibleMethods(methods) {
+						continue
+					}
 					arms = append(arms, dispatchArm{
 						path:    path,
 						methods: methods,
@@ -1449,8 +1692,8 @@ func mergeAlt(a, b condAlt) (condAlt, bool) {
 	out := a
 	if len(a.methods) > 0 && len(b.methods) > 0 {
 		out.methods = intersectMethods(a.methods, b.methods)
-		if len(out.methods) == 0 {
-			return condAlt{}, false
+		if len(out.methods) == 0 || isImpossibleMethods(out.methods) {
+			out.methods = impossibleMethodSet()
 		}
 	} else if len(b.methods) > 0 {
 		out.methods = append([]string(nil), b.methods...)
@@ -1481,6 +1724,9 @@ func condNegate(alts []condAlt) []condAlt {
 		return []condAlt{{}}
 	}
 	a := alts[0]
+	if isImpossibleMethods(a.methods) {
+		return []condAlt{{}}
+	}
 	switch {
 	case len(a.methods) == 1 && a.pathEq == "" && a.pathNeq == "" && a.prefix == "" && len(a.neq) == 0:
 		return []condAlt{{neq: []string{a.methods[0]}}}
@@ -1516,9 +1762,20 @@ func dispatchPath(alt condAlt) string {
 }
 
 func methodsFromAlts(alts []condAlt) []string {
+	if len(alts) == 0 {
+		return nil
+	}
 	var methods []string
+	sawPossible := false
 	for _, a := range alts {
+		if isImpossibleMethods(a.methods) {
+			continue
+		}
+		sawPossible = true
 		methods = append(methods, a.methods...)
+	}
+	if !sawPossible {
+		return impossibleMethodSet()
 	}
 	return sortMethods(methods)
 }
@@ -1534,17 +1791,48 @@ func singlePathNeq(alts []condAlt) (string, bool) {
 	return "", false
 }
 
+// methodSetImpossible is a sentinel method list meaning no request method
+// can satisfy the constraint. It is distinct from nil, which is unconstrained.
+const methodSetImpossible = "\x00impossible"
+
+func impossibleMethodSet() []string {
+	return []string{methodSetImpossible}
+}
+
+func isImpossibleMethod(m string) bool {
+	return m == methodSetImpossible
+}
+
+func isImpossibleMethods(methods []string) bool {
+	for _, m := range methods {
+		if isImpossibleMethod(m) {
+			return true
+		}
+	}
+	return false
+}
+
 func mergeMethodLists(a, b []string) []string {
+	if isImpossibleMethods(a) || isImpossibleMethods(b) {
+		return impossibleMethodSet()
+	}
 	if len(a) == 0 {
 		return append([]string(nil), b...)
 	}
 	if len(b) == 0 {
 		return append([]string(nil), a...)
 	}
-	return intersectMethods(a, b)
+	out := intersectMethods(a, b)
+	if len(out) == 0 || isImpossibleMethods(out) {
+		return impossibleMethodSet()
+	}
+	return out
 }
 
 func intersectMethods(a, b []string) []string {
+	if isImpossibleMethods(a) || isImpossibleMethods(b) {
+		return impossibleMethodSet()
+	}
 	seen := map[string]bool{}
 	for _, m := range b {
 		seen[m] = true
