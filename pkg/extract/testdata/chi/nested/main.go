@@ -62,7 +62,7 @@ func registerAt(r chi.Router) {
 }
 
 func newAPI(r chi.Router) chi.Router {
-	return r.Route("/svc", func(_ chi.Router) {})
+	return r.Route("/svcwrap", func(_ chi.Router) {})
 }
 
 func outer(r chi.Router) {

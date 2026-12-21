@@ -8,6 +8,7 @@ import (
 
 func setup(r chi.Router) {
 	r.Get("/users/{id:[0-9]+}", getUser)
+	r.Get("/codes/{id:[0-9]{2}}", getCode)
 	r.Get("/posts/{slug:[a-z0-9-]+}", getPost)
 	r.Get("/files/*", getFile)
 	r.Get("/fromctx/{name}", fromCtx)
@@ -16,6 +17,11 @@ func setup(r chi.Router) {
 func getUser(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 	_ = id
+	w.WriteHeader(http.StatusOK)
+}
+
+func getCode(w http.ResponseWriter, r *http.Request) {
+	_ = chi.URLParam(r, "id")
 	w.WriteHeader(http.StatusOK)
 }
 

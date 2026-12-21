@@ -37,6 +37,24 @@ type Program struct {
 	// chiUsesCollected is set after collectChiUses fills routerUses so a later
 	// detector does not append the same chi Use/With entries twice.
 	chiUsesCollected bool
+	// chiInline marks With/Group routers. Chi copies an inline parent's
+	// middleware stack at With() time; later Use on that parent must not
+	// apply to the child. Mux-wide Use still applies through the shared tree.
+	chiInline map[string]bool
+	// chiCtor marks identities created by chi.NewRouter/NewMux so factory
+	// call sites can clone a distinct instance of that constructor.
+	chiCtor map[string]bool
+	// chiFactoryProto marks a chi identity returned from a factory that
+	// created it (local NewRouter/Route/Group/With). Call sites clone a
+	// distinct instance. A factory that returns a package-level router is
+	// not marked, so every call shares that router.
+	chiFactoryProto map[string]bool
+	// chiPrototype maps a factory call-site instance to the router identity
+	// returned inside the factory (usually the NewRouter inside it).
+	chiPrototype map[string]string
+	// chiInstances is the inverse of chiPrototype: constructor/prototype →
+	// call-site instances that inherit its routes and middleware.
+	chiInstances map[string][]string
 	// inspectingFactories tracks *mux.Router factory functions currently being
 	// inspected so recursive factories cannot overflow the stack.
 	inspectingFactories map[types.Object]bool
@@ -698,9 +716,55 @@ func (p *Program) stateFromCall(pkg *packages.Package, call *ast.CallExpr) (obje
 		return objectState{}, false
 	}
 	if st, ok := p.returnedRouterState(pkg, call); ok {
-		return st, true
+		return p.chiCallInstance(call, st), true
 	}
 	return objectState{}, false
+}
+
+// chiCallInstance gives each call site of a factory that returns a fresh chi
+// router its own identity. Routes and Use registered inside the factory stay
+// on the prototype (the NewRouter/NewMux inside it) and are inherited by every
+// instance. Caller-added Use/Get/Mount on r1 then cannot bleed onto r2.
+func (p *Program) chiCallInstance(call *ast.CallExpr, st objectState) objectState {
+	if st.kind != kindChi || st.routerID == "" || call == nil {
+		return st
+	}
+	proto := st.routerID
+	seen := map[string]bool{}
+	for next := p.chiPrototype[proto]; next != "" && !seen[next]; next = p.chiPrototype[next] {
+		seen[next] = true
+		proto = next
+	}
+	if p.chiFactoryProto == nil || !p.chiFactoryProto[proto] {
+		return st
+	}
+	inst := p.posKey(call.Pos())
+	if inst == "" || inst == st.routerID {
+		return st
+	}
+	if p.chiPrototype == nil {
+		p.chiPrototype = make(map[string]string)
+	}
+	if p.chiInstances == nil {
+		p.chiInstances = make(map[string][]string)
+	}
+	if existing := p.chiPrototype[inst]; existing != "" {
+		st.routerID = inst
+		return st
+	}
+	p.chiPrototype[inst] = st.routerID
+	found := false
+	for _, id := range p.chiInstances[st.routerID] {
+		if id == inst {
+			found = true
+			break
+		}
+	}
+	if !found {
+		p.chiInstances[st.routerID] = append(p.chiInstances[st.routerID], inst)
+	}
+	st.routerID = inst
+	return st
 }
 
 func isMuxRouterOpt(name string) bool {
@@ -993,10 +1057,51 @@ func (p *Program) inspectReturnedRouters(pkg *packages.Package, call *ast.CallEx
 				continue
 			}
 			p.appendUniqueRouter(&out[i], st)
+			if st.kind == kindChi && st.routerID != "" && p.chiExprCreatedIn(pkg2, r, decl) {
+				if p.chiFactoryProto == nil {
+					p.chiFactoryProto = make(map[string]bool)
+				}
+				p.chiFactoryProto[st.routerID] = true
+			}
 		}
 		return true
 	})
 	return out
+}
+
+// chiExprCreatedIn reports whether expr names a chi router constructed in
+// decl (a local NewRouter/Route/Group/With), not a package-level binding.
+func (p *Program) chiExprCreatedIn(pkg *packages.Package, expr ast.Expr, decl *ast.FuncDecl) bool {
+	if decl == nil || decl.Body == nil || expr == nil {
+		return false
+	}
+	expr = unparen(expr)
+	switch e := expr.(type) {
+	case *ast.Ident, *ast.SelectorExpr:
+		obj := p.objectOf(pkg, e)
+		if obj == nil || !obj.Pos().IsValid() {
+			return false
+		}
+		return decl.Body.Pos() <= obj.Pos() && obj.Pos() < decl.Body.End()
+	case *ast.CallExpr:
+		sc := p.resolveCall(pkg, e)
+		switch sc.Name {
+		case "NewRouter", "NewMux":
+			return p.isChiFactoryCall(pkg, e)
+		case "With", "Group", "Route":
+			// A subrouter is a fresh mux only when its receiver was
+			// constructed in this factory. r.Route on a parameter mounts
+			// onto the caller's router and must not be cloned.
+			if sc.RecvExpr == nil {
+				return false
+			}
+			return p.chiExprCreatedIn(pkg, sc.RecvExpr, decl)
+		default:
+			return false
+		}
+	default:
+		return decl.Body.Pos() <= expr.Pos() && expr.Pos() < decl.Body.End()
+	}
 }
 
 func (p *Program) mergeReturnedRouterIndex(dst *[]objectState, nested [][]objectState) {

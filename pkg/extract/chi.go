@@ -204,9 +204,9 @@ func (p *Program) routesFromChiCall(pkg *packages.Package, file *ast.File, call 
 			p.warnUnresolvedPath(call.Pos(), pathArg(0))
 			return nil
 		}
-		if method, path, cut := strings.Cut(relPath, " "); cut && isHTTPMethod(strings.TrimSpace(method)) {
-			methods = []string{strings.ToUpper(strings.TrimSpace(method))}
-			relPath = strings.TrimSpace(path)
+		if method, path, cut := splitChiHandlePattern(relPath); cut {
+			methods = []string{method}
+			relPath = path
 		} else {
 			allMethods = true
 		}
@@ -263,9 +263,29 @@ func (p *Program) routesFromChiCall(pkg *packages.Package, file *ast.File, call 
 	return routes
 }
 
+// splitChiHandlePattern matches chi v5 Mux.Handle: the method is split on the
+// first space or tab, and leading spaces/tabs are trimmed from the rest.
+func splitChiHandlePattern(pattern string) (method, path string, ok bool) {
+	i := strings.IndexAny(pattern, " \t")
+	if i < 0 {
+		return "", pattern, false
+	}
+	method = strings.ToUpper(strings.TrimSpace(pattern[:i]))
+	path = strings.TrimLeft(pattern[i+1:], " \t")
+	if !isHTTPMethod(method) {
+		return "", pattern, false
+	}
+	return method, path, true
+}
+
 type chiSite struct {
 	prefix string
 	mwIDs  []string // parent-first, includes this router
+	// strip is an http.StripPrefix rewrite applied before a mounted ServeMux.
+	// raw is true when chi Mounted a ServeMux without StripPrefix: child
+	// patterns stay absolute and are filtered by prefix (the chi mount).
+	strip string
+	raw   bool
 }
 
 func (p *Program) chiPublicSites(id string, byChild map[string][]chiMount) []chiSite {
@@ -285,10 +305,8 @@ func (p *Program) chiPublicSitesVisit(id string, byChild map[string][]chiMount, 
 	visiting[id] = true
 	defer delete(visiting, id)
 
-	extend := func(parent chiSite, prefix string) chiSite {
-		ids := make([]string, 0, len(parent.mwIDs)+1)
-		ids = append(ids, parent.mwIDs...)
-		ids = append(ids, id)
+	extend := func(parent chiSite, prefix string, fromMount bool) chiSite {
+		ids := p.chiSiteMWIDs(parent.mwIDs, id, fromMount)
 		full := joinPaths(parent.prefix, prefix)
 		if full == "/" {
 			full = ""
@@ -309,18 +327,27 @@ func (p *Program) chiPublicSitesVisit(id string, byChild map[string][]chiMount, 
 
 	for _, m := range byChild[id] {
 		for _, parent := range p.chiPublicSitesVisit(m.parent, byChild, visiting) {
-			add(extend(parent, m.prefix))
+			add(extend(parent, m.prefix, true))
+		}
+	}
+	// Factory call-site instances inherit routes registered on the prototype.
+	for _, inst := range p.chiInstances[id] {
+		if visiting[inst] {
+			continue
+		}
+		for _, site := range p.chiPublicSitesVisit(inst, byChild, visiting) {
+			add(site)
 		}
 	}
 	if len(out) == 0 {
 		if parentID := p.routerParent[id]; parentID != "" && parentID != id {
 			for _, parent := range p.chiPublicSitesVisit(parentID, byChild, visiting) {
-				add(extend(parent, ""))
+				add(extend(parent, "", false))
 			}
 		}
 	}
 	if len(out) == 0 {
-		return []chiSite{{prefix: "", mwIDs: []string{id}}}
+		return []chiSite{{prefix: "", mwIDs: p.chiSiteMWIDs(nil, id, true)}}
 	}
 	sort.SliceStable(out, func(i, j int) bool {
 		if out[i].prefix != out[j].prefix {
@@ -329,6 +356,48 @@ func (p *Program) chiPublicSitesVisit(id string, byChild map[string][]chiMount, 
 		return strings.Join(out[i].mwIDs, ",") < strings.Join(out[j].mwIDs, ",")
 	})
 	return out
+}
+
+// chiSiteMWIDs builds parent-first middleware IDs for a router.
+//
+// Mount edges keep inline parent IDs: r.With(mw).Mount("/a", child) wraps the
+// mount handler with mw. Parent-link fallback (With/Group) drops inline
+// ancestors because With copies that stack at call time; later Use on the
+// inline parent must not apply to the child.
+func (p *Program) chiSiteMWIDs(parentIDs []string, id string, fromMount bool) []string {
+	seen := map[string]bool{}
+	var ids []string
+	add := func(x string) {
+		if x == "" || seen[x] {
+			return
+		}
+		seen[x] = true
+		ids = append(ids, x)
+	}
+	for _, x := range parentIDs {
+		if !fromMount && p.chiInline[x] {
+			continue
+		}
+		add(x)
+	}
+	for _, proto := range p.chiPrototypeChain(id) {
+		add(proto)
+	}
+	add(id)
+	return ids
+}
+
+func (p *Program) chiPrototypeChain(id string) []string {
+	var chain []string
+	seen := map[string]bool{}
+	for proto := p.chiPrototype[id]; proto != "" && !seen[proto]; proto = p.chiPrototype[proto] {
+		seen[proto] = true
+		chain = append(chain, proto)
+	}
+	for i, j := 0, len(chain)-1; i < j; i, j = i+1, j-1 {
+		chain[i], chain[j] = chain[j], chain[i]
+	}
+	return chain
 }
 
 func (p *Program) collectChiUses() {
@@ -360,7 +429,7 @@ func (p *Program) collectChiUses() {
 							p.routerUses[id] = append(p.routerUses[id], gorillaMW{pkg: pkg, expr: a, pos: call.Pos()})
 						}
 					}
-				case "With":
+				case "With", "Group":
 					st, ok := p.stateFromChiCall(pkg, call, sc)
 					if !ok || st.routerID == "" {
 						return true
@@ -374,6 +443,18 @@ func (p *Program) collectChiUses() {
 						}
 					}
 					for _, id := range ids {
+						// With/Group on an inline parent copies that parent's
+						// stack at this call. Mux-wide Use is not copied; it
+						// still wraps the shared tree via the non-inline ancestor.
+						if parent := p.routerParent[id]; parent != "" && p.chiInline[parent] {
+							src := p.routerUses[parent]
+							copied := make([]gorillaMW, len(src))
+							copy(copied, src)
+							p.routerUses[id] = append(copied, p.routerUses[id]...)
+						}
+						if sc.Name != "With" {
+							continue
+						}
 						for _, a := range sc.Args {
 							p.routerUses[id] = append(p.routerUses[id], gorillaMW{pkg: pkg, expr: a, pos: call.Pos()})
 						}
@@ -395,7 +476,13 @@ func (p *Program) collectChiMounts() []chiMount {
 					return true
 				}
 				sc := p.resolveCall(pkg, call)
-				if sc.Name != "Mount" || !p.isChiCall(pkg, sc) || len(sc.Args) < 2 {
+				if (sc.Name != "Mount" && sc.Name != "Route") || !p.isChiCall(pkg, sc) {
+					return true
+				}
+				if sc.Name == "Mount" && len(sc.Args) < 2 {
+					return true
+				}
+				if sc.Name == "Route" && len(sc.Args) < 1 {
 					return true
 				}
 				env := localEnvAround(pkg, file, call.Pos())
@@ -404,7 +491,15 @@ func (p *Program) collectChiMounts() []chiMount {
 					p.warnUnresolvedPath(call.Pos(), sc.Args[0])
 					return true
 				}
-				children := p.chiHandlerRouters(pkg, sc.Args[1])
+				var children []objectState
+				if sc.Name == "Route" {
+					// Route is Mount of a fresh mux. Keep the prefix on the
+					// mount edge so the child can also be mounted elsewhere
+					// (sub := r.Route("/v1", ...); r.Mount("/v2", sub)).
+					children = p.routerRefsOf(pkg, call)
+				} else {
+					children = p.chiHandlerRouters(pkg, sc.Args[1])
+				}
 				if len(children) == 0 {
 					return true
 				}
@@ -412,12 +507,15 @@ func (p *Program) collectChiMounts() []chiMount {
 					if parent.unresolved {
 						continue
 					}
-					pref := joinPaths(templateOfState(parent), pattern)
+					pref := pattern
 					if pref == "/" {
 						pref = ""
 					}
 					for _, child := range children {
 						if child.routerID == "" || child.unresolved {
+							continue
+						}
+						if child.routerID == parent.routerID {
 							continue
 						}
 						mounts = append(mounts, chiMount{
@@ -476,7 +574,7 @@ func (p *Program) collectChiServeMuxSites(byChild map[string][]chiMount) map[str
 				if sc.Name != "Mount" || !p.isChiCall(pkg, sc) || len(sc.Args) < 2 {
 					return true
 				}
-				muxKey := p.serveMuxFromHandlerExpr(pkg, sc.Args[1])
+				muxKey, strip := p.serveMuxFromHandlerExpr(pkg, sc.Args[1])
 				if muxKey == "" {
 					return true
 				}
@@ -489,7 +587,7 @@ func (p *Program) collectChiServeMuxSites(byChild map[string][]chiMount) map[str
 					if parent.unresolved {
 						continue
 					}
-					pref := joinPaths(templateOfState(parent), pattern)
+					pref := pattern
 					if pref == "/" {
 						pref = ""
 					}
@@ -498,7 +596,12 @@ func (p *Program) collectChiServeMuxSites(byChild map[string][]chiMount) map[str
 						if full == "/" {
 							full = ""
 						}
-						add(muxKey, chiSite{prefix: full, mwIDs: site.mwIDs})
+						add(muxKey, chiSite{
+							prefix: full,
+							mwIDs:  site.mwIDs,
+							strip:  strip,
+							raw:    strip == "",
+						})
 					}
 				}
 				return true
@@ -517,54 +620,71 @@ func (p *Program) collectChiServeMuxSites(byChild map[string][]chiMount) map[str
 	return out
 }
 
-func (p *Program) serveMuxFromHandlerExpr(pkg *packages.Package, expr ast.Expr) string {
+func (p *Program) serveMuxFromHandlerExpr(pkg *packages.Package, expr ast.Expr) (muxKey, strip string) {
 	return p.serveMuxFromHandlerExprSeen(pkg, expr, map[types.Object]bool{}, 0)
 }
 
-func (p *Program) serveMuxFromHandlerExprSeen(pkg *packages.Package, expr ast.Expr, seenObj map[types.Object]bool, depth int) string {
+func (p *Program) serveMuxFromHandlerExprSeen(pkg *packages.Package, expr ast.Expr, seenObj map[types.Object]bool, depth int) (string, string) {
 	if depth > maxHandlerDepth {
-		return ""
+		return "", ""
 	}
 	expr = unparen(expr)
 	if expr == nil {
-		return ""
+		return "", ""
 	}
-	if key, _ := p.mountedServeMux(pkg, expr); key != "" {
-		return key
+	if call, ok := expr.(*ast.CallExpr); ok {
+		sc := p.resolveCall(pkg, call)
+		if sc.Name == "StripPrefix" && (sc.PkgPath == pkgNetHTTP || sc.PkgPath == "") && len(sc.Args) >= 2 {
+			s, _ := p.stringValue(pkg, sc.Args[0])
+			key, inner := p.serveMuxFromHandlerExprSeen(pkg, sc.Args[1], seenObj, depth+1)
+			if key == "" {
+				return "", ""
+			}
+			if inner != "" {
+				s = joinPaths(s, inner)
+			}
+			return key, s
+		}
+	}
+	if key, s := p.mountedServeMux(pkg, expr); key != "" {
+		return key, s
 	}
 	switch e := unparen(expr).(type) {
 	case *ast.Ident, *ast.SelectorExpr:
 		if obj := p.objectOf(pkg, expr); obj != nil {
 			if seenObj[obj] {
-				return ""
+				return "", ""
 			}
 			seenObj[obj] = true
 		}
-		if init := p.chiHandlerInitExpr(pkg, expr); init != nil && unparen(init) != expr {
-			return p.serveMuxFromHandlerExprSeen(pkg, init, seenObj, depth+1)
+		if init, initPkg := p.chiHandlerInitExpr(pkg, expr); init != nil && unparen(init) != expr {
+			if initPkg == nil {
+				initPkg = pkg
+			}
+			return p.serveMuxFromHandlerExprSeen(initPkg, init, seenObj, depth+1)
 		}
 	case *ast.CallExpr:
 		return p.serveMuxFromHandlerFactory(pkg, e, seenObj, depth)
 	}
-	return ""
+	return "", ""
 }
 
-func (p *Program) serveMuxFromHandlerFactory(pkg *packages.Package, call *ast.CallExpr, seenObj map[types.Object]bool, depth int) string {
+func (p *Program) serveMuxFromHandlerFactory(pkg *packages.Package, call *ast.CallExpr, seenObj map[types.Object]bool, depth int) (string, string) {
 	sc := p.resolveCall(pkg, call)
 	if sc.PkgPath == pkgGorillaMux || sc.PkgPath == pkgNetHTTP || sc.PkgPath == pkgGin || isChiPkgPath(sc.PkgPath) {
-		return ""
+		return "", ""
 	}
 	obj := p.objectOf(pkg, call.Fun)
 	fn, ok := obj.(*types.Func)
 	if !ok || !(funcReturnsHTTPHandler(fn) || funcReturnsServeMux(fn)) {
-		return ""
+		return "", ""
 	}
 	if p.inspectingFactories[fn] {
-		return ""
+		return "", ""
 	}
 	pkg2, decl := p.findFuncDecl(fn)
 	if decl == nil || decl.Body == nil {
-		return ""
+		return "", ""
 	}
 	if pkg2 == nil {
 		pkg2 = pkg
@@ -575,7 +695,7 @@ func (p *Program) serveMuxFromHandlerFactory(pkg *packages.Package, call *ast.Ca
 	p.inspectingFactories[fn] = true
 	defer delete(p.inspectingFactories, fn)
 
-	var found string
+	var found, strip string
 	ast.Inspect(decl.Body, func(node ast.Node) bool {
 		if found != "" {
 			return false
@@ -585,14 +705,15 @@ func (p *Program) serveMuxFromHandlerFactory(pkg *packages.Package, call *ast.Ca
 			return true
 		}
 		for _, r := range ret.Results {
-			if key := p.serveMuxFromHandlerExprSeen(pkg2, r, seenObj, depth+1); key != "" {
+			if key, s := p.serveMuxFromHandlerExprSeen(pkg2, r, seenObj, depth+1); key != "" {
 				found = key
+				strip = s
 				return false
 			}
 		}
 		return true
 	})
-	return found
+	return found, strip
 }
 
 func funcReturnsServeMux(fn *types.Func) bool {
@@ -616,11 +737,16 @@ func (p *Program) stdlibRoutesOnChiMounts(schemas map[string]*Schema, byChild ma
 	if len(sites) == 0 {
 		return nil
 	}
-	leaves, _ := p.collectStdlibLeavesAndMounts()
+	leaves, mounts := p.collectStdlibLeavesAndMounts()
+	sites = expandChiMuxSites(sites, mounts)
 	var routes []Route
 	for _, l := range leaves {
 		for _, site := range sites[l.mux] {
-			routes = append(routes, p.routesFromStdlibLeafWithMW(l, site.prefix, site.mwIDs, schemas)...)
+			pub, ok := stdlibPublicPath(l, site)
+			if !ok {
+				continue
+			}
+			routes = append(routes, p.routesFromStdlibLeafPath(l, pub, site.mwIDs, schemas)...)
 		}
 	}
 	return routes
@@ -645,8 +771,11 @@ func (p *Program) chiHandlerRoutersSeen(pkg *packages.Package, expr ast.Expr, se
 				return nil
 			}
 			seenObj[obj] = true
-			if init := p.chiHandlerInitExpr(pkg, expr); init != nil && unparen(init) != expr {
-				return p.chiHandlerRoutersSeen(pkg, init, seenObj)
+			if init, initPkg := p.chiHandlerInitExpr(pkg, expr); init != nil && unparen(init) != expr {
+				if initPkg == nil {
+					initPkg = pkg
+				}
+				return p.chiHandlerRoutersSeen(initPkg, init, seenObj)
 			}
 		}
 	}
@@ -671,23 +800,23 @@ func (p *Program) chiHandlerRoutersSeen(pkg *packages.Package, expr ast.Expr, se
 	}
 	for _, sts := range p.returnedRouterStates(pkg, call) {
 		for _, st := range sts {
-			add(st)
+			add(p.chiCallInstance(call, st))
 		}
 	}
 	if len(out) == 0 {
 		for _, sts := range p.returnedChiHandlerStates(pkg, call) {
 			for _, st := range sts {
-				add(st)
+				add(p.chiCallInstance(call, st))
 			}
 		}
 	}
 	return out
 }
 
-func (p *Program) chiHandlerInitExpr(pkg *packages.Package, expr ast.Expr) ast.Expr {
+func (p *Program) chiHandlerInitExpr(pkg *packages.Package, expr ast.Expr) (ast.Expr, *packages.Package) {
 	obj := p.objectOf(pkg, expr)
 	if obj == nil || !obj.Pos().IsValid() {
-		return nil
+		return nil, nil
 	}
 	file := p.fileContaining(pkg, obj.Pos())
 	usePkg := pkg
@@ -701,7 +830,7 @@ func (p *Program) chiHandlerInitExpr(pkg *packages.Package, expr ast.Expr) ast.E
 		}
 	}
 	if file == nil {
-		return nil
+		return nil, nil
 	}
 	var found ast.Expr
 	ast.Inspect(file, func(n ast.Node) bool {
@@ -733,7 +862,7 @@ func (p *Program) chiHandlerInitExpr(pkg *packages.Package, expr ast.Expr) ast.E
 		}
 		return true
 	})
-	return found
+	return found, usePkg
 }
 
 // stateFromChiCall resolves chi.NewRouter/NewMux, With, Group, and Route.
@@ -746,7 +875,12 @@ func (p *Program) stateFromChiCall(pkg *packages.Package, call *ast.CallExpr, sc
 		if !isChiPkgPath(sc.PkgPath) && !(sc.RecvExpr != nil && p.isChiPkgName(pkg, sc.RecvExpr)) {
 			return objectState{}, false
 		}
-		return objectState{kind: kindChi, routerID: p.posKey(call.Pos())}, true
+		id := p.posKey(call.Pos())
+		if p.chiCtor == nil {
+			p.chiCtor = make(map[string]bool)
+		}
+		p.chiCtor[id] = true
+		return objectState{kind: kindChi, routerID: id}, true
 	case "With", "Group", "Route":
 		if !p.isChiCall(pkg, sc) {
 			if _, ok := p.stateFromIdentChi(pkg, sc.RecvExpr); !ok {
@@ -797,7 +931,6 @@ func (p *Program) chiSubrouterStates(pkg *packages.Package, call *ast.CallExpr, 
 	}
 
 	var (
-		seg     string
 		segOK   bool
 		segSeen bool
 	)
@@ -805,7 +938,7 @@ func (p *Program) chiSubrouterStates(pkg *packages.Package, call *ast.CallExpr, 
 		segSeen = true
 		file := p.fileContaining(pkg, call.Pos())
 		env := localEnvAround(pkg, file, call.Pos())
-		seg, segOK = p.stringValueEnv(pkg, sc.Args[0], env)
+		_, segOK = p.stringValueEnv(pkg, sc.Args[0], env)
 	}
 
 	var out []objectState
@@ -826,21 +959,20 @@ func (p *Program) chiSubrouterStates(pkg *packages.Package, call *ast.CallExpr, 
 		if parent.routerID != "" && parent.routerID != id {
 			p.routerParent[id] = parent.routerID
 		}
+		if sc.Name == "With" || sc.Name == "Group" {
+			if p.chiInline == nil {
+				p.chiInline = make(map[string]bool)
+			}
+			p.chiInline[id] = true
+		}
 		st := objectState{kind: kindChi, routerID: id}
 		if parent.unresolved || (segSeen && !segOK) {
 			st.unresolved = true
 			out = append(out, st)
 			continue
 		}
-		parentPrefix := templateOfState(parent)
-		if parentPrefix == "/" {
-			parentPrefix = ""
-		}
-		if segOK {
-			st.prefix = joinPaths(parentPrefix, seg)
-		} else {
-			st.prefix = parentPrefix
-		}
+		// Route's prefix lives on a mount edge (collectChiMounts), not on the
+		// child. With/Group share the parent's tree and have no extra prefix.
 		out = append(out, st)
 	}
 	return out

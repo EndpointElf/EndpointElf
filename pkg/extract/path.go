@@ -74,13 +74,13 @@ func openAPIPathNames(path string, sanitize bool) (string, []Param) {
 			i++
 			continue
 		}
-		end := strings.IndexByte(path[i:], '}')
+		end := scanParamEnd(path, i)
 		if end < 0 {
 			b.WriteString(path[i:])
 			break
 		}
-		inner := path[i+1 : i+end]
-		i += end + 1
+		inner := path[i+1 : end]
+		i = end + 1
 
 		// stdlib exact-match token {$}
 		if inner == "$" {
@@ -121,6 +121,33 @@ func openAPIPathNames(path string, sanitize bool) (string, []Param) {
 		out = "/"
 	}
 	return out, params
+}
+
+// scanParamEnd returns the index of the '}' that closes the parameter
+// starting at openIdx ('{'). Nested braces in regex quantifiers such as
+// {id:[0-9]{2}} are matched by depth; a backslash escapes the next character
+// so \{ and \} are not counted.
+func scanParamEnd(path string, openIdx int) int {
+	depth := 0
+	escaped := false
+	for i := openIdx; i < len(path); i++ {
+		if escaped {
+			escaped = false
+			continue
+		}
+		switch path[i] {
+		case '\\':
+			escaped = true
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
 }
 
 func splitWildcard(inner string) (name, pattern string) {

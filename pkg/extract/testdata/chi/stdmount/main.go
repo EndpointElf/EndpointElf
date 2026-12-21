@@ -10,19 +10,26 @@ func main() {
 	r := chi.NewRouter()
 	r.Use(auth)
 
+	// Raw ServeMux: chi Mount leaves URL.Path unchanged, so the child
+	// pattern must be the public path. "GET /std" would not be reachable.
 	m := http.NewServeMux()
-	m.HandleFunc("GET /std", ok)
+	m.HandleFunc("GET /stdmount/std", ok)
+	m.HandleFunc("GET /std", ok) // unreachable through this mount
 	r.Mount("/stdmount", m)
 
 	r.Route("/api", func(r chi.Router) {
 		inner := http.NewServeMux()
-		inner.HandleFunc("GET /inner", ok)
+		inner.HandleFunc("GET /api/std/inner", ok)
 		r.Mount("/std", inner)
 	})
 
-	r.Mount("/helper", stdHandler())
+	stripped := http.NewServeMux()
+	stripped.HandleFunc("GET /ok", ok)
+	r.Mount("/strip", http.StripPrefix("/strip", stripped))
+
+	r.Mount("/helper", http.StripPrefix("/helper", stdHandler()))
 	h := stdHandler()
-	r.Mount("/ident", h)
+	r.Mount("/ident", http.StripPrefix("/ident", h))
 }
 
 func stdHandler() http.Handler {

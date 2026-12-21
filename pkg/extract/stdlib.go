@@ -24,6 +24,9 @@ type stdlibMount struct {
 	parent string
 	child  string
 	prefix string
+	// strip is the http.StripPrefix value when the child is wrapped; empty
+	// means a raw mount that leaves URL.Path unchanged.
+	strip string
 }
 
 func (p *Program) detectStdlib(schemas map[string]*Schema) []Route {
@@ -37,26 +40,39 @@ func (p *Program) detectStdlib(schemas map[string]*Schema) []Route {
 		byChild[m.child] = append(byChild[m.child], m)
 	}
 
-	chiSites := p.chiServeMuxSites()
+	chiSites := expandChiMuxSites(p.chiServeMuxSites(), mounts)
+	served := p.independentlyServedMuxes()
 
 	var routes []Route
 	for _, l := range leaves {
-		sites := chiSites[l.mux]
-		if len(sites) > 0 {
-			seen := map[string]bool{}
-			for _, s := range sites {
-				seen[s.prefix] = true
-				routes = append(routes, p.routesFromStdlibLeafWithMW(l, s.prefix, s.mwIDs, schemas)...)
+		seenPublic := map[string]bool{}
+		for _, s := range chiSites[l.mux] {
+			pub, ok := stdlibPublicPath(l, s)
+			if !ok {
+				continue
 			}
-			for _, prefix := range muxPublicPrefixes(l.mux, byChild) {
-				if prefix == "" || seen[prefix] {
-					continue
-				}
-				routes = append(routes, p.routesFromStdlibLeaf(l, prefix, schemas)...)
-			}
-			continue
+			seenPublic[pub] = true
+			routes = append(routes, p.routesFromStdlibLeafPath(l, pub, s.mwIDs, schemas)...)
 		}
-		for _, prefix := range muxPublicPrefixes(l.mux, byChild) {
+		// Muxes with no chi involvement keep stdlib mount composition.
+		// A mux reachable through chi mounts only emits stdlib-composed
+		// prefixes whose ancestor chain reaches an independently served mux
+		// (the empty prefix when the leaf itself is served, or a parent
+		// chain that is). Otherwise a raw nested stdlib mount's prefix is
+		// composed with the leaf's already-absolute pattern and produces
+		// unreachable paths such as /rawapi/sub/rawapi/sub/raw.
+		prefixes := muxPublicPrefixes(l.mux, byChild)
+		if len(chiSites[l.mux]) > 0 {
+			prefixes = muxServedPublicPrefixes(l.mux, byChild, served)
+		}
+		for _, prefix := range prefixes {
+			_, path := parsePattern(l.pattern)
+			if prefix != "" {
+				path = joinPaths(prefix, path)
+			}
+			if seenPublic[path] {
+				continue
+			}
 			routes = append(routes, p.routesFromStdlibLeaf(l, prefix, schemas)...)
 		}
 	}
@@ -92,6 +108,7 @@ func (p *Program) collectStdlibLeavesAndMounts() ([]stdlibLeaf, []stdlibMount) {
 						parent: mux,
 						child:  child,
 						prefix: stdlibMountPrefix(pattern, strip),
+						strip:  strip,
 					})
 					return true
 				}
@@ -148,10 +165,15 @@ func (p *Program) routesFromStdlibLeaf(l stdlibLeaf, prefix string, schemas map[
 }
 
 func (p *Program) routesFromStdlibLeafWithMW(l stdlibLeaf, prefix string, mwIDs []string, schemas map[string]*Schema) []Route {
-	method, path := parsePattern(l.pattern)
+	_, path := parsePattern(l.pattern)
 	if prefix != "" {
 		path = joinPaths(prefix, path)
 	}
+	return p.routesFromStdlibLeafPath(l, path, mwIDs, schemas)
+}
+
+func (p *Program) routesFromStdlibLeafPath(l stdlibLeaf, path string, mwIDs []string, schemas map[string]*Schema) []Route {
+	method, _ := parsePattern(l.pattern)
 	path, pathParams := openAPIPath(path)
 
 	info := p.inspectHandler(l.pkg, l.handler, schemas)
@@ -191,6 +213,106 @@ func (p *Program) routesFromStdlibLeafWithMW(l stdlibLeaf, prefix string, mwIDs 
 		})
 	}
 	return routes
+}
+
+func (p *Program) independentlyServedMuxes() map[string]bool {
+	out := map[string]bool{}
+	mark := func(pkg *packages.Package, expr ast.Expr) {
+		if expr == nil {
+			out[defaultServeMuxKey] = true
+			return
+		}
+		if ident, ok := unparen(expr).(*ast.Ident); ok && ident.Name == "nil" {
+			out[defaultServeMuxKey] = true
+			return
+		}
+		if key, _ := p.serveMuxFromHandlerExpr(pkg, expr); key != "" {
+			out[key] = true
+			return
+		}
+		if key := p.serveMuxKey(pkg, expr); key != "" {
+			out[key] = true
+		}
+	}
+	for _, pkg := range p.userPackages() {
+		for _, file := range pkg.Syntax {
+			ast.Inspect(file, func(n ast.Node) bool {
+				switch node := n.(type) {
+				case *ast.CallExpr:
+					sc := p.resolveCall(pkg, node)
+					switch sc.Name {
+					case "ListenAndServe", "ListenAndServeTLS", "Serve", "ServeTLS":
+						if sc.Recv == "Server" {
+							return true
+						}
+						if sc.PkgPath != pkgNetHTTP && sc.PkgPath != "" {
+							return true
+						}
+						if sc.PkgPath == "" && sc.RecvExpr != nil && !p.isPkgName(pkg, sc.RecvExpr, pkgNetHTTP) {
+							return true
+						}
+						if len(sc.Args) >= 2 {
+							mark(pkg, sc.Args[len(sc.Args)-1])
+						}
+					case "Handle", "HandleFunc":
+						if len(sc.Args) < 2 || sc.Recv == "ServeMux" {
+							return true
+						}
+						if sc.PkgPath != pkgNetHTTP && !(sc.Recv == "" && sc.RecvExpr != nil && p.isPkgName(pkg, sc.RecvExpr, pkgNetHTTP)) {
+							return true
+						}
+						pat, ok := p.stringValue(pkg, sc.Args[0])
+						if !ok {
+							return true
+						}
+						_, path := parsePattern(pat)
+						if path != "/" && path != "/{$}" {
+							return true
+						}
+						if key, _ := p.serveMuxFromHandlerExpr(pkg, sc.Args[1]); key != "" {
+							out[key] = true
+						}
+					}
+				case *ast.CompositeLit:
+					if !isHTTPServer(p.typeOf(pkg, node)) {
+						return true
+					}
+					for _, elt := range node.Elts {
+						kv, ok := elt.(*ast.KeyValueExpr)
+						if !ok {
+							continue
+						}
+						key, ok := kv.Key.(*ast.Ident)
+						if !ok || key.Name != "Handler" {
+							continue
+						}
+						mark(pkg, kv.Value)
+					}
+				case *ast.AssignStmt:
+					for i, lhs := range node.Lhs {
+						sel, ok := unparen(lhs).(*ast.SelectorExpr)
+						if !ok || sel.Sel == nil || sel.Sel.Name != "Handler" {
+							continue
+						}
+						if !isHTTPServer(p.typeOf(pkg, sel.X)) {
+							continue
+						}
+						var rhs ast.Expr
+						if len(node.Rhs) == 1 {
+							rhs = node.Rhs[0]
+						} else if i < len(node.Rhs) {
+							rhs = node.Rhs[i]
+						} else {
+							continue
+						}
+						mark(pkg, rhs)
+					}
+				}
+				return true
+			})
+		}
+	}
+	return out
 }
 
 func (p *Program) stdlibMuxKey(pkg *packages.Package, call *ast.CallExpr) string {
@@ -301,8 +423,184 @@ func trimMountPrefix(path string) string {
 	return path
 }
 
+// expandChiMuxSites walks stdlib ServeMux mounts hanging off a chi-mounted
+// mux so descendant leaves get the chi prefix, rewrite, and middleware.
+func expandChiMuxSites(base map[string][]chiSite, mounts []stdlibMount) map[string][]chiSite {
+	if len(base) == 0 {
+		return base
+	}
+	byParent := map[string][]stdlibMount{}
+	for _, m := range mounts {
+		if m.child == "" || m.child == m.parent {
+			continue
+		}
+		byParent[m.parent] = append(byParent[m.parent], m)
+	}
+	out := make(map[string][]chiSite, len(base))
+	seen := map[string]map[string]bool{}
+	add := func(mux string, site chiSite) bool {
+		key := site.prefix + "\x00" + site.strip + "\x00" + strings.Join(site.mwIDs, ",") + "\x00" + fmtRaw(site.raw)
+		if seen[mux][key] {
+			return false
+		}
+		if seen[mux] == nil {
+			seen[mux] = map[string]bool{}
+		}
+		seen[mux][key] = true
+		out[mux] = append(out[mux], site)
+		return true
+	}
+	type item struct {
+		mux  string
+		site chiSite
+	}
+	var queue []item
+	for mux, sites := range base {
+		for _, s := range sites {
+			if add(mux, s) {
+				queue = append(queue, item{mux, s})
+			}
+		}
+	}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		for _, m := range byParent[cur.mux] {
+			child := propagateChiMuxSite(cur.site, m)
+			if add(m.child, child) {
+				queue = append(queue, item{m.child, child})
+			}
+		}
+	}
+	for mux, sites := range out {
+		sort.SliceStable(sites, func(i, j int) bool {
+			if sites[i].prefix != sites[j].prefix {
+				return sites[i].prefix < sites[j].prefix
+			}
+			if sites[i].strip != sites[j].strip {
+				return sites[i].strip < sites[j].strip
+			}
+			return strings.Join(sites[i].mwIDs, ",") < strings.Join(sites[j].mwIDs, ",")
+		})
+		out[mux] = sites
+	}
+	return out
+}
+
+func fmtRaw(raw bool) string {
+	if raw {
+		return "1"
+	}
+	return "0"
+}
+
+func propagateChiMuxSite(parent chiSite, m stdlibMount) chiSite {
+	child := chiSite{prefix: parent.prefix, mwIDs: parent.mwIDs}
+	if m.strip != "" {
+		child.raw = false
+		if parent.raw {
+			child.strip = m.strip
+		} else {
+			child.strip = joinPaths(parent.strip, m.strip)
+		}
+		return child
+	}
+	// Raw nested mount: the child mux sees the same URL.Path the parent saw.
+	child.raw = parent.raw
+	child.strip = parent.strip
+	return child
+}
+
+// stdlibPublicPath is the URL a chi-mounted ServeMux leaf actually serves.
+// Chi Mount leaves r.URL.Path unchanged. A raw child keeps its absolute
+// pattern (reachable only under the chi mount). StripPrefix rewrites:
+// public path = strip prefix + child path.
+func stdlibPublicPath(l stdlibLeaf, site chiSite) (string, bool) {
+	_, path := parsePattern(l.pattern)
+	if site.raw {
+		if stdlibCatchAll(l.pattern, path) {
+			if site.prefix == "" {
+				return "/", true
+			}
+			return site.prefix, true
+		}
+		if !pathReachableUnderMount(path, site.prefix) {
+			return "", false
+		}
+		return path, true
+	}
+	pub := joinPaths(site.strip, path)
+	if !pathReachableUnderMount(pub, site.prefix) {
+		return "", false
+	}
+	return pub, true
+}
+
+func stdlibCatchAll(pattern, path string) bool {
+	if path != "/" {
+		return false
+	}
+	return !strings.Contains(pattern, "{$}")
+}
+
+func pathReachableUnderMount(path, mount string) bool {
+	if mount == "" || mount == "/" {
+		return true
+	}
+	if path == mount {
+		return true
+	}
+	return strings.HasPrefix(path, strings.TrimSuffix(mount, "/")+"/")
+}
+
 func muxPublicPrefixes(key string, byChild map[string][]stdlibMount) []string {
 	return muxPublicPrefixesVisit(key, byChild, nil)
+}
+
+// muxServedPublicPrefixes is muxPublicPrefixes restricted to chains that
+// reach an independently served mux. A chi-mounted-only mux has no such
+// chain and yields no prefixes.
+func muxServedPublicPrefixes(key string, byChild map[string][]stdlibMount, served map[string]bool) []string {
+	return muxServedPublicPrefixesVisit(key, byChild, served, nil)
+}
+
+func muxServedPublicPrefixesVisit(key string, byChild map[string][]stdlibMount, served map[string]bool, visiting map[string]bool) []string {
+	if visiting == nil {
+		visiting = map[string]bool{}
+	}
+	if visiting[key] {
+		return nil
+	}
+	var out []string
+	seen := map[string]bool{}
+	add := func(p string) {
+		if seen[p] {
+			return
+		}
+		seen[p] = true
+		out = append(out, p)
+	}
+	if served[key] {
+		add("")
+	}
+	parents := byChild[key]
+	if len(parents) == 0 {
+		sort.Strings(out)
+		return out
+	}
+	visiting[key] = true
+	for _, m := range parents {
+		for _, parentPrefix := range muxServedPublicPrefixesVisit(m.parent, byChild, served, visiting) {
+			full := joinPaths(parentPrefix, m.prefix)
+			if full == "/" {
+				full = ""
+			}
+			add(full)
+		}
+	}
+	delete(visiting, key)
+	sort.Strings(out)
+	return out
 }
 
 func muxPublicPrefixesVisit(key string, byChild map[string][]stdlibMount, visiting map[string]bool) []string {

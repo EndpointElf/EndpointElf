@@ -84,6 +84,10 @@ func isServeMux(t types.Type) bool {
 	return isNamed(t, pkgNetHTTP, "ServeMux")
 }
 
+func isHTTPServer(t types.Type) bool {
+	return isNamed(t, pkgNetHTTP, "Server")
+}
+
 func isGinRouter(t types.Type) bool {
 	return isNamed(t, pkgGin, "Engine") ||
 		isNamed(t, pkgGin, "RouterGroup") ||

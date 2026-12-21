@@ -9,8 +9,8 @@ import (
 func main() {
 	r := chi.NewRouter()
 	r.Use(auth)
-	r.Get("/early", ok)
 	r.Use(late)
+	r.Get("/early", ok)
 
 	sub := chi.NewRouter()
 	sub.Get("/stats", ok)
