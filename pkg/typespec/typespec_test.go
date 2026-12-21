@@ -81,6 +81,19 @@ func TestMarshal_FromExtractedRoutes(t *testing.T) {
 	require.Contains(t, text, "op ")
 }
 
+func TestMarshal_GoKitOneOfSuccessTypes(t *testing.T) {
+	src := filepath.Join("..", "extract", "testdata", "gokit", "basic")
+	doc, err := openapi.Generate([]string{src}, extract.Options{Engine: "auto"}, "")
+	require.NoError(t, err)
+	got, err := Marshal(doc)
+	require.NoError(t, err)
+	text := string(got)
+	require.Contains(t, text, "@route(\"/dual\")")
+	require.Contains(t, text, "AlphaResponse")
+	require.Contains(t, text, "BetaResponse")
+	require.Contains(t, text, "@body body: AlphaResponse | BetaResponse;")
+}
+
 func TestMarshal_ModelInterfaceCollision(t *testing.T) {
 	t.Parallel()
 	doc := &openapi3.T{

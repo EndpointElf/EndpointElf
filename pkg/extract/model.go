@@ -80,6 +80,7 @@ type Schema struct {
 	Additional  *Schema
 	Nullable    bool
 	Example     any
+	OneOf       []*Schema
 }
 
 // Prop is a named field of an object schema.

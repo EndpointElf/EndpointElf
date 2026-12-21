@@ -71,6 +71,41 @@ func TestFromSpec_GorillaMultifile(t *testing.T) {
 	require.NotNil(t, signup.Responses.Value("400"))
 }
 
+func TestFromSpec_GoKitOneOfSuccessTypes(t *testing.T) {
+	spec, err := extract.Extract([]string{filepath.Join("..", "extract", "testdata", "gokit", "basic")}, extract.Options{Engine: "auto"})
+	require.NoError(t, err)
+	doc := openapi.FromSpec(spec)
+	dual := doc.Paths.Find("/dual")
+	require.NotNil(t, dual)
+	require.NotNil(t, dual.Get)
+	ok := dual.Get.Responses.Value("200")
+	require.NotNil(t, ok)
+	mt := ok.Value.Content["application/json"]
+	require.NotNil(t, mt)
+	require.NotNil(t, mt.Schema)
+	require.NotNil(t, mt.Schema.Value)
+	require.Len(t, mt.Schema.Value.OneOf, 2)
+	refs := make([]string, 0, 2)
+	for _, r := range mt.Schema.Value.OneOf {
+		require.NotNil(t, r)
+		refs = append(refs, r.Ref)
+	}
+	require.Contains(t, refs, "#/components/schemas/alphaResponse")
+	require.Contains(t, refs, "#/components/schemas/betaResponse")
+
+	raw, err := openapi.MarshalYAML(doc)
+	require.NoError(t, err)
+	text := string(raw)
+	require.Contains(t, text, "oneOf:")
+	require.Contains(t, text, "#/components/schemas/alphaResponse")
+	require.Contains(t, text, "#/components/schemas/betaResponse")
+
+	loaded, err := openapi3.NewLoader().LoadFromData(raw)
+	require.NoError(t, err)
+	loadedDual := loaded.Paths.Find("/dual").Get.Responses.Value("200").Value.Content["application/json"].Schema.Value
+	require.Len(t, loadedDual.OneOf, 2)
+}
+
 func TestFromSpec_BodyExamples(t *testing.T) {
 	spec, err := extract.Extract([]string{filepath.Join("..", "extract", "testdata", "stdlib", "bodies")}, extract.Options{Engine: "stdlib"})
 	require.NoError(t, err)
