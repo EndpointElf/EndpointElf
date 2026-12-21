@@ -126,6 +126,10 @@ func isHTTPHandlerType(t types.Type) bool {
 	return isNamed(t, pkgNetHTTP, "Handler") || isNamed(t, pkgNetHTTP, "HandlerFunc")
 }
 
+func isHTTPRequestType(t types.Type) bool {
+	return isNamed(t, pkgNetHTTP, "Request")
+}
+
 func (p *Program) isChiPkgName(pkg *packages.Package, expr ast.Expr) bool {
 	ident, ok := unparen(expr).(*ast.Ident)
 	if !ok {

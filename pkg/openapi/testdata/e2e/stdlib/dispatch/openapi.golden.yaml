@@ -1,0 +1,113 @@
+openapi: 3.0.3
+info:
+  title: dispatch
+  version: 1.0.0
+paths:
+  /health:
+    get:
+      operationId: getHealth
+      responses:
+        "200":
+          description: OK
+          headers:
+            Content-Type:
+              description: application/json
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Health"
+              example:
+                status: ok
+    post:
+      operationId: postHealth
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: integer
+      responses:
+        "202":
+          description: Accepted
+        "400":
+          description: Bad Request
+          headers:
+            Content-Type:
+              description: text/plain
+              schema:
+                type: string
+          content:
+            text/plain:
+              schema:
+                type: string
+  "/v1/files/{path}":
+    get:
+      description: HTTP method was not specified in source; defaulted to GET.
+      operationId: getV1FilesPath
+      parameters:
+        - name: path
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: OK
+  /v1/health:
+    get:
+      operationId: getV1Health
+      responses:
+        "200":
+          description: OK
+          headers:
+            Content-Type:
+              description: application/json
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Health"
+              example:
+                status: ok
+  /v1/users:
+    post:
+      operationId: postV1Users
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/User"
+      responses:
+        "201":
+          description: Created
+        "400":
+          description: Bad Request
+          headers:
+            Content-Type:
+              description: text/plain
+              schema:
+                type: string
+          content:
+            text/plain:
+              schema:
+                type: string
+components:
+  schemas:
+    Health:
+      type: object
+      properties:
+        status:
+          type: string
+      required:
+        - status
+    User:
+      type: object
+      properties:
+        name:
+          type: string
+      required:
+        - name

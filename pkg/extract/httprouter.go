@@ -179,16 +179,17 @@ func (p *Program) routesFromHttpRouterCall(pkg *packages.Package, file *ast.File
 		}
 		full := joinPaths(templateOfState(ref), relPath)
 		path, pathParams := httpRouterOpenAPIPath(full)
-		params := mergeHttpRouterParams(pathParams, info.params)
 		for _, method := range methods {
+			scoped := p.infoForMethod(pkg, handler, schemas, method, info)
+			params := mergeHttpRouterParams(pathParams, scoped.params)
 			routes = append(routes, Route{
 				Method:      method,
 				Path:        path,
 				Summary:     summary,
 				Framework:   FrameworkHttpRouter,
 				Params:      append([]Param(nil), params...),
-				RequestBody: info.body,
-				Responses:   append([]Response(nil), info.responses...),
+				RequestBody: scoped.body,
+				Responses:   append([]Response(nil), scoped.responses...),
 				Source:      src,
 			})
 		}

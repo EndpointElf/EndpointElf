@@ -162,6 +162,28 @@ func (p *Program) methodValue(pkg *packages.Package, expr ast.Expr) (string, boo
 	return "", false
 }
 
+// assignedMethodString is the exact string a handler assigns to r.Method.
+// Registration processing still uses methodValue, which uppercases and trims.
+func (p *Program) assignedMethodString(pkg *packages.Package, expr ast.Expr) (string, bool) {
+	if expr == nil {
+		return "", false
+	}
+	if s, ok := p.stringValue(pkg, expr); ok && s != "" {
+		return s, true
+	}
+	switch e := unparen(expr).(type) {
+	case *ast.SelectorExpr:
+		if m, ok := httpMethodByName[e.Sel.Name]; ok {
+			return m, true
+		}
+	case *ast.Ident:
+		if m, ok := httpMethodByName[e.Name]; ok {
+			return m, true
+		}
+	}
+	return "", false
+}
+
 func constantToInt(v constant.Value) (int, bool) {
 	if v == nil {
 		return 0, false
