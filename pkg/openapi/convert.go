@@ -353,7 +353,6 @@ func applyNullable30(s *openapi3.Schema) *openapi3.Schema {
 		return nil
 	}
 	if unwrapped, ok := unwrapNullAnyOfSchema(s); ok {
-		unwrapped.Nullable = true
 		s = unwrapped
 	}
 	return convertTypesTo30(s)
@@ -379,7 +378,7 @@ func convertTypesTo30(s *openapi3.Schema) *openapi3.Schema {
 		s.Type = &openapi3.Types{rest[0]}
 		return s
 	}
-	intersectTypeUnion30(s, scalarTypeAnyOf(rest, hadNull))
+	intersectTypeUnion30(s, scalarTypeAnyOf(rest, hadNull, s))
 	s.Type = nil
 	return s
 }
@@ -427,17 +426,28 @@ func representNullType30(s *openapi3.Schema) *openapi3.Schema {
 	return s
 }
 
-func scalarTypeAnyOf(types []string, nullable bool) openapi3.SchemaRefs {
+func scalarTypeAnyOf(types []string, nullable bool, parent *openapi3.Schema) openapi3.SchemaRefs {
 	out := make(openapi3.SchemaRefs, 0, len(types))
 	for _, t := range types {
-		out = append(out, &openapi3.SchemaRef{
-			Value: &openapi3.Schema{
-				Type:     &openapi3.Types{t},
-				Nullable: nullable,
-			},
-		})
+		branch := &openapi3.Schema{
+			Type:     &openapi3.Types{t},
+			Nullable: nullable,
+		}
+		if t == openapi3.TypeArray {
+			if parent != nil && parent.Items != nil {
+				branch.Items = parent.Items
+				parent.Items = nil
+			} else {
+				branch.Items = emptySchemaRef()
+			}
+		}
+		out = append(out, &openapi3.SchemaRef{Value: branch})
 	}
 	return out
+}
+
+func emptySchemaRef() *openapi3.SchemaRef {
+	return &openapi3.SchemaRef{Value: &openapi3.Schema{}}
 }
 
 func unwrapNullAnyOfRef(s *openapi3.Schema) (*openapi3.SchemaRef, bool) {
@@ -462,20 +472,12 @@ func unwrapNullAnyOfRef(s *openapi3.Schema) (*openapi3.SchemaRef, bool) {
 	}
 	if other.Ref != "" {
 		if schemaHasSiblings(s) {
-			merged := *s
-			merged.AnyOf = nil
-			merged.Nullable = true
-			merged.AllOf = append(openapi3.SchemaRefs{{Ref: other.Ref}}, merged.AllOf...)
-			return &openapi3.SchemaRef{Value: &merged}, true
+			return &openapi3.SchemaRef{Value: wrapNullableAnyOf30(&openapi3.SchemaRef{Ref: other.Ref}, s)}, true
 		}
 		return &openapi3.SchemaRef{
 			Ref:   other.Ref,
 			Value: &openapi3.Schema{Nullable: true},
 		}, true
-	}
-	if other.Value != nil {
-		val := *other.Value
-		return &openapi3.SchemaRef{Value: mergeUnwrappedSchema(&val, s)}, true
 	}
 	return nil, false
 }
@@ -641,36 +643,79 @@ func schemaHasSiblings(s *openapi3.Schema) bool {
 
 // mergeUnwrappedSchema applies outer (nullable-wrapper) keywords onto inner
 // (the non-null anyOf branch). Additive keywords are unioned. If a constraint
-// would be dropped, both sides are kept via allOf.
+// would be dropped, both sides are kept via a nullable anyOf fallback.
 func mergeUnwrappedSchema(inner, outer *openapi3.Schema) *openapi3.Schema {
 	if inner == nil {
 		inner = &openapi3.Schema{}
 	}
 	if outer == nil {
-		inner.Nullable = true
-		return inner
+		return nullableMergedSchema(inner)
 	}
 	if unwrapConstraintsConflict(inner, outer) {
-		out := *outer
-		out.AnyOf = nil
-		out.Nullable = true
 		innerCopy := *inner
-		out.AllOf = append(openapi3.SchemaRefs{{Value: &innerCopy}}, out.AllOf...)
-		return &out
+		return wrapNullableAnyOf30(&openapi3.SchemaRef{Value: &innerCopy}, outer)
 	}
 	fillSchemaIfUnset(inner, outer)
-	inner.Nullable = true
-	return inner
+	return nullableMergedSchema(inner)
+}
+
+// nullableMergedSchema marks a typed schema nullable. OpenAPI 3.0.3 nullable
+// only modifies a type in the same schema, so combinators without a type use
+// an anyOf + null-enum union instead.
+func nullableMergedSchema(s *openapi3.Schema) *openapi3.Schema {
+	if s == nil {
+		return wrapNullableAnyOf30(emptySchemaRef(), nil)
+	}
+	if hasCombinators(s) && (s.Type == nil || len(*s.Type) == 0) {
+		return wrapNullableAnyOf30(&openapi3.SchemaRef{Value: s}, nil)
+	}
+	s.Nullable = true
+	return s
+}
+
+// wrapNullableAnyOf30 produces a 3.0.3-valid nullable union:
+//
+//	anyOf:
+//	  - {outer keywords, allOf: [inner]}  // or inner if outer has no other keywords
+//	  - {enum: [null], nullable: true}
+//
+// A bare $ref cannot sit beside sibling keywords; inner stays inside allOf
+// when outer still has keywords after AnyOf/Nullable are stripped.
+func wrapNullableAnyOf30(inner *openapi3.SchemaRef, outer *openapi3.Schema) *openapi3.Schema {
+	if inner == nil {
+		inner = emptySchemaRef()
+	}
+	nullBranch := nullEnumRef30()
+	if outer == nil || !schemaHasSiblings(outer) {
+		return &openapi3.Schema{
+			AnyOf: openapi3.SchemaRefs{inner, nullBranch},
+		}
+	}
+	nonNull := *outer
+	nonNull.AnyOf = nil
+	nonNull.Nullable = false
+	nonNull.AllOf = append(openapi3.SchemaRefs{inner}, nonNull.AllOf...)
+	return &openapi3.Schema{
+		AnyOf: openapi3.SchemaRefs{
+			{Value: &nonNull},
+			nullBranch,
+		},
+	}
 }
 
 // unwrapConstraintsConflict reports whether inner and outer both set the same
 // non-additive constraint in incompatible ways. Required lists and disjoint
-// properties are merged instead of treated as conflicts.
+// properties are merged instead of treated as conflicts, except when
+// additionalProperties is set on one side and the other declares a property
+// that side does not already declare (merging would weaken additionalProperties).
 func unwrapConstraintsConflict(inner, outer *openapi3.Schema) bool {
 	if inner == nil || outer == nil {
 		return false
 	}
 	if propertiesConflict(inner.Properties, outer.Properties) {
+		return true
+	}
+	if additionalPropertiesWeakensMerge(inner, outer) {
 		return true
 	}
 	if typesConflict(inner.Type, outer.Type) {
@@ -814,9 +859,32 @@ func schemaRefEqual(a, b *openapi3.SchemaRef) bool {
 	return a.Value == b.Value
 }
 
+func additionalPropertiesSet(ap openapi3.AdditionalProperties) bool {
+	return ap.Schema != nil || ap.Has != nil
+}
+
+func hasPropertyMissingFrom(src, declared openapi3.Schemas) bool {
+	for k := range src {
+		if _, ok := declared[k]; !ok {
+			return true
+		}
+	}
+	return false
+}
+
+func additionalPropertiesWeakensMerge(inner, outer *openapi3.Schema) bool {
+	if additionalPropertiesSet(inner.AdditionalProperties) && hasPropertyMissingFrom(outer.Properties, inner.Properties) {
+		return true
+	}
+	if additionalPropertiesSet(outer.AdditionalProperties) && hasPropertyMissingFrom(inner.Properties, outer.Properties) {
+		return true
+	}
+	return false
+}
+
 func additionalPropsConflict(a, b openapi3.AdditionalProperties) bool {
-	aSet := a.Schema != nil || a.Has != nil
-	bSet := b.Schema != nil || b.Has != nil
+	aSet := additionalPropertiesSet(a)
+	bSet := additionalPropertiesSet(b)
 	if !aSet || !bSet {
 		return false
 	}

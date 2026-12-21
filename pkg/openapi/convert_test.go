@@ -426,6 +426,53 @@ func TestConvert_MultiTypeArrayToAnyOf30(t *testing.T) {
 	})
 }
 
+func TestConvert_MultiTypeArrayItems30(t *testing.T) {
+	t.Run("with parent items", func(t *testing.T) {
+		got, raw := convertComponent(t, &openapi3.Schema{
+			Type:  &openapi3.Types{"string", "array"},
+			Items: &openapi3.SchemaRef{Value: &openapi3.Schema{Type: &openapi3.Types{"integer"}}},
+		}, Version303)
+		requireValidOpenAPI30Types(t, got)
+		require.Nil(t, got.Items)
+		require.Nil(t, got.Type)
+		arr := arrayAnyOfBranch(t, got)
+		require.NotNil(t, arr.Items)
+		require.NotNil(t, arr.Items.Value)
+		require.True(t, arr.Items.Value.Type.Is("integer"))
+		require.NotContains(t, string(raw), "items: {}")
+		loaded := loadedComponent(t, raw)
+		requireVisitJSON(t, loaded, []any{"a", []any{1, 2}}, []any{[]any{"x"}, 42})
+	})
+	t.Run("without parent items", func(t *testing.T) {
+		got, raw := convertComponent(t, &openapi3.Schema{
+			Type: &openapi3.Types{"string", "array"},
+		}, Version303)
+		requireValidOpenAPI30Types(t, got)
+		require.Nil(t, got.Items)
+		arr := arrayAnyOfBranch(t, got)
+		require.NotNil(t, arr.Items)
+		require.NotNil(t, arr.Items.Value)
+		require.Nil(t, arr.Items.Value.Type)
+		require.Contains(t, string(raw), "items: {}")
+		loaded := loadedComponent(t, raw)
+		requireVisitJSON(t, loaded, []any{"a", []any{1, "x"}}, []any{42})
+	})
+	t.Run("nullable with parent items", func(t *testing.T) {
+		got, raw := convertComponent(t, &openapi3.Schema{
+			Type:  &openapi3.Types{"string", "array", openapi3.TypeNull},
+			Items: &openapi3.SchemaRef{Value: &openapi3.Schema{Type: &openapi3.Types{"integer"}}},
+		}, Version303)
+		requireValidOpenAPI30Types(t, got)
+		require.Nil(t, got.Items)
+		arr := arrayAnyOfBranch(t, got)
+		require.NotNil(t, arr.Items)
+		require.True(t, arr.Items.Value.Type.Is("integer"))
+		require.True(t, arr.Nullable)
+		loaded := loadedComponent(t, raw)
+		requireVisitJSON(t, loaded, []any{"a", []any{1, 2}, nil}, []any{[]any{"x"}, 42})
+	})
+}
+
 func TestConvert_MultiTypeArrayIntersectsExistingAnyOf30(t *testing.T) {
 	got, raw := convertComponent(t, &openapi3.Schema{
 		Type: &openapi3.Types{"string", "integer"},
@@ -551,14 +598,17 @@ func TestConvert_UnwrapNullAnyOfRefPreservesRequired(t *testing.T) {
 	require.NoError(t, err)
 	wrap := got.Components.Schemas["S"]
 	require.Empty(t, wrap.Ref)
-	require.Equal(t, []string{"id"}, wrap.Value.Required)
-	require.True(t, wrap.Value.Nullable)
-	require.Empty(t, wrap.Value.AnyOf)
-	require.Len(t, wrap.Value.AllOf, 1)
-	require.Equal(t, "#/components/schemas/Profile", wrap.Value.AllOf[0].Ref)
+	nonNull := requireNullableAnyOf30(t, wrap.Value)
+	require.Equal(t, []string{"id"}, nonNull.Required)
+	require.Len(t, nonNull.AllOf, 1)
+	require.Equal(t, "#/components/schemas/Profile", nonNull.AllOf[0].Ref)
 	require.Contains(t, string(raw), "required:")
 	require.Contains(t, string(raw), "- id")
-	validateYAML(t, raw)
+	loaded := loadedComponent(t, raw)
+	requireVisitJSON(t, loaded,
+		[]any{map[string]any{"id": 1}, nil},
+		[]any{map[string]any{}, "x", 42},
+	)
 }
 
 func TestConvert_UnwrapNullAnyOfOverlappingRequired(t *testing.T) {
@@ -628,14 +678,77 @@ func TestConvert_UnwrapNullAnyOfOverlappingProperties(t *testing.T) {
 			},
 		}, Version303)
 		requireValidOpenAPI30Types(t, got)
-		require.True(t, got.Nullable)
-		require.Empty(t, got.AnyOf)
-		require.Len(t, got.AllOf, 1)
+		nonNull := requireNullableAnyOf30(t, got)
+		require.Len(t, nonNull.AllOf, 1)
+		require.Contains(t, nonNull.Properties, "id")
 		loaded := loadedComponent(t, raw)
 		requireVisitJSON(t, loaded, []any{nil}, []any{
 			map[string]any{"id": 1},
 			map[string]any{"id": "x"},
 		})
+	})
+}
+
+func TestConvert_UnwrapNullAnyOfAdditionalProperties(t *testing.T) {
+	intSchema := func() *openapi3.SchemaRef {
+		return &openapi3.SchemaRef{Value: &openapi3.Schema{Type: &openapi3.Types{"integer"}}}
+	}
+	t.Run("outer additionalProperties inner extra property", func(t *testing.T) {
+		got, raw := convertComponent(t, &openapi3.Schema{
+			Properties: openapi3.Schemas{
+				"id": intSchema(),
+			},
+			AdditionalProperties: openapi3.AdditionalProperties{Schema: intSchema()},
+			AnyOf: openapi3.SchemaRefs{
+				{Value: &openapi3.Schema{
+					Type: &openapi3.Types{"object"},
+					Properties: openapi3.Schemas{
+						"name": {Value: &openapi3.Schema{Type: &openapi3.Types{"string"}}},
+					},
+				}},
+				{Value: &openapi3.Schema{Type: &openapi3.Types{openapi3.TypeNull}}},
+			},
+		}, Version303)
+		requireValidOpenAPI30Types(t, got)
+		nonNull := requireNullableAnyOf30(t, got)
+		require.Contains(t, nonNull.Properties, "id")
+		require.NotContains(t, nonNull.Properties, "name")
+		require.Len(t, nonNull.AllOf, 1)
+		require.Contains(t, nonNull.AllOf[0].Value.Properties, "name")
+		loaded := loadedComponent(t, raw)
+		requireVisitJSON(t, loaded,
+			[]any{map[string]any{"id": 1}, nil},
+			[]any{map[string]any{"id": 1, "name": "x"}, map[string]any{"id": "nope"}},
+		)
+	})
+	t.Run("inner additionalProperties outer extra property", func(t *testing.T) {
+		got, raw := convertComponent(t, &openapi3.Schema{
+			Properties: openapi3.Schemas{
+				"id": intSchema(),
+			},
+			AnyOf: openapi3.SchemaRefs{
+				{Value: &openapi3.Schema{
+					Type: &openapi3.Types{"object"},
+					Properties: openapi3.Schemas{
+						"name": {Value: &openapi3.Schema{Type: &openapi3.Types{"string"}}},
+					},
+					AdditionalProperties: openapi3.AdditionalProperties{Schema: intSchema()},
+				}},
+				{Value: &openapi3.Schema{Type: &openapi3.Types{openapi3.TypeNull}}},
+			},
+		}, Version303)
+		requireValidOpenAPI30Types(t, got)
+		nonNull := requireNullableAnyOf30(t, got)
+		require.Contains(t, nonNull.Properties, "id")
+		require.NotContains(t, nonNull.Properties, "name")
+		require.Len(t, nonNull.AllOf, 1)
+		require.Contains(t, nonNull.AllOf[0].Value.Properties, "name")
+		require.NotNil(t, nonNull.AllOf[0].Value.AdditionalProperties.Schema)
+		loaded := loadedComponent(t, raw)
+		requireVisitJSON(t, loaded,
+			[]any{map[string]any{"id": 1}, map[string]any{"id": 1, "name": "x"}, nil},
+			[]any{map[string]any{"id": "nope"}, map[string]any{"name": 2}},
+		)
 	})
 }
 
@@ -659,11 +772,10 @@ func TestConvert_UnwrapNullAnyOfRefOverlappingRequired(t *testing.T) {
 	raw, err := MarshalYAML(got)
 	require.NoError(t, err)
 	wrap := got.Components.Schemas["S"]
-	require.Equal(t, []string{"id"}, wrap.Value.Required)
-	require.True(t, wrap.Value.Nullable)
-	require.Empty(t, wrap.Value.AnyOf)
-	require.Len(t, wrap.Value.AllOf, 1)
-	require.Equal(t, "#/components/schemas/Profile", wrap.Value.AllOf[0].Ref)
+	nonNull := requireNullableAnyOf30(t, wrap.Value)
+	require.Equal(t, []string{"id"}, nonNull.Required)
+	require.Len(t, nonNull.AllOf, 1)
+	require.Equal(t, "#/components/schemas/Profile", nonNull.AllOf[0].Ref)
 	loaded := loadedComponent(t, raw)
 	requireVisitJSON(t, loaded,
 		[]any{map[string]any{"id": 1, "name": "x"}, nil},
@@ -1004,8 +1116,36 @@ func requireValidOpenAPI30Types(t *testing.T, s *openapi3.Schema) {
 		require.LessOrEqual(t, len(*schema.Type), 1, "OpenAPI 3.0 type must be a scalar, got %v", *schema.Type)
 		if len(*schema.Type) == 1 {
 			require.NotEqual(t, openapi3.TypeNull, (*schema.Type)[0], "OpenAPI 3.0 must not emit type: null")
+			if (*schema.Type)[0] == openapi3.TypeArray {
+				require.NotNil(t, schema.Items, "OpenAPI 3.0 type: array requires items")
+			}
 		}
 	})
+}
+
+func requireNullableAnyOf30(t *testing.T, s *openapi3.Schema) *openapi3.Schema {
+	t.Helper()
+	require.NotNil(t, s)
+	require.False(t, s.Nullable)
+	require.Empty(t, s.AllOf)
+	require.Len(t, s.AnyOf, 2)
+	require.True(t, isNullSchemaRef(s.AnyOf[1]), "expected trailing null-enum branch")
+	require.NotNil(t, s.AnyOf[0])
+	require.NotNil(t, s.AnyOf[0].Value)
+	require.Empty(t, s.AnyOf[0].Ref)
+	return s.AnyOf[0].Value
+}
+
+func arrayAnyOfBranch(t *testing.T, s *openapi3.Schema) *openapi3.Schema {
+	t.Helper()
+	var found *openapi3.Schema
+	walkSchema(s, func(schema *openapi3.Schema) {
+		if schema != nil && schema.Type != nil && schema.Type.Is(openapi3.TypeArray) {
+			found = schema
+		}
+	})
+	require.NotNil(t, found, "expected type: array branch")
+	return found
 }
 
 func walkSchema(s *openapi3.Schema, fn func(*openapi3.Schema)) {
