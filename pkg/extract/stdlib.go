@@ -27,9 +27,48 @@ type stdlibMount struct {
 }
 
 func (p *Program) detectStdlib(schemas map[string]*Schema) []Route {
+	leaves, mounts := p.collectStdlibLeavesAndMounts()
+
+	byChild := make(map[string][]stdlibMount, len(mounts))
+	for _, m := range mounts {
+		if m.child == "" || m.child == m.parent {
+			continue
+		}
+		byChild[m.child] = append(byChild[m.child], m)
+	}
+
+	chiSites := p.chiServeMuxSites()
+
+	var routes []Route
+	for _, l := range leaves {
+		sites := chiSites[l.mux]
+		if len(sites) > 0 {
+			seen := map[string]bool{}
+			for _, s := range sites {
+				seen[s.prefix] = true
+				routes = append(routes, p.routesFromStdlibLeafWithMW(l, s.prefix, s.mwIDs, schemas)...)
+			}
+			for _, prefix := range muxPublicPrefixes(l.mux, byChild) {
+				if prefix == "" || seen[prefix] {
+					continue
+				}
+				routes = append(routes, p.routesFromStdlibLeaf(l, prefix, schemas)...)
+			}
+			continue
+		}
+		for _, prefix := range muxPublicPrefixes(l.mux, byChild) {
+			routes = append(routes, p.routesFromStdlibLeaf(l, prefix, schemas)...)
+		}
+	}
+	if len(routes) == 0 {
+		routes = append(routes, p.detectPathCheckedHandlers(schemas)...)
+	}
+	return routes
+}
+
+func (p *Program) collectStdlibLeavesAndMounts() ([]stdlibLeaf, []stdlibMount) {
 	var leaves []stdlibLeaf
 	var mounts []stdlibMount
-
 	for _, pkg := range p.userPackages() {
 		for _, file := range pkg.Syntax {
 			ast.Inspect(file, func(n ast.Node) bool {
@@ -68,25 +107,7 @@ func (p *Program) detectStdlib(schemas map[string]*Schema) []Route {
 			})
 		}
 	}
-
-	byChild := make(map[string][]stdlibMount, len(mounts))
-	for _, m := range mounts {
-		if m.child == "" || m.child == m.parent {
-			continue
-		}
-		byChild[m.child] = append(byChild[m.child], m)
-	}
-
-	var routes []Route
-	for _, l := range leaves {
-		for _, prefix := range muxPublicPrefixes(l.mux, byChild) {
-			routes = append(routes, p.routesFromStdlibLeaf(l, prefix, schemas)...)
-		}
-	}
-	if len(routes) == 0 {
-		routes = append(routes, p.detectPathCheckedHandlers(schemas)...)
-	}
-	return routes
+	return leaves, mounts
 }
 
 func (p *Program) isStdlibRegistration(pkg *packages.Package, call *ast.CallExpr) bool {
@@ -94,11 +115,11 @@ func (p *Program) isStdlibRegistration(pkg *packages.Package, call *ast.CallExpr
 	if sc.Name != "HandleFunc" && sc.Name != "Handle" {
 		return false
 	}
-	if sc.PkgPath == pkgGorillaMux || sc.PkgPath == pkgGin || sc.Recv == "Router" || sc.Recv == "Route" || sc.Recv == "Engine" || sc.Recv == "RouterGroup" {
+	if sc.PkgPath == pkgGorillaMux || sc.PkgPath == pkgGin || isChiPkgPath(sc.PkgPath) || sc.Recv == "Router" || sc.Recv == "Route" || sc.Recv == "Engine" || sc.Recv == "RouterGroup" {
 		return false
 	}
 	if t := p.typeOf(pkg, sc.RecvExpr); t != nil {
-		if isMuxRouter(t) || isMuxRoute(t) || isGinRouter(t) {
+		if isMuxRouter(t) || isMuxRoute(t) || isGinRouter(t) || isChiRouter(t) {
 			return false
 		}
 	}
@@ -123,6 +144,10 @@ func (p *Program) isStdlibRegistration(pkg *packages.Package, call *ast.CallExpr
 }
 
 func (p *Program) routesFromStdlibLeaf(l stdlibLeaf, prefix string, schemas map[string]*Schema) []Route {
+	return p.routesFromStdlibLeafWithMW(l, prefix, nil, schemas)
+}
+
+func (p *Program) routesFromStdlibLeafWithMW(l stdlibLeaf, prefix string, mwIDs []string, schemas map[string]*Schema) []Route {
 	method, path := parsePattern(l.pattern)
 	if prefix != "" {
 		path = joinPaths(prefix, path)
@@ -130,6 +155,9 @@ func (p *Program) routesFromStdlibLeaf(l stdlibLeaf, prefix string, schemas map[
 	path, pathParams := openAPIPath(path)
 
 	info := p.inspectHandler(l.pkg, l.handler, schemas)
+	if len(mwIDs) > 0 {
+		info = p.applyChiMiddleware(mwIDs, info, schemas)
+	}
 	params := mergeParams(pathParams, info.params)
 
 	methods := []string(nil)

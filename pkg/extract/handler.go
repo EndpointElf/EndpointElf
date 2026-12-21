@@ -620,6 +620,10 @@ func (in *inspector) handleCall(call *ast.CallExpr) {
 		return
 	}
 
+	if in.handleChiCall(call, sc) {
+		return
+	}
+
 	// fmt.Fprint/Fprintf/Fprintln to w → implicit 200
 	if strings.HasPrefix(sc.Name, "Fprint") && (sc.PkgPath == pkgFmt || sc.PkgPath == "") {
 		if len(sc.Args) > 0 && in.isWriterRecv(sc.Args[0]) {
@@ -674,7 +678,7 @@ func (in *inspector) inspectCallee(call *ast.CallExpr, sc staticCall) {
 
 func (in *inspector) calleeTargets(call *ast.CallExpr, sc staticCall) []resolvedHandler {
 	// Don't follow well-known stdlib helpers we already handled.
-	if sc.PkgPath == pkgNetHTTP || sc.PkgPath == pkgNetURL || sc.PkgPath == pkgEncodingJSON || sc.PkgPath == pkgEncodingXML || sc.PkgPath == pkgFmt || sc.PkgPath == pkgIO || sc.PkgPath == pkgGin {
+	if sc.PkgPath == pkgNetHTTP || sc.PkgPath == pkgNetURL || sc.PkgPath == pkgEncodingJSON || sc.PkgPath == pkgEncodingXML || sc.PkgPath == pkgFmt || sc.PkgPath == pkgIO || sc.PkgPath == pkgGin || isChiPkgPath(sc.PkgPath) {
 		return nil
 	}
 	targets := in.p.resolveHandler(in.pkg, call.Fun, in.depth+1)

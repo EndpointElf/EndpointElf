@@ -1127,8 +1127,9 @@ func TestExtract_GinGroupsDeterministic(t *testing.T) {
 }
 
 func TestExtract_UnknownEngine(t *testing.T) {
-	_, err := extract.Extract([]string{testdata(t, "stdlib/basic")}, extract.Options{Engine: "chi"})
+	_, err := extract.Extract([]string{testdata(t, "stdlib/basic")}, extract.Options{Engine: "echo"})
 	require.Error(t, err)
+	require.Contains(t, err.Error(), "unknown engine")
 }
 
 func TestExtract_MissingPath(t *testing.T) {

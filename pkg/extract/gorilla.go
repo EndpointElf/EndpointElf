@@ -82,6 +82,9 @@ func (p *Program) isMuxChainMethod(pkg *packages.Package, call *ast.CallExpr) bo
 			}
 		}
 	}
+	if isChiPkgPath(sc.PkgPath) {
+		return false
+	}
 	if sc.PkgPath == pkgGorillaMux {
 		return true
 	}
@@ -525,6 +528,29 @@ func (p *Program) applyRouterMiddlewareAt(routerID string, info handlerInfo, sch
 	for i := len(ids) - 1; i >= 0; i-- {
 		chain = append(chain, p.routerUses[ids[i]]...)
 	}
+	return p.applyMiddlewareChain(chain, info, schemas, routePos)
+}
+
+// applyChiMiddleware applies chi mux Use/With middleware. Chi builds
+// chain(mx.middlewares, routeHTTP) for the whole mux, so source order of Use
+// versus route registration does not matter. ids is parent-first.
+func (p *Program) applyChiMiddleware(ids []string, info handlerInfo, schemas map[string]*Schema) handlerInfo {
+	if p.routerUses == nil || len(ids) == 0 {
+		return info
+	}
+	var chain []gorillaMW
+	seenRouter := map[string]bool{}
+	for _, id := range ids {
+		if id == "" || seenRouter[id] {
+			continue
+		}
+		seenRouter[id] = true
+		chain = append(chain, p.routerUses[id]...)
+	}
+	return p.applyMiddlewareChain(chain, info, schemas, token.NoPos)
+}
+
+func (p *Program) applyMiddlewareChain(chain []gorillaMW, info handlerInfo, schemas map[string]*Schema, routePos token.Pos) handlerInfo {
 	if len(chain) == 0 {
 		return info
 	}

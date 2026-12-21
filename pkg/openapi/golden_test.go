@@ -1,6 +1,7 @@
 package openapi_test
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -9,6 +10,7 @@ import (
 	"github.com/EndpointElf/EndpointElf/internal/goldentest"
 	"github.com/EndpointElf/EndpointElf/pkg/extract"
 	"github.com/EndpointElf/EndpointElf/pkg/openapi"
+	"github.com/getkin/kin-openapi/openapi3"
 	"github.com/stretchr/testify/require"
 )
 
@@ -70,6 +72,11 @@ func generateGoldenYAML(t *testing.T, tc goldenCase) []byte {
 	require.NotNil(t, doc)
 	raw, err := openapi.MarshalYAML(doc)
 	require.NoError(t, err)
+	if strings.HasPrefix(tc.name, "chi/") {
+		loaded, err := openapi3.NewLoader().LoadFromData(raw)
+		require.NoError(t, err)
+		require.NoError(t, loaded.Validate(context.Background()), "OpenAPI document for %s is invalid", tc.name)
+	}
 	return raw
 }
 
@@ -94,6 +101,8 @@ func engineForFixture(rel string) string {
 		return "stdlib"
 	case strings.HasPrefix(rel, "gin/"):
 		return "gin"
+	case strings.HasPrefix(rel, "chi/"):
+		return "chi"
 	default:
 		return "auto"
 	}
