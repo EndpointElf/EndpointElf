@@ -2,6 +2,7 @@ package openapi
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"math"
 	"os"
@@ -449,6 +450,9 @@ func schemaNode(s *openapi3.Schema) *yaml.Node {
 	if s.Description != "" {
 		put(n, "description", scalar(s.Description))
 	}
+	if len(s.Enum) > 0 {
+		put(n, "enum", enumNode(s.Enum))
+	}
 	if s.Pattern != "" {
 		put(n, "pattern", scalar(s.Pattern))
 	}
@@ -513,6 +517,64 @@ func schemaRefsNode(refs openapi3.SchemaRefs) *yaml.Node {
 		seq.Content = append(seq.Content, schemaRefNode(r))
 	}
 	return seq
+}
+
+func enumNode(values []any) *yaml.Node {
+	seq := sequence()
+	for _, v := range values {
+		seq.Content = append(seq.Content, enumValueNode(v))
+	}
+	return seq
+}
+
+func enumValueNode(v any) *yaml.Node {
+	if v == nil {
+		return nullNode()
+	}
+	switch x := v.(type) {
+	case string:
+		return scalar(x)
+	case bool:
+		return boolNode(x)
+	case float64:
+		return floatNode(x)
+	case float32:
+		return floatNode(float64(x))
+	case int:
+		return floatNode(float64(x))
+	case int8:
+		return floatNode(float64(x))
+	case int16:
+		return floatNode(float64(x))
+	case int32:
+		return floatNode(float64(x))
+	case int64:
+		return floatNode(float64(x))
+	case uint:
+		return floatNode(float64(x))
+	case uint8:
+		return floatNode(float64(x))
+	case uint16:
+		return floatNode(float64(x))
+	case uint32:
+		return floatNode(float64(x))
+	case uint64:
+		return floatNode(float64(x))
+	case json.Number:
+		if i, err := x.Int64(); err == nil {
+			return floatNode(float64(i))
+		}
+		if f, err := x.Float64(); err == nil {
+			return floatNode(f)
+		}
+		return scalar(x.String())
+	default:
+		return anyNode(v)
+	}
+}
+
+func nullNode() *yaml.Node {
+	return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!null", Value: "null"}
 }
 
 func exclusiveBoundNode(eb openapi3.ExclusiveBound) *yaml.Node {

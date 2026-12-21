@@ -2,6 +2,7 @@ package openapi
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -373,4 +374,433 @@ func TestGenerateWithOptions_Explicit30Converts31Base(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, string(raw), "nullable: true")
 	require.Contains(t, string(raw), "openapi: 3.0.3")
+}
+
+func TestConvert_MultiTypeArrayToAnyOf30(t *testing.T) {
+	t.Run("with null", func(t *testing.T) {
+		got, raw := convertComponent(t, &openapi3.Schema{
+			Description: "union",
+			Type:        &openapi3.Types{"string", "integer", openapi3.TypeNull},
+		}, Version303)
+		requireValidOpenAPI30Types(t, got)
+		require.Nil(t, got.Type)
+		require.Equal(t, "union", got.Description)
+		require.Len(t, got.AnyOf, 2)
+		require.True(t, got.AnyOf[0].Value.Type.Is("string"))
+		require.True(t, got.AnyOf[0].Value.Nullable)
+		require.True(t, got.AnyOf[1].Value.Type.Is("integer"))
+		require.True(t, got.AnyOf[1].Value.Nullable)
+		text := string(raw)
+		require.NotContains(t, text, "type: \"null\"")
+		require.NotContains(t, text, "type: 'null'")
+		require.NotRegexp(t, `(?m)^      type:\n        - `, text)
+		validateYAML(t, raw)
+	})
+	t.Run("without null", func(t *testing.T) {
+		got, raw := convertComponent(t, &openapi3.Schema{
+			Description: "pair",
+			Type:        &openapi3.Types{"string", "integer"},
+		}, Version303)
+		requireValidOpenAPI30Types(t, got)
+		require.Nil(t, got.Type)
+		require.Equal(t, "pair", got.Description)
+		require.Len(t, got.AnyOf, 2)
+		require.True(t, got.AnyOf[0].Value.Type.Is("string"))
+		require.False(t, got.AnyOf[0].Value.Nullable)
+		require.True(t, got.AnyOf[1].Value.Type.Is("integer"))
+		require.False(t, got.AnyOf[1].Value.Nullable)
+		validateYAML(t, raw)
+	})
+	t.Run("single type with null unchanged", func(t *testing.T) {
+		got, raw := convertComponent(t, &openapi3.Schema{
+			Type: &openapi3.Types{"string", openapi3.TypeNull},
+		}, Version303)
+		requireValidOpenAPI30Types(t, got)
+		require.True(t, got.Type.Is("string"))
+		require.True(t, got.Nullable)
+		require.Empty(t, got.AnyOf)
+		require.Contains(t, string(raw), "type: string")
+		require.Contains(t, string(raw), "nullable: true")
+		validateYAML(t, raw)
+	})
+}
+
+func TestConvert_NullOnlyType30(t *testing.T) {
+	got, raw := convertComponent(t, &openapi3.Schema{
+		Description: "nothing",
+		Type:        &openapi3.Types{openapi3.TypeNull},
+	}, Version303)
+	requireValidOpenAPI30Types(t, got)
+	require.Nil(t, got.Type)
+	require.True(t, got.Nullable)
+	require.Equal(t, []any{nil}, got.Enum)
+	require.Equal(t, "nothing", got.Description)
+	text := string(raw)
+	require.Contains(t, text, "enum:")
+	require.Contains(t, text, "- null")
+	require.NotContains(t, text, "type: \"null\"")
+	require.NotContains(t, text, "type: 'null'")
+	require.NotContains(t, text, "- \"null\"")
+	validateYAML(t, raw)
+}
+
+func TestConvert_UnwrapNullAnyOfPreservesRequired(t *testing.T) {
+	got, raw := convertComponent(t, &openapi3.Schema{
+		Description: "wrapper",
+		Required:    []string{"id"},
+		AnyOf: openapi3.SchemaRefs{
+			{Value: &openapi3.Schema{
+				Type:        &openapi3.Types{"object"},
+				Description: "inner",
+			}},
+			{Value: &openapi3.Schema{Type: &openapi3.Types{openapi3.TypeNull}}},
+		},
+	}, Version303)
+	requireValidOpenAPI30Types(t, got)
+	require.True(t, got.Type.Is("object"))
+	require.True(t, got.Nullable)
+	require.Equal(t, []string{"id"}, got.Required)
+	require.Equal(t, "inner", got.Description, "inner keywords win on conflict")
+	require.Empty(t, got.AnyOf)
+	require.Contains(t, string(raw), "required:")
+	require.Contains(t, string(raw), "- id")
+	validateYAML(t, raw)
+}
+
+func TestConvert_UnwrapNullAnyOfRefPreservesRequired(t *testing.T) {
+	doc := componentDoc(&openapi3.Schema{
+		Required: []string{"id"},
+		AnyOf: openapi3.SchemaRefs{
+			{Ref: "#/components/schemas/Profile"},
+			{Value: &openapi3.Schema{Type: &openapi3.Types{openapi3.TypeNull}}},
+		},
+	})
+	doc.Components.Schemas["Profile"] = &openapi3.SchemaRef{Value: &openapi3.Schema{
+		Type: &openapi3.Types{"object"},
+	}}
+	got := convertDocument(doc, Version303)
+	raw, err := MarshalYAML(got)
+	require.NoError(t, err)
+	wrap := got.Components.Schemas["S"]
+	require.Empty(t, wrap.Ref)
+	require.Equal(t, []string{"id"}, wrap.Value.Required)
+	require.True(t, wrap.Value.Nullable)
+	require.Empty(t, wrap.Value.AnyOf)
+	require.Len(t, wrap.Value.AllOf, 1)
+	require.Equal(t, "#/components/schemas/Profile", wrap.Value.AllOf[0].Ref)
+	require.Contains(t, string(raw), "required:")
+	require.Contains(t, string(raw), "- id")
+	validateYAML(t, raw)
+}
+
+func TestConvert_MultiBranchAnyOfNull30(t *testing.T) {
+	got, raw := convertComponent(t, &openapi3.Schema{
+		AnyOf: openapi3.SchemaRefs{
+			{Value: &openapi3.Schema{Type: &openapi3.Types{"string"}}},
+			{Value: &openapi3.Schema{Type: &openapi3.Types{"integer"}}},
+			{Value: &openapi3.Schema{Type: &openapi3.Types{openapi3.TypeNull}}},
+		},
+	}, Version303)
+	requireValidOpenAPI30Types(t, got)
+	require.Len(t, got.AnyOf, 2)
+	require.True(t, got.AnyOf[0].Value.Type.Is("string"))
+	require.True(t, got.AnyOf[0].Value.Nullable)
+	require.True(t, got.AnyOf[1].Value.Type.Is("integer"))
+	require.True(t, got.AnyOf[1].Value.Nullable)
+	text := string(raw)
+	require.NotContains(t, text, "type: \"null\"")
+	validateYAML(t, raw)
+
+	t.Run("two-branch string null still unwraps", func(t *testing.T) {
+		got, raw := convertComponent(t, &openapi3.Schema{
+			AnyOf: openapi3.SchemaRefs{
+				{Value: &openapi3.Schema{Type: &openapi3.Types{"string"}}},
+				{Value: &openapi3.Schema{Type: &openapi3.Types{openapi3.TypeNull}}},
+			},
+		}, Version303)
+		require.True(t, got.Type.Is("string"))
+		require.True(t, got.Nullable)
+		require.Empty(t, got.AnyOf)
+		validateYAML(t, raw)
+	})
+}
+
+func TestConvert_ExclusiveBoundsPreferStricter(t *testing.T) {
+	ptr := func(v float64) *float64 { return &v }
+	tests := []struct {
+		name          string
+		min, max      *float64
+		exMin, exMax  *float64
+		wantMin       *float64
+		wantMax       *float64
+		wantExMin     bool
+		wantExMax     bool
+		yamlHasExMin  bool
+		yamlHasExMax  bool
+		yamlForbidMin string
+		yamlForbidMax string
+	}{
+		{
+			name:         "minimum exclusive stricter",
+			min:          ptr(5),
+			exMin:        ptr(10),
+			wantMin:      ptr(10),
+			wantExMin:    true,
+			yamlHasExMin: true,
+		},
+		{
+			name:          "minimum inclusive stricter",
+			min:           ptr(10),
+			exMin:         ptr(0),
+			wantMin:       ptr(10),
+			wantExMin:     false,
+			yamlHasExMin:  false,
+			yamlForbidMin: "exclusiveMinimum: false",
+		},
+		{
+			name:         "minimum tie prefers exclusive",
+			min:          ptr(10),
+			exMin:        ptr(10),
+			wantMin:      ptr(10),
+			wantExMin:    true,
+			yamlHasExMin: true,
+		},
+		{
+			name:         "maximum exclusive stricter",
+			max:          ptr(100),
+			exMax:        ptr(50),
+			wantMax:      ptr(50),
+			wantExMax:    true,
+			yamlHasExMax: true,
+		},
+		{
+			name:          "maximum inclusive stricter",
+			max:           ptr(50),
+			exMax:         ptr(100),
+			wantMax:       ptr(50),
+			wantExMax:     false,
+			yamlHasExMax:  false,
+			yamlForbidMax: "exclusiveMaximum: false",
+		},
+		{
+			name:         "maximum tie prefers exclusive",
+			max:          ptr(50),
+			exMax:        ptr(50),
+			wantMax:      ptr(50),
+			wantExMax:    true,
+			yamlHasExMax: true,
+		},
+		{
+			name:         "exclusive only lower",
+			exMin:        ptr(0),
+			wantMin:      ptr(0),
+			wantExMin:    true,
+			yamlHasExMin: true,
+		},
+		{
+			name:         "exclusive only upper",
+			exMax:        ptr(100),
+			wantMax:      ptr(100),
+			wantExMax:    true,
+			yamlHasExMax: true,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &openapi3.Schema{Type: &openapi3.Types{"number"}}
+			s.Min = tc.min
+			s.Max = tc.max
+			if tc.exMin != nil {
+				s.ExclusiveMin = openapi3.ExclusiveBound{Value: floatPtr(*tc.exMin)}
+			}
+			if tc.exMax != nil {
+				s.ExclusiveMax = openapi3.ExclusiveBound{Value: floatPtr(*tc.exMax)}
+			}
+			got, raw := convertComponent(t, s, Version303)
+			text := string(raw)
+			if tc.wantMin != nil {
+				require.NotNil(t, got.Min)
+				require.Equal(t, *tc.wantMin, *got.Min)
+			} else {
+				require.Nil(t, got.Min)
+			}
+			if tc.wantMax != nil {
+				require.NotNil(t, got.Max)
+				require.Equal(t, *tc.wantMax, *got.Max)
+			} else {
+				require.Nil(t, got.Max)
+			}
+			require.Equal(t, tc.wantExMin, got.ExclusiveMin.IsTrue())
+			require.Equal(t, tc.wantExMax, got.ExclusiveMax.IsTrue())
+			if !tc.wantExMin {
+				require.False(t, got.ExclusiveMin.IsSet())
+			}
+			if !tc.wantExMax {
+				require.False(t, got.ExclusiveMax.IsSet())
+			}
+			if tc.yamlHasExMin {
+				require.Contains(t, text, "exclusiveMinimum: true")
+			} else {
+				require.NotContains(t, text, "exclusiveMinimum:")
+			}
+			if tc.yamlHasExMax {
+				require.Contains(t, text, "exclusiveMaximum: true")
+			} else {
+				require.NotContains(t, text, "exclusiveMaximum:")
+			}
+			if tc.yamlForbidMin != "" {
+				require.NotContains(t, text, tc.yamlForbidMin)
+			}
+			if tc.yamlForbidMax != "" {
+				require.NotContains(t, text, tc.yamlForbidMax)
+			}
+			validateYAML(t, raw)
+		})
+	}
+}
+
+func TestWrite_OneOfEnumBranches(t *testing.T) {
+	doc := componentDoc(&openapi3.Schema{
+		OneOf: openapi3.SchemaRefs{
+			{Value: &openapi3.Schema{Type: &openapi3.Types{"string"}, Enum: []any{"a"}}},
+			{Value: &openapi3.Schema{Type: &openapi3.Types{"string"}, Enum: []any{"b"}}},
+			{Value: &openapi3.Schema{Enum: []any{nil}, Nullable: true}},
+		},
+	})
+	raw, err := MarshalYAML(doc)
+	require.NoError(t, err)
+	text := string(raw)
+	require.Contains(t, text, "oneOf:")
+	require.Contains(t, text, "enum:")
+	require.Contains(t, text, "- a")
+	require.Contains(t, text, "- b")
+	require.Contains(t, text, "- null")
+	require.NotContains(t, text, "- \"null\"")
+
+	loaded, err := openapi3.NewLoader().LoadFromData(raw)
+	require.NoError(t, err)
+	choice := loaded.Components.Schemas["S"].Value
+	require.Len(t, choice.OneOf, 3)
+	require.Equal(t, []any{"a"}, choice.OneOf[0].Value.Enum)
+	require.Equal(t, []any{"b"}, choice.OneOf[1].Value.Enum)
+	require.Len(t, choice.OneOf[2].Value.Enum, 1)
+	require.Nil(t, choice.OneOf[2].Value.Enum[0])
+	require.NoError(t, choice.VisitJSON("a"))
+	require.NoError(t, choice.VisitJSON("b"))
+	require.NoError(t, choice.VisitJSON(nil))
+	require.Error(t, choice.VisitJSON("c"))
+}
+
+func TestWrite_EnumValueTypesAndOrder(t *testing.T) {
+	doc := componentDoc(&openapi3.Schema{
+		Enum: []any{"z", "true", 2, true, 1.5, nil, json.Number("3"), "null"},
+	})
+	raw, err := MarshalYAML(doc)
+	require.NoError(t, err)
+	text := string(raw)
+	enumIdx := strings.Index(text, "enum:")
+	require.Greater(t, enumIdx, 0)
+	body := text[enumIdx:]
+	require.Contains(t, body, "- z")
+	require.Contains(t, body, "- \"true\"")
+	require.Contains(t, body, "- 2")
+	require.Contains(t, body, "- true")
+	require.Contains(t, body, "- 1.5")
+	require.Contains(t, body, "- null")
+	require.Contains(t, body, "- 3")
+	require.Contains(t, body, "- \"null\"")
+	z := strings.Index(body, "- z")
+	quotedTrue := strings.Index(body, "- \"true\"")
+	two := strings.Index(body, "- 2")
+	boolTrue := strings.Index(body, "\n        - true\n")
+	if boolTrue < 0 {
+		boolTrue = strings.Index(body, "- true")
+	}
+	onePointFive := strings.Index(body, "- 1.5")
+	nullVal := strings.Index(body, "- null")
+	three := strings.Index(body, "- 3")
+	quotedNull := strings.Index(body, "- \"null\"")
+	require.Less(t, z, quotedTrue)
+	require.Less(t, quotedTrue, two)
+	require.Less(t, two, boolTrue)
+	require.Less(t, boolTrue, onePointFive)
+	require.Less(t, onePointFive, nullVal)
+	require.Less(t, nullVal, three)
+	require.Less(t, three, quotedNull)
+}
+
+func convertComponent(t *testing.T, s *openapi3.Schema, target string) (*openapi3.Schema, []byte) {
+	t.Helper()
+	got := convertDocument(componentDoc(s), target)
+	raw, err := MarshalYAML(got)
+	require.NoError(t, err)
+	ref := got.Components.Schemas["S"]
+	require.NotNil(t, ref)
+	require.NotNil(t, ref.Value)
+	return ref.Value, raw
+}
+
+func componentDoc(s *openapi3.Schema) *openapi3.T {
+	doc := emptyDocument()
+	doc.OpenAPI = Version311
+	doc.Components.Schemas["S"] = &openapi3.SchemaRef{Value: s}
+	desc := "OK"
+	doc.Paths.Set("/x", &openapi3.PathItem{
+		Get: &openapi3.Operation{
+			Responses: openapi3.NewResponses(),
+		},
+	})
+	doc.Paths.Value("/x").Get.Responses.Set("200", &openapi3.ResponseRef{
+		Value: &openapi3.Response{
+			Description: &desc,
+			Content: openapi3.Content{
+				"application/json": {Schema: &openapi3.SchemaRef{Ref: "#/components/schemas/S"}},
+			},
+		},
+	})
+	return doc
+}
+
+func requireValidOpenAPI30Types(t *testing.T, s *openapi3.Schema) {
+	t.Helper()
+	walkSchema(s, func(schema *openapi3.Schema) {
+		if schema == nil || schema.Type == nil {
+			return
+		}
+		require.LessOrEqual(t, len(*schema.Type), 1, "OpenAPI 3.0 type must be a scalar, got %v", *schema.Type)
+		if len(*schema.Type) == 1 {
+			require.NotEqual(t, openapi3.TypeNull, (*schema.Type)[0], "OpenAPI 3.0 must not emit type: null")
+		}
+	})
+}
+
+func walkSchema(s *openapi3.Schema, fn func(*openapi3.Schema)) {
+	if s == nil {
+		return
+	}
+	fn(s)
+	walkSchemaRef(s.Items, fn)
+	walkSchemaRef(s.Not, fn)
+	for _, r := range s.AllOf {
+		walkSchemaRef(r, fn)
+	}
+	for _, r := range s.AnyOf {
+		walkSchemaRef(r, fn)
+	}
+	for _, r := range s.OneOf {
+		walkSchemaRef(r, fn)
+	}
+	for _, r := range s.Properties {
+		walkSchemaRef(r, fn)
+	}
+	if s.AdditionalProperties.Schema != nil {
+		walkSchemaRef(s.AdditionalProperties.Schema, fn)
+	}
+}
+
+func walkSchemaRef(ref *openapi3.SchemaRef, fn func(*openapi3.Schema)) {
+	if ref == nil || ref.Value == nil || ref.Ref != "" {
+		return
+	}
+	walkSchema(ref.Value, fn)
 }

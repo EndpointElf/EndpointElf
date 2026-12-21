@@ -354,21 +354,58 @@ func applyNullable30(s *openapi3.Schema) *openapi3.Schema {
 	}
 	if unwrapped, ok := unwrapNullAnyOfSchema(s); ok {
 		unwrapped.Nullable = true
-		return unwrapped
+		s = unwrapped
 	}
-	if s.Type != nil && s.Type.IncludesNull() {
-		rest := typesWithoutNull(*s.Type)
-		if len(rest) == 0 {
-			return s
-		}
+	return convertTypesTo30(s)
+}
+
+// convertTypesTo30 rewrites 3.1 type arrays into valid OpenAPI 3.0 forms.
+// A single non-null type (optionally with null) stays a scalar type + nullable.
+// Multiple non-null types become anyOf of scalar-typed schemas; null in the
+// union sets nullable on each typed branch. type: "null" becomes enum: [null].
+func convertTypesTo30(s *openapi3.Schema) *openapi3.Schema {
+	if s == nil || s.Type == nil || len(*s.Type) == 0 {
+		return s
+	}
+	rest := typesWithoutNull(*s.Type)
+	hadNull := s.Type.IncludesNull()
+	if len(rest) == 0 {
+		return representNullType30(s)
+	}
+	if hadNull {
 		s.Nullable = true
-		if len(rest) == 1 {
-			s.Type = &openapi3.Types{rest[0]}
-		} else {
-			s.Type = (*openapi3.Types)(&rest)
-		}
+	}
+	if len(rest) == 1 {
+		s.Type = &openapi3.Types{rest[0]}
+		return s
+	}
+	if len(s.AnyOf) == 0 {
+		s.AnyOf = scalarTypeAnyOf(rest, hadNull)
+	}
+	s.Type = nil
+	return s
+}
+
+func representNullType30(s *openapi3.Schema) *openapi3.Schema {
+	s.Type = nil
+	s.Nullable = true
+	if !enumContainsNil(s.Enum) {
+		s.Enum = append(append([]any(nil), s.Enum...), nil)
 	}
 	return s
+}
+
+func scalarTypeAnyOf(types []string, nullable bool) openapi3.SchemaRefs {
+	out := make(openapi3.SchemaRefs, 0, len(types))
+	for _, t := range types {
+		out = append(out, &openapi3.SchemaRef{
+			Value: &openapi3.Schema{
+				Type:     &openapi3.Types{t},
+				Nullable: nullable,
+			},
+		})
+	}
+	return out
 }
 
 func unwrapNullAnyOfRef(s *openapi3.Schema) (*openapi3.SchemaRef, bool) {
@@ -392,6 +429,13 @@ func unwrapNullAnyOfRef(s *openapi3.Schema) (*openapi3.SchemaRef, bool) {
 		return nil, false
 	}
 	if other.Ref != "" {
+		if schemaHasSiblings(s) {
+			merged := *s
+			merged.AnyOf = nil
+			merged.Nullable = true
+			merged.AllOf = append(openapi3.SchemaRefs{{Ref: other.Ref}}, merged.AllOf...)
+			return &openapi3.SchemaRef{Value: &merged}, true
+		}
 		return &openapi3.SchemaRef{
 			Ref:   other.Ref,
 			Value: &openapi3.Schema{Nullable: true},
@@ -399,6 +443,8 @@ func unwrapNullAnyOfRef(s *openapi3.Schema) (*openapi3.SchemaRef, bool) {
 	}
 	if other.Value != nil {
 		val := *other.Value
+		fillSchemaIfUnset(&val, s)
+		val.AnyOf = other.Value.AnyOf
 		val.Nullable = true
 		return &openapi3.SchemaRef{Value: &val}, true
 	}
@@ -421,21 +467,66 @@ func unwrapNullAnyOfSchema(s *openapi3.Schema) (*openapi3.Schema, bool) {
 	if !foundNull {
 		return nil, false
 	}
+	if len(rest) == 0 {
+		out := *s
+		out.AnyOf = nil
+		return representNullType30(&out), true
+	}
 	if len(rest) == 1 && rest[0] != nil && rest[0].Ref != "" {
 		return nil, false
 	}
 	if len(rest) == 1 && rest[0] != nil && rest[0].Ref == "" && rest[0].Value != nil {
-		out := *rest[0].Value
-		out.Nullable = true
-		return &out, true
+		inner := *rest[0].Value
+		fillSchemaIfUnset(&inner, s)
+		inner.AnyOf = rest[0].Value.AnyOf
+		inner.Nullable = true
+		return &inner, true
 	}
-	if foundNull && len(rest) > 0 {
+	if len(rest) > 0 {
 		out := *s
-		out.AnyOf = rest
+		out.AnyOf = nullableAnyOfBranches(rest)
 		out.Nullable = true
 		return &out, true
 	}
 	return nil, false
+}
+
+// nullableAnyOfBranches sets nullable on each non-ref alternative. $ref
+// branches cannot carry sibling nullable in OpenAPI 3.0, so a null-accepting
+// enum alternative is added when any $ref remains.
+func nullableAnyOfBranches(rest openapi3.SchemaRefs) openapi3.SchemaRefs {
+	out := make(openapi3.SchemaRefs, 0, len(rest)+1)
+	hasRef := false
+	for _, r := range rest {
+		if r == nil {
+			continue
+		}
+		if r.Ref != "" {
+			hasRef = true
+			out = append(out, r)
+			continue
+		}
+		if r.Value != nil {
+			v := *r.Value
+			v.Nullable = true
+			out = append(out, &openapi3.SchemaRef{Value: &v})
+			continue
+		}
+		out = append(out, r)
+	}
+	if hasRef {
+		out = append(out, nullEnumRef30())
+	}
+	return out
+}
+
+func nullEnumRef30() *openapi3.SchemaRef {
+	return &openapi3.SchemaRef{
+		Value: &openapi3.Schema{
+			Enum:     []any{nil},
+			Nullable: true,
+		},
+	}
 }
 
 func wrapAnyOfNull(inner *openapi3.SchemaRef) *openapi3.Schema {
@@ -458,10 +549,171 @@ func isNullSchemaRef(ref *openapi3.SchemaRef) bool {
 		return false
 	}
 	s := ref.Value
-	if s.Type == nil || !s.Type.Is(openapi3.TypeNull) {
+	if hasCombinators(s) || s.Items != nil || len(s.Properties) > 0 {
 		return false
 	}
-	return !hasCombinators(s) && s.Items == nil && len(s.Properties) == 0
+	if s.Type != nil && s.Type.Is(openapi3.TypeNull) {
+		return true
+	}
+	return isNullEnumSchema(s)
+}
+
+func isNullEnumSchema(s *openapi3.Schema) bool {
+	if s == nil {
+		return false
+	}
+	if s.Type != nil && len(*s.Type) > 0 {
+		return false
+	}
+	return len(s.Enum) == 1 && s.Enum[0] == nil
+}
+
+func enumContainsNil(enum []any) bool {
+	for _, v := range enum {
+		if v == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// schemaHasSiblings reports whether s carries keywords other than AnyOf/Nullable
+// (the nullable-wrapper combinator and its flag).
+func schemaHasSiblings(s *openapi3.Schema) bool {
+	if s == nil {
+		return false
+	}
+	if s.Title != "" || s.Description != "" || s.Format != "" || s.Pattern != "" {
+		return true
+	}
+	if s.Type != nil && len(*s.Type) > 0 {
+		return true
+	}
+	if len(s.Required) > 0 || len(s.Properties) > 0 || len(s.Enum) > 0 {
+		return true
+	}
+	if s.Items != nil || s.Min != nil || s.Max != nil || s.Default != nil || s.Example != nil {
+		return true
+	}
+	if s.AdditionalProperties.Schema != nil || s.AdditionalProperties.Has != nil {
+		return true
+	}
+	if len(s.AllOf) > 0 || len(s.OneOf) > 0 || s.Not != nil {
+		return true
+	}
+	if s.MinLength > 0 || s.MaxLength != nil || s.MinItems > 0 || s.MaxItems != nil {
+		return true
+	}
+	if s.MinProps > 0 || s.MaxProps != nil || s.MultipleOf != nil {
+		return true
+	}
+	if s.UniqueItems || s.Deprecated || s.ReadOnly || s.WriteOnly {
+		return true
+	}
+	if s.ExclusiveMin.IsSet() || s.ExclusiveMax.IsSet() {
+		return true
+	}
+	return false
+}
+
+// fillSchemaIfUnset copies keywords from src onto dst when dst does not already
+// set them. AnyOf is not copied (the nullable wrapper's AnyOf must not leak).
+func fillSchemaIfUnset(dst, src *openapi3.Schema) {
+	if dst == nil || src == nil {
+		return
+	}
+	if (dst.Type == nil || len(*dst.Type) == 0) && src.Type != nil && len(*src.Type) > 0 {
+		dst.Type = src.Type
+	}
+	if dst.Title == "" {
+		dst.Title = src.Title
+	}
+	if dst.Description == "" {
+		dst.Description = src.Description
+	}
+	if dst.Format == "" {
+		dst.Format = src.Format
+	}
+	if dst.Pattern == "" {
+		dst.Pattern = src.Pattern
+	}
+	if dst.Min == nil {
+		dst.Min = src.Min
+	}
+	if !dst.ExclusiveMin.IsSet() {
+		dst.ExclusiveMin = src.ExclusiveMin
+	}
+	if dst.Max == nil {
+		dst.Max = src.Max
+	}
+	if !dst.ExclusiveMax.IsSet() {
+		dst.ExclusiveMax = src.ExclusiveMax
+	}
+	if dst.Default == nil {
+		dst.Default = src.Default
+	}
+	if dst.Example == nil {
+		dst.Example = src.Example
+	}
+	if len(dst.Enum) == 0 {
+		dst.Enum = src.Enum
+	}
+	if dst.Items == nil {
+		dst.Items = src.Items
+	}
+	if len(dst.Properties) == 0 {
+		dst.Properties = src.Properties
+	}
+	if len(dst.Required) == 0 {
+		dst.Required = src.Required
+	}
+	if dst.AdditionalProperties.Schema == nil && dst.AdditionalProperties.Has == nil {
+		if src.AdditionalProperties.Schema != nil || src.AdditionalProperties.Has != nil {
+			dst.AdditionalProperties = src.AdditionalProperties
+		}
+	}
+	if len(dst.AllOf) == 0 {
+		dst.AllOf = src.AllOf
+	}
+	if len(dst.OneOf) == 0 {
+		dst.OneOf = src.OneOf
+	}
+	if dst.Not == nil {
+		dst.Not = src.Not
+	}
+	if dst.MinLength == 0 {
+		dst.MinLength = src.MinLength
+	}
+	if dst.MaxLength == nil {
+		dst.MaxLength = src.MaxLength
+	}
+	if dst.MinItems == 0 {
+		dst.MinItems = src.MinItems
+	}
+	if dst.MaxItems == nil {
+		dst.MaxItems = src.MaxItems
+	}
+	if dst.MinProps == 0 {
+		dst.MinProps = src.MinProps
+	}
+	if dst.MaxProps == nil {
+		dst.MaxProps = src.MaxProps
+	}
+	if dst.MultipleOf == nil {
+		dst.MultipleOf = src.MultipleOf
+	}
+	if !dst.UniqueItems {
+		dst.UniqueItems = src.UniqueItems
+	}
+	if !dst.Deprecated {
+		dst.Deprecated = src.Deprecated
+	}
+	if !dst.ReadOnly {
+		dst.ReadOnly = src.ReadOnly
+	}
+	if !dst.WriteOnly {
+		dst.WriteOnly = src.WriteOnly
+	}
 }
 
 func hasCombinators(s *openapi3.Schema) bool {
@@ -500,8 +752,8 @@ func convertExclusiveTo30(s *openapi3.Schema) {
 	if s == nil {
 		return
 	}
-	s.ExclusiveMin = numericExclusiveToBool(s.ExclusiveMin, &s.Min)
-	s.ExclusiveMax = numericExclusiveToBool(s.ExclusiveMax, &s.Max)
+	s.ExclusiveMin = numericExclusiveToBool(s.ExclusiveMin, &s.Min, true)
+	s.ExclusiveMax = numericExclusiveToBool(s.ExclusiveMax, &s.Max, false)
 }
 
 func boolExclusiveToNumeric(eb openapi3.ExclusiveBound, bound **float64) openapi3.ExclusiveBound {
@@ -519,7 +771,12 @@ func boolExclusiveToNumeric(eb openapi3.ExclusiveBound, bound **float64) openapi
 	return openapi3.ExclusiveBound{}
 }
 
-func numericExclusiveToBool(eb openapi3.ExclusiveBound, bound **float64) openapi3.ExclusiveBound {
+// numericExclusiveToBool converts a 3.1 numeric exclusive bound to 3.0
+// minimum/maximum + exclusive boolean. lower is true for exclusiveMinimum
+// (larger value is stricter; a tie prefers exclusive) and false for
+// exclusiveMaximum (smaller value is stricter; a tie prefers exclusive).
+// When the inclusive bound is kept, the exclusive boolean is omitted.
+func numericExclusiveToBool(eb openapi3.ExclusiveBound, bound **float64, lower bool) openapi3.ExclusiveBound {
 	if eb.Value == nil {
 		if eb.Bool != nil {
 			v := *eb.Bool
@@ -528,11 +785,27 @@ func numericExclusiveToBool(eb openapi3.ExclusiveBound, bound **float64) openapi
 		return openapi3.ExclusiveBound{}
 	}
 	v := *eb.Value
-	if bound != nil {
-		*bound = floatPtr(v)
-	}
 	t := true
-	return openapi3.ExclusiveBound{Bool: &t}
+	exclusive := openapi3.ExclusiveBound{Bool: &t}
+	if bound == nil {
+		return exclusive
+	}
+	if *bound == nil {
+		*bound = floatPtr(v)
+		return exclusive
+	}
+	inclusive := **bound
+	exclusiveWins := v == inclusive
+	if lower {
+		exclusiveWins = exclusiveWins || v > inclusive
+	} else {
+		exclusiveWins = exclusiveWins || v < inclusive
+	}
+	if exclusiveWins {
+		*bound = floatPtr(v)
+		return exclusive
+	}
+	return openapi3.ExclusiveBound{}
 }
 
 func floatPtr(v float64) *float64 {
