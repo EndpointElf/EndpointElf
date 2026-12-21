@@ -473,6 +473,68 @@ func TestConvert_MultiTypeArrayItems30(t *testing.T) {
 	})
 }
 
+func TestConvert_SingleTypeArrayRequiresItems30(t *testing.T) {
+	t.Run("array and null without items", func(t *testing.T) {
+		got, raw := convertComponent(t, &openapi3.Schema{
+			Type: &openapi3.Types{openapi3.TypeArray, openapi3.TypeNull},
+		}, Version303)
+		requireValidOpenAPI30Types(t, got)
+		require.True(t, got.Type.Is(openapi3.TypeArray))
+		require.True(t, got.Nullable)
+		require.NotNil(t, got.Items)
+		require.NotNil(t, got.Items.Value)
+		require.Nil(t, got.Items.Value.Type)
+		require.Contains(t, string(raw), "items: {}")
+		loaded := loadedComponent(t, raw)
+		requireVisitJSON(t, loaded,
+			[]any{[]any{}, []any{"a", float64(1)}, nil},
+			[]any{"x", float64(42), true, map[string]any{}},
+		)
+	})
+	t.Run("plain array without items", func(t *testing.T) {
+		got, raw := convertComponent(t, &openapi3.Schema{
+			Type: &openapi3.Types{openapi3.TypeArray},
+		}, Version303)
+		requireValidOpenAPI30Types(t, got)
+		require.True(t, got.Type.Is(openapi3.TypeArray))
+		require.False(t, got.Nullable)
+		require.NotNil(t, got.Items)
+		require.NotNil(t, got.Items.Value)
+		require.Nil(t, got.Items.Value.Type)
+		require.Contains(t, string(raw), "items: {}")
+		loaded := loadedComponent(t, raw)
+		requireVisitJSON(t, loaded,
+			[]any{[]any{}, []any{"a", float64(1)}},
+			[]any{nil, "x", float64(42), true, map[string]any{}},
+		)
+	})
+	t.Run("array with items unchanged", func(t *testing.T) {
+		got, raw := convertComponent(t, &openapi3.Schema{
+			Type:  &openapi3.Types{openapi3.TypeArray, openapi3.TypeNull},
+			Items: &openapi3.SchemaRef{Value: &openapi3.Schema{Type: &openapi3.Types{"integer"}}},
+		}, Version303)
+		requireValidOpenAPI30Types(t, got)
+		require.True(t, got.Type.Is(openapi3.TypeArray))
+		require.True(t, got.Nullable)
+		require.NotNil(t, got.Items)
+		require.True(t, got.Items.Value.Type.Is("integer"))
+		require.NotContains(t, string(raw), "items: {}")
+		loaded := loadedComponent(t, raw)
+		requireVisitJSON(t, loaded,
+			[]any{[]any{float64(1), float64(2)}, nil},
+			[]any{[]any{"x"}, "x", float64(42)},
+		)
+	})
+	t.Run("31 keeps array without items", func(t *testing.T) {
+		got, raw := convertComponent(t, &openapi3.Schema{
+			Type: &openapi3.Types{openapi3.TypeArray, openapi3.TypeNull},
+		}, Version311)
+		require.Nil(t, got.Items)
+		require.NotContains(t, string(raw), "items:")
+		require.Contains(t, string(raw), "array")
+	})
+}
+
 func TestConvert_MultiTypeArrayIntersectsExistingAnyOf30(t *testing.T) {
 	got, raw := convertComponent(t, &openapi3.Schema{
 		Type: &openapi3.Types{"string", "integer"},
@@ -749,6 +811,178 @@ func TestConvert_UnwrapNullAnyOfAdditionalProperties(t *testing.T) {
 			[]any{map[string]any{"id": 1}, map[string]any{"id": 1, "name": "x"}, nil},
 			[]any{map[string]any{"id": "nope"}, map[string]any{"name": 2}},
 		)
+	})
+}
+
+func TestWrite_BooleanAdditionalProperties(t *testing.T) {
+	t.Run("false rejects extra properties", func(t *testing.T) {
+		deny := false
+		got, raw := convertComponent(t, &openapi3.Schema{
+			Type: &openapi3.Types{"object"},
+			Properties: openapi3.Schemas{
+				"id": {Value: &openapi3.Schema{Type: &openapi3.Types{"integer"}}},
+			},
+			AdditionalProperties: openapi3.AdditionalProperties{Has: &deny},
+		}, Version303)
+		require.NotNil(t, got.AdditionalProperties.Has)
+		require.False(t, *got.AdditionalProperties.Has)
+		require.Contains(t, string(raw), "additionalProperties: false")
+		loaded := loadedComponent(t, raw)
+		requireVisitJSON(t, loaded,
+			[]any{map[string]any{}, map[string]any{"id": float64(1)}},
+			[]any{map[string]any{"id": float64(1), "extra": true}, nil, "x"},
+		)
+	})
+	t.Run("true accepts extra properties", func(t *testing.T) {
+		allow := true
+		got, raw := convertComponent(t, &openapi3.Schema{
+			Type: &openapi3.Types{"object"},
+			Properties: openapi3.Schemas{
+				"id": {Value: &openapi3.Schema{Type: &openapi3.Types{"integer"}}},
+			},
+			AdditionalProperties: openapi3.AdditionalProperties{Has: &allow},
+		}, Version303)
+		require.NotNil(t, got.AdditionalProperties.Has)
+		require.True(t, *got.AdditionalProperties.Has)
+		require.Contains(t, string(raw), "additionalProperties: true")
+		loaded := loadedComponent(t, raw)
+		requireVisitJSON(t, loaded,
+			[]any{
+				map[string]any{},
+				map[string]any{"id": float64(1)},
+				map[string]any{"id": float64(1), "extra": true},
+			},
+			[]any{nil, "x"},
+		)
+	})
+}
+
+func TestConvert_OuterTypeRejectsNullAnyOf30(t *testing.T) {
+	t.Run("object properties additionalProperties false", func(t *testing.T) {
+		deny := false
+		got, raw := convertComponent(t, &openapi3.Schema{
+			Type: &openapi3.Types{"object"},
+			Properties: openapi3.Schemas{
+				"id": {Value: &openapi3.Schema{Type: &openapi3.Types{"integer"}}},
+			},
+			AdditionalProperties: openapi3.AdditionalProperties{Has: &deny},
+			AnyOf: openapi3.SchemaRefs{
+				{Value: &openapi3.Schema{
+					Type: &openapi3.Types{"object"},
+					Properties: openapi3.Schemas{
+						"name": {Value: &openapi3.Schema{Type: &openapi3.Types{"string"}}},
+					},
+				}},
+				{Value: &openapi3.Schema{Type: &openapi3.Types{openapi3.TypeNull}}},
+			},
+		}, Version303)
+		requireValidOpenAPI30Types(t, got)
+		require.True(t, got.Type.Is("object"))
+		require.False(t, got.Nullable)
+		require.Empty(t, got.AnyOf)
+		require.NotContains(t, string(raw), "nullable: true")
+		require.Contains(t, string(raw), "additionalProperties: false")
+		loaded := loadedComponent(t, raw)
+		requireVisitJSON(t, loaded,
+			[]any{map[string]any{}, map[string]any{"id": float64(1)}},
+			[]any{
+				nil,
+				map[string]any{"id": float64(1), "name": "x"},
+				map[string]any{"name": "x"},
+				"x",
+			},
+		)
+	})
+	t.Run("object required name", func(t *testing.T) {
+		got, raw := convertComponent(t, &openapi3.Schema{
+			Type: &openapi3.Types{"object"},
+			AnyOf: openapi3.SchemaRefs{
+				{Value: &openapi3.Schema{
+					Type:     &openapi3.Types{"object"},
+					Required: []string{"name"},
+				}},
+				{Value: &openapi3.Schema{Type: &openapi3.Types{openapi3.TypeNull}}},
+			},
+		}, Version303)
+		requireValidOpenAPI30Types(t, got)
+		require.True(t, got.Type.Is("object"))
+		require.False(t, got.Nullable)
+		require.Equal(t, []string{"name"}, got.Required)
+		require.Empty(t, got.AnyOf)
+		require.NotContains(t, string(raw), "nullable: true")
+		loaded := loadedComponent(t, raw)
+		requireVisitJSON(t, loaded,
+			[]any{map[string]any{"name": "x"}, map[string]any{"name": "x", "extra": true}},
+			[]any{nil, map[string]any{}, "x"},
+		)
+	})
+	t.Run("ref branch", func(t *testing.T) {
+		doc := componentDoc(&openapi3.Schema{
+			Type: &openapi3.Types{"object"},
+			AnyOf: openapi3.SchemaRefs{
+				{Ref: "#/components/schemas/Profile"},
+				{Value: &openapi3.Schema{Type: &openapi3.Types{openapi3.TypeNull}}},
+			},
+		})
+		doc.Components.Schemas["Profile"] = &openapi3.SchemaRef{Value: &openapi3.Schema{
+			Type:     &openapi3.Types{"object"},
+			Required: []string{"name"},
+			Properties: openapi3.Schemas{
+				"name": {Value: &openapi3.Schema{Type: &openapi3.Types{"string"}}},
+			},
+		}}
+		got := convertDocument(doc, Version303)
+		raw, err := MarshalYAML(got)
+		require.NoError(t, err)
+		wrap := got.Components.Schemas["S"].Value
+		require.False(t, wrap.Nullable)
+		require.Empty(t, wrap.AnyOf)
+		require.True(t, wrap.Type.Is("object"))
+		require.Len(t, wrap.AllOf, 1)
+		require.Equal(t, "#/components/schemas/Profile", wrap.AllOf[0].Ref)
+		require.NotContains(t, string(raw), "nullable: true")
+		loaded := loadedComponent(t, raw)
+		requireVisitJSON(t, loaded,
+			[]any{map[string]any{"name": "x"}},
+			[]any{nil, map[string]any{}, "x"},
+		)
+	})
+	t.Run("multi branch drops null", func(t *testing.T) {
+		got, raw := convertComponent(t, &openapi3.Schema{
+			Type: &openapi3.Types{"object"},
+			AnyOf: openapi3.SchemaRefs{
+				{Value: &openapi3.Schema{Type: &openapi3.Types{"object"}, Required: []string{"a"}}},
+				{Value: &openapi3.Schema{Type: &openapi3.Types{"object"}, Required: []string{"b"}}},
+				{Value: &openapi3.Schema{Type: &openapi3.Types{openapi3.TypeNull}}},
+			},
+		}, Version303)
+		requireValidOpenAPI30Types(t, got)
+		require.True(t, got.Type.Is("object"))
+		require.False(t, got.Nullable)
+		require.Len(t, got.AnyOf, 2)
+		require.NotContains(t, string(raw), "nullable: true")
+		loaded := loadedComponent(t, raw)
+		requireVisitJSON(t, loaded,
+			[]any{map[string]any{"a": 1}, map[string]any{"b": 1}, map[string]any{"a": 1, "b": 1}},
+			[]any{nil, map[string]any{}, "x"},
+		)
+	})
+	t.Run("outer enum excludes null", func(t *testing.T) {
+		got, raw := convertComponent(t, &openapi3.Schema{
+			Enum: []any{"a", "b"},
+			AnyOf: openapi3.SchemaRefs{
+				{Value: &openapi3.Schema{Type: &openapi3.Types{"string"}}},
+				{Value: &openapi3.Schema{Type: &openapi3.Types{openapi3.TypeNull}}},
+			},
+		}, Version303)
+		requireValidOpenAPI30Types(t, got)
+		require.True(t, got.Type.Is("string"))
+		require.False(t, got.Nullable)
+		require.Equal(t, []any{"a", "b"}, got.Enum)
+		require.Empty(t, got.AnyOf)
+		require.NotContains(t, string(raw), "nullable: true")
+		loaded := loadedComponent(t, raw)
+		requireVisitJSON(t, loaded, []any{"a", "b"}, []any{nil, "c", float64(1)})
 	})
 }
 

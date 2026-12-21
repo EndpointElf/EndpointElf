@@ -376,6 +376,9 @@ func convertTypesTo30(s *openapi3.Schema) *openapi3.Schema {
 	}
 	if len(rest) == 1 {
 		s.Type = &openapi3.Types{rest[0]}
+		if rest[0] == openapi3.TypeArray && s.Items == nil {
+			s.Items = emptySchemaRef()
+		}
 		return s
 	}
 	intersectTypeUnion30(s, scalarTypeAnyOf(rest, hadNull, s))
@@ -471,8 +474,12 @@ func unwrapNullAnyOfRef(s *openapi3.Schema) (*openapi3.SchemaRef, bool) {
 		return nil, false
 	}
 	if other.Ref != "" {
+		allowNull := !outerRejectsNull(s)
 		if schemaHasSiblings(s) {
-			return &openapi3.SchemaRef{Value: wrapNullableAnyOf30(&openapi3.SchemaRef{Ref: other.Ref}, s)}, true
+			return &openapi3.SchemaRef{Value: wrapUnwrappedAnyOf30(&openapi3.SchemaRef{Ref: other.Ref}, s, allowNull)}, true
+		}
+		if !allowNull {
+			return &openapi3.SchemaRef{Ref: other.Ref}, true
 		}
 		return &openapi3.SchemaRef{
 			Ref:   other.Ref,
@@ -501,6 +508,9 @@ func unwrapNullAnyOfSchema(s *openapi3.Schema) (*openapi3.Schema, bool) {
 	if len(rest) == 0 {
 		out := *s
 		out.AnyOf = nil
+		if outerRejectsNull(s) {
+			return &out, true
+		}
 		return representNullType30(&out), true
 	}
 	if len(rest) == 1 && rest[0] != nil && rest[0].Ref != "" {
@@ -512,6 +522,10 @@ func unwrapNullAnyOfSchema(s *openapi3.Schema) (*openapi3.Schema, bool) {
 	}
 	if len(rest) > 0 {
 		out := *s
+		if outerRejectsNull(s) {
+			out.AnyOf = rest
+			return &out, true
+		}
 		out.AnyOf = nullableAnyOfBranches(rest)
 		out.Nullable = true
 		return &out, true
@@ -651,11 +665,15 @@ func mergeUnwrappedSchema(inner, outer *openapi3.Schema) *openapi3.Schema {
 	if outer == nil {
 		return nullableMergedSchema(inner)
 	}
+	allowNull := !outerRejectsNull(outer)
 	if unwrapConstraintsConflict(inner, outer) {
 		innerCopy := *inner
-		return wrapNullableAnyOf30(&openapi3.SchemaRef{Value: &innerCopy}, outer)
+		return wrapUnwrappedAnyOf30(&openapi3.SchemaRef{Value: &innerCopy}, outer, allowNull)
 	}
 	fillSchemaIfUnset(inner, outer)
+	if !allowNull {
+		return inner
+	}
 	return nullableMergedSchema(inner)
 }
 
@@ -673,34 +691,66 @@ func nullableMergedSchema(s *openapi3.Schema) *openapi3.Schema {
 	return s
 }
 
-// wrapNullableAnyOf30 produces a 3.0.3-valid nullable union:
+func wrapNullableAnyOf30(inner *openapi3.SchemaRef, outer *openapi3.Schema) *openapi3.Schema {
+	return wrapUnwrappedAnyOf30(inner, outer, true)
+}
+
+// wrapUnwrappedAnyOf30 intersects inner with outer keywords. When allowNull is
+// true the result is a 3.0.3-valid nullable union:
 //
 //	anyOf:
 //	  - {outer keywords, allOf: [inner]}  // or inner if outer has no other keywords
 //	  - {enum: [null], nullable: true}
 //
-// A bare $ref cannot sit beside sibling keywords; inner stays inside allOf
-// when outer still has keywords after AnyOf/Nullable are stripped.
-func wrapNullableAnyOf30(inner *openapi3.SchemaRef, outer *openapi3.Schema) *openapi3.Schema {
+// When allowNull is false the unreachable null alternative is dropped and the
+// non-null intersection is returned directly. A bare $ref cannot sit beside
+// sibling keywords; inner stays inside allOf when outer still has keywords
+// after AnyOf/Nullable are stripped.
+func wrapUnwrappedAnyOf30(inner *openapi3.SchemaRef, outer *openapi3.Schema, allowNull bool) *openapi3.Schema {
 	if inner == nil {
 		inner = emptySchemaRef()
 	}
-	nullBranch := nullEnumRef30()
 	if outer == nil || !schemaHasSiblings(outer) {
+		if !allowNull {
+			if inner.Ref == "" && inner.Value != nil {
+				return inner.Value
+			}
+			return &openapi3.Schema{AllOf: openapi3.SchemaRefs{inner}}
+		}
 		return &openapi3.Schema{
-			AnyOf: openapi3.SchemaRefs{inner, nullBranch},
+			AnyOf: openapi3.SchemaRefs{inner, nullEnumRef30()},
 		}
 	}
 	nonNull := *outer
 	nonNull.AnyOf = nil
 	nonNull.Nullable = false
 	nonNull.AllOf = append(openapi3.SchemaRefs{inner}, nonNull.AllOf...)
+	if !allowNull {
+		return &nonNull
+	}
 	return &openapi3.Schema{
 		AnyOf: openapi3.SchemaRefs{
 			{Value: &nonNull},
-			nullBranch,
+			nullEnumRef30(),
 		},
 	}
+}
+
+// outerRejectsNull reports whether s itself forbids null, so a nested
+// {type: "null"} anyOf branch is unreachable. A typed schema that does not
+// include null (and is not nullable) rejects null; an enum that does not
+// list null does too.
+func outerRejectsNull(s *openapi3.Schema) bool {
+	if s == nil || s.Nullable {
+		return false
+	}
+	if s.Type != nil && len(*s.Type) > 0 && !s.Type.IncludesNull() {
+		return true
+	}
+	if len(s.Enum) > 0 && !enumContainsNil(s.Enum) {
+		return true
+	}
+	return false
 }
 
 // unwrapConstraintsConflict reports whether inner and outer both set the same

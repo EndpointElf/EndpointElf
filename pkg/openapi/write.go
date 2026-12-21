@@ -498,6 +498,8 @@ func schemaNode(s *openapi3.Schema) *yaml.Node {
 	}
 	if s.AdditionalProperties.Schema != nil {
 		put(n, "additionalProperties", schemaRefNode(s.AdditionalProperties.Schema))
+	} else if s.AdditionalProperties.Has != nil {
+		put(n, "additionalProperties", boolNode(*s.AdditionalProperties.Has))
 	}
 	if len(s.AllOf) > 0 {
 		put(n, "allOf", schemaRefsNode(s.AllOf))
