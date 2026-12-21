@@ -26,6 +26,8 @@ endpointelf update ./cmd/api
 endpointelf update -o api.yaml -engine gorilla ./pkg/server
 endpointelf update --base existing.yaml --output api.yaml .
 endpointelf update --openapi-version 3.1.1 ./cmd/api
+endpointelf update --format typespec ./cmd/api
+endpointelf update -o api.tsp ./cmd/api
 ```
 
 `update` writes `openapi.yaml` in the current directory unless `-o`/`outputPath` is set.
@@ -36,6 +38,13 @@ Output is OpenAPI 3.0.3 by default. Pass `--openapi-version 3.1.1` (or `3.1`) to
 OpenAPI 3.1.1. Re-running `update` on a 3.1 document keeps 3.1.1 unless you explicitly
 select 3.0.3.
 
+To emit TypeSpec instead of OpenAPI, pass `--format typespec` (or `--output.format typespec`,
+or `outputFormat: typespec` in the config). When no format is set and `-o` ends in `.tsp`,
+TypeSpec is selected automatically. TypeSpec's default output path is `main.tsp`.
+`--openapi-version` applies only to OpenAPI output and cannot be combined with TypeSpec.
+The generated file uses `@typespec/http`; compile it with `tsp compile main.tsp` after
+installing `@typespec/compiler` and `@typespec/http`.
+
 ### Config file
 
 `endpointelf.yaml` (or `ENDPOINTELF_CONFIG`):
@@ -45,6 +54,7 @@ baseDocument: existing.yaml
 outputPath: api.yaml
 engine: auto   # auto | stdlib | gorilla | gin | chi | httprouter
 openapiVersion: 3.0.3  # 3.0.3 (default) or 3.1.1; aliases 3.0 and 3.1
+outputFormat: openapi  # openapi (default) or typespec
 
 # Directories to skip, relative to the analyzed path (prefixes or globs).
 excludePaths: []
