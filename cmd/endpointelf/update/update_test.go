@@ -580,10 +580,14 @@ func TestLooksLikeTypeSpecSource(t *testing.T) {
 		{"block comment then namespace", "/* header */\nnamespace X;\n", true},
 		{"BOM namespace", "\ufeffnamespace X;\n", true},
 		{"suppress then model", "#suppress \"foo\"\nmodel Pet {}\n", true},
+		{"many suppress then model", strings.Repeat("#suppress \"deprecated\"\n", 9) + "model Pet {}\n", true},
+		{"const", "const Limit = 10;\n", true},
+		{"extern", "extern dec tag(target: unknown);\n", true},
 		{"openapi yaml", "openapi: 3.0.3\ninfo:\n  title: API\n", false},
 		{"swagger yaml", "swagger: \"2.0\"\ninfo:\n  title: API\n", false},
 		{"info first", "info:\n  title: API\npaths: {}\n", false},
 		{"paths first", "paths: {}\nopenapi: 3.0.3\n", false},
+		{"tags first using in block scalar", tagsFirstOpenAPIYAML, false},
 		{"json object", "{\n  \"openapi\": \"3.0.3\",\n  \"info\": {\"title\": \"API\", \"version\": \"1.0.0\"}\n}\n", false},
 		{"json compact", `{"openapi":"3.0.3","info":{"title":"API"}}`, false},
 		{"comment then openapi", "/*\n * Copyright\n */\nopenapi: 3.0.3\n", false},
@@ -624,6 +628,58 @@ func TestImplicitOpenAPIBase_JSONAtTspPath(t *testing.T) {
 	path := filepath.Join(dir, "api.tsp")
 	require.NoError(t, os.WriteFile(path, []byte(`{"openapi":"3.0.3","info":{"title":"API","version":"1.0.0"},"paths":{}}`), 0o644))
 	require.Equal(t, path, implicitOpenAPIBase(path))
+}
+
+func TestImplicitOpenAPIBase_TagsFirstUsingInBlockScalar(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "openapi.yaml")
+	require.NoError(t, os.WriteFile(path, []byte(tagsFirstOpenAPIYAML), 0o644))
+	require.Equal(t, path, implicitOpenAPIBase(path))
+}
+
+func TestImplicitOpenAPIBase_ManySuppressDirectives(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	tsp := filepath.Join(dir, "api.tsp")
+	src := strings.Repeat("#suppress \"deprecated\"\n", 9) + "model Pet {}\n"
+	require.NoError(t, os.WriteFile(tsp, []byte(src), 0o644))
+	require.Equal(t, "", implicitOpenAPIBase(tsp))
+}
+
+const tagsFirstOpenAPIYAML = `tags:
+  - name: pets
+    description: |
+      using this API
+openapi: 3.0.3
+info: {title: API, version: 1.0.0}
+paths:
+  /legacy:
+    get:
+      operationId: getLegacy
+      responses:
+        "200":
+          description: ok
+`
+
+func TestRun_OpenAPIFormatPreservesTagsFirstBaseOnlyRoute(t *testing.T) {
+	src := filepath.Join("..", "..", "..", "pkg", "extract", "testdata", "stdlib", "basic")
+	dir := t.TempDir()
+	out := filepath.Join(dir, "openapi.yaml")
+	require.NoError(t, os.WriteFile(out, []byte(tagsFirstOpenAPIYAML), 0o644))
+
+	err := Run([]string{src}, Options{
+		Config: endpointelf.Config{OutputPath: out, OutputFormat: "openapi", Engine: "stdlib"},
+		Logger: syncbuf.NewTestLogger(),
+	})
+	require.NoError(t, err)
+	raw, err := os.ReadFile(out)
+	require.NoError(t, err)
+	text := string(raw)
+	require.Contains(t, text, "openapi:")
+	require.Contains(t, text, "/legacy:")
+	require.Contains(t, text, "getLegacy")
+	require.Contains(t, text, "/home:")
 }
 
 func TestRun_OpenAPIFormatSkipsHeaderlessTypeSpecAtTspPath(t *testing.T) {

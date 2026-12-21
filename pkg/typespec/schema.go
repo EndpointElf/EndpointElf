@@ -1337,6 +1337,7 @@ func (g *generator) identIsModelOperand(emitted string) bool {
 		return true
 	}
 	if g.visitingIdent[emitted] {
+		g.cycleCuts++
 		return false
 	}
 	g.visitingIdent[emitted] = true
@@ -1362,7 +1363,9 @@ func (g *generator) componentDeclIsModel(ref *openapi3.SchemaRef) (isModel bool,
 	s := ref.Value
 	if g.visiting[s] > 0 {
 		// Currently rendering this schema; renderSchema would return
-		// unknown. Do not cache that as the component's classification.
+		// unknown. Count a cycle cut so exprShape/schemaShape do not
+		// cache the truncated result as complete.
+		g.cycleCuts++
 		return false, false
 	}
 	return g.isModelExpr(g.renderSchema(s)), true

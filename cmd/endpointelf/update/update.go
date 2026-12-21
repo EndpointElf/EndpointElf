@@ -13,6 +13,7 @@ import (
 	"github.com/EndpointElf/EndpointElf/pkg/openapi"
 	"github.com/EndpointElf/EndpointElf/pkg/typespec"
 	"github.com/getkin/kin-openapi/openapi3"
+	"gopkg.in/yaml.v3"
 )
 
 type Options struct {
@@ -177,6 +178,12 @@ func implicitOpenAPIBase(path string) string {
 func looksLikeTypeSpecSource(data []byte) bool {
 	s := strings.TrimSpace(string(data))
 	s = strings.TrimPrefix(s, "\ufeff")
+	// OpenAPI YAML can place `openapi` after a block scalar that contains
+	// TypeSpec-like tokens such as `using`; classify a parsed OpenAPI root
+	// before statement heuristics.
+	if looksLikeOpenAPIDocument([]byte(s)) {
+		return false
+	}
 	inBlock := false
 	meaningful := 0
 	const maxMeaningful = 8
@@ -207,6 +214,11 @@ func looksLikeTypeSpecSource(data []byte) bool {
 				line = strings.TrimSpace(rest[idx+2:])
 				continue
 			}
+			if strings.HasPrefix(line, "#") {
+				// TypeSpec directives (#suppress, #deprecated) do not
+				// count toward maxMeaningful.
+				break
+			}
 			if looksLikeOpenAPIContent(line) {
 				return false
 			}
@@ -226,6 +238,33 @@ func looksLikeTypeSpecSource(data []byte) bool {
 func isTypeSpecFilenameDirective(line string) bool {
 	rest := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "//"))
 	return strings.HasPrefix(rest, "@filename")
+}
+
+func looksLikeOpenAPIDocument(data []byte) bool {
+	var doc yaml.Node
+	if err := yaml.Unmarshal(data, &doc); err != nil {
+		return false
+	}
+	n := &doc
+	if n.Kind == yaml.DocumentNode {
+		if len(n.Content) == 0 {
+			return false
+		}
+		n = n.Content[0]
+	}
+	if n.Kind != yaml.MappingNode {
+		return false
+	}
+	for i := 0; i+1 < len(n.Content); i += 2 {
+		key := n.Content[i]
+		if key.Kind != yaml.ScalarNode {
+			continue
+		}
+		if key.Value == "openapi" || key.Value == "swagger" {
+			return true
+		}
+	}
+	return false
 }
 
 func looksLikeOpenAPIContent(line string) bool {
@@ -249,6 +288,7 @@ func looksLikeTypeSpecStmt(line string) bool {
 	for _, kw := range []string{
 		"import", "using", "namespace", "model", "interface",
 		"alias", "enum", "scalar", "op", "union",
+		"const", "extern",
 	} {
 		if line == kw {
 			return true

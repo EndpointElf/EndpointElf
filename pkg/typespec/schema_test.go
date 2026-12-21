@@ -967,6 +967,61 @@ func twoWayRequiredUnion(a, b string, aSchema, bSchema *openapi3.Schema) *openap
 	}}
 }
 
+func TestSchemaCyclicAllOfShapeCacheRetainsRequiredOnLaterDecl(t *testing.T) {
+	t.Parallel()
+	obj := func(required []string, props ...string) *openapi3.Schema {
+		s := &openapi3.Schema{
+			Type:       &openapi3.Types{openapi3.TypeObject},
+			Properties: openapi3.Schemas{},
+			Required:   required,
+		}
+		for _, p := range props {
+			s.Properties[p] = &openapi3.SchemaRef{Value: openapi3.NewStringSchema()}
+		}
+		return s
+	}
+	doc := &openapi3.T{
+		Info: &openapi3.Info{Title: "S"},
+		Components: &openapi3.Components{
+			Schemas: openapi3.Schemas{
+				"A": {Value: &openapi3.Schema{
+					AllOf: openapi3.SchemaRefs{
+						{Ref: "#/components/schemas/B"},
+						{Value: obj([]string{"a", "b"}, "a", "b")},
+					},
+				}},
+				"B": {Value: &openapi3.Schema{
+					AllOf: openapi3.SchemaRefs{
+						{Ref: "#/components/schemas/A"},
+						{Value: obj([]string{"b"}, "b")},
+					},
+				}},
+				"D": {Value: &openapi3.Schema{
+					AllOf: openapi3.SchemaRefs{
+						{Ref: "#/components/schemas/B"},
+						{Value: obj([]string{"b"}, "b")},
+					},
+				}},
+			},
+		},
+	}
+	got, err := Marshal(doc)
+	require.NoError(t, err)
+	text := string(got)
+	require.Less(t, strings.Index(text, "alias A"), strings.Index(text, "alias B"))
+	require.Less(t, strings.Index(text, "alias B"), strings.Index(text, "alias D"))
+	dLine := ""
+	for _, line := range strings.Split(text, "\n") {
+		if strings.HasPrefix(line, "alias D = ") {
+			dLine = line
+			break
+		}
+	}
+	require.NotEmpty(t, dLine, "missing alias D in:\n%s", text)
+	require.Contains(t, dLine, "a: string")
+	require.NotContains(t, dLine, "a?:")
+}
+
 func TestSchemaCyclicComponentRefInComposition(t *testing.T) {
 	t.Parallel()
 	doc := compositionDoc(map[string]*openapi3.SchemaRef{
