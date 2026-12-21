@@ -607,7 +607,7 @@ func (g *generator) intersectExprs(parts []string) string {
 		return joinUnion(dropped)
 	}
 	if _, ok := cartesianComboCount(groups); !ok {
-		return g.mergeModelExprs(flattenExprGroups(groups))
+		return g.renderBoundedIntersect(groups)
 	}
 	combos := [][]string{{}}
 	for _, grp := range groups {
@@ -645,16 +645,128 @@ func cartesianComboCount(groups [][]string) (int, bool) {
 	return n, true
 }
 
-func flattenExprGroups(groups [][]string) []string {
-	var out []string
+// renderBoundedIntersect over-approximates an allOf intersection whose
+// Cartesian product would exceed maxIntersectCombos. Each union group is
+// merged as a union first (a property is required only when every
+// alternative requires it), then those per-group shapes are intersected.
+// The result is a single anonymous model; the Cartesian product is not
+// expanded.
+func (g *generator) renderBoundedIntersect(groups [][]string) string {
+	shapes := make([]modelShape, 0, len(groups))
 	for _, grp := range groups {
-		out = append(out, grp...)
+		if len(grp) == 0 {
+			continue
+		}
+		if len(grp) == 1 {
+			shapes = append(shapes, g.exprShape(grp[0]))
+			continue
+		}
+		alts := make([]modelShape, len(grp))
+		for i, m := range grp {
+			alts[i] = g.exprShape(m)
+		}
+		shapes = append(shapes, unionMergeShapes(alts))
 	}
-	return compactParts(out)
+	merged := g.mergeShapes(shapes)
+	if !merged.ok {
+		return unknownType
+	}
+	return renderModelShape(merged)
 }
 
-func (g *generator) mergeModelExprs(exprs []string) string {
-	return g.renderIntersectCombo(exprs)
+// unionMergeShapes over-approximates a union of model shapes. A property is
+// required only if it is present and required in every alternative; otherwise
+// it is optional. Differing property types become a union (or unknown).
+func unionMergeShapes(shapes []modelShape) modelShape {
+	out := modelShape{ok: true}
+	n := len(shapes)
+	if n == 0 {
+		return out
+	}
+	type acc struct {
+		name     string
+		present  int
+		required int
+		types    []string
+	}
+	byName := map[string]int{}
+	var accs []acc
+	anyUnknown := false
+	for _, sh := range shapes {
+		if !sh.ok {
+			anyUnknown = true
+			continue
+		}
+		seen := map[string]struct{}{}
+		for _, p := range sh.props {
+			id := ident(p.name)
+			if _, dup := seen[id]; dup {
+				continue
+			}
+			seen[id] = struct{}{}
+			if i, exists := byName[id]; exists {
+				a := &accs[i]
+				a.present++
+				if p.required {
+					a.required++
+				}
+				a.types = append(a.types, p.typ)
+				continue
+			}
+			req := 0
+			if p.required {
+				req = 1
+			}
+			byName[id] = len(accs)
+			accs = append(accs, acc{
+				name:     p.name,
+				present:  1,
+				required: req,
+				types:    []string{p.typ},
+			})
+		}
+		out.records = append(out.records, sh.records...)
+	}
+	if anyUnknown {
+		out.records = append(out.records, unknownType)
+	}
+	for _, a := range accs {
+		out.props = append(out.props, propDecl{
+			name:     a.name,
+			required: a.present == n && a.required == n,
+			typ:      unionPropTypes(a.types),
+		})
+	}
+	if len(out.props) == 0 && len(compactParts(out.records)) == 0 && anyUnknown {
+		out.records = []string{unknownType}
+	}
+	return out
+}
+
+func unionPropTypes(types []string) string {
+	var parts []string
+	var walk func(string)
+	walk = func(t string) {
+		t = unwrapParens(strings.TrimSpace(t))
+		if t == "" {
+			return
+		}
+		if isTopLevelUnion(t) {
+			for _, p := range splitTopLevel(t, '|') {
+				walk(p)
+			}
+			return
+		}
+		parts = append(parts, t)
+	}
+	for _, t := range types {
+		walk(t)
+	}
+	parts = compactParts(parts)
+	if len(parts) == 0 {
+		return unknownType
+	}
+	return joinUnion(parts)
 }
 
 func (g *generator) renderIntersectCombo(operands []string) string {

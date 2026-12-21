@@ -628,6 +628,117 @@ func TestSchemaAllOfManyUnionsBounded(t *testing.T) {
 	compileTSP(t, got)
 }
 
+func TestSchemaAllOfManyRequiredUnionsOverApprox(t *testing.T) {
+	t.Parallel()
+	allOf := openapi3.SchemaRefs{
+		{Value: &openapi3.Schema{
+			Type: &openapi3.Types{openapi3.TypeObject},
+			Properties: openapi3.Schemas{
+				"id": {Value: openapi3.NewStringSchema()},
+			},
+			Required: []string{"id"},
+		}},
+	}
+	for i := 0; i < 7; i++ {
+		a := fmt.Sprintf("a%d", i)
+		b := fmt.Sprintf("b%d", i)
+		allOf = append(allOf, twoWayRequiredUnion(a, b, openapi3.NewStringSchema(), openapi3.NewStringSchema()))
+	}
+	doc := schemaDoc("WideReq", &openapi3.Schema{AllOf: allOf})
+	got, err := Marshal(doc)
+	require.NoError(t, err)
+	text := string(got)
+	require.Contains(t, text, "id: ")
+	require.NotContains(t, text, "id?: ")
+	for i := 0; i < 7; i++ {
+		require.Contains(t, text, fmt.Sprintf("a%d?: ", i))
+		require.Contains(t, text, fmt.Sprintf("b%d?: ", i))
+		require.NotContains(t, text, fmt.Sprintf("a%d: ", i))
+		require.NotContains(t, text, fmt.Sprintf("b%d: ", i))
+	}
+	compileTSP(t, got)
+}
+
+func TestSchemaAllOfManyUnionsSharedRequiredProp(t *testing.T) {
+	t.Parallel()
+	allOf := openapi3.SchemaRefs{
+		{Value: &openapi3.Schema{
+			AnyOf: openapi3.SchemaRefs{
+				{Value: &openapi3.Schema{
+					Type: &openapi3.Types{openapi3.TypeObject},
+					Properties: openapi3.Schemas{
+						"common": {Value: openapi3.NewStringSchema()},
+						"left":   {Value: openapi3.NewStringSchema()},
+					},
+					Required: []string{"common", "left"},
+				}},
+				{Value: &openapi3.Schema{
+					Type: &openapi3.Types{openapi3.TypeObject},
+					Properties: openapi3.Schemas{
+						"common": {Value: openapi3.NewStringSchema()},
+						"right":  {Value: openapi3.NewStringSchema()},
+					},
+					Required: []string{"common", "right"},
+				}},
+			},
+		}},
+	}
+	for i := 0; i < 6; i++ {
+		allOf = append(allOf, twoWayRequiredUnion(
+			fmt.Sprintf("a%d", i), fmt.Sprintf("b%d", i),
+			openapi3.NewStringSchema(), openapi3.NewStringSchema(),
+		))
+	}
+	doc := schemaDoc("SharedReq", &openapi3.Schema{AllOf: allOf})
+	got, err := Marshal(doc)
+	require.NoError(t, err)
+	text := string(got)
+	require.Contains(t, text, "common: ")
+	require.NotContains(t, text, "common?: ")
+	require.Contains(t, text, "left?: ")
+	require.Contains(t, text, "right?: ")
+	require.NotContains(t, text, "left: ")
+	require.NotContains(t, text, "right: ")
+	compileTSP(t, got)
+}
+
+func TestSchemaAllOfManyUnionsSharedPropTypeUnion(t *testing.T) {
+	t.Parallel()
+	allOf := openapi3.SchemaRefs{
+		twoWayRequiredUnion("x", "x", openapi3.NewStringSchema(), openapi3.NewIntegerSchema()),
+	}
+	for i := 0; i < 6; i++ {
+		allOf = append(allOf, twoWayRequiredUnion(
+			fmt.Sprintf("a%d", i), fmt.Sprintf("b%d", i),
+			openapi3.NewStringSchema(), openapi3.NewStringSchema(),
+		))
+	}
+	doc := schemaDoc("TypeUnion", &openapi3.Schema{AllOf: allOf})
+	got, err := Marshal(doc)
+	require.NoError(t, err)
+	text := string(got)
+	require.Contains(t, text, "x: string | int32")
+	require.NotContains(t, text, "x?: ")
+	compileTSP(t, got)
+}
+
+func twoWayRequiredUnion(a, b string, aSchema, bSchema *openapi3.Schema) *openapi3.SchemaRef {
+	return &openapi3.SchemaRef{Value: &openapi3.Schema{
+		AnyOf: openapi3.SchemaRefs{
+			{Value: &openapi3.Schema{
+				Type:       &openapi3.Types{openapi3.TypeObject},
+				Properties: openapi3.Schemas{a: {Value: aSchema}},
+				Required:   []string{a},
+			}},
+			{Value: &openapi3.Schema{
+				Type:       &openapi3.Types{openapi3.TypeObject},
+				Properties: openapi3.Schemas{b: {Value: bSchema}},
+				Required:   []string{b},
+			}},
+		},
+	}}
+}
+
 func TestSchemaCyclicComponentRefInComposition(t *testing.T) {
 	t.Parallel()
 	doc := compositionDoc(map[string]*openapi3.SchemaRef{
