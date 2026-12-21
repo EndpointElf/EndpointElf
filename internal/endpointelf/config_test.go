@@ -33,6 +33,20 @@ engine: gorilla
 	require.Equal(t, "gorilla", cfg.Engine)
 }
 
+func TestConfigFromFile_OpenAPIVersion(t *testing.T) {
+	isolateLicenseSources(t)
+	dir := t.TempDir()
+	path := filepath.Join(dir, "endpointelf.yaml")
+	require.NoError(t, os.WriteFile(path, []byte(`
+outputPath: api.yaml
+openapiVersion: 3.1.1
+`), 0o644))
+
+	cfg, err := ConfigFromFile(path)
+	require.NoError(t, err)
+	require.Equal(t, "3.1.1", cfg.OpenAPIVersion)
+}
+
 func TestConfigFromFile_ExcludeIncludePaths(t *testing.T) {
 	isolateLicenseSources(t)
 	dir := t.TempDir()

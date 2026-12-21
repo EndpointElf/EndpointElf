@@ -3,6 +3,7 @@ package openapi
 import (
 	"bytes"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -52,7 +53,7 @@ func MarshalYAML(doc *openapi3.T) ([]byte, error) {
 
 func documentNode(doc *openapi3.T) *yaml.Node {
 	n := mapping()
-	put(n, "openapi", scalar(firstNonEmpty(doc.OpenAPI, "3.0.3")))
+	put(n, "openapi", scalar(firstNonEmpty(doc.OpenAPI, Version303)))
 	if doc.Info != nil {
 		put(n, "info", infoNode(doc.Info))
 	}
@@ -451,6 +452,18 @@ func schemaNode(s *openapi3.Schema) *yaml.Node {
 	if s.Pattern != "" {
 		put(n, "pattern", scalar(s.Pattern))
 	}
+	if s.Min != nil {
+		put(n, "minimum", floatNode(*s.Min))
+	}
+	if nmin := exclusiveBoundNode(s.ExclusiveMin); nmin != nil {
+		put(n, "exclusiveMinimum", nmin)
+	}
+	if s.Max != nil {
+		put(n, "maximum", floatNode(*s.Max))
+	}
+	if nmax := exclusiveBoundNode(s.ExclusiveMax); nmax != nil {
+		put(n, "exclusiveMaximum", nmax)
+	}
 	if s.Nullable {
 		put(n, "nullable", boolNode(true))
 	}
@@ -482,7 +495,41 @@ func schemaNode(s *openapi3.Schema) *yaml.Node {
 	if s.AdditionalProperties.Schema != nil {
 		put(n, "additionalProperties", schemaRefNode(s.AdditionalProperties.Schema))
 	}
+	if len(s.AllOf) > 0 {
+		put(n, "allOf", schemaRefsNode(s.AllOf))
+	}
+	if len(s.AnyOf) > 0 {
+		put(n, "anyOf", schemaRefsNode(s.AnyOf))
+	}
+	if len(s.OneOf) > 0 {
+		put(n, "oneOf", schemaRefsNode(s.OneOf))
+	}
 	return n
+}
+
+func schemaRefsNode(refs openapi3.SchemaRefs) *yaml.Node {
+	seq := sequence()
+	for _, r := range refs {
+		seq.Content = append(seq.Content, schemaRefNode(r))
+	}
+	return seq
+}
+
+func exclusiveBoundNode(eb openapi3.ExclusiveBound) *yaml.Node {
+	if eb.Value != nil {
+		return floatNode(*eb.Value)
+	}
+	if eb.Bool != nil {
+		return boolNode(*eb.Bool)
+	}
+	return nil
+}
+
+func floatNode(v float64) *yaml.Node {
+	if !math.IsNaN(v) && !math.IsInf(v, 0) && v == float64(int64(v)) {
+		return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!int", Value: strconv.FormatInt(int64(v), 10)}
+	}
+	return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!float", Value: strconv.FormatFloat(v, 'g', -1, 64)}
 }
 
 func componentsNode(c *openapi3.Components) *yaml.Node {

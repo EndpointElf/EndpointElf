@@ -31,7 +31,7 @@ func FromReader(r io.Reader) (*openapi3.T, error) {
 
 func emptyDocument() *openapi3.T {
 	return &openapi3.T{
-		OpenAPI: "3.0.3",
+		OpenAPI: Version303,
 		Info: &openapi3.Info{
 			Title:   "API",
 			Version: "1.0.0",

@@ -36,7 +36,7 @@ func FromSpecWithOptions(spec *extract.Spec, maxOperations int) GenerateResult {
 	}
 
 	doc := &openapi3.T{
-		OpenAPI: "3.0.3",
+		OpenAPI: Version303,
 		Info: &openapi3.Info{
 			Title:   title,
 			Version: version,
@@ -555,7 +555,13 @@ func schemaRef(s *extract.Schema) *openapi3.SchemaRef {
 		return &openapi3.SchemaRef{Value: openapi3.NewSchema()}
 	}
 	if s.Ref != "" {
-		return &openapi3.SchemaRef{Ref: componentRef(s.Ref)}
+		ref := &openapi3.SchemaRef{Ref: componentRef(s.Ref)}
+		if s.Nullable {
+			// Preserve nullability for 3.1 conversion. The YAML writer still
+			// emits a bare $ref in 3.0 mode, matching existing fixtures.
+			ref.Value = &openapi3.Schema{Nullable: true}
+		}
+		return ref
 	}
 	return &openapi3.SchemaRef{Value: toOpenAPISchema(s)}
 }

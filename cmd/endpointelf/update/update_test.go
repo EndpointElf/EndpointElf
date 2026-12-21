@@ -76,6 +76,39 @@ func TestRun_GorillaAndMerge(t *testing.T) {
 	_ = edited
 }
 
+func TestRun_OpenAPIVersion(t *testing.T) {
+	src := filepath.Join("..", "..", "..", "pkg", "openapi", "testdata", "e2e", "stdlib", "nullable")
+
+	t.Run("alias 3.0", func(t *testing.T) {
+		dir := t.TempDir()
+		out := filepath.Join(dir, "openapi.yaml")
+		err := Run([]string{src}, Options{
+			Config: endpointelf.Config{OutputPath: out, Engine: "stdlib", OpenAPIVersion: "  3.0  "},
+			Logger: syncbuf.NewTestLogger(),
+		})
+		require.NoError(t, err)
+		raw, err := os.ReadFile(out)
+		require.NoError(t, err)
+		require.Contains(t, string(raw), "openapi: 3.0.3")
+		require.Contains(t, string(raw), "nullable: true")
+	})
+
+	t.Run("invalid does not write", func(t *testing.T) {
+		dir := t.TempDir()
+		out := filepath.Join(dir, "openapi.yaml")
+		require.NoError(t, os.WriteFile(out, []byte("sentinel\n"), 0o644))
+		err := Run([]string{src}, Options{
+			Config: endpointelf.Config{OutputPath: out, Engine: "stdlib", OpenAPIVersion: "3.1.0"},
+			Logger: syncbuf.NewTestLogger(),
+		})
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "unsupported OpenAPI version")
+		raw, err := os.ReadFile(out)
+		require.NoError(t, err)
+		require.Equal(t, "sentinel\n", string(raw))
+	})
+}
+
 func TestRun_NoDirs(t *testing.T) {
 	err := Run(nil, Options{})
 	require.Error(t, err)
