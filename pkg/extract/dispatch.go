@@ -62,20 +62,71 @@ func isCatchAllOrPrefix(path string) bool {
 	return strings.HasSuffix(path, "/")
 }
 
-// dispatchPathAllowed reports whether a reconstructed public arm path can
+// applyDispatchPath reports whether a reconstructed public arm path can
 // actually be received by the enclosing registration (HandleFunc prefix,
 // gorilla PathPrefix, or raw mount). Absolute request paths are not rewritten
-// by prepending the registration path.
-func dispatchPathAllowed(publicPath, registeredPath, framework string) bool {
+// by prepending the registration path. Parameterized gorilla PathPrefix
+// templates rewrite matched variable segments back onto the template so joined
+// prefixes and path parameters are preserved.
+func applyDispatchPath(publicPath, registeredPath, framework string) (string, bool) {
 	if publicPath == "" || registeredPath == "" || registeredPath == "/" {
-		return true
+		return publicPath, true
 	}
 	if framework == FrameworkGorilla {
-		// gorilla mux PathPrefix is a plain strings.HasPrefix match; it does
-		// not require a slash boundary, so PathPrefix("/api") matches "/apix".
-		return strings.HasPrefix(publicPath, registeredPath)
+		return gorillaPrefixMatch(publicPath, registeredPath)
 	}
-	return pathReachableUnderMount(publicPath, registeredPath)
+	if pathReachableUnderMount(publicPath, registeredPath) {
+		return publicPath, true
+	}
+	return "", false
+}
+
+// gorillaPrefixMatch implements gorilla mux PathPrefix reachability.
+// A literal prefix is strings.HasPrefix with no slash boundary, so
+// PathPrefix("/api") matches "/apix". A template treats {name} and
+// {name:regex} as one path segment; the unmatched suffix is joined back
+// onto the template.
+func gorillaPrefixMatch(publicPath, tmpl string) (string, bool) {
+	if !strings.Contains(tmpl, "{") {
+		if strings.HasPrefix(publicPath, tmpl) {
+			return publicPath, true
+		}
+		return "", false
+	}
+	rest, ok := consumeGorillaPrefixTemplate(publicPath, tmpl)
+	if !ok {
+		return "", false
+	}
+	if rest == "" || rest == "/" {
+		return tmpl, true
+	}
+	return joinPaths(tmpl, rest), true
+}
+
+func consumeGorillaPrefixTemplate(public, tmpl string) (rest string, ok bool) {
+	i, j := 0, 0
+	for j < len(tmpl) {
+		if tmpl[j] == '{' {
+			end := scanParamEnd(tmpl, j)
+			if end < 0 {
+				return "", false
+			}
+			if i >= len(public) || public[i] == '/' {
+				return "", false
+			}
+			for i < len(public) && public[i] != '/' {
+				i++
+			}
+			j = end + 1
+			continue
+		}
+		if i >= len(public) || public[i] != tmpl[j] {
+			return "", false
+		}
+		i++
+		j++
+	}
+	return public[i:], true
 }
 
 func prefixToOpenAPI(prefix string) string {
@@ -105,7 +156,7 @@ func (p *Program) expandDispatchRoutes(pkg *packages.Package, handler ast.Expr, 
 			continue
 		}
 		all.arms = append(all.arms, got.arms...)
-		if fb, hasFB := p.dispatchFallbackArm(got.host, got.fallback, nil, nil, schemas); hasFB {
+		if fb, hasFB := p.dispatchFallbackArm(got.host, got.fallback, opts.allowedMethods, nil, schemas); hasFB {
 			all.arms = append(all.arms, fb)
 		}
 		host = got.host
@@ -185,7 +236,7 @@ func (p *Program) collectDispatchDeep(h resolvedHandler, schemas map[string]*Sch
 	}
 	cache := map[string]nestedCache{}
 	for _, follow := range in.dispatchFollowTargets(h.body) {
-		if follow.handler.body == nil {
+		if follow.handler.body == nil || isImpossibleMethods(follow.methods) {
 			continue
 		}
 		ck := dispatchFollowKey(follow.handler.body.Pos(), follow.methods, follow.neq)
@@ -223,8 +274,29 @@ func (p *Program) dispatchFallbackArm(host resolvedHandler, stmts []ast.Stmt, me
 	if len(stmts) == 0 || host.body == nil {
 		return dispatchArm{}, false
 	}
-	info := p.inspectStmts(host, stmts, schemas, "")
-	if isErrorOnlyInfo(info) {
+	if isImpossibleMethods(methods) {
+		return dispatchArm{}, false
+	}
+	effective := subtractMethods(append([]string(nil), methods...), neq)
+	if isImpossibleMethods(effective) {
+		return dispatchArm{}, false
+	}
+	if len(effective) > 0 {
+		var kept []string
+		for _, m := range effective {
+			if isImpossibleMethod(m) {
+				continue
+			}
+			if !isErrorOnlyInfo(p.inspectStmts(host, stmts, schemas, m)) {
+				kept = append(kept, m)
+			}
+		}
+		if len(kept) == 0 {
+			return dispatchArm{}, false
+		}
+		methods = kept
+		neq = nil
+	} else if isErrorOnlyInfo(p.inspectStmts(host, stmts, schemas, "")) {
 		return dispatchArm{}, false
 	}
 	pos := host.body.Pos()
@@ -253,7 +325,7 @@ func (p *Program) routesFromDispatchArm(h resolvedHandler, arm dispatchArm, sche
 			methods = append([]string(nil), opts.allowedMethods...)
 		} else {
 			methods = intersectMethods(methods, opts.allowedMethods)
-			if len(methods) == 0 {
+			if len(methods) == 0 || isImpossibleMethods(methods) {
 				return nil
 			}
 		}
@@ -267,8 +339,11 @@ func (p *Program) routesFromDispatchArm(h resolvedHandler, arm dispatchArm, sche
 			defaulted = true
 		}
 	}
+	if isImpossibleMethods(methods) {
+		return nil
+	}
 	methods = subtractMethods(methods, arm.neq)
-	if len(methods) == 0 {
+	if len(methods) == 0 || isImpossibleMethods(methods) {
 		return nil
 	}
 	methods = sortMethods(methods)
@@ -278,7 +353,9 @@ func (p *Program) routesFromDispatchArm(h resolvedHandler, arm dispatchArm, sche
 	} else if opts.stripPrefix != "" {
 		path = joinPaths(opts.stripPrefix, path)
 	}
-	if !dispatchPathAllowed(path, opts.registeredPath, opts.framework) {
+	var ok bool
+	path, ok = applyDispatchPath(path, opts.registeredPath, opts.framework)
+	if !ok {
 		return nil
 	}
 	path, pathParams := openAPIPath(path)
@@ -295,11 +372,15 @@ func (p *Program) routesFromDispatchArm(h resolvedHandler, arm dispatchArm, sche
 	needSplit := len(info.methods) > 0
 	var routes []Route
 	for _, m := range methods {
-		scoped := info
-		if needSplit {
-			scoped = finalizeHandlerInfo(p.inspectStmts(h, arm.stmts, schemas, m))
+		if isImpossibleMethod(m) {
+			continue
 		}
-		scoped = apply(scoped)
+		raw := info
+		if needSplit {
+			raw = p.inspectStmts(h, arm.stmts, schemas, m)
+			raw = finalizeHandlerInfo(raw)
+		}
+		scoped := apply(raw)
 		routes = append(routes, Route{
 			Method:          m,
 			Path:            path,
@@ -347,9 +428,16 @@ func (p *Program) fallbackDispatchRoutes(h resolvedHandler, stmts []ast.Stmt, sc
 	needSplit := len(info.methods) > 0 && len(opts.allowedMethods) != 1
 	var routes []Route
 	for _, m := range methods {
+		if isImpossibleMethod(m) {
+			continue
+		}
+		raw := p.inspectStmts(h, stmts, schemas, m)
+		if isErrorOnlyInfo(raw) {
+			continue
+		}
 		scoped := info
-		if needSplit {
-			scoped = finalizeHandlerInfo(p.inspectStmts(h, stmts, schemas, m))
+		if needSplit || len(opts.allowedMethods) == 1 {
+			scoped = finalizeHandlerInfo(raw)
 		}
 		scoped = apply(scoped)
 		routes = append(routes, Route{
@@ -597,7 +685,7 @@ func (in *inspector) collectDispatchFollowsExpr(expr ast.Expr, methods, neq []st
 }
 
 func (in *inspector) recordDispatchFollow(call *ast.CallExpr, methods, neq []string, out *[]dispatchFollow, seen map[string]bool) {
-	if call == nil || !in.callPassesHTTPRequest(call) {
+	if call == nil || !in.callPassesHTTPRequest(call) || isImpossibleMethods(methods) {
 		return
 	}
 	for _, h := range in.resolveDispatchFollow(call) {
@@ -628,12 +716,15 @@ func constrainDispatchArms(arms []dispatchArm, methods, neq []string) []dispatch
 	out := make([]dispatchArm, 0, len(arms))
 	for _, arm := range arms {
 		a := arm
+		if isImpossibleMethods(methods) {
+			continue
+		}
 		if len(methods) > 0 {
 			if len(a.methods) == 0 {
 				a.methods = append([]string(nil), methods...)
 			} else {
 				merged := intersectMethods(a.methods, methods)
-				if len(merged) == 0 {
+				if len(merged) == 0 || isImpossibleMethods(merged) {
 					continue
 				}
 				a.methods = merged
@@ -656,11 +747,16 @@ func followConstraintsFromAlts(alts []condAlt) (methods, neq []string) {
 		hasPos        bool
 		unionNeg      []string
 		hasComplement bool
+		anyImpossible bool
 	)
 	for _, a := range alts {
 		pos, complement, unconstrained := altPermittedMethods(a)
 		if unconstrained {
 			return nil, nil
+		}
+		if isImpossibleMethods(pos) && !complement {
+			anyImpossible = true
+			continue
 		}
 		if complement {
 			if !hasComplement {
@@ -692,12 +788,19 @@ func followConstraintsFromAlts(alts []condAlt) (methods, neq []string) {
 	case hasPos:
 		return unionPos, nil
 	}
+	if anyImpossible {
+		return impossibleMethodSet(), nil
+	}
 	return nil, nil
 }
 
 func altPermittedMethods(a condAlt) (methods []string, complement, unconstrained bool) {
 	if len(a.methods) > 0 {
-		return subtractMethods(append([]string(nil), a.methods...), a.neq), false, false
+		got := subtractMethods(append([]string(nil), a.methods...), a.neq)
+		if len(got) == 0 {
+			return impossibleMethodSet(), false, false
+		}
+		return got, false, false
 	}
 	if len(a.neq) > 0 {
 		return append([]string(nil), a.neq...), true, false
@@ -706,6 +809,9 @@ func altPermittedMethods(a condAlt) (methods []string, complement, unconstrained
 }
 
 func invertFollowConstraints(methods, neq []string) (invMethods, invNeq []string) {
+	if isImpossibleMethods(methods) {
+		return nil, nil
+	}
 	if len(methods) > 0 && len(neq) == 0 {
 		return nil, append([]string(nil), methods...)
 	}
@@ -885,6 +991,9 @@ func (in *inspector) collectDispatch(stmts []ast.Stmt) dispatchResult {
 }
 
 func (in *inspector) collectDispatchStmts(stmts []ast.Stmt, inherited []string) dispatchResult {
+	if isImpossibleMethods(inherited) {
+		return dispatchResult{}
+	}
 	var res dispatchResult
 	var prelude []ast.Stmt
 	var continuation []ast.Stmt
@@ -902,13 +1011,15 @@ func (in *inspector) collectDispatchStmts(stmts []ast.Stmt, inherited []string) 
 					res.fallback = append(res.fallback, elseStmts(s.Body)...)
 					// Same for the matching path: continuation ran before
 					// post-guard statements, which may themselves return.
-					res.arms = append(res.arms, dispatchArm{
-						path:    neq,
-						methods: append([]string(nil), inherited...),
-						stmts:   concatStmts(continuation, stmts[i+1:]),
-						pos:     s.Pos(),
-						gotCont: true,
-					})
+					if !isImpossibleMethods(inherited) {
+						res.arms = append(res.arms, dispatchArm{
+							path:    neq,
+							methods: append([]string(nil), inherited...),
+							stmts:   concatStmts(continuation, stmts[i+1:]),
+							pos:     s.Pos(),
+							gotCont: true,
+						})
+					}
 					finishDispatchResult(&res, prelude, continuation)
 					return res
 				}
@@ -1071,6 +1182,9 @@ func (in *inspector) dispatchFromIf(s *ast.IfStmt, inherited []string) ([]dispat
 				continue
 			}
 			methods := mergeMethodLists(alt.methods, inherited)
+			if isImpossibleMethods(methods) {
+				continue
+			}
 			arms = append(arms, dispatchArm{
 				path:    path,
 				methods: methods,
@@ -1087,7 +1201,7 @@ func (in *inspector) dispatchFromIf(s *ast.IfStmt, inherited []string) ([]dispat
 	}
 	if neq, ok := singlePathNeq(alts); ok {
 		elseArms, elseFb := in.dispatchFromElse(s.Else, inherited)
-		if s.Else != nil && len(elseArms) == 0 && len(elseFb) > 0 {
+		if s.Else != nil && len(elseArms) == 0 && len(elseFb) > 0 && !isImpossibleMethods(inherited) {
 			elseArms = []dispatchArm{{
 				path:    neq,
 				methods: append([]string(nil), inherited...),
@@ -1111,7 +1225,7 @@ func (in *inspector) dispatchFromIf(s *ast.IfStmt, inherited []string) ([]dispat
 	if !ok && len(elseArms) == 0 {
 		return nil, nil, false
 	}
-	if !ok && len(methods) > 0 {
+	if !ok && len(methods) > 0 && !isImpossibleMethods(methods) {
 		nested = []dispatchArm{{
 			methods: append([]string(nil), methods...),
 			stmts:   s.Body.List,
@@ -1184,6 +1298,9 @@ func (in *inspector) dispatchFromSwitch(s *ast.SwitchStmt, inherited []string) (
 				if !ok || path == "" || !strings.HasPrefix(path, "/") {
 					continue
 				}
+				if isImpossibleMethods(inherited) {
+					continue
+				}
 				arms = append(arms, dispatchArm{
 					path:    path,
 					methods: append([]string(nil), inherited...),
@@ -1226,7 +1343,7 @@ func (in *inspector) dispatchFromSwitch(s *ast.SwitchStmt, inherited []string) (
 				found = true
 				continue
 			}
-			if len(methods) > 0 {
+			if len(methods) > 0 && !isImpossibleMethods(methods) {
 				methodArms = append(methodArms, dispatchArm{
 					methods: append([]string(nil), methods...),
 					stmts:   cc.Body,
@@ -1534,17 +1651,48 @@ func singlePathNeq(alts []condAlt) (string, bool) {
 	return "", false
 }
 
+// methodSetImpossible is a sentinel method list meaning no request method
+// can satisfy the constraint. It is distinct from nil, which is unconstrained.
+const methodSetImpossible = "\x00impossible"
+
+func impossibleMethodSet() []string {
+	return []string{methodSetImpossible}
+}
+
+func isImpossibleMethod(m string) bool {
+	return m == methodSetImpossible
+}
+
+func isImpossibleMethods(methods []string) bool {
+	for _, m := range methods {
+		if isImpossibleMethod(m) {
+			return true
+		}
+	}
+	return false
+}
+
 func mergeMethodLists(a, b []string) []string {
+	if isImpossibleMethods(a) || isImpossibleMethods(b) {
+		return impossibleMethodSet()
+	}
 	if len(a) == 0 {
 		return append([]string(nil), b...)
 	}
 	if len(b) == 0 {
 		return append([]string(nil), a...)
 	}
-	return intersectMethods(a, b)
+	out := intersectMethods(a, b)
+	if len(out) == 0 || isImpossibleMethods(out) {
+		return impossibleMethodSet()
+	}
+	return out
 }
 
 func intersectMethods(a, b []string) []string {
+	if isImpossibleMethods(a) || isImpossibleMethods(b) {
+		return impossibleMethodSet()
+	}
 	seen := map[string]bool{}
 	for _, m := range b {
 		seen[m] = true

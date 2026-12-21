@@ -1299,3 +1299,213 @@ func v1(w http.ResponseWriter, r *http.Request) {
 	require.NotContains(t, got, "GET /v1")
 	require.True(t, hasStatus(got["POST /v1"], http.StatusOK))
 }
+
+func TestExtract_GorillaParameterizedPathPrefixDispatch(t *testing.T) {
+	spec := mustExtract(t, "gorilla/dispatchparamprefix", extract.Options{Engine: "gorilla"})
+	got := indexRoutes(spec)
+
+	require.Contains(t, got, "GET /api/{tenant}/ping")
+	require.True(t, hasStatus(got["GET /api/{tenant}/ping"], http.StatusAccepted))
+	require.True(t, hasParam(got["GET /api/{tenant}/ping"], extract.InPath, "tenant"))
+
+	require.Contains(t, got, "GET /ok/{tenant}/inside")
+	require.True(t, hasStatus(got["GET /ok/{tenant}/inside"], http.StatusCreated))
+	require.True(t, hasParam(got["GET /ok/{tenant}/inside"], extract.InPath, "tenant"))
+
+	require.Contains(t, got, "GET /join/{tenant}/ping")
+	require.True(t, hasStatus(got["GET /join/{tenant}/ping"], http.StatusNoContent))
+	require.True(t, hasParam(got["GET /join/{tenant}/ping"], extract.InPath, "tenant"))
+
+	require.NotContains(t, got, "GET /outside")
+	require.NotContains(t, got, "GET /api/acme/ping")
+}
+
+func TestExtract_DispatchErrorOnlyFallbackPerMethod(t *testing.T) {
+	spec := extractStdlibSrc(t, `package main
+import "net/http"
+func main() {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /", dispatch)
+	http.ListenAndServe(":8080", mux)
+}
+func dispatch(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/ping" {
+		w.WriteHeader(http.StatusCreated)
+		return
+	}
+	if r.Method == http.MethodGet {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	http.NotFound(w, r)
+}
+`)
+	got := indexRoutes(spec)
+	require.Contains(t, got, "POST /ping")
+	require.True(t, hasStatus(got["POST /ping"], http.StatusCreated))
+	require.NotContains(t, got, "POST /")
+	require.NotContains(t, got, "GET /")
+}
+
+func TestExtract_DispatchFollowSkipsContradictoryMethodGuards(t *testing.T) {
+	spec := extractStdlibSrc(t, `package main
+import "net/http"
+func main() { http.HandleFunc("/", dispatch) }
+func dispatch(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet && r.Method != http.MethodGet {
+		v1(w, r)
+	}
+	if r.Method == http.MethodGet {
+		if r.Method == http.MethodPost {
+			v2(w, r)
+		}
+	}
+}
+func v1(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/v1" {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	http.NotFound(w, r)
+}
+func v2(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/v2" {
+		w.WriteHeader(http.StatusCreated)
+		return
+	}
+	http.NotFound(w, r)
+}
+`)
+	got := indexRoutes(spec)
+	require.NotContains(t, got, "GET /v1")
+	require.NotContains(t, got, "GET /v2")
+	require.NotContains(t, got, "POST /v1")
+	require.NotContains(t, got, "POST /v2")
+}
+
+func TestExtract_ExactStringComparisonsInHandler(t *testing.T) {
+	t.Run("assigned lowercase method compared with lowercase", func(t *testing.T) {
+		spec := extractStdlibSrc(t, `package main
+import "net/http"
+func main() {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /x", handler)
+	http.ListenAndServe(":8080", mux)
+}
+func handler(w http.ResponseWriter, r *http.Request) {
+	r.Method = "get"
+	if r.Method == "get" {
+		w.WriteHeader(http.StatusCreated)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+`)
+		got := indexRoutes(spec)
+		require.Contains(t, got, "POST /x")
+		require.True(t, hasStatus(got["POST /x"], http.StatusCreated))
+		require.False(t, hasStatus(got["POST /x"], http.StatusNoContent))
+	})
+	t.Run("tagged switch on assigned lowercase method", func(t *testing.T) {
+		spec := extractStdlibSrc(t, `package main
+import "net/http"
+func main() {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /x", handler)
+	http.ListenAndServe(":8080", mux)
+}
+func handler(w http.ResponseWriter, r *http.Request) {
+	r.Method = "get"
+	switch r.Method {
+	case "get":
+		w.WriteHeader(http.StatusCreated)
+	default:
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+`)
+		got := indexRoutes(spec)
+		require.Contains(t, got, "POST /x")
+		require.True(t, hasStatus(got["POST /x"], http.StatusCreated))
+		require.False(t, hasStatus(got["POST /x"], http.StatusNoContent))
+	})
+	t.Run("string local switch after method guard", func(t *testing.T) {
+		spec := extractStdlibSrc(t, `package main
+import "net/http"
+func main() {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /x", handler)
+	http.ListenAndServe(":8080", mux)
+}
+func handler(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodPost {
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+	mode := "json"
+	switch mode {
+	case "json":
+		w.WriteHeader(http.StatusCreated)
+	default:
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+`)
+		got := indexRoutes(spec)
+		require.Contains(t, got, "GET /x")
+		require.True(t, hasStatus(got["GET /x"], http.StatusCreated))
+		require.False(t, hasStatus(got["GET /x"], http.StatusNoContent))
+		require.False(t, hasStatus(got["GET /x"], http.StatusForbidden))
+	})
+	t.Run("string local compared with same lowercase method word", func(t *testing.T) {
+		spec := extractStdlibSrc(t, `package main
+import "net/http"
+func main() {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /x", handler)
+	http.ListenAndServe(":8080", mux)
+}
+func handler(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodPost {
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+	mode := "post"
+	if mode == "post" {
+		w.WriteHeader(http.StatusCreated)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+`)
+		got := indexRoutes(spec)
+		require.Contains(t, got, "GET /x")
+		require.True(t, hasStatus(got["GET /x"], http.StatusCreated))
+		require.False(t, hasStatus(got["GET /x"], http.StatusNoContent))
+		require.False(t, hasStatus(got["GET /x"], http.StatusForbidden))
+	})
+}
+
+func TestExtract_CapturedMethodAliasCompoundAssign(t *testing.T) {
+	spec := extractStdlibSrc(t, `package main
+import "net/http"
+func main() {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /x", handler)
+	http.ListenAndServe(":8080", mux)
+}
+func handler(w http.ResponseWriter, r *http.Request) {
+	method := r.Method
+	method += http.MethodGet
+	if method == http.MethodGet {
+		w.WriteHeader(http.StatusCreated)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+`)
+	got := indexRoutes(spec)
+	require.Contains(t, got, "POST /x")
+	require.False(t, hasStatus(got["POST /x"], http.StatusCreated))
+	require.True(t, hasStatus(got["POST /x"], http.StatusNoContent))
+}

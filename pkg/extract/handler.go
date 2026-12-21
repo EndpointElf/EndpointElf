@@ -725,7 +725,7 @@ func (in *inspector) caseMatchesMethod(cc *ast.CaseClause, method string) bool {
 		return false
 	}
 	for _, e := range cc.List {
-		if m, ok := in.p.methodValue(in.pkg, e); ok && isHTTPMethod(m) && m == method {
+		if s, ok := in.p.assignedMethodString(in.pkg, e); ok && s == method {
 			return true
 		}
 		if m, eq, ok := in.methodEquality(e); ok && methodBranchTaken(m, eq, method) {
@@ -1989,7 +1989,7 @@ func (in *inspector) recordQueryAssign(stmt *ast.AssignStmt) {
 	if stmt == nil {
 		return
 	}
-	in.recordQueryTracking(stmt.Lhs, stmt.Rhs)
+	in.recordQueryTracking(stmt.Lhs, stmt.Rhs, stmt.Tok)
 }
 
 func (in *inspector) recordQueryValueSpec(vs *ast.ValueSpec) {
@@ -2000,10 +2000,10 @@ func (in *inspector) recordQueryValueSpec(vs *ast.ValueSpec) {
 	for i, n := range vs.Names {
 		lhs[i] = n
 	}
-	in.recordQueryTracking(lhs, vs.Values)
+	in.recordQueryTracking(lhs, vs.Values, token.DEFINE)
 }
 
-func (in *inspector) recordQueryTracking(lhs, rhs []ast.Expr) {
+func (in *inspector) recordQueryTracking(lhs, rhs []ast.Expr, op token.Token) {
 	if in.pkg == nil || in.pkg.TypesInfo == nil || len(lhs) == 0 || len(rhs) == 0 {
 		return
 	}
@@ -2048,14 +2048,29 @@ func (in *inspector) recordQueryTracking(lhs, rhs []ast.Expr) {
 	}
 	for _, u := range updates {
 		in.applyQueryTrack(u.obj, u.kind)
-		in.applyMethodSnapshotUpdate(u.obj, u.hasSnap, u.snap)
+		in.applyMethodSnapshotUpdate(u.obj, op, u.hasSnap, u.snap)
 		in.applyPathAliasUpdate(u.obj, u.pathAlias)
 	}
 }
 
-func (in *inspector) applyMethodSnapshotUpdate(obj types.Object, hasSnap bool, snap methodKnow) {
+func (in *inspector) applyMethodSnapshotUpdate(obj types.Object, op token.Token, hasSnap bool, snap methodKnow) {
 	if obj == nil {
 		return
+	}
+	switch {
+	case op == token.ADD_ASSIGN:
+		in.applyMethodSnapshotConcat(obj, hasSnap, snap)
+		return
+	case op == token.SUB_ASSIGN || op == token.MUL_ASSIGN || op == token.QUO_ASSIGN ||
+		op == token.REM_ASSIGN || op == token.AND_ASSIGN || op == token.OR_ASSIGN ||
+		op == token.XOR_ASSIGN || op == token.SHL_ASSIGN || op == token.SHR_ASSIGN ||
+		op == token.AND_NOT_ASSIGN:
+		if in.isTrackedMethodObj(obj) {
+			in.invalidateMethodSnapshot(obj)
+		}
+		return
+	default:
+		// token.ASSIGN, token.DEFINE, and any other token: replace the snapshot.
 	}
 	if hasSnap {
 		if in.methodVars == nil {
@@ -2071,6 +2086,41 @@ func (in *inspector) applyMethodSnapshotUpdate(obj types.Object, hasSnap bool, s
 	if in.methodSnapshots != nil {
 		delete(in.methodSnapshots, obj)
 	}
+}
+
+func (in *inspector) applyMethodSnapshotConcat(obj types.Object, hasSnap bool, snap methodKnow) {
+	cur, ok := in.objectMethodSnapshot(obj)
+	if ok && cur.known && !cur.invalid && hasSnap && snap.known && !snap.invalid {
+		if in.methodVars == nil {
+			in.methodVars = map[types.Object]bool{}
+		}
+		in.methodVars[obj] = true
+		in.setMethodSnapshot(obj, methodKnow{known: true, value: cur.value + snap.value})
+		return
+	}
+	if in.isTrackedMethodObj(obj) || ok {
+		in.invalidateMethodSnapshot(obj)
+	}
+}
+
+func (in *inspector) invalidateMethodSnapshot(obj types.Object) {
+	if in.methodVars == nil {
+		in.methodVars = map[types.Object]bool{}
+	}
+	in.methodVars[obj] = true
+	in.setMethodSnapshot(obj, methodKnow{invalid: true})
+}
+
+func (in *inspector) isTrackedMethodObj(obj types.Object) bool {
+	return obj != nil && in.methodVars != nil && in.methodVars[obj]
+}
+
+func (in *inspector) objectMethodSnapshot(obj types.Object) (methodKnow, bool) {
+	if obj == nil || in.methodSnapshots == nil {
+		return methodKnow{}, false
+	}
+	k, ok := in.methodSnapshots[obj]
+	return k, ok
 }
 
 func (in *inspector) applyPathAliasUpdate(obj types.Object, pathAlias bool) {
@@ -2504,8 +2554,8 @@ func (in *inspector) methodEquality(expr ast.Expr) (method string, eq bool, ok b
 	default:
 		return "", false, false
 	}
-	m, mok := in.p.methodValue(in.pkg, methodExpr)
-	if !mok || !isHTTPMethod(m) {
+	m, mok := in.p.assignedMethodString(in.pkg, methodExpr)
+	if !mok || m == "" || !isHTTPMethod(m) {
 		return "", false, false
 	}
 	return m, bin.Op == token.EQL, true

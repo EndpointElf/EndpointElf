@@ -75,6 +75,33 @@ func TestOpenAPIPath(t *testing.T) {
 	}
 }
 
+func TestGorillaPrefixMatch(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		public, tmpl, want string
+		ok                 bool
+	}{
+		{"/apix", "/api", "/apix", true},
+		{"/api/inside", "/api", "/api/inside", true},
+		{"/outside", "/api", "", false},
+		{"/api/acme/ping", "/api/{tenant}", "/api/{tenant}/ping", true},
+		{"/api/acme/inside", "/api/{tenant}/", "/api/{tenant}/inside", true},
+		{"/outside", "/api/{tenant}", "", false},
+		{"/outside", "/api/{tenant}/", "", false},
+		{"/api/acme/ping", "/api/{tenant:[a-z]+}", "/api/{tenant:[a-z]+}/ping", true},
+		{"/join/acme/ping", "/join/{tenant}", "/join/{tenant}/ping", true},
+		{"/api/", "/api/{tenant}", "", false},
+		{"/api/acme", "/api/{tenant}", "/api/{tenant}", true},
+	}
+	for _, tc := range cases {
+		got, ok := gorillaPrefixMatch(tc.public, tc.tmpl)
+		require.Equal(t, tc.ok, ok, "%s vs %s", tc.public, tc.tmpl)
+		if tc.ok {
+			require.Equal(t, tc.want, got, "%s vs %s", tc.public, tc.tmpl)
+		}
+	}
+}
+
 func TestConvertGinWildcards(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
