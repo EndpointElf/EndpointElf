@@ -51,19 +51,11 @@ paths:
       responses:
         "200":
           description: OK
-        "201":
-          description: Created
-        "405":
-          description: Method Not Allowed
     post:
       operationId: postItems
       responses:
-        "200":
-          description: OK
         "201":
           description: Created
-        "405":
-          description: Method Not Allowed
   /secret:
     get:
       operationId: getSecret

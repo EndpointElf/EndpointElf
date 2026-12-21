@@ -379,9 +379,19 @@ func TestExtract_StdlibMethodDispatch(t *testing.T) {
 
 	itemsGET := got["GET /items"]
 	require.True(t, hasStatus(itemsGET, http.StatusOK))
-	require.True(t, hasStatus(itemsGET, http.StatusCreated))
-	require.True(t, hasStatus(itemsGET, http.StatusNoContent))
-	require.True(t, hasStatus(itemsGET, http.StatusMethodNotAllowed))
+	require.False(t, hasStatus(itemsGET, http.StatusCreated))
+	require.False(t, hasStatus(itemsGET, http.StatusNoContent))
+	require.False(t, hasStatus(itemsGET, http.StatusMethodNotAllowed))
+
+	itemsPOST := got["POST /items"]
+	require.True(t, hasStatus(itemsPOST, http.StatusCreated))
+	require.False(t, hasStatus(itemsPOST, http.StatusOK))
+	require.False(t, hasStatus(itemsPOST, http.StatusMethodNotAllowed))
+
+	itemsPUT := got["PUT /items"]
+	require.True(t, hasStatus(itemsPUT, http.StatusNoContent))
+	require.False(t, hasStatus(itemsPUT, http.StatusOK))
+	require.False(t, hasStatus(itemsPUT, http.StatusMethodNotAllowed))
 
 	assertRouteOrder(t, spec)
 }
@@ -495,6 +505,22 @@ func TestExtract_StdlibMethodBranching(t *testing.T) {
 	require.Contains(t, got, "POST /queryget")
 	require.False(t, got["GET /queryget"].MethodDefaulted)
 	require.False(t, got["POST /queryget"].MethodDefaulted)
+	require.True(t, hasParam(got["GET /queryget"], extract.InQuery, "q"))
+	require.True(t, hasStatus(got["GET /queryget"], http.StatusOK))
+	require.True(t, hasStatus(got["GET /queryget"], http.StatusBadRequest))
+	require.False(t, hasStatus(got["GET /queryget"], http.StatusCreated))
+	require.False(t, hasParam(got["POST /queryget"], extract.InQuery, "q"))
+	require.True(t, hasStatus(got["POST /queryget"], http.StatusCreated))
+	require.False(t, hasStatus(got["POST /queryget"], http.StatusOK))
+	require.False(t, hasStatus(got["POST /queryget"], http.StatusBadRequest))
+
+	require.True(t, hasStatus(got["GET /health"], http.StatusOK))
+	require.False(t, hasStatus(got["GET /health"], http.StatusAccepted))
+	require.True(t, hasStatus(got["POST /health"], http.StatusAccepted))
+	require.False(t, hasStatus(got["POST /health"], http.StatusOK))
+
+	require.True(t, hasStatus(got["POST /onlypost"], http.StatusCreated))
+	require.False(t, hasStatus(got["POST /onlypost"], http.StatusMethodNotAllowed))
 
 	require.Contains(t, got, "POST /nested")
 	require.Contains(t, got, "PUT /nested")

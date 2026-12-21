@@ -30,21 +30,23 @@ type resolvedHandler struct {
 }
 
 func (p *Program) inspectHandler(pkg *packages.Package, expr ast.Expr, schemas map[string]*Schema) handlerInfo {
-	info := p.inspectHandlerRaw(pkg, expr, schemas)
-	if len(info.responses) == 0 {
-		info.responses = []Response{{
-			Status:      http.StatusOK,
-			Description: statusText(http.StatusOK),
-		}}
-	}
-	return info
+	return p.inspectHandlerFilter(pkg, expr, schemas, "")
+}
+
+func (p *Program) inspectHandlerFilter(pkg *packages.Package, expr ast.Expr, schemas map[string]*Schema, filterMethod string) handlerInfo {
+	info := p.inspectHandlerRawFilter(pkg, expr, schemas, filterMethod)
+	return finalizeHandlerInfo(info)
 }
 
 func (p *Program) inspectHandlerRaw(pkg *packages.Package, expr ast.Expr, schemas map[string]*Schema) handlerInfo {
+	return p.inspectHandlerRawFilter(pkg, expr, schemas, "")
+}
+
+func (p *Program) inspectHandlerRawFilter(pkg *packages.Package, expr ast.Expr, schemas map[string]*Schema, filterMethod string) handlerInfo {
 	var info handlerInfo
 	visited := make(map[string]bool)
 	for _, h := range p.resolveHandler(pkg, expr, 0) {
-		got := p.inspectResolved(h, schemas, visited, 0)
+		got := p.inspectResolved(h, schemas, visited, 0, filterMethod)
 		info.params = mergeParams(info.params, got.params)
 		if info.body == nil {
 			info.body = got.body
@@ -55,7 +57,27 @@ func (p *Program) inspectHandlerRaw(pkg *packages.Package, expr ast.Expr, schema
 	return info
 }
 
-func (p *Program) inspectResolved(h resolvedHandler, schemas map[string]*Schema, visited map[string]bool, depth int) handlerInfo {
+// infoForMethod re-inspects a handler that branches on r.Method so each
+// operation keeps only the statuses, bodies, and params reachable for method.
+// Handlers that do not branch reuse unfiltered.
+func (p *Program) infoForMethod(pkg *packages.Package, expr ast.Expr, schemas map[string]*Schema, method string, unfiltered handlerInfo) handlerInfo {
+	if method == "" || len(unfiltered.methods) == 0 {
+		return unfiltered
+	}
+	return p.inspectHandlerFilter(pkg, expr, schemas, method)
+}
+
+func finalizeHandlerInfo(info handlerInfo) handlerInfo {
+	if len(info.responses) == 0 {
+		info.responses = []Response{{
+			Status:      http.StatusOK,
+			Description: statusText(http.StatusOK),
+		}}
+	}
+	return info
+}
+
+func (p *Program) inspectResolved(h resolvedHandler, schemas map[string]*Schema, visited map[string]bool, depth int, filterMethod string) handlerInfo {
 	var info handlerInfo
 	if h.body == nil || depth > maxHandlerDepth {
 		return info
@@ -66,8 +88,19 @@ func (p *Program) inspectResolved(h resolvedHandler, schemas map[string]*Schema,
 	}
 	visited[key] = true
 
+	in := p.newInspector(h, schemas, visited, depth, filterMethod)
+	in.seedIncomingRequest(h.fn)
+	in.walkBlock(h.body)
+	info.params = in.params
+	info.body = in.reqBody
+	info.responses = in.responses
+	info.methods = sortMethods(in.methods)
+	return info
+}
+
+func (p *Program) newInspector(h resolvedHandler, schemas map[string]*Schema, visited map[string]bool, depth int, filterMethod string) *inspector {
 	wName, rName, cName := handlerParamNames(h.pkg, h.fn)
-	in := &inspector{
+	return &inspector{
 		p:            p,
 		pkg:          h.pkg,
 		file:         h.file,
@@ -77,6 +110,7 @@ func (p *Program) inspectResolved(h resolvedHandler, schemas map[string]*Schema,
 		rName:        rName,
 		cName:        cName,
 		depth:        depth,
+		filterMethod: filterMethod,
 		encoderVars:  map[string]string{},
 		marshalVars:  map[string]*Body{},
 		valueVars:    map[string]ast.Expr{},
@@ -85,15 +119,10 @@ func (p *Program) inspectResolved(h resolvedHandler, schemas map[string]*Schema,
 		queryVars:    map[types.Object]bool{},
 		urlVars:      map[types.Object]bool{},
 		reqVars:      map[types.Object]bool{},
+		methodVars:   map[types.Object]bool{},
+		pathVars:     map[types.Object]bool{},
 		queryVisited: map[string]bool{},
 	}
-	in.seedIncomingRequest(h.fn)
-	in.walkBlock(h.body)
-	info.params = in.params
-	info.body = in.reqBody
-	info.responses = in.responses
-	info.methods = sortMethods(in.methods)
-	return info
 }
 
 func handlerParamNames(pkg *packages.Package, fn ast.Node) (wName, rName, cName string) {
@@ -208,6 +237,11 @@ type inspector struct {
 	cName   string
 	depth   int
 
+	// filterMethod, when set, restricts walking to r.Method branches
+	// reachable for that HTTP method.
+	filterMethod string
+	unreachable  bool
+
 	headers   []Header
 	params    []Param
 	reqBody   *Body
@@ -223,6 +257,8 @@ type inspector struct {
 	queryVars    map[types.Object]bool
 	urlVars      map[types.Object]bool
 	reqVars      map[types.Object]bool
+	methodVars   map[types.Object]bool
+	pathVars     map[types.Object]bool
 	queryVisited map[string]bool
 	queryDepth   int
 }
@@ -236,9 +272,14 @@ func (in *inspector) walkBlock(block *ast.BlockStmt) {
 
 func (in *inspector) walkStmtList(stmts []ast.Stmt) {
 	for i, stmt := range stmts {
+		if in.unreachable {
+			return
+		}
 		in.walkStmt(stmt)
-		if ifStmt, ok := stmt.(*ast.IfStmt); ok && ifStmt.Else == nil {
-			in.inferMethodsFromIfFallthrough(ifStmt, stmts[i+1:])
+		if in.filterMethod == "" {
+			if ifStmt, ok := stmt.(*ast.IfStmt); ok && ifStmt.Else == nil {
+				in.inferMethodsFromIfFallthrough(ifStmt, stmts[i+1:])
+			}
 		}
 	}
 }
@@ -257,6 +298,9 @@ func (in *inspector) walkStmt(stmt ast.Stmt) {
 	case *ast.ReturnStmt:
 		for _, r := range s.Results {
 			in.walkExpr(r)
+		}
+		if in.filterMethod != "" {
+			in.unreachable = true
 		}
 	case *ast.IfStmt:
 		in.walkIfStmt(s)
@@ -317,16 +361,54 @@ func (in *inspector) walkIfStmt(s *ast.IfStmt) {
 	if s.Init != nil {
 		in.walkStmt(s.Init)
 	}
+	if in.filterMethod != "" {
+		switch in.condReachable(s.Cond) {
+		case triTrue:
+			in.walkExpr(s.Cond)
+			in.walkBlock(s.Body)
+			return
+		case triFalse:
+			if s.Else != nil {
+				in.walkStmt(s.Else)
+			}
+			return
+		case triUnknown:
+			// Method does not decide this condition; walk both branches.
+		}
+	}
 	in.walkExpr(s.Cond)
 	snap := in.snapshotTrack()
+	unreachBefore := in.unreachable
+	sawBefore := in.sawWrite
 	in.walkBlock(s.Body)
 	body := in.snapshotTrack()
+	bodyUnreach := in.unreachable
+	bodySaw := in.sawWrite
+	in.unreachable = unreachBefore
+	in.sawWrite = sawBefore
 	in.restoreTrack(snap)
 	if s.Else != nil {
 		in.walkStmt(s.Else)
 	}
+	elseUnreach := in.unreachable
+	elseSaw := in.sawWrite
 	in.restoreTrack(unionTrack(body, in.snapshotTrack()))
-	in.inferMethodsFromIfElse(s)
+	if s.Else == nil {
+		if bodyUnreach {
+			// Then returned; later statements are the implicit else path.
+			in.sawWrite = sawBefore
+		} else {
+			in.sawWrite = bodySaw
+		}
+	} else {
+		in.sawWrite = (bodySaw && !bodyUnreach) || elseSaw
+	}
+	if in.filterMethod != "" {
+		in.unreachable = unreachBefore || (bodyUnreach && elseUnreach)
+	} else {
+		in.unreachable = unreachBefore
+		in.inferMethodsFromIfElse(s)
+	}
 }
 
 func (in *inspector) walkSwitchStmt(s *ast.SwitchStmt) {
@@ -338,6 +420,14 @@ func (in *inspector) walkSwitchStmt(s *ast.SwitchStmt) {
 	}
 	in.walkExpr(s.Tag)
 	methodSwitch := in.isMethodSwitch(s)
+	if in.filterMethod != "" && methodSwitch {
+		in.walkMethodSwitchFiltered(s)
+		return
+	}
+	if in.filterMethod != "" && s.Tag == nil {
+		in.walkTaglessSwitchFiltered(s)
+		return
+	}
 	var defaultBody []ast.Stmt
 	snap := in.snapshotTrack()
 	acc := emptyTrack()
@@ -379,9 +469,148 @@ func (in *inspector) walkSwitchStmt(s *ast.SwitchStmt) {
 	} else {
 		in.restoreTrack(snap)
 	}
-	if methodSwitch && defaultBody != nil && in.branchDocumentsDefaultGET(defaultBody) {
+	if in.filterMethod == "" && methodSwitch && defaultBody != nil && in.branchDocumentsDefaultGET(defaultBody) {
 		in.methods = append(in.methods, http.MethodGet)
 	}
+}
+
+func (in *inspector) walkMethodSwitchFiltered(s *ast.SwitchStmt) {
+	if s.Body == nil {
+		return
+	}
+	var defaultBody []ast.Stmt
+	matched := false
+	snap := in.snapshotTrack()
+	unreachBefore := in.unreachable
+	caseUnreach := false
+	sawCase := false
+	for _, stmt := range s.Body.List {
+		cc, ok := stmt.(*ast.CaseClause)
+		if !ok {
+			continue
+		}
+		if cc.List == nil {
+			defaultBody = cc.Body
+			continue
+		}
+		if !in.caseMatchesMethod(cc, in.filterMethod) {
+			continue
+		}
+		matched = true
+		in.restoreTrack(snap)
+		in.unreachable = unreachBefore
+		for _, e := range cc.List {
+			in.walkExpr(e)
+		}
+		for _, b := range cc.Body {
+			in.walkStmt(b)
+		}
+		if !sawCase {
+			caseUnreach = in.unreachable
+			sawCase = true
+		} else {
+			caseUnreach = caseUnreach && in.unreachable
+		}
+	}
+	if !matched && defaultBody != nil {
+		in.restoreTrack(snap)
+		in.unreachable = unreachBefore
+		for _, b := range defaultBody {
+			in.walkStmt(b)
+		}
+		caseUnreach = in.unreachable
+		sawCase = true
+	}
+	if sawCase {
+		in.unreachable = caseUnreach
+	} else {
+		in.unreachable = unreachBefore
+		in.restoreTrack(snap)
+	}
+}
+
+func (in *inspector) walkTaglessSwitchFiltered(s *ast.SwitchStmt) {
+	if s.Body == nil {
+		return
+	}
+	snap := in.snapshotTrack()
+	unreachBefore := in.unreachable
+	acc := emptyTrack()
+	hasCase := false
+	var defaultBody []ast.Stmt
+	matchedTrue := false
+	caseUnreach := false
+	for _, stmt := range s.Body.List {
+		cc, ok := stmt.(*ast.CaseClause)
+		if !ok {
+			continue
+		}
+		if cc.List == nil {
+			defaultBody = cc.Body
+			continue
+		}
+		reach := triFalse
+		for _, e := range cc.List {
+			reach = triOr(reach, in.condReachable(e))
+		}
+		if reach == triFalse {
+			continue
+		}
+		if reach == triTrue {
+			matchedTrue = true
+		}
+		in.restoreTrack(snap)
+		in.unreachable = unreachBefore
+		for _, e := range cc.List {
+			in.walkExpr(e)
+		}
+		for _, b := range cc.Body {
+			in.walkStmt(b)
+		}
+		acc = unionTrack(acc, in.snapshotTrack())
+		if !hasCase {
+			caseUnreach = in.unreachable
+		} else {
+			caseUnreach = caseUnreach && in.unreachable
+		}
+		hasCase = true
+	}
+	if !matchedTrue && defaultBody != nil {
+		in.restoreTrack(snap)
+		in.unreachable = unreachBefore
+		for _, b := range defaultBody {
+			in.walkStmt(b)
+		}
+		acc = unionTrack(acc, in.snapshotTrack())
+		if !hasCase {
+			caseUnreach = in.unreachable
+		} else {
+			caseUnreach = caseUnreach && in.unreachable
+		}
+		hasCase = true
+	}
+	if hasCase {
+		in.restoreTrack(acc)
+		in.unreachable = caseUnreach
+	} else {
+		in.restoreTrack(snap)
+		in.unreachable = unreachBefore
+	}
+}
+
+func (in *inspector) caseMatchesMethod(cc *ast.CaseClause, method string) bool {
+	if cc == nil || method == "" {
+		return false
+	}
+	for _, e := range cc.List {
+		if m, ok := in.p.methodValue(in.pkg, e); ok && isHTTPMethod(m) && m == method {
+			return true
+		}
+		if m, eq, ok := in.methodEquality(e); ok && methodBranchTaken(m, eq, method) {
+			return true
+		}
+	}
+	return false
 }
 
 func (in *inspector) walkSelectStmt(s *ast.SelectStmt) {
@@ -435,7 +664,7 @@ func (in *inspector) walkExpr(expr ast.Expr) {
 			body: e.Body,
 			fn:   e,
 			name: "funcLit",
-		}, in.schemas, in.visited, in.depth+1)
+		}, in.schemas, in.visited, in.depth+1, in.filterMethod)
 		in.mergeChild(child)
 	case *ast.ParenExpr:
 		in.walkExpr(e.X)
@@ -674,8 +903,19 @@ func (in *inspector) inspectCallee(call *ast.CallExpr, sc staticCall) {
 	if in.depth >= maxHandlerDepth {
 		return
 	}
-	for _, h := range in.calleeTargets(call, sc) {
-		child := in.p.inspectResolved(h, in.schemas, in.visited, in.depth+1)
+	targets := in.calleeTargets(call, sc)
+	// factory(inner)(w, r, …) — inspect the innermost user handler and any
+	// wrapper factory bodies already collected via resolveHandler.
+	if inner, ok := unparen(call.Fun).(*ast.CallExpr); ok {
+		targets = append(targets, in.p.unwrapHandlerFactories(in.pkg, inner, in.depth+1)...)
+	}
+	seen := map[token.Pos]bool{}
+	for _, h := range targets {
+		if h.body == nil || seen[h.body.Pos()] {
+			continue
+		}
+		seen[h.body.Pos()] = true
+		child := in.p.inspectResolved(h, in.schemas, in.visited, in.depth+1, in.filterMethod)
 		in.mergeChild(child)
 	}
 }
@@ -752,9 +992,11 @@ const (
 )
 
 type objTrack struct {
-	query map[types.Object]bool
-	url   map[types.Object]bool
-	req   map[types.Object]bool
+	query  map[types.Object]bool
+	url    map[types.Object]bool
+	req    map[types.Object]bool
+	method map[types.Object]bool
+	path   map[types.Object]bool
 }
 
 func emptyTrack() objTrack {
@@ -793,9 +1035,11 @@ func unionObjBoolMap(a, b map[types.Object]bool) map[types.Object]bool {
 
 func (in *inspector) snapshotTrack() objTrack {
 	return objTrack{
-		query: cloneObjBoolMap(in.queryVars),
-		url:   cloneObjBoolMap(in.urlVars),
-		req:   cloneObjBoolMap(in.reqVars),
+		query:  cloneObjBoolMap(in.queryVars),
+		url:    cloneObjBoolMap(in.urlVars),
+		req:    cloneObjBoolMap(in.reqVars),
+		method: cloneObjBoolMap(in.methodVars),
+		path:   cloneObjBoolMap(in.pathVars),
 	}
 }
 
@@ -803,13 +1047,17 @@ func (in *inspector) restoreTrack(t objTrack) {
 	in.queryVars = cloneObjBoolMap(t.query)
 	in.urlVars = cloneObjBoolMap(t.url)
 	in.reqVars = cloneObjBoolMap(t.req)
+	in.methodVars = cloneObjBoolMap(t.method)
+	in.pathVars = cloneObjBoolMap(t.path)
 }
 
 func unionTrack(a, b objTrack) objTrack {
 	return objTrack{
-		query: unionObjBoolMap(a.query, b.query),
-		url:   unionObjBoolMap(a.url, b.url),
-		req:   unionObjBoolMap(a.req, b.req),
+		query:  unionObjBoolMap(a.query, b.query),
+		url:    unionObjBoolMap(a.url, b.url),
+		req:    unionObjBoolMap(a.req, b.req),
+		method: unionObjBoolMap(a.method, b.method),
+		path:   unionObjBoolMap(a.path, b.path),
 	}
 }
 
@@ -1216,8 +1464,7 @@ func (in *inspector) observeMethodCompare(e *ast.BinaryExpr) {
 		return
 	}
 	check := func(x, y ast.Expr) {
-		sel, ok := unparen(x).(*ast.SelectorExpr)
-		if !ok || sel.Sel.Name != "Method" || !in.isTrackedRequest(sel.X) {
+		if !in.isRequestMethod(x) {
 			return
 		}
 		if m, ok := in.p.methodValue(in.pkg, y); ok && isHTTPMethod(m) {
@@ -1263,8 +1510,37 @@ func (in *inspector) isMethodSwitch(s *ast.SwitchStmt) bool {
 }
 
 func (in *inspector) isRequestMethod(expr ast.Expr) bool {
-	sel, ok := unparen(expr).(*ast.SelectorExpr)
-	return ok && sel.Sel.Name == "Method" && in.isTrackedRequest(sel.X)
+	expr = unparen(expr)
+	if sel, ok := expr.(*ast.SelectorExpr); ok {
+		return sel.Sel.Name == "Method" && in.isTrackedRequest(sel.X)
+	}
+	ident, ok := expr.(*ast.Ident)
+	if !ok || ident.Name == "_" {
+		return false
+	}
+	if in.pkg != nil && in.pkg.TypesInfo != nil && in.methodVars != nil {
+		if obj := in.pkg.TypesInfo.ObjectOf(ident); obj != nil {
+			return in.methodVars[obj]
+		}
+	}
+	return false
+}
+
+func (in *inspector) isRequestPath(expr ast.Expr) bool {
+	expr = unparen(expr)
+	if sel, ok := expr.(*ast.SelectorExpr); ok && sel.Sel.Name == "Path" {
+		return in.isTrackedURL(sel.X)
+	}
+	ident, ok := expr.(*ast.Ident)
+	if !ok || ident.Name == "_" {
+		return false
+	}
+	if in.pkg != nil && in.pkg.TypesInfo != nil && in.pathVars != nil {
+		if obj := in.pkg.TypesInfo.ObjectOf(ident); obj != nil {
+			return in.pathVars[obj]
+		}
+	}
+	return false
 }
 
 func (in *inspector) observeSelector(sel *ast.SelectorExpr) {
@@ -1344,6 +1620,7 @@ func (in *inspector) recordQueryTracking(lhs, rhs []ast.Expr) {
 	type pending struct {
 		obj  types.Object
 		kind queryTrackKind
+		rhs  ast.Expr
 	}
 	updates := make([]pending, 0, len(lhs))
 	for i, lhsExpr := range lhs {
@@ -1363,10 +1640,33 @@ func (in *inspector) recordQueryTracking(lhs, rhs []ast.Expr) {
 		} else {
 			continue
 		}
-		updates = append(updates, pending{obj: obj, kind: in.classifyQueryTrack(rhsExpr)})
+		updates = append(updates, pending{obj: obj, kind: in.classifyQueryTrack(rhsExpr), rhs: rhsExpr})
 	}
 	for _, u := range updates {
 		in.applyQueryTrack(u.obj, u.kind)
+		in.applyAliasTrack(u.obj, u.rhs)
+	}
+}
+
+func (in *inspector) applyAliasTrack(obj types.Object, rhs ast.Expr) {
+	if obj == nil {
+		return
+	}
+	if in.isRequestMethod(rhs) {
+		if in.methodVars == nil {
+			in.methodVars = map[types.Object]bool{}
+		}
+		in.methodVars[obj] = true
+	} else if in.methodVars != nil {
+		delete(in.methodVars, obj)
+	}
+	if in.isRequestPath(rhs) {
+		if in.pathVars == nil {
+			in.pathVars = map[types.Object]bool{}
+		}
+		in.pathVars[obj] = true
+	} else if in.pathVars != nil {
+		delete(in.pathVars, obj)
 	}
 }
 
@@ -1569,6 +1869,8 @@ func (in *inspector) newQueryChild(h resolvedHandler) *inspector {
 		queryVars:    map[types.Object]bool{},
 		urlVars:      map[types.Object]bool{},
 		reqVars:      map[types.Object]bool{},
+		methodVars:   map[types.Object]bool{},
+		pathVars:     map[types.Object]bool{},
 		queryVisited: in.queryVisited,
 	}
 }
@@ -1688,6 +1990,74 @@ func (in *inspector) methodEquality(expr ast.Expr) (method string, eq bool, ok b
 	return m, bin.Op == token.EQL, true
 }
 
+type tribool int
+
+const (
+	triUnknown tribool = iota
+	triTrue
+	triFalse
+)
+
+func triAnd(a, b tribool) tribool {
+	if a == triFalse || b == triFalse {
+		return triFalse
+	}
+	if a == triTrue && b == triTrue {
+		return triTrue
+	}
+	return triUnknown
+}
+
+func triOr(a, b tribool) tribool {
+	if a == triTrue || b == triTrue {
+		return triTrue
+	}
+	if a == triFalse && b == triFalse {
+		return triFalse
+	}
+	return triUnknown
+}
+
+func triNot(a tribool) tribool {
+	switch a {
+	case triTrue:
+		return triFalse
+	case triFalse:
+		return triTrue
+	case triUnknown:
+		return triUnknown
+	}
+	return triUnknown
+}
+
+func (in *inspector) condReachable(expr ast.Expr) tribool {
+	if expr == nil || in.filterMethod == "" {
+		return triUnknown
+	}
+	expr = unparen(expr)
+	switch e := expr.(type) {
+	case *ast.BinaryExpr:
+		switch {
+		case e.Op == token.LAND:
+			return triAnd(in.condReachable(e.X), in.condReachable(e.Y))
+		case e.Op == token.LOR:
+			return triOr(in.condReachable(e.X), in.condReachable(e.Y))
+		case e.Op == token.EQL || e.Op == token.NEQ:
+			if method, eq, ok := in.methodEquality(e); ok {
+				if methodBranchTaken(method, eq, in.filterMethod) {
+					return triTrue
+				}
+				return triFalse
+			}
+		}
+	case *ast.UnaryExpr:
+		if e.Op == token.NOT {
+			return triNot(in.condReachable(e.X))
+		}
+	}
+	return triUnknown
+}
+
 func (in *inspector) inferMethodsFromIfElse(s *ast.IfStmt) {
 	method, eq, ok := in.methodEquality(s.Cond)
 	if !ok {
@@ -1760,6 +2130,13 @@ func (s *statusScan) noteImplicitOK() {
 		s.committed = http.StatusOK
 	}
 	s.classifyCommitted()
+}
+
+// noteUnknownWrite records a WriteHeader/http.Error whose status is not a
+// constant (struct field, variable). The branch still serves a response, so
+// GET can be inferred for else/fallthrough/default without treating it as 405.
+func (s *statusScan) noteUnknownWrite() {
+	s.sawStatus = true
 }
 
 func (s *statusScan) mergeFlags(other statusScan) {
@@ -1938,18 +2315,22 @@ func (in *inspector) scanExprStatus(expr ast.Expr, scan *statusScan) {
 		scan.noteImplicitOK()
 		return
 	}
-	var code int
-	var okCode bool
 	switch {
 	case sc.Name == "WriteHeader" && in.isWriterRecv(sc.RecvExpr) && len(sc.Args) == 1:
-		code, okCode = in.p.intValue(in.pkg, sc.Args[0])
+		if code, okCode := in.p.intValue(in.pkg, sc.Args[0]); okCode {
+			scan.noteCode(code)
+			return
+		}
+		scan.noteUnknownWrite()
+		return
 	case sc.Name == "Error" && (sc.PkgPath == pkgNetHTTP || sc.PkgPath == "") && len(sc.Args) >= 3:
-		code, okCode = in.p.intValue(in.pkg, sc.Args[2])
-	}
-	if !okCode {
+		if code, okCode := in.p.intValue(in.pkg, sc.Args[2]); okCode {
+			scan.noteCode(code)
+			return
+		}
+		scan.noteUnknownWrite()
 		return
 	}
-	scan.noteCode(code)
 }
 
 func (in *inspector) isImplicitOKWrite(sc staticCall) bool {

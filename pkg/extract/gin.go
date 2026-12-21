@@ -207,10 +207,14 @@ func (p *Program) routesFromGinCall(pkg *packages.Package, file *ast.File, call 
 		}
 		full := joinGinPaths(ginTemplateOfState(ref), relPath)
 		path, pathParams := ginOpenAPIPath(full)
-		refInfo := p.applyRouterMiddlewareAt(ref.routerID, info, schemas, call.Pos())
-		params := mergeParams(pathParams, refInfo.params)
 
 		for _, method := range methods {
+			scoped := info
+			if len(info.methods) > 0 {
+				scoped = p.applyGinHandlersFilter(pkg, handlers, schemas, method)
+			}
+			refInfo := p.applyRouterMiddlewareAt(ref.routerID, scoped, schemas, call.Pos())
+			params := mergeParams(pathParams, refInfo.params)
 			routes = append(routes, Route{
 				Method:      method,
 				Path:        path,
@@ -267,11 +271,15 @@ func (p *Program) ginStaticRoutes(pkg *packages.Package, file *ast.File, call *a
 }
 
 func (p *Program) applyGinHandlers(pkg *packages.Package, handlers []ast.Expr, schemas map[string]*Schema) handlerInfo {
+	return p.applyGinHandlersFilter(pkg, handlers, schemas, "")
+}
+
+func (p *Program) applyGinHandlersFilter(pkg *packages.Package, handlers []ast.Expr, schemas map[string]*Schema, filterMethod string) handlerInfo {
 	handlers = p.expandGinHandlers(pkg, handlers)
 	if len(handlers) == 0 {
 		return handlerInfo{}
 	}
-	info := p.inspectHandler(pkg, handlers[len(handlers)-1], schemas)
+	info := p.inspectHandlerFilter(pkg, handlers[len(handlers)-1], schemas, filterMethod)
 	if len(handlers) == 1 {
 		return info
 	}

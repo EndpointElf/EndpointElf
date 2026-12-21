@@ -242,11 +242,12 @@ func (p *Program) routesFromChiCall(pkg *packages.Package, file *ast.File, call 
 			continue
 		}
 		for _, site := range p.chiPublicSites(ref.routerID, byChild) {
-			refInfo := p.applyChiMiddleware(site.mwIDs, info, schemas)
 			full := joinPaths(site.prefix, joinPaths(templateOfState(ref), relPath))
 			path, pathParams := chiOpenAPIPath(full)
-			params := mergeParams(pathParams, refInfo.params)
 			for _, method := range methods {
+				scoped := p.infoForMethod(pkg, handler, schemas, method, info)
+				refInfo := p.applyChiMiddleware(site.mwIDs, scoped, schemas)
+				params := mergeParams(pathParams, refInfo.params)
 				routes = append(routes, Route{
 					Method:      method,
 					Path:        path,

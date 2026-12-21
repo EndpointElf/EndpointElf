@@ -168,6 +168,7 @@ type gorillaChain struct {
 	queries  []Param
 	name     string
 	handler  ast.Expr
+	isPrefix bool
 }
 
 func (p *Program) routesFromGorillaCall(pkg *packages.Package, file *ast.File, call *ast.CallExpr, schemas map[string]*Schema) []Route {
@@ -196,15 +197,35 @@ func (p *Program) routesFromGorillaCall(pkg *packages.Package, file *ast.File, c
 			full = "/"
 		}
 		path, pathParams := openAPIPath(full)
-		params := mergeParams(pathParams, chain.headers)
-		params = mergeParams(params, chain.queries)
+		applyMW := func(info handlerInfo) handlerInfo {
+			return p.applyRouterMiddleware(ref.routerID, info, schemas)
+		}
 
-		refInfo := p.applyRouterMiddleware(ref.routerID, info, schemas)
-		params = mergeParams(params, refInfo.params)
+		if chain.isPrefix || isCatchAllOrPrefix(path) || isCatchAllOrPrefix(chain.path) {
+			if expanded := p.expandDispatchRoutes(pkg, chain.handler, schemas, expandOpts{
+				framework:      FrameworkGorilla,
+				summary:        summary,
+				regSrc:         src,
+				registeredPath: path,
+				allowedMethods: chain.methods,
+				applyMW:        applyMW,
+			}); expanded != nil {
+				for i := range expanded {
+					expanded[i].Name = chain.name
+					if expanded[i].Name != "" && expanded[i].Summary == "" {
+						expanded[i].Summary = expanded[i].Name
+					}
+					expanded[i].Params = mergeParams(expanded[i].Params, chain.headers)
+					expanded[i].Params = mergeParams(expanded[i].Params, chain.queries)
+				}
+				routes = append(routes, expanded...)
+				continue
+			}
+		}
 
 		methods := chain.methods
 		if len(methods) == 0 {
-			methods = refInfo.methods
+			methods = info.methods
 		}
 		defaulted := false
 		if len(methods) == 0 {
@@ -213,15 +234,19 @@ func (p *Program) routesFromGorillaCall(pkg *packages.Package, file *ast.File, c
 		}
 
 		for _, method := range methods {
+			scoped := applyMW(p.infoForMethod(pkg, chain.handler, schemas, method, info))
+			params := mergeParams(pathParams, chain.headers)
+			params = mergeParams(params, chain.queries)
+			params = mergeParams(params, scoped.params)
 			r := Route{
 				Method:          method,
 				Path:            path,
 				Name:            chain.name,
 				Summary:         summary,
 				Framework:       FrameworkGorilla,
-				Params:          append([]Param(nil), params...),
-				RequestBody:     refInfo.body,
-				Responses:       append([]Response(nil), refInfo.responses...),
+				Params:          params,
+				RequestBody:     scoped.body,
+				Responses:       append([]Response(nil), scoped.responses...),
 				Source:          src,
 				MethodDefaulted: defaulted,
 			}
@@ -297,6 +322,9 @@ func (p *Program) fillGorillaChain(pkg *packages.Package, expr ast.Expr, chain *
 		}
 		// Both append. mux.Route.Path/PathPrefix concatenate onto the template
 		// already stored on the route (subrouter prefix or an earlier segment).
+		if sc.Name == "PathPrefix" {
+			chain.isPrefix = true
+		}
 		if s, ok := strArg(0); ok {
 			chain.path = joinPaths(chain.path, s)
 		} else if len(sc.Args) > 0 {

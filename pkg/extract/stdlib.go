@@ -177,10 +177,28 @@ func (p *Program) routesFromStdlibLeafPath(l stdlibLeaf, path string, mwIDs []st
 	path, pathParams := openAPIPath(path)
 
 	info := p.inspectHandler(l.pkg, l.handler, schemas)
-	if len(mwIDs) > 0 {
-		info = p.applyChiMiddleware(mwIDs, info, schemas)
+	applyMW := func(info handlerInfo) handlerInfo {
+		if len(mwIDs) == 0 {
+			return info
+		}
+		return p.applyChiMiddleware(mwIDs, info, schemas)
 	}
-	params := mergeParams(pathParams, info.params)
+
+	summary := commentBefore(l.file, l.call.Pos(), p.fset)
+	src := p.position(l.call.Pos())
+
+	if isCatchAllOrPrefix(path) {
+		if expanded := p.expandDispatchRoutes(l.pkg, l.handler, schemas, expandOpts{
+			framework:      FrameworkStdlib,
+			summary:        summary,
+			regSrc:         src,
+			registeredPath: path,
+			allowedMethods: methodList(method),
+			applyMW:        applyMW,
+		}); expanded != nil {
+			return expanded
+		}
+	}
 
 	methods := []string(nil)
 	if method != "" {
@@ -195,19 +213,18 @@ func (p *Program) routesFromStdlibLeafPath(l stdlibLeaf, path string, mwIDs []st
 	}
 	methods = sortMethods(methods)
 
-	summary := commentBefore(l.file, l.call.Pos(), p.fset)
-	src := p.position(l.call.Pos())
-
 	var routes []Route
 	for _, m := range methods {
+		scoped := applyMW(p.infoForMethod(l.pkg, l.handler, schemas, m, info))
+		params := mergeParams(append([]Param(nil), pathParams...), scoped.params)
 		routes = append(routes, Route{
 			Method:          m,
 			Path:            path,
 			Summary:         summary,
 			Framework:       FrameworkStdlib,
-			Params:          append([]Param(nil), params...),
-			RequestBody:     info.body,
-			Responses:       append([]Response(nil), info.responses...),
+			Params:          params,
+			RequestBody:     scoped.body,
+			Responses:       append([]Response(nil), scoped.responses...),
 			Source:          src,
 			MethodDefaulted: defaulted,
 		})
@@ -691,17 +708,32 @@ func (p *Program) detectPathCheckedHandlers(schemas map[string]*Schema) []Route 
 				if body == nil {
 					return true
 				}
-				paths := pathEqualities(body)
-				if len(paths) == 0 {
-					return true
-				}
-				info := p.inspectResolved(resolvedHandler{
+				h := resolvedHandler{
 					pkg:  pkg,
 					file: file,
 					body: body,
 					fn:   fn,
 					name: "pathcheck",
-				}, schemas, make(map[string]bool), 0)
+				}
+				in := p.newInspector(h, schemas, make(map[string]bool), 0, "")
+				in.seedIncomingRequest(h.fn)
+				if got := in.collectDispatch(body.List); len(got.arms) > 0 {
+					opts := expandOpts{
+						framework:      FrameworkStdlib,
+						regSrc:         p.position(n.Pos()),
+						registeredPath: "/",
+					}
+					for _, arm := range got.arms {
+						routes = append(routes, p.routesFromDispatchArm(h, arm, schemas, opts)...)
+					}
+					routes = append(routes, p.fallbackDispatchRoutes(h, got.fallback, schemas, opts)...)
+					return true
+				}
+				paths := pathEqualities(body)
+				if len(paths) == 0 {
+					return true
+				}
+				info := p.inspectResolved(h, schemas, make(map[string]bool), 0, "")
 				if len(info.responses) == 0 {
 					info.responses = []Response{{Status: http.StatusOK, Description: statusText(http.StatusOK)}}
 				}
