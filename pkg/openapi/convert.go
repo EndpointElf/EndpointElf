@@ -1,6 +1,8 @@
 package openapi
 
 import (
+	"reflect"
+
 	"github.com/getkin/kin-openapi/openapi3"
 )
 
@@ -481,10 +483,9 @@ func unwrapNullAnyOfRef(s *openapi3.Schema) (*openapi3.SchemaRef, bool) {
 		if !allowNull {
 			return &openapi3.SchemaRef{Ref: other.Ref}, true
 		}
-		return &openapi3.SchemaRef{
-			Ref:   other.Ref,
-			Value: &openapi3.Schema{Nullable: true},
-		}, true
+		// A bare $ref cannot carry nullable in OpenAPI 3.0.3 YAML ($ref
+		// admits no sibling keywords), so keep an explicit null alternative.
+		return &openapi3.SchemaRef{Value: wrapUnwrappedAnyOf30(&openapi3.SchemaRef{Ref: other.Ref}, s, true)}, true
 	}
 	return nil, false
 }
@@ -678,13 +679,16 @@ func mergeUnwrappedSchema(inner, outer *openapi3.Schema) *openapi3.Schema {
 }
 
 // nullableMergedSchema marks a typed schema nullable. OpenAPI 3.0.3 nullable
-// only modifies a type in the same schema, so combinators without a type use
-// an anyOf + null-enum union instead.
+// only widens a local type; it does not override combinators, $ref, or enum.
+// Combinators and enums that omit null keep an explicit null-enum anyOf.
 func nullableMergedSchema(s *openapi3.Schema) *openapi3.Schema {
 	if s == nil {
 		return wrapNullableAnyOf30(emptySchemaRef(), nil)
 	}
-	if hasCombinators(s) && (s.Type == nil || len(*s.Type) == 0) {
+	if hasCombinators(s) {
+		return wrapNullableAnyOf30(&openapi3.SchemaRef{Value: s}, nil)
+	}
+	if len(s.Enum) > 0 && !enumContainsNil(s.Enum) {
 		return wrapNullableAnyOf30(&openapi3.SchemaRef{Value: s}, nil)
 	}
 	s.Nullable = true
@@ -725,6 +729,9 @@ func wrapUnwrappedAnyOf30(inner *openapi3.SchemaRef, outer *openapi3.Schema, all
 	nonNull.AnyOf = nil
 	nonNull.Nullable = false
 	nonNull.AllOf = append(openapi3.SchemaRefs{inner}, nonNull.AllOf...)
+	// convertTypesTo30 on the parent does not walk this new branch, so
+	// normalize any copied 3.1 type array before nesting it.
+	convertTypesTo30(&nonNull)
 	if !allowNull {
 		return &nonNull
 	}
@@ -889,7 +896,7 @@ func enumsEqual(a, b []any) bool {
 		return false
 	}
 	for i := range a {
-		if a[i] != b[i] {
+		if !reflect.DeepEqual(a[i], b[i]) {
 			return false
 		}
 	}
@@ -1086,7 +1093,7 @@ func fillSchemaIfUnset(dst, src *openapi3.Schema) {
 }
 
 func hasCombinators(s *openapi3.Schema) bool {
-	return s != nil && (len(s.AllOf) > 0 || len(s.AnyOf) > 0 || len(s.OneOf) > 0)
+	return s != nil && (len(s.AllOf) > 0 || len(s.AnyOf) > 0 || len(s.OneOf) > 0 || s.Not != nil)
 }
 
 func isRefOnlyAllOf(s *openapi3.Schema) bool {

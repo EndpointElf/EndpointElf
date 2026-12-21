@@ -433,6 +433,9 @@ func schemaNode(s *openapi3.Schema) *yaml.Node {
 	if s == nil {
 		return n
 	}
+	if s.Title != "" {
+		put(n, "title", scalar(s.Title))
+	}
 	if s.Type != nil && len(*s.Type) > 0 {
 		if len(*s.Type) == 1 {
 			put(n, "type", scalar((*s.Type)[0]))
@@ -456,6 +459,15 @@ func schemaNode(s *openapi3.Schema) *yaml.Node {
 	if s.Pattern != "" {
 		put(n, "pattern", scalar(s.Pattern))
 	}
+	if s.MinLength > 0 {
+		put(n, "minLength", uintNode(s.MinLength))
+	}
+	if s.MaxLength != nil {
+		put(n, "maxLength", uintNode(*s.MaxLength))
+	}
+	if s.MultipleOf != nil {
+		put(n, "multipleOf", floatNode(*s.MultipleOf))
+	}
 	if s.Min != nil {
 		put(n, "minimum", floatNode(*s.Min))
 	}
@@ -474,8 +486,23 @@ func schemaNode(s *openapi3.Schema) *yaml.Node {
 	if s.Example != nil {
 		put(n, "example", anyNode(s.Example))
 	}
+	if s.MinItems > 0 {
+		put(n, "minItems", uintNode(s.MinItems))
+	}
+	if s.MaxItems != nil {
+		put(n, "maxItems", uintNode(*s.MaxItems))
+	}
+	if s.UniqueItems {
+		put(n, "uniqueItems", boolNode(true))
+	}
 	if s.Items != nil {
 		put(n, "items", schemaRefNode(s.Items))
+	}
+	if s.MinProps > 0 {
+		put(n, "minProperties", uintNode(s.MinProps))
+	}
+	if s.MaxProps != nil {
+		put(n, "maxProperties", uintNode(*s.MaxProps))
 	}
 	if len(s.Properties) > 0 {
 		props := mapping()
@@ -546,28 +573,28 @@ func enumValueNode(v any) *yaml.Node {
 	case float32:
 		return floatNode(float64(x))
 	case int:
-		return floatNode(float64(x))
+		return intNode(int64(x))
 	case int8:
-		return floatNode(float64(x))
+		return intNode(int64(x))
 	case int16:
-		return floatNode(float64(x))
+		return intNode(int64(x))
 	case int32:
-		return floatNode(float64(x))
+		return intNode(int64(x))
 	case int64:
-		return floatNode(float64(x))
+		return intNode(x)
 	case uint:
-		return floatNode(float64(x))
+		return uintNode(uint64(x))
 	case uint8:
-		return floatNode(float64(x))
+		return uintNode(uint64(x))
 	case uint16:
-		return floatNode(float64(x))
+		return uintNode(uint64(x))
 	case uint32:
-		return floatNode(float64(x))
+		return uintNode(uint64(x))
 	case uint64:
-		return floatNode(float64(x))
+		return uintNode(x)
 	case json.Number:
-		if i, err := x.Int64(); err == nil {
-			return floatNode(float64(i))
+		if jsonIntegerLiteral(x.String()) {
+			return yamlInt(x.String())
 		}
 		if f, err := x.Float64(); err == nil {
 			return floatNode(f)
@@ -594,9 +621,40 @@ func exclusiveBoundNode(eb openapi3.ExclusiveBound) *yaml.Node {
 
 func floatNode(v float64) *yaml.Node {
 	if !math.IsNaN(v) && !math.IsInf(v, 0) && v == float64(int64(v)) {
-		return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!int", Value: strconv.FormatInt(int64(v), 10)}
+		return intNode(int64(v))
 	}
 	return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!float", Value: strconv.FormatFloat(v, 'g', -1, 64)}
+}
+
+func intNode(v int64) *yaml.Node {
+	return yamlInt(strconv.FormatInt(v, 10))
+}
+
+func uintNode(v uint64) *yaml.Node {
+	return yamlInt(strconv.FormatUint(v, 10))
+}
+
+func yamlInt(s string) *yaml.Node {
+	return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!int", Value: s}
+}
+
+func jsonIntegerLiteral(s string) bool {
+	if s == "" {
+		return false
+	}
+	i := 0
+	if s[0] == '-' {
+		if len(s) == 1 {
+			return false
+		}
+		i = 1
+	}
+	for ; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func componentsNode(c *openapi3.Components) *yaml.Node {
