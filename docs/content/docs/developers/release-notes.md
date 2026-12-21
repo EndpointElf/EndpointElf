@@ -4,6 +4,12 @@ weight: 80
 
 ## Release Notes
 
+### Unreleased
+
+ADDITIONS
+
+- TypeSpec (`.tsp`) output via `--format typespec`, `--output.format typespec`, `outputFormat: typespec`, or a `.tsp` output path. Default output remains OpenAPI.
+
 ### v0.4.0 (Unreleased 2024-11-14)
 
 ADDITIONS

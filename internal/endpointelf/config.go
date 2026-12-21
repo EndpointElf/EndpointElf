@@ -13,6 +13,7 @@ import (
 type Config struct {
 	BaseDocument string `yaml:"baseDocument"`
 	OutputPath   string `yaml:"outputPath"`
+	// OutputFormat selects the emitted document format: openapi (default) or typespec.
 	OutputFormat string `yaml:"outputFormat"`
 	// Engine selects the detector: auto (default), stdlib, gorilla, gin, chi, or httprouter.
 	Engine string `yaml:"engine"`

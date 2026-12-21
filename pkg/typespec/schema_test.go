@@ -1,0 +1,286 @@
+package typespec
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/getkin/kin-openapi/openapi3"
+	"github.com/stretchr/testify/require"
+)
+
+func TestSchemaKinds(t *testing.T) {
+	t.Parallel()
+	trueVal := true
+	falseVal := false
+	cases := []struct {
+		name string
+		s    *openapi3.Schema
+		want string
+	}{
+		{"string", openapi3.NewStringSchema(), "alias S = string;"},
+		{"date-time", openapi3.NewDateTimeSchema(), "alias S = utcDateTime;"},
+		{"date", &openapi3.Schema{Type: &openapi3.Types{openapi3.TypeString}, Format: "date"}, "alias S = plainDate;"},
+		{"byte", openapi3.NewBytesSchema(), "alias S = bytes;"},
+		{"binary", &openapi3.Schema{Type: &openapi3.Types{openapi3.TypeString}, Format: "binary"}, "alias S = bytes;"},
+		{"integer default", openapi3.NewIntegerSchema(), "alias S = int32;"},
+		{"int32", openapi3.NewInt32Schema(), "alias S = int32;"},
+		{"int64", openapi3.NewInt64Schema(), "alias S = int64;"},
+		{"number", &openapi3.Schema{Type: &openapi3.Types{openapi3.TypeNumber}}, "alias S = float64;"},
+		{"float", &openapi3.Schema{Type: &openapi3.Types{openapi3.TypeNumber}, Format: "float"}, "alias S = float32;"},
+		{"float32", &openapi3.Schema{Type: &openapi3.Types{openapi3.TypeNumber}, Format: "float32"}, "alias S = float32;"},
+		{"double", &openapi3.Schema{Type: &openapi3.Types{openapi3.TypeNumber}, Format: "double"}, "alias S = float64;"},
+		{"boolean", &openapi3.Schema{Type: &openapi3.Types{openapi3.TypeBoolean}}, "alias S = boolean;"},
+		{"unknown", &openapi3.Schema{}, "alias S = unknown;"},
+		{"array of string", &openapi3.Schema{Type: &openapi3.Types{openapi3.TypeArray}, Items: &openapi3.SchemaRef{Value: openapi3.NewStringSchema()}}, "alias S = string[];"},
+		{"enum", &openapi3.Schema{Type: &openapi3.Types{openapi3.TypeString}, Enum: []any{"a", "b"}}, `alias S = "a" | "b";`},
+		{"enum mixed", &openapi3.Schema{Enum: []any{"a", 1, true, false, nil}}, `alias S = "a" | 1 | true | false | null;`},
+		{"enum object array", &openapi3.Schema{Enum: []any{"a", map[string]any{"x": 1}, []any{1, 2}}}, `alias S = "a" | unknown;`},
+		{"const string", &openapi3.Schema{Const: "fixed"}, `alias S = "fixed";`},
+		{"const int", &openapi3.Schema{Const: 7}, "alias S = 7;"},
+		{"record unknown", &openapi3.Schema{Type: &openapi3.Types{openapi3.TypeObject}, AdditionalProperties: openapi3.AdditionalProperties{Has: &trueVal}}, "alias S = Record<unknown>;"},
+		{"record string", &openapi3.Schema{Type: &openapi3.Types{openapi3.TypeObject}, AdditionalProperties: openapi3.AdditionalProperties{Schema: &openapi3.SchemaRef{Value: openapi3.NewStringSchema()}}}, "alias S = Record<string>;"},
+		{"empty object", openapi3.NewObjectSchema(), "model S {\n}"},
+		{"closed extra false", &openapi3.Schema{Type: &openapi3.Types{openapi3.TypeObject}, AdditionalProperties: openapi3.AdditionalProperties{Has: &falseVal}}, "model S {\n}"},
+		{"only null", &openapi3.Schema{Type: &openapi3.Types{openapi3.TypeNull}}, "alias S = null;"},
+		{"nullable string 3.0", openapi3.NewStringSchema().WithNullable(), "alias S = string | null;"},
+		{"type array with null", &openapi3.Schema{Type: &openapi3.Types{openapi3.TypeString, openapi3.TypeNull}}, "alias S = string | null;"},
+		{"multi type", &openapi3.Schema{Type: &openapi3.Types{openapi3.TypeString, openapi3.TypeInteger}}, "alias S = string | int32;"},
+		{"anyOf", &openapi3.Schema{AnyOf: openapi3.SchemaRefs{
+			{Value: openapi3.NewStringSchema()},
+			{Value: openapi3.NewIntegerSchema()},
+		}}, "alias S = string | int32;"},
+		{"oneOf", &openapi3.Schema{OneOf: openapi3.SchemaRefs{
+			{Value: openapi3.NewStringSchema()},
+			{Value: &openapi3.Schema{Type: &openapi3.Types{openapi3.TypeBoolean}}},
+		}}, "alias S = string | boolean;"},
+		{"allOf", &openapi3.Schema{AllOf: openapi3.SchemaRefs{
+			{Ref: "#/components/schemas/A"},
+			{Ref: "#/components/schemas/B"},
+		}}, "alias S = A & B;"},
+		{"anyOf with null branch", &openapi3.Schema{AnyOf: openapi3.SchemaRefs{
+			{Value: openapi3.NewStringSchema()},
+			{Value: &openapi3.Schema{Type: &openapi3.Types{openapi3.TypeNull}}},
+		}}, "alias S = string | null;"},
+		{"array of union", &openapi3.Schema{
+			Type: &openapi3.Types{openapi3.TypeArray},
+			Items: &openapi3.SchemaRef{Value: &openapi3.Schema{
+				AnyOf: openapi3.SchemaRefs{
+					{Value: openapi3.NewStringSchema()},
+					{Value: openapi3.NewIntegerSchema()},
+				},
+			}},
+		}, "alias S = (string | int32)[];"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			doc := &openapi3.T{
+				Info: &openapi3.Info{Title: "S"},
+				Components: &openapi3.Components{
+					Schemas: openapi3.Schemas{
+						"S": &openapi3.SchemaRef{Value: tc.s},
+						"A": &openapi3.SchemaRef{Value: openapi3.NewObjectSchema()},
+						"B": &openapi3.SchemaRef{Value: openapi3.NewObjectSchema()},
+					},
+				},
+			}
+			got, err := Marshal(doc)
+			require.NoError(t, err)
+			require.Contains(t, string(got), tc.want)
+		})
+	}
+}
+
+func TestSchemaObjectWithProperties(t *testing.T) {
+	t.Parallel()
+	s := &openapi3.Schema{
+		Type: &openapi3.Types{openapi3.TypeObject},
+		Properties: openapi3.Schemas{
+			"id":   &openapi3.SchemaRef{Value: openapi3.NewStringSchema()},
+			"name": &openapi3.SchemaRef{Value: openapi3.NewStringSchema()},
+		},
+		Required: []string{"id"},
+	}
+	doc := schemaDoc("User", s)
+	got, err := Marshal(doc)
+	require.NoError(t, err)
+	text := string(got)
+	require.Contains(t, text, "model User {")
+	require.Contains(t, text, "id: string;")
+	require.Contains(t, text, "name?: string;")
+}
+
+func TestSchemaObjectWithAdditionalAndProperties(t *testing.T) {
+	t.Parallel()
+	s := &openapi3.Schema{
+		Type: &openapi3.Types{openapi3.TypeObject},
+		Properties: openapi3.Schemas{
+			"id": &openapi3.SchemaRef{Value: openapi3.NewStringSchema()},
+		},
+		Required:             []string{"id"},
+		AdditionalProperties: openapi3.AdditionalProperties{Schema: &openapi3.SchemaRef{Value: openapi3.NewStringSchema()}},
+	}
+	got, err := Marshal(schemaDoc("User", s))
+	require.NoError(t, err)
+	text := string(got)
+	require.Contains(t, text, "model User {")
+	require.Contains(t, text, "id: string;")
+	require.Contains(t, text, "...Record<string>;")
+}
+
+func TestSchemaPropertyDocAndRefAlias(t *testing.T) {
+	t.Parallel()
+	doc := &openapi3.T{
+		Info: &openapi3.Info{Title: "P"},
+		Components: &openapi3.Components{
+			Schemas: openapi3.Schemas{
+				"User": &openapi3.SchemaRef{Value: &openapi3.Schema{
+					Type: &openapi3.Types{openapi3.TypeObject},
+					Properties: openapi3.Schemas{
+						"id": &openapi3.SchemaRef{Value: &openapi3.Schema{
+							Type:        &openapi3.Types{openapi3.TypeString},
+							Description: "the id",
+						}},
+					},
+					Required: []string{"id"},
+				}},
+				"UserAlias": &openapi3.SchemaRef{Ref: "#/components/schemas/User"},
+			},
+		},
+	}
+	got, err := Marshal(doc)
+	require.NoError(t, err)
+	text := string(got)
+	require.Contains(t, text, `@doc("the id")`)
+	require.Contains(t, text, "alias UserAlias = User;")
+}
+
+func TestSchemaNullableNamedObject(t *testing.T) {
+	t.Parallel()
+	s := &openapi3.Schema{
+		Type: &openapi3.Types{openapi3.TypeObject},
+		Properties: openapi3.Schemas{
+			"id": &openapi3.SchemaRef{Value: openapi3.NewStringSchema()},
+		},
+		Required: []string{"id"},
+		Nullable: true,
+	}
+	got, err := Marshal(schemaDoc("User", s))
+	require.NoError(t, err)
+	text := string(got)
+	require.Contains(t, text, "alias User = { id: string } | null;")
+	require.NotContains(t, text, "model User")
+}
+
+func TestSchema31NullableProperty(t *testing.T) {
+	t.Parallel()
+	s := &openapi3.Schema{
+		Type: &openapi3.Types{openapi3.TypeObject},
+		Properties: openapi3.Schemas{
+			"email": &openapi3.SchemaRef{Value: &openapi3.Schema{
+				Type: &openapi3.Types{openapi3.TypeString, openapi3.TypeNull},
+			}},
+		},
+		Required: []string{"email"},
+	}
+	got, err := Marshal(schemaDoc("User", s))
+	require.NoError(t, err)
+	require.Contains(t, string(got), "email: string | null;")
+}
+
+func TestSchemaInlineObject(t *testing.T) {
+	t.Parallel()
+	s := &openapi3.Schema{
+		Type: &openapi3.Types{openapi3.TypeObject},
+		Properties: openapi3.Schemas{
+			"nested": &openapi3.SchemaRef{Value: &openapi3.Schema{
+				Type: &openapi3.Types{openapi3.TypeObject},
+				Properties: openapi3.Schemas{
+					"a": &openapi3.SchemaRef{Value: openapi3.NewStringSchema()},
+				},
+				Required: []string{"a"},
+			}},
+		},
+	}
+	got, err := Marshal(schemaDoc("Wrap", s))
+	require.NoError(t, err)
+	require.Contains(t, string(got), "nested?: { a: string }")
+}
+
+func TestSchemaEscaping(t *testing.T) {
+	t.Parallel()
+	s := &openapi3.Schema{
+		Type: &openapi3.Types{openapi3.TypeObject},
+		Properties: openapi3.Schemas{
+			"model":      &openapi3.SchemaRef{Value: openapi3.NewStringSchema()},
+			"weird-name": &openapi3.SchemaRef{Value: openapi3.NewStringSchema()},
+			"ok": &openapi3.SchemaRef{Value: &openapi3.Schema{
+				Type:        &openapi3.Types{openapi3.TypeString},
+				Description: "say \"hi\" and ${x}\n\t\\end",
+			}},
+		},
+		Required: []string{"model"},
+	}
+	got, err := Marshal(schemaDoc("Esc", s))
+	require.NoError(t, err)
+	text := string(got)
+	require.Contains(t, text, "`model`: string;")
+	require.Contains(t, text, "`weird-name`?: string;")
+	require.Contains(t, text, `\${`)
+	require.Contains(t, text, `\"hi\"`)
+	require.Contains(t, text, `\n`)
+	require.Contains(t, text, `\t`)
+	require.Contains(t, text, `\\end`)
+}
+
+func TestSchemaReservedOpNameAndTitleDoc(t *testing.T) {
+	t.Parallel()
+	doc := &openapi3.T{
+		Info: &openapi3.Info{Title: "Demo", Description: `line1` + "\n" + `line2`},
+	}
+	got, err := Marshal(doc)
+	require.NoError(t, err)
+	text := string(got)
+	require.Contains(t, text, `@doc("line1\nline2")`)
+	require.Contains(t, text, `@service(#{ title: "Demo" })`)
+}
+
+func TestBooleanSchemaAlways(t *testing.T) {
+	t.Parallel()
+	yes := true
+	no := false
+	got, err := Marshal(schemaDoc("Any", &openapi3.Schema{Always: &yes}))
+	require.NoError(t, err)
+	require.Contains(t, string(got), "alias Any = unknown;")
+	got, err = Marshal(schemaDoc("None", &openapi3.Schema{Always: &no}))
+	require.NoError(t, err)
+	require.Contains(t, string(got), "alias None = never;")
+}
+
+func TestSchemaSortedDeclarations(t *testing.T) {
+	t.Parallel()
+	doc := &openapi3.T{
+		Info: &openapi3.Info{Title: "Z"},
+		Components: &openapi3.Components{
+			Schemas: openapi3.Schemas{
+				"Zed":   &openapi3.SchemaRef{Value: openapi3.NewStringSchema()},
+				"Alpha": &openapi3.SchemaRef{Value: openapi3.NewIntegerSchema()},
+			},
+		},
+	}
+	got, err := Marshal(doc)
+	require.NoError(t, err)
+	text := string(got)
+	require.Less(t, strings.Index(text, "alias Alpha"), strings.Index(text, "alias Zed"))
+}
+
+func schemaDoc(name string, s *openapi3.Schema) *openapi3.T {
+	return &openapi3.T{
+		Info: &openapi3.Info{Title: "S"},
+		Components: &openapi3.Components{
+			Schemas: openapi3.Schemas{
+				name: &openapi3.SchemaRef{Value: s},
+			},
+		},
+	}
+}

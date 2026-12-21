@@ -4,12 +4,14 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/EndpointElf/EndpointElf/internal/endpointelf"
 	"github.com/EndpointElf/EndpointElf/internal/syncbuf"
 	"github.com/EndpointElf/EndpointElf/pkg/extract"
 	"github.com/EndpointElf/EndpointElf/pkg/openapi"
+	"github.com/EndpointElf/EndpointElf/pkg/typespec"
 	"github.com/getkin/kin-openapi/openapi3"
 )
 
@@ -32,16 +34,25 @@ func Run(sourceDirs []string, options Options) error {
 		return fmt.Errorf("no source directories")
 	}
 
-	outputFilename := options.Config.OutputPath
-	if outputFilename == "" {
-		outputFilename = "openapi.yaml"
+	format, formatSpecified, err := endpointelf.ParseOutputFormat(options.Config.OutputFormat)
+	if err != nil {
+		return err
 	}
 
-	base := options.Config.BaseDocument
-	if base == "" {
-		if st, err := os.Stat(outputFilename); err == nil && !st.IsDir() {
-			base = outputFilename
+	outputFilename := options.Config.OutputPath
+	if !formatSpecified && isTypeSpecFilename(outputFilename) {
+		format = endpointelf.FormatTypeSpec
+	}
+	if outputFilename == "" {
+		if format == endpointelf.FormatTypeSpec {
+			outputFilename = "main.tsp"
+		} else {
+			outputFilename = "openapi.yaml"
 		}
+	}
+
+	if format == endpointelf.FormatTypeSpec && strings.TrimSpace(options.Config.OpenAPIVersion) != "" {
+		return fmt.Errorf("--openapi-version applies only to OpenAPI output and cannot be combined with TypeSpec output")
 	}
 
 	engine := options.Config.Engine
@@ -49,28 +60,46 @@ func Run(sourceDirs []string, options Options) error {
 		engine = options.Config.AST.Engine
 	}
 
-	openapiVersion, specified, err := openapi.ParseOpenAPIVersion(options.Config.OpenAPIVersion)
-	if err != nil {
-		return err
-	}
 	opts := openapi.GenerateOptions{
 		Extract: extract.Options{
 			Engine:       engine,
 			ExcludePaths: options.Config.ExcludePaths,
 			IncludePaths: options.Config.IncludePaths,
 		},
-		BaseFilename:  base,
 		MaxOperations: options.Config.License.MaxOperations(),
 	}
-	if specified {
-		opts.OpenAPIVersion = openapiVersion
+
+	if format != endpointelf.FormatTypeSpec {
+		openapiVersion, specified, verErr := openapi.ParseOpenAPIVersion(options.Config.OpenAPIVersion)
+		if verErr != nil {
+			return verErr
+		}
+		if specified {
+			opts.OpenAPIVersion = openapiVersion
+		}
 	}
+
+	base := options.Config.BaseDocument
+	if base == "" {
+		if st, statErr := os.Stat(outputFilename); statErr == nil && !st.IsDir() && !isTypeSpecFilename(outputFilename) {
+			base = outputFilename
+		}
+	}
+	opts.BaseFilename = base
 
 	if options.Logger != nil {
 		options.Logger.Info("extracting HTTP routes from %s (engine=%s)", strings.Join(sourceDirs, ", "), orDefault(engine, "auto"))
 	}
 
-	res, err := openapi.GenerateFileWithOptions(sourceDirs, opts, outputFilename)
+	res, err := openapi.GenerateWithOptions(sourceDirs, opts)
+	if err != nil {
+		return err
+	}
+	if format == endpointelf.FormatTypeSpec {
+		err = typespec.WriteDocument(res.Document, outputFilename)
+	} else {
+		err = openapi.WriteDocument(res.Document, outputFilename)
+	}
 	if err != nil {
 		return err
 	}
@@ -119,6 +148,10 @@ func orDefault(v, fallback string) string {
 		return fallback
 	}
 	return v
+}
+
+func isTypeSpecFilename(path string) bool {
+	return strings.EqualFold(filepath.Ext(path), ".tsp")
 }
 
 func countOpenAPIRoutes(doc *openapi3.T) int {

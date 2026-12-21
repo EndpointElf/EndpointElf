@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -113,6 +114,114 @@ func TestUpdate_OpenAPIVersionFlag(t *testing.T) {
 			require.Equal(t, "sentinel\n", string(raw), ver)
 		}
 	})
+}
+
+func TestUpdate_OutputFormatFlags(t *testing.T) {
+	isolateLicenseSources(t)
+	src := filepath.Join("..", "..", "pkg", "extract", "testdata", "stdlib", "basic")
+
+	t.Run("format alias typespec", func(t *testing.T) {
+		isolateLicenseSources(t)
+		dir := t.TempDir()
+		out := filepath.Join(dir, "api.tsp")
+		err := newApp().Run([]string{"endpointelf", "update", "--format", "typespec", "--output", out, "--engine", "stdlib", src})
+		require.NoError(t, err)
+		raw, err := os.ReadFile(out)
+		require.NoError(t, err)
+		require.Contains(t, string(raw), `import "@typespec/http";`)
+	})
+
+	t.Run("output.format typespec", func(t *testing.T) {
+		isolateLicenseSources(t)
+		dir := t.TempDir()
+		out := filepath.Join(dir, "api.tsp")
+		err := newApp().Run([]string{"endpointelf", "update", "--output.format", "typespec", "--output", out, "--engine", "stdlib", src})
+		require.NoError(t, err)
+		raw, err := os.ReadFile(out)
+		require.NoError(t, err)
+		require.Contains(t, string(raw), `import "@typespec/http";`)
+	})
+
+	t.Run("config outputFormat", func(t *testing.T) {
+		isolateLicenseSources(t)
+		dir := t.TempDir()
+		cfg := writeConfig(t, dir, "engine: stdlib\noutputFormat: typespec\n")
+		out := filepath.Join(dir, "from-config.tsp")
+		err := newApp().Run([]string{"endpointelf", "update", "--config", cfg, "--output", out, src})
+		require.NoError(t, err)
+		raw, err := os.ReadFile(out)
+		require.NoError(t, err)
+		require.Contains(t, string(raw), `import "@typespec/http";`)
+	})
+
+	t.Run("tsp extension autodetect", func(t *testing.T) {
+		isolateLicenseSources(t)
+		dir := t.TempDir()
+		out := filepath.Join(dir, "generated.tsp")
+		err := newApp().Run([]string{"endpointelf", "update", "--output", out, "--engine", "stdlib", src})
+		require.NoError(t, err)
+		raw, err := os.ReadFile(out)
+		require.NoError(t, err)
+		require.Contains(t, string(raw), `import "@typespec/http";`)
+	})
+
+	t.Run("flag overrides config", func(t *testing.T) {
+		isolateLicenseSources(t)
+		dir := t.TempDir()
+		cfg := writeConfig(t, dir, "engine: stdlib\noutputFormat: typespec\n")
+		out := filepath.Join(dir, "openapi.yaml")
+		err := newApp().Run([]string{"endpointelf", "update", "--config", cfg, "--format", "openapi", "--output", out, src})
+		require.NoError(t, err)
+		raw, err := os.ReadFile(out)
+		require.NoError(t, err)
+		require.True(t, strings.HasPrefix(string(raw), "openapi:"))
+	})
+
+	t.Run("invalid format does not overwrite", func(t *testing.T) {
+		isolateLicenseSources(t)
+		dir := t.TempDir()
+		out := filepath.Join(dir, "openapi.yaml")
+		require.NoError(t, os.WriteFile(out, []byte("sentinel\n"), 0o644))
+		err := newApp().Run([]string{"endpointelf", "update", "--format", "protobuf", "--output", out, "--engine", "stdlib", src})
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "unsupported output format")
+		raw, err := os.ReadFile(out)
+		require.NoError(t, err)
+		require.Equal(t, "sentinel\n", string(raw))
+	})
+
+	t.Run("openapi-version combined with typespec", func(t *testing.T) {
+		isolateLicenseSources(t)
+		dir := t.TempDir()
+		out := filepath.Join(dir, "main.tsp")
+		require.NoError(t, os.WriteFile(out, []byte("sentinel\n"), 0o644))
+		err := newApp().Run([]string{"endpointelf", "update", "--format", "typespec", "--openapi-version", "3.1.1", "--output", out, "--engine", "stdlib", src})
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "--openapi-version applies only to OpenAPI output")
+		raw, err := os.ReadFile(out)
+		require.NoError(t, err)
+		require.Equal(t, "sentinel\n", string(raw))
+	})
+
+	t.Run("default remains openapi yaml", func(t *testing.T) {
+		isolateLicenseSources(t)
+		dir := t.TempDir()
+		out := filepath.Join(dir, "openapi.yaml")
+		err := newApp().Run([]string{"endpointelf", "update", "--output", out, "--engine", "stdlib", src})
+		require.NoError(t, err)
+		raw, err := os.ReadFile(out)
+		require.NoError(t, err)
+		require.True(t, strings.HasPrefix(string(raw), "openapi:"))
+	})
+}
+
+func TestUpdateHelp_OutputFormat(t *testing.T) {
+	help := captureStdout(t, func() {
+		_ = newApp().Run([]string{"endpointelf", "update", "--help"})
+	})
+	require.Contains(t, help, "--format")
+	require.Contains(t, help, "--output.format")
+	require.Contains(t, help, "typespec")
 }
 
 func TestUpdate_MissingEngine(t *testing.T) {

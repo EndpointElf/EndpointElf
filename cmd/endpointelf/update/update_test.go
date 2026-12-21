@@ -276,6 +276,147 @@ func TestRun_UnlockedLicenseKey(t *testing.T) {
 	require.NotContains(t, stderr.String(), "free tier limit")
 }
 
+func TestRun_TypeSpecFormat(t *testing.T) {
+	src := filepath.Join("..", "..", "..", "pkg", "extract", "testdata", "stdlib", "basic")
+	dir := t.TempDir()
+	out := filepath.Join(dir, "main.tsp")
+
+	err := Run([]string{src}, Options{
+		Config: endpointelf.Config{OutputPath: out, OutputFormat: "typespec", Engine: "stdlib"},
+		Logger: syncbuf.NewTestLogger(),
+	})
+	require.NoError(t, err)
+	raw, err := os.ReadFile(out)
+	require.NoError(t, err)
+	text := string(raw)
+	require.Contains(t, text, `import "@typespec/http";`)
+	require.Contains(t, text, "using TypeSpec.Http;")
+	require.Contains(t, text, "namespace")
+	require.NotContains(t, text, "openapi:")
+}
+
+func TestRun_TypeSpecDefaultPath(t *testing.T) {
+	src, err := filepath.Abs(filepath.Join("..", "..", "..", "pkg", "extract", "testdata", "stdlib", "basic"))
+	require.NoError(t, err)
+	dir := t.TempDir()
+	t.Chdir(dir)
+
+	err = Run([]string{src}, Options{
+		Config: endpointelf.Config{OutputFormat: "typespec", Engine: "stdlib"},
+		Logger: syncbuf.NewTestLogger(),
+	})
+	require.NoError(t, err)
+	raw, err := os.ReadFile("main.tsp")
+	require.NoError(t, err)
+	require.Contains(t, string(raw), `import "@typespec/http";`)
+	_, err = os.Stat("openapi.yaml")
+	require.Error(t, err)
+}
+
+func TestRun_TypeSpecExtensionAutodetect(t *testing.T) {
+	src := filepath.Join("..", "..", "..", "pkg", "extract", "testdata", "stdlib", "basic")
+	dir := t.TempDir()
+	out := filepath.Join(dir, "api.tsp")
+
+	err := Run([]string{src}, Options{
+		Config: endpointelf.Config{OutputPath: out, Engine: "stdlib"},
+		Logger: syncbuf.NewTestLogger(),
+	})
+	require.NoError(t, err)
+	raw, err := os.ReadFile(out)
+	require.NoError(t, err)
+	require.Contains(t, string(raw), `import "@typespec/http";`)
+}
+
+func TestRun_InvalidFormatDoesNotWrite(t *testing.T) {
+	src := filepath.Join("..", "..", "..", "pkg", "extract", "testdata", "stdlib", "basic")
+	dir := t.TempDir()
+	out := filepath.Join(dir, "openapi.yaml")
+	require.NoError(t, os.WriteFile(out, []byte("sentinel\n"), 0o644))
+
+	err := Run([]string{src}, Options{
+		Config: endpointelf.Config{OutputPath: out, OutputFormat: "json", Engine: "stdlib"},
+		Logger: syncbuf.NewTestLogger(),
+	})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "unsupported output format")
+	require.Contains(t, err.Error(), "openapi")
+	require.Contains(t, err.Error(), "typespec")
+	raw, err := os.ReadFile(out)
+	require.NoError(t, err)
+	require.Equal(t, "sentinel\n", string(raw))
+}
+
+func TestRun_OpenAPIVersionWithTypeSpecError(t *testing.T) {
+	src := filepath.Join("..", "..", "..", "pkg", "extract", "testdata", "stdlib", "basic")
+	dir := t.TempDir()
+	out := filepath.Join(dir, "main.tsp")
+	require.NoError(t, os.WriteFile(out, []byte("sentinel\n"), 0o644))
+
+	err := Run([]string{src}, Options{
+		Config: endpointelf.Config{
+			OutputPath:     out,
+			OutputFormat:   "typespec",
+			OpenAPIVersion: "3.1.1",
+			Engine:         "stdlib",
+		},
+		Logger: syncbuf.NewTestLogger(),
+	})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "--openapi-version applies only to OpenAPI output")
+	raw, err := os.ReadFile(out)
+	require.NoError(t, err)
+	require.Equal(t, "sentinel\n", string(raw))
+}
+
+func TestRun_TypeSpecSkipsExistingTspBase(t *testing.T) {
+	src := filepath.Join("..", "..", "..", "pkg", "extract", "testdata", "stdlib", "basic")
+	dir := t.TempDir()
+	out := filepath.Join(dir, "main.tsp")
+	require.NoError(t, os.WriteFile(out, []byte("not openapi\n"), 0o644))
+
+	err := Run([]string{src}, Options{
+		Config: endpointelf.Config{OutputPath: out, OutputFormat: "typespec", Engine: "stdlib"},
+		Logger: syncbuf.NewTestLogger(),
+	})
+	require.NoError(t, err)
+	raw, err := os.ReadFile(out)
+	require.NoError(t, err)
+	require.Contains(t, string(raw), `import "@typespec/http";`)
+}
+
+func TestRun_DefaultOpenAPIPathUnchanged(t *testing.T) {
+	src, err := filepath.Abs(filepath.Join("..", "..", "..", "pkg", "extract", "testdata", "stdlib", "basic"))
+	require.NoError(t, err)
+	dir := t.TempDir()
+	t.Chdir(dir)
+
+	err = Run([]string{src}, Options{
+		Config: endpointelf.Config{Engine: "stdlib"},
+		Logger: syncbuf.NewTestLogger(),
+	})
+	require.NoError(t, err)
+	raw, err := os.ReadFile("openapi.yaml")
+	require.NoError(t, err)
+	require.True(t, strings.HasPrefix(string(raw), "openapi:"))
+	_, err = os.Stat("main.tsp")
+	require.Error(t, err)
+}
+
+func TestRun_TypeSpecLogsWrite(t *testing.T) {
+	src := filepath.Join("..", "..", "..", "pkg", "extract", "testdata", "stdlib", "basic")
+	dir := t.TempDir()
+	out := filepath.Join(dir, "main.tsp")
+	var logBuf bytes.Buffer
+	err := Run([]string{src}, Options{
+		Config: endpointelf.Config{OutputPath: out, OutputFormat: "typespec", Engine: "stdlib"},
+		Logger: syncbuf.New(&logBuf, &syncbuf.Options{Level: syncbuf.LevelTrace}),
+	})
+	require.NoError(t, err)
+	require.Contains(t, logBuf.String(), "wrote ")
+	require.Contains(t, logBuf.String(), "operation(s) to "+out)
+}
+
 func replaceTitle(yamlText, title string) string {
 	lines := strings.Split(yamlText, "\n")
 	for i, line := range lines {

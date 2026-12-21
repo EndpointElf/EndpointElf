@@ -22,12 +22,13 @@ var (
 	}
 	flagOutput = &cli.StringFlag{
 		Name:    "output",
-		Usage:   "Filepath to write the OpenAPI spec (default: openapi.yaml)",
+		Usage:   "Filepath to write the spec (default: openapi.yaml, or main.tsp for TypeSpec)",
 		Aliases: []string{"o"},
 	}
 	flagOutputFormat = &cli.StringFlag{
 		Name:        "output.format",
-		Usage:       "Output format. Currently only openapi is supported",
+		Aliases:     []string{"format"},
+		Usage:       "Output format: openapi (default) or typespec",
 		DefaultText: "openapi",
 	}
 	flagConfig = &cli.StringFlag{
@@ -90,7 +91,7 @@ func newApp() *cli.App {
 		Commands: []*cli.Command{
 			{
 				Name:      "update",
-				Usage:     "Extract HTTP routes and write an OpenAPI document",
+				Usage:     "Extract HTTP routes and write an OpenAPI or TypeSpec document",
 				UsageText: "endpointelf update [options] <source-dir> [source-dir...]",
 				ArgsUsage: "<source-dir> [source-dir...]",
 				Flags: []cli.Flag{
