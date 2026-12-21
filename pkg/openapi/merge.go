@@ -443,6 +443,9 @@ func schemaRefsEquivalent(a, b *openapi3.SchemaRef) bool {
 	if a.Ref != "" && a.Ref == b.Ref {
 		return true
 	}
+	if a.Ref != b.Ref {
+		return false
+	}
 	return schemasEquivalent(a.Value, b.Value)
 }
 

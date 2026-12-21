@@ -163,6 +163,61 @@ components:
 	require.Empty(t, bare.Server.Variables)
 }
 
+func TestWrite_LinkServerVariablesEmptyDefault(t *testing.T) {
+	const src = `
+openapi: 3.0.3
+info:
+  title: Links
+  version: 1.0.0
+paths:
+  /ping:
+    get:
+      operationId: ping
+      responses:
+        '200':
+          description: ok
+components:
+  links:
+    Retry:
+      operationId: ping
+      description: retry ping
+      server:
+        url: https://{env}.example.com
+        description: link server
+        variables:
+          env:
+            default: ""
+            enum:
+              - ""
+              - prod
+              - staging
+            description: environment
+`
+	doc, err := openapi3.NewLoader().LoadFromData([]byte(src))
+	require.NoError(t, err)
+	require.NoError(t, doc.Validate(context.Background()))
+	require.Equal(t, "", doc.Components.Links["Retry"].Value.Server.Variables["env"].Default)
+
+	raw, err := MarshalYAML(doc)
+	require.NoError(t, err)
+	text := string(raw)
+	require.Contains(t, text, "https://{env}.example.com")
+	require.Regexp(t, `default: (?:""|'')`, text)
+	require.Contains(t, text, "description: environment")
+
+	loaded, err := openapi3.NewLoader().LoadFromData(raw)
+	require.NoError(t, err)
+	require.NoError(t, loaded.Validate(context.Background()))
+
+	retry := loaded.Components.Links["Retry"].Value
+	require.NotNil(t, retry.Server)
+	env := retry.Server.Variables["env"]
+	require.NotNil(t, env)
+	require.Equal(t, "", env.Default)
+	require.Equal(t, []string{"", "prod", "staging"}, env.Enum)
+	require.Equal(t, "environment", env.Description)
+}
+
 func TestWrite_CallbackPathItemRef(t *testing.T) {
 	const src = `
 openapi: 3.0.3
@@ -266,6 +321,67 @@ components:
 	require.NotNil(t, env)
 	require.Equal(t, "prod", env.Default)
 	require.Equal(t, []string{"prod", "staging"}, env.Enum)
+	require.Equal(t, "environment", env.Description)
+	require.NotNil(t, item.Post)
+}
+
+func TestWrite_CallbackServersWithVariablesEmptyDefault(t *testing.T) {
+	const src = `
+openapi: 3.0.3
+info:
+  title: Callbacks
+  version: 1.0.0
+paths:
+  /hook:
+    post:
+      operationId: hook
+      responses:
+        '200':
+          description: ok
+components:
+  callbacks:
+    OnEvent:
+      '{$request.body#/callbackUrl}':
+        servers:
+          - url: https://{env}.example.com/cb
+            description: callback server
+            variables:
+              env:
+                default: ""
+                enum:
+                  - ""
+                  - prod
+                  - staging
+                description: environment
+        post:
+          operationId: callbackPost
+          responses:
+            '200':
+              description: ok
+`
+	doc, err := openapi3.NewLoader().LoadFromData([]byte(src))
+	require.NoError(t, err)
+	require.NoError(t, doc.Validate(context.Background()))
+	require.Equal(t, "", doc.Components.Callbacks["OnEvent"].Value.Value("{$request.body#/callbackUrl}").Servers[0].Variables["env"].Default)
+
+	raw, err := MarshalYAML(doc)
+	require.NoError(t, err)
+	text := string(raw)
+	require.Contains(t, text, "https://{env}.example.com/cb")
+	require.Regexp(t, `default: (?:""|'')`, text)
+	require.Contains(t, text, "description: environment")
+
+	loaded, err := openapi3.NewLoader().LoadFromData(raw)
+	require.NoError(t, err)
+	require.NoError(t, loaded.Validate(context.Background()))
+
+	item := loaded.Components.Callbacks["OnEvent"].Value.Value("{$request.body#/callbackUrl}")
+	require.NotNil(t, item)
+	require.Len(t, item.Servers, 1)
+	env := item.Servers[0].Variables["env"]
+	require.NotNil(t, env)
+	require.Equal(t, "", env.Default)
+	require.Equal(t, []string{"", "prod", "staging"}, env.Enum)
 	require.Equal(t, "environment", env.Description)
 	require.NotNil(t, item.Post)
 }

@@ -159,9 +159,7 @@ func serverVariableNode(v *openapi3.ServerVariable) *yaml.Node {
 	if v == nil {
 		return n
 	}
-	if v.Default != "" {
-		put(n, "default", scalar(v.Default))
-	}
+	put(n, "default", scalar(v.Default))
 	if len(v.Enum) > 0 {
 		seq := sequence()
 		for _, e := range v.Enum {

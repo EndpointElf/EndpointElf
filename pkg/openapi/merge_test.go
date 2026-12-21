@@ -826,6 +826,95 @@ paths:
 	require.Equal(t, "page size", got.Parameters.GetByInAndName(openapi3.ParameterInQuery, "limit").Description)
 }
 
+func TestSchemaRefsEquivalent_UnresolvedRefs(t *testing.T) {
+	a := &openapi3.SchemaRef{Ref: "#/components/schemas/A"}
+	b := &openapi3.SchemaRef{Ref: "#/components/schemas/B"}
+	sameA := &openapi3.SchemaRef{Ref: "#/components/schemas/A"}
+	inline := &openapi3.SchemaRef{Value: &openapi3.Schema{}}
+	noRefNilA := &openapi3.SchemaRef{}
+	noRefNilB := &openapi3.SchemaRef{}
+
+	require.False(t, schemaRefsEquivalent(a, b))
+	require.True(t, schemaRefsEquivalent(a, sameA))
+	require.False(t, schemaRefsEquivalent(a, inline))
+	require.True(t, schemaRefsEquivalent(noRefNilA, noRefNilB))
+}
+
+func TestMergePreserving_OperationLevelParameterUnresolvedSchemaRefOverride(t *testing.T) {
+	const pathRef = "#/components/schemas/A"
+	const opRef = "#/components/schemas/B"
+
+	base := itemsUnresolvedSchemaRefDoc(pathRef, map[string]string{
+		http.MethodGet:    opRef,
+		http.MethodDelete: opRef,
+	})
+	generated := itemsUnresolvedSchemaRefDoc(pathRef, map[string]string{
+		http.MethodGet:  pathRef,
+		http.MethodPost: pathRef,
+	})
+	requireUnresolvedQuerySchemaRef(t, base.Paths.Value("/items").Parameters, "filter", pathRef)
+	requireUnresolvedQuerySchemaRef(t, base.Paths.Value("/items").Get.Parameters, "filter", opRef)
+	requireUnresolvedQuerySchemaRef(t, generated.Paths.Value("/items").Get.Parameters, "filter", pathRef)
+
+	merged := MergePreserving(base, generated)
+	item := merged.Paths.Value("/items")
+	require.NotNil(t, item)
+	require.NotNil(t, item.Get)
+	require.NotNil(t, item.Post)
+	require.NotNil(t, item.Delete)
+
+	requireUnresolvedQuerySchemaRef(t, item.Parameters, "filter", pathRef)
+	requireUnresolvedQuerySchemaRef(t, item.Get.Parameters, "filter", opRef)
+	requireUnresolvedQuerySchemaRef(t, item.Delete.Parameters, "filter", opRef)
+	require.Nil(t, item.Post.Parameters.GetByInAndName(openapi3.ParameterInQuery, "filter"))
+
+	raw, err := MarshalYAML(merged)
+	require.NoError(t, err)
+	text := string(raw)
+	require.Contains(t, text, pathRef)
+	require.Contains(t, text, opRef)
+
+	loaded, err := openapi3.NewLoader().LoadFromData(raw)
+	require.NoError(t, err)
+	require.NoError(t, loaded.Validate(context.Background()))
+
+	got := loaded.Paths.Value("/items")
+	requireQuerySchemaRef(t, got.Parameters, "filter", pathRef)
+	requireQuerySchemaRef(t, got.Get.Parameters, "filter", opRef)
+	requireQuerySchemaRef(t, got.Delete.Parameters, "filter", opRef)
+	require.Nil(t, got.Post.Parameters.GetByInAndName(openapi3.ParameterInQuery, "filter"))
+}
+
+func TestMergePreserving_OperationLevelParameterSameUnresolvedSchemaRefDeduped(t *testing.T) {
+	const pathRef = "#/components/schemas/A"
+
+	base := itemsUnresolvedSchemaRefDoc(pathRef, map[string]string{
+		http.MethodGet: pathRef,
+	})
+	generated := itemsUnresolvedSchemaRefDoc(pathRef, map[string]string{
+		http.MethodGet: pathRef,
+	})
+	requireUnresolvedQuerySchemaRef(t, base.Paths.Value("/items").Parameters, "filter", pathRef)
+	requireUnresolvedQuerySchemaRef(t, base.Paths.Value("/items").Get.Parameters, "filter", pathRef)
+
+	merged := MergePreserving(base, generated)
+	item := merged.Paths.Value("/items")
+	require.NotNil(t, item)
+	require.NotNil(t, item.Get)
+	requireUnresolvedQuerySchemaRef(t, item.Parameters, "filter", pathRef)
+	require.Nil(t, item.Get.Parameters.GetByInAndName(openapi3.ParameterInQuery, "filter"),
+		"operation-level parameter with the same unresolved $ref as the path-level one must be stripped")
+
+	raw, err := MarshalYAML(merged)
+	require.NoError(t, err)
+	loaded, err := openapi3.NewLoader().LoadFromData(raw)
+	require.NoError(t, err)
+	require.NoError(t, loaded.Validate(context.Background()))
+	got := loaded.Paths.Value("/items")
+	requireQuerySchemaRef(t, got.Parameters, "filter", pathRef)
+	require.Nil(t, got.Get.Parameters.GetByInAndName(openapi3.ParameterInQuery, "filter"))
+}
+
 func TestMergePreserving_GeneratedOperationParamDiffersWins(t *testing.T) {
 	base, err := openapi3.NewLoader().LoadFromData([]byte(itemsOverrideBaseYAML))
 	require.NoError(t, err)
@@ -953,6 +1042,60 @@ func requireQueryMaximum(t *testing.T, params openapi3.Parameters, name string, 
 	require.NotNil(t, p.Schema.Value)
 	require.NotNil(t, p.Schema.Value.Max)
 	require.Equal(t, max, *p.Schema.Value.Max)
+}
+
+func requireQuerySchemaRef(t *testing.T, params openapi3.Parameters, name, ref string) {
+	t.Helper()
+	p := params.GetByInAndName(openapi3.ParameterInQuery, name)
+	require.NotNil(t, p, "missing query parameter %s", name)
+	require.NotNil(t, p.Schema)
+	require.Equal(t, ref, p.Schema.Ref)
+}
+
+func requireUnresolvedQuerySchemaRef(t *testing.T, params openapi3.Parameters, name, ref string) {
+	t.Helper()
+	requireQuerySchemaRef(t, params, name, ref)
+	p := params.GetByInAndName(openapi3.ParameterInQuery, name)
+	require.Nil(t, p.Schema.Value, "expected unresolved schema $ref %s", ref)
+}
+
+func itemsUnresolvedSchemaRefDoc(pathRef string, opRefs map[string]string) *openapi3.T {
+	item := &openapi3.PathItem{
+		Parameters: openapi3.Parameters{unresolvedQueryParam("filter", pathRef)},
+	}
+	for method, ref := range opRefs {
+		op := &openapi3.Operation{
+			OperationID: strings.ToLower(method) + "Items",
+			Responses: openapi3.NewResponses(openapi3.WithStatus(200, &openapi3.ResponseRef{
+				Value: &openapi3.Response{Description: strPtr("ok")},
+			})),
+		}
+		if ref != "" {
+			op.Parameters = openapi3.Parameters{unresolvedQueryParam("filter", ref)}
+		}
+		item.SetOperation(method, op)
+	}
+	paths := openapi3.NewPaths()
+	paths.Set("/items", item)
+	return &openapi3.T{
+		OpenAPI: Version303,
+		Info:    &openapi3.Info{Title: "Items", Version: "1.0.0"},
+		Paths:   paths,
+		Components: &openapi3.Components{
+			Schemas: openapi3.Schemas{
+				"A": {Value: &openapi3.Schema{Type: &openapi3.Types{openapi3.TypeString}}},
+				"B": {Value: &openapi3.Schema{Type: &openapi3.Types{openapi3.TypeInteger}}},
+			},
+		},
+	}
+}
+
+func unresolvedQueryParam(name, schemaRef string) *openapi3.ParameterRef {
+	return &openapi3.ParameterRef{Value: &openapi3.Parameter{
+		Name:   name,
+		In:     openapi3.ParameterInQuery,
+		Schema: &openapi3.SchemaRef{Ref: schemaRef},
+	}}
 }
 
 func TestMergePreserving_ComponentMapsKeepBaseWhenGeneratedEmpty(t *testing.T) {
