@@ -1,10 +1,9 @@
 ---
 weight: 80
+draft: true
 ---
 
 ## Pricing
-
-{{< button href="https://polar.sh/EndpointElf/" >}}**Purchase License Key**{{< /button >}}
 
 {{< columns >}}
 ## Free
@@ -28,21 +27,9 @@ Get early access to **all the powerful features of the Enterprise plan**, includ
 like custom or local AI models -- but as one of our early testers, you’ll also have the unique opportunity to shape the future of EndpointElf.
 Beta users get exclusive input into new features and enhancements while enjoying full access to the product.
 
-[**Purchase License Key**](https://polar.sh/EndpointElf/) on polar.sh
-
 > **Beta Period**
 > This beta subscription will only be offered until EndpointElf v1.0 is released.
 > Subscriptions created before will continue at the beta price as thanks for supporting EndpointElf.
-
-<!--
-
-## Team
-
-### $99/month
-
-TODO
-
--->
 
 <--->
 
@@ -60,7 +47,5 @@ per run, you’ll never worry about documentation limits. Enjoy priority support
 - **Dedicated Account Manager**: Receive personalized assistance and guidance from a dedicated point of contact.
 - **Advanced Security Options**: Ensure compliance with enterprise-grade security features and custom privacy settings.
 - **Onboarding and Training**: Get personalized training and onboarding sessions to maximize the potential of EndpointElf.
-
-[**Purchase License Key**](https://polar.sh/EndpointElf/) on polar.sh
 
 {{< /columns >}}
