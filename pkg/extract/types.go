@@ -15,6 +15,7 @@ const (
 	pkgGin          = "github.com/gin-gonic/gin"
 	pkgChi          = "github.com/go-chi/chi"
 	pkgChiV5        = "github.com/go-chi/chi/v5"
+	pkgHttpRouter   = "github.com/julienschmidt/httprouter"
 	pkgEncodingJSON = "encoding/json"
 	pkgEncodingXML  = "encoding/xml"
 	pkgFmt          = "fmt"
@@ -115,6 +116,10 @@ func isChiRouter(t types.Type) bool {
 	default:
 		return false
 	}
+}
+
+func isHttpRouter(t types.Type) bool {
+	return isNamed(t, pkgHttpRouter, "Router")
 }
 
 func isHTTPHandlerType(t types.Type) bool {

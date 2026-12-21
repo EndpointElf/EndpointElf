@@ -96,10 +96,11 @@ type Source struct {
 
 // Framework identifiers recorded on Route.Framework.
 const (
-	FrameworkStdlib  = "stdlib"
-	FrameworkGorilla = "gorilla"
-	FrameworkGin     = "gin"
-	FrameworkChi     = "chi"
+	FrameworkStdlib     = "stdlib"
+	FrameworkGorilla    = "gorilla"
+	FrameworkGin        = "gin"
+	FrameworkChi        = "chi"
+	FrameworkHttpRouter = "httprouter"
 )
 
 // Parameter locations.

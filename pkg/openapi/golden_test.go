@@ -72,7 +72,7 @@ func generateGoldenYAML(t *testing.T, tc goldenCase) []byte {
 	require.NotNil(t, doc)
 	raw, err := openapi.MarshalYAML(doc)
 	require.NoError(t, err)
-	if strings.HasPrefix(tc.name, "chi/") {
+	if strings.HasPrefix(tc.name, "chi/") || strings.HasPrefix(tc.name, "httprouter/") {
 		loaded, err := openapi3.NewLoader().LoadFromData(raw)
 		require.NoError(t, err)
 		require.NoError(t, loaded.Validate(context.Background()), "OpenAPI document for %s is invalid", tc.name)
@@ -103,6 +103,8 @@ func engineForFixture(rel string) string {
 		return "gin"
 	case strings.HasPrefix(rel, "chi/"):
 		return "chi"
+	case strings.HasPrefix(rel, "httprouter/"):
+		return "httprouter"
 	default:
 		return "auto"
 	}

@@ -25,7 +25,7 @@ and time-consuming documentation updates so your docs match the code. Other solu
 update the code, but that isn't how software is maintained or the simpliest way.
 
 If your code uses [`gorilla/mux`](https://github.com/gorilla/mux), standard library [`net/http`](https://pkg.go.dev/net/http#hdr-Servers),
-[`ServeMux`](https://pkg.go.dev/net/http#ServeMux), [`gin`](https://github.com/gin-gonic/gin), or [`chi`](https://github.com/go-chi/chi) write
+[`ServeMux`](https://pkg.go.dev/net/http#ServeMux), [`gin`](https://github.com/gin-gonic/gin), [`chi`](https://github.com/go-chi/chi), or [`httprouter`](https://github.com/julienschmidt/httprouter) write
 your software as you would - using whatever patterns and designs you prefer. EndpointElf will extract all routes
 defined and build an OpenAPI document describing the system.
 
