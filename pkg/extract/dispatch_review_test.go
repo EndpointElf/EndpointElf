@@ -75,6 +75,133 @@ func v2(w http.ResponseWriter, r *http.Request) {
 	require.True(t, hasStatus(got["GET /v2"], http.StatusCreated))
 }
 
+func TestExtract_DispatchFollowPreservesMethodConstraint(t *testing.T) {
+	spec := extractStdlibSrc(t, `package main
+import "net/http"
+func main() { http.HandleFunc("/", dispatch) }
+func dispatch(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodPost {
+		v1(w, r)
+	}
+}
+func v1(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/v1" {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	http.NotFound(w, r)
+}
+`)
+	got := indexRoutes(spec)
+	require.Contains(t, got, "POST /v1")
+	require.NotContains(t, got, "GET /v1")
+	require.True(t, hasStatus(got["POST /v1"], http.StatusOK))
+}
+
+func TestExtract_DispatchFollowPreservesMethodSwitchConstraint(t *testing.T) {
+	spec := extractStdlibSrc(t, `package main
+import "net/http"
+func main() { http.HandleFunc("/", dispatch) }
+func dispatch(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodPost:
+		v1(w, r)
+	}
+}
+func v1(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/v1" {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	http.NotFound(w, r)
+}
+`)
+	got := indexRoutes(spec)
+	require.Contains(t, got, "POST /v1")
+	require.NotContains(t, got, "GET /v1")
+	require.True(t, hasStatus(got["POST /v1"], http.StatusOK))
+}
+
+func TestExtract_DispatchFollowPreservesMethodExclusion(t *testing.T) {
+	spec := extractStdlibSrc(t, `package main
+import "net/http"
+func main() { http.HandleFunc("/", dispatch) }
+func dispatch(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		v1(w, r)
+	}
+}
+func v1(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/v1" {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	http.NotFound(w, r)
+}
+`)
+	got := indexRoutes(spec)
+	require.NotContains(t, got, "GET /v1")
+	for _, m := range []string{
+		http.MethodHead, http.MethodPost, http.MethodPut, http.MethodPatch,
+		http.MethodDelete, http.MethodOptions, http.MethodTrace, http.MethodConnect,
+	} {
+		key := m + " /v1"
+		require.Contains(t, got, key)
+		require.True(t, hasStatus(got[key], http.StatusOK))
+	}
+}
+
+func TestExtract_DispatchFollowPreservesMethodElse(t *testing.T) {
+	spec := extractStdlibSrc(t, `package main
+import "net/http"
+func main() { http.HandleFunc("/", dispatch) }
+func dispatch(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		return
+	} else {
+		v1(w, r)
+	}
+}
+func v1(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/v1" {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	http.NotFound(w, r)
+}
+`)
+	got := indexRoutes(spec)
+	require.NotContains(t, got, "GET /v1")
+	require.Contains(t, got, "POST /v1")
+	require.True(t, hasStatus(got["POST /v1"], http.StatusOK))
+}
+
+func TestExtract_DispatchFollowPreservesMethodSwitchDefault(t *testing.T) {
+	spec := extractStdlibSrc(t, `package main
+import "net/http"
+func main() { http.HandleFunc("/", dispatch) }
+func dispatch(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		return
+	default:
+		v1(w, r)
+	}
+}
+func v1(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/v1" {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	http.NotFound(w, r)
+}
+`)
+	got := indexRoutes(spec)
+	require.NotContains(t, got, "GET /v1")
+	require.Contains(t, got, "POST /v1")
+	require.True(t, hasStatus(got["POST /v1"], http.StatusOK))
+}
+
 func TestExtract_DispatchPreservePreludeContext(t *testing.T) {
 	spec := extractStdlibSrc(t, `package main
 import "net/http"
@@ -115,6 +242,35 @@ func dispatch(w http.ResponseWriter, r *http.Request) {
 	require.Contains(t, got, "GET /")
 	require.True(t, hasStatus(got["GET /ping"], http.StatusOK))
 	require.False(t, hasStatus(got["GET /ping"], http.StatusNotFound))
+}
+
+func TestExtract_DispatchContinuationBeforePathNeqGuard(t *testing.T) {
+	spec := extractStdlibSrc(t, `package main
+import (
+	"encoding/json"
+	"net/http"
+)
+type Payload struct{ OK bool }
+func main() { http.HandleFunc("/", dispatch) }
+func dispatch(w http.ResponseWriter, r *http.Request) {
+	payload := Payload{OK: true}
+	if r.URL.Path == "/x" {
+		w.WriteHeader(http.StatusCreated)
+	}
+	json.NewEncoder(w).Encode(payload)
+	if r.URL.Path != "/y" {
+		return
+	}
+}
+`)
+	got := indexRoutes(spec)
+	require.Contains(t, got, "GET /x")
+	x := got["GET /x"]
+	require.True(t, hasStatus(x, http.StatusCreated))
+	created := responseByStatus(x, http.StatusCreated)
+	require.NotNil(t, created)
+	require.NotNil(t, created.Body)
+	require.Equal(t, "application/json", created.Body.ContentType)
 }
 
 func TestExtract_DispatchContinuationOnNonReturningArm(t *testing.T) {
@@ -247,6 +403,11 @@ func main() {
 	http.ListenAndServe(":8080", mux)
 }
 func handler(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodPost {
+		w.WriteHeader(http.StatusCreated)
+		return
+	}
+	w.WriteHeader(http.StatusBadRequest)
 	switch r.Header.Get("X-Mode") {
 	case "skip":
 		return
@@ -256,7 +417,9 @@ func handler(w http.ResponseWriter, r *http.Request) {
 `)
 	got := indexRoutes(spec)
 	require.Contains(t, got, "GET /x")
+	require.True(t, hasStatus(got["GET /x"], http.StatusBadRequest))
 	require.True(t, hasStatus(got["GET /x"], http.StatusOK))
+	require.False(t, hasStatus(got["GET /x"], http.StatusCreated))
 }
 
 func TestExtract_JoinReturnStateAtLoop(t *testing.T) {
@@ -268,6 +431,11 @@ func main() {
 	http.ListenAndServe(":8080", mux)
 }
 func handler(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodPost {
+		w.WriteHeader(http.StatusCreated)
+		return
+	}
+	w.WriteHeader(http.StatusBadRequest)
 	n := 0
 	for i := 0; i < n; i++ {
 		return
@@ -277,7 +445,61 @@ func handler(w http.ResponseWriter, r *http.Request) {
 `)
 	got := indexRoutes(spec)
 	require.Contains(t, got, "GET /x")
+	require.True(t, hasStatus(got["GET /x"], http.StatusBadRequest))
 	require.True(t, hasStatus(got["GET /x"], http.StatusOK))
+	require.False(t, hasStatus(got["GET /x"], http.StatusCreated))
+}
+
+func TestExtract_MethodSwitchUsesReassignedMethod(t *testing.T) {
+	spec := extractStdlibSrc(t, `package main
+import "net/http"
+func main() {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /x", handler)
+	http.ListenAndServe(":8080", mux)
+}
+func handler(w http.ResponseWriter, r *http.Request) {
+	r.Method = http.MethodGet
+	switch r.Method {
+	case http.MethodGet:
+		w.WriteHeader(http.StatusOK)
+	case http.MethodPost:
+		w.WriteHeader(http.StatusCreated)
+	}
+}
+`)
+	got := indexRoutes(spec)
+	require.Contains(t, got, "POST /x")
+	require.True(t, hasStatus(got["POST /x"], http.StatusOK))
+	require.False(t, hasStatus(got["POST /x"], http.StatusCreated))
+}
+
+func TestExtract_MethodSwitchJoinsWhenMethodUnknown(t *testing.T) {
+	spec := extractStdlibSrc(t, `package main
+import "net/http"
+var override string
+func main() {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /x", handler)
+	http.ListenAndServe(":8080", mux)
+}
+func handler(w http.ResponseWriter, r *http.Request) {
+	r.Method = override
+	switch r.Method {
+	case http.MethodGet:
+		w.WriteHeader(http.StatusOK)
+	case http.MethodPost:
+		w.WriteHeader(http.StatusCreated)
+	default:
+		w.WriteHeader(http.StatusAccepted)
+	}
+}
+`)
+	got := indexRoutes(spec)
+	require.Contains(t, got, "POST /x")
+	require.True(t, hasStatus(got["POST /x"], http.StatusOK))
+	require.True(t, hasStatus(got["POST /x"], http.StatusCreated))
+	require.True(t, hasStatus(got["POST /x"], http.StatusAccepted))
 }
 
 func TestExtract_ConditionSideEffectsWhenBranchFalse(t *testing.T) {

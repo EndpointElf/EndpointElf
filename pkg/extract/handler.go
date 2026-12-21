@@ -428,8 +428,12 @@ func (in *inspector) walkSwitchStmt(s *ast.SwitchStmt) {
 	in.walkExpr(s.Tag)
 	methodSwitch := in.isMethodSwitch(s)
 	if in.filterMethod != "" && methodSwitch {
-		in.walkMethodSwitchFiltered(s)
-		return
+		if _, ok := in.effectiveMethod(); ok {
+			in.walkMethodSwitchFiltered(s)
+			return
+		}
+		// Current method is unknown (r.Method was written to an
+		// unresolvable value): join every case, including default.
 	}
 	if in.filterMethod != "" && s.Tag == nil {
 		in.walkTaglessSwitchFiltered(s)
@@ -520,6 +524,10 @@ func (in *inspector) walkMethodSwitchFiltered(s *ast.SwitchStmt) {
 	if s.Body == nil {
 		return
 	}
+	method, ok := in.effectiveMethod()
+	if !ok {
+		return
+	}
 	var cases []*ast.CaseClause
 	for _, stmt := range s.Body.List {
 		if cc, ok := stmt.(*ast.CaseClause); ok {
@@ -536,7 +544,7 @@ func (in *inspector) walkMethodSwitchFiltered(s *ast.SwitchStmt) {
 		if cc.List == nil {
 			continue
 		}
-		if !in.caseMatchesMethod(cc, in.filterMethod) {
+		if !in.caseMatchesMethod(cc, method) {
 			continue
 		}
 		matched = true

@@ -43,6 +43,15 @@ func methodList(method string) []string {
 	return []string{method}
 }
 
+// standardHTTPMethods is the net/http method set used when a dispatch arm has
+// exclusions but no positive methods. CONNECT is included because net/http
+// recognizes it; pkg/openapi warns and omits CONNECT when writing OpenAPI 3.0.
+var standardHTTPMethods = []string{
+	http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut,
+	http.MethodPatch, http.MethodDelete, http.MethodOptions, http.MethodTrace,
+	http.MethodConnect,
+}
+
 func isCatchAllOrPrefix(path string) bool {
 	if path == "" || path == "/" {
 		return true
@@ -135,15 +144,28 @@ func (p *Program) collectDispatchDeep(h resolvedHandler, schemas map[string]*Sch
 
 	var acc dispatchResult
 	foundNested := false
-	for _, callee := range in.dispatchFollowTargets(h.body) {
-		nested, ok := p.collectDispatchDeep(callee, schemas, visited, depth+1)
-		if !ok {
+	type nestedCache struct {
+		got dispatchResult
+		ok  bool
+	}
+	cache := map[token.Pos]nestedCache{}
+	for _, follow := range in.dispatchFollowTargets(h.body) {
+		if follow.handler.body == nil {
 			continue
 		}
-		acc.arms = append(acc.arms, nested.arms...)
-		acc.fallback = append(acc.fallback, nested.fallback...)
+		c, hit := cache[follow.handler.body.Pos()]
+		if !hit {
+			got, ok := p.collectDispatchDeep(follow.handler, schemas, visited, depth+1)
+			c = nestedCache{got: got, ok: ok}
+			cache[follow.handler.body.Pos()] = c
+		}
+		if !c.ok {
+			continue
+		}
+		acc.arms = append(acc.arms, constrainDispatchArms(c.got.arms, follow.methods, follow.neq)...)
+		acc.fallback = append(acc.fallback, c.got.fallback...)
 		if acc.host.body == nil {
-			acc.host = nested.host
+			acc.host = c.got.host
 		}
 		foundNested = true
 	}
@@ -172,6 +194,8 @@ func (p *Program) routesFromDispatchArm(h resolvedHandler, arm dispatchArm, sche
 	} else if len(methods) == 0 {
 		if len(info.methods) > 0 {
 			methods = append([]string(nil), info.methods...)
+		} else if len(arm.neq) > 0 {
+			methods = append([]string(nil), standardHTTPMethods...)
 		} else {
 			methods = []string{http.MethodGet}
 			defaulted = true
@@ -308,33 +332,305 @@ func (p *Program) inspectStmts(h resolvedHandler, stmts []ast.Stmt, schemas map[
 	return info
 }
 
-func (in *inspector) dispatchFollowTargets(body *ast.BlockStmt) []resolvedHandler {
+type dispatchFollow struct {
+	handler resolvedHandler
+	methods []string
+	neq     []string
+}
+
+func (in *inspector) dispatchFollowTargets(body *ast.BlockStmt) []dispatchFollow {
 	if body == nil {
 		return nil
 	}
-	var calls []*ast.CallExpr
-	ast.Inspect(body, func(n ast.Node) bool {
-		call, ok := n.(*ast.CallExpr)
-		if !ok {
-			return true
+	var out []dispatchFollow
+	seen := map[string]bool{}
+	in.collectDispatchFollowsBlock(body, nil, nil, &out, seen)
+	return out
+}
+
+func (in *inspector) collectDispatchFollowsBlock(body *ast.BlockStmt, methods, neq []string, out *[]dispatchFollow, seen map[string]bool) {
+	if body == nil {
+		return
+	}
+	for _, stmt := range body.List {
+		in.collectDispatchFollowsStmt(stmt, methods, neq, out, seen)
+	}
+}
+
+func (in *inspector) collectDispatchFollowsStmt(stmt ast.Stmt, methods, neq []string, out *[]dispatchFollow, seen map[string]bool) {
+	if stmt == nil {
+		return
+	}
+	switch s := stmt.(type) {
+	case *ast.IfStmt:
+		if s.Init != nil {
+			in.collectDispatchFollowsStmt(s.Init, methods, neq, out, seen)
 		}
-		if in.callPassesHTTPRequest(call) {
-			calls = append(calls, call)
+		in.collectDispatchFollowsExpr(s.Cond, methods, neq, out, seen)
+		bm, bn := followConstraintsFromAlts(in.parseCond(s.Cond))
+		in.collectDispatchFollowsBlock(s.Body, mergeMethodLists(methods, bm), concatNeq(neq, bn), out, seen)
+		elseMethods, elseNeq := methods, neq
+		if in.isPureMethodCond(s.Cond) {
+			im, ineq := invertFollowConstraints(bm, bn)
+			elseMethods = mergeMethodLists(methods, im)
+			elseNeq = concatNeq(neq, ineq)
+		}
+		in.collectDispatchFollowsStmt(s.Else, elseMethods, elseNeq, out, seen)
+	case *ast.SwitchStmt:
+		in.collectDispatchFollowsSwitch(s, methods, neq, out, seen)
+	case *ast.BlockStmt:
+		in.collectDispatchFollowsBlock(s, methods, neq, out, seen)
+	case *ast.RangeStmt:
+		in.collectDispatchFollowsExpr(s.X, methods, neq, out, seen)
+		in.collectDispatchFollowsBlock(s.Body, methods, neq, out, seen)
+	case *ast.ForStmt:
+		if s.Init != nil {
+			in.collectDispatchFollowsStmt(s.Init, methods, neq, out, seen)
+		}
+		in.collectDispatchFollowsExpr(s.Cond, methods, neq, out, seen)
+		if s.Post != nil {
+			in.collectDispatchFollowsStmt(s.Post, methods, neq, out, seen)
+		}
+		in.collectDispatchFollowsBlock(s.Body, methods, neq, out, seen)
+	case *ast.TypeSwitchStmt:
+		if s.Init != nil {
+			in.collectDispatchFollowsStmt(s.Init, methods, neq, out, seen)
+		}
+		if s.Assign != nil {
+			in.collectDispatchFollowsStmt(s.Assign, methods, neq, out, seen)
+		}
+		in.collectDispatchFollowsBlock(s.Body, methods, neq, out, seen)
+	case *ast.SelectStmt:
+		in.collectDispatchFollowsBlock(s.Body, methods, neq, out, seen)
+	case *ast.CommClause:
+		if s.Comm != nil {
+			in.collectDispatchFollowsStmt(s.Comm, methods, neq, out, seen)
+		}
+		for _, b := range s.Body {
+			in.collectDispatchFollowsStmt(b, methods, neq, out, seen)
+		}
+	case *ast.CaseClause:
+		for _, e := range s.List {
+			in.collectDispatchFollowsExpr(e, methods, neq, out, seen)
+		}
+		for _, b := range s.Body {
+			in.collectDispatchFollowsStmt(b, methods, neq, out, seen)
+		}
+	default:
+		ast.Inspect(stmt, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if ok {
+				in.recordDispatchFollow(call, methods, neq, out, seen)
+			}
+			return true
+		})
+	}
+}
+
+func (in *inspector) collectDispatchFollowsSwitch(s *ast.SwitchStmt, methods, neq []string, out *[]dispatchFollow, seen map[string]bool) {
+	if s == nil {
+		return
+	}
+	if s.Init != nil {
+		in.collectDispatchFollowsStmt(s.Init, methods, neq, out, seen)
+	}
+	in.collectDispatchFollowsExpr(s.Tag, methods, neq, out, seen)
+	if s.Body == nil {
+		return
+	}
+	methodSwitch := in.isMethodSwitch(s)
+	tagless := s.Tag == nil
+	var defaultNeq []string
+	if methodSwitch {
+		if listed, ok := in.methodSwitchListedMethods(s); ok {
+			defaultNeq = listed
+		}
+	}
+	for _, stmt := range s.Body.List {
+		cc, ok := stmt.(*ast.CaseClause)
+		if !ok {
+			in.collectDispatchFollowsStmt(stmt, methods, neq, out, seen)
+			continue
+		}
+		cm, cn := methods, neq
+		if cc.List != nil {
+			switch {
+			case methodSwitch:
+				if ms := in.caseMethods(cc); len(ms) > 0 {
+					cm = mergeMethodLists(methods, ms)
+				}
+			case tagless:
+				var alts []condAlt
+				for _, e := range cc.List {
+					alts = append(alts, in.parseCond(e)...)
+				}
+				bm, bn := followConstraintsFromAlts(alts)
+				cm = mergeMethodLists(methods, bm)
+				cn = concatNeq(neq, bn)
+			}
+		} else if len(defaultNeq) > 0 {
+			cn = concatNeq(neq, defaultNeq)
+		}
+		for _, e := range cc.List {
+			in.collectDispatchFollowsExpr(e, methods, neq, out, seen)
+		}
+		for _, b := range cc.Body {
+			in.collectDispatchFollowsStmt(b, cm, cn, out, seen)
+		}
+	}
+}
+
+func (in *inspector) collectDispatchFollowsExpr(expr ast.Expr, methods, neq []string, out *[]dispatchFollow, seen map[string]bool) {
+	if expr == nil {
+		return
+	}
+	ast.Inspect(expr, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if ok {
+			in.recordDispatchFollow(call, methods, neq, out, seen)
 		}
 		return true
 	})
-	var out []resolvedHandler
-	seen := map[token.Pos]bool{}
-	for _, call := range calls {
-		for _, h := range in.resolveDispatchFollow(call) {
-			if h.body == nil || seen[h.body.Pos()] {
-				continue
-			}
-			seen[h.body.Pos()] = true
-			out = append(out, h)
+}
+
+func (in *inspector) recordDispatchFollow(call *ast.CallExpr, methods, neq []string, out *[]dispatchFollow, seen map[string]bool) {
+	if call == nil || !in.callPassesHTTPRequest(call) {
+		return
+	}
+	for _, h := range in.resolveDispatchFollow(call) {
+		if h.body == nil {
+			continue
 		}
+		key := dispatchFollowKey(h.body.Pos(), methods, neq)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		*out = append(*out, dispatchFollow{
+			handler: h,
+			methods: append([]string(nil), methods...),
+			neq:     append([]string(nil), neq...),
+		})
+	}
+}
+
+func dispatchFollowKey(pos token.Pos, methods, neq []string) string {
+	return strconv.Itoa(int(pos)) + "\x00" + strings.Join(methods, ",") + "\x00" + strings.Join(neq, ",")
+}
+
+func constrainDispatchArms(arms []dispatchArm, methods, neq []string) []dispatchArm {
+	if len(methods) == 0 && len(neq) == 0 {
+		return arms
+	}
+	out := make([]dispatchArm, 0, len(arms))
+	for _, arm := range arms {
+		a := arm
+		if len(methods) > 0 {
+			if len(a.methods) == 0 {
+				a.methods = append([]string(nil), methods...)
+			} else {
+				merged := intersectMethods(a.methods, methods)
+				if len(merged) == 0 {
+					continue
+				}
+				a.methods = merged
+			}
+		}
+		if len(neq) > 0 {
+			a.neq = append(append([]string(nil), a.neq...), neq...)
+		}
+		out = append(out, a)
 	}
 	return out
+}
+
+func followConstraintsFromAlts(alts []condAlt) (methods, neq []string) {
+	if len(alts) == 0 {
+		return nil, nil
+	}
+	for _, a := range alts {
+		if len(a.methods) == 0 && len(a.neq) == 0 {
+			return nil, nil
+		}
+	}
+	return methodsFromAlts(alts), neqsFromAlts(alts)
+}
+
+func invertFollowConstraints(methods, neq []string) (invMethods, invNeq []string) {
+	if len(methods) > 0 && len(neq) == 0 {
+		return nil, append([]string(nil), methods...)
+	}
+	if len(methods) == 0 && len(neq) > 0 {
+		return append([]string(nil), neq...), nil
+	}
+	return nil, nil
+}
+
+func (in *inspector) isPureMethodCond(expr ast.Expr) bool {
+	if expr == nil {
+		return false
+	}
+	expr = unparen(expr)
+	switch e := expr.(type) {
+	case *ast.BinaryExpr:
+		switch {
+		case e.Op == token.LAND || e.Op == token.LOR:
+			return in.isPureMethodCond(e.X) && in.isPureMethodCond(e.Y)
+		case e.Op == token.EQL || e.Op == token.NEQ:
+			_, _, ok := in.methodEquality(e)
+			return ok
+		}
+	case *ast.UnaryExpr:
+		if e.Op == token.NOT {
+			return in.isPureMethodCond(e.X)
+		}
+	}
+	return false
+}
+
+func (in *inspector) methodSwitchListedMethods(s *ast.SwitchStmt) ([]string, bool) {
+	if s == nil || s.Body == nil {
+		return nil, false
+	}
+	var listed []string
+	hasCase := false
+	for _, stmt := range s.Body.List {
+		cc, ok := stmt.(*ast.CaseClause)
+		if !ok || cc.List == nil {
+			continue
+		}
+		ms := in.caseMethods(cc)
+		if len(ms) == 0 {
+			return nil, false
+		}
+		listed = append(listed, ms...)
+		hasCase = true
+	}
+	if !hasCase {
+		return nil, false
+	}
+	return sortMethods(listed), true
+}
+
+func neqsFromAlts(alts []condAlt) []string {
+	var neq []string
+	for _, a := range alts {
+		neq = append(neq, a.neq...)
+	}
+	return sortMethods(neq)
+}
+
+func concatNeq(a, b []string) []string {
+	if len(a) == 0 && len(b) == 0 {
+		return nil
+	}
+	if len(b) == 0 {
+		return append([]string(nil), a...)
+	}
+	if len(a) == 0 {
+		return append([]string(nil), b...)
+	}
+	return sortMethods(append(append([]string(nil), a...), b...))
 }
 
 func (in *inspector) callPassesHTTPRequest(call *ast.CallExpr) bool {
@@ -463,7 +759,7 @@ func (in *inspector) collectDispatchStmts(stmts []ast.Stmt, inherited []string) 
 						stmts:   append([]ast.Stmt(nil), stmts[i+1:]...),
 						pos:     s.Pos(),
 					})
-					finishDispatchResult(&res, prelude, nil)
+					finishDispatchResult(&res, prelude, continuation)
 					return res
 				}
 			}
