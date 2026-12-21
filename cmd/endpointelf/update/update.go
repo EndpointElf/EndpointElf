@@ -178,6 +178,8 @@ func looksLikeTypeSpecSource(data []byte) bool {
 	s := strings.TrimSpace(string(data))
 	s = strings.TrimPrefix(s, "\ufeff")
 	inBlock := false
+	meaningful := 0
+	const maxMeaningful = 8
 	for _, raw := range strings.Split(s, "\n") {
 		line := strings.TrimSpace(raw)
 		if inBlock {
@@ -190,6 +192,9 @@ func looksLikeTypeSpecSource(data []byte) bool {
 		}
 		for line != "" {
 			if strings.HasPrefix(line, "//") {
+				if isTypeSpecFilenameDirective(line) {
+					return true
+				}
 				break
 			}
 			if strings.HasPrefix(line, "/*") {
@@ -202,13 +207,58 @@ func looksLikeTypeSpecSource(data []byte) bool {
 				line = strings.TrimSpace(rest[idx+2:])
 				continue
 			}
-			if strings.HasPrefix(line, "import ") && strings.Contains(line, "@typespec/") {
+			if looksLikeOpenAPIContent(line) {
+				return false
+			}
+			if looksLikeTypeSpecStmt(line) {
 				return true
 			}
-			if strings.HasPrefix(line, "using TypeSpec.") {
-				return true
+			meaningful++
+			if meaningful >= maxMeaningful {
+				return false
 			}
-			return false
+			break
+		}
+	}
+	return false
+}
+
+func isTypeSpecFilenameDirective(line string) bool {
+	rest := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "//"))
+	return strings.HasPrefix(rest, "@filename")
+}
+
+func looksLikeOpenAPIContent(line string) bool {
+	if strings.HasPrefix(line, "{") {
+		return true
+	}
+	switch {
+	case strings.HasPrefix(line, "openapi:"),
+		strings.HasPrefix(line, "swagger:"),
+		strings.HasPrefix(line, "info:"),
+		strings.HasPrefix(line, "paths:"):
+		return true
+	}
+	return false
+}
+
+func looksLikeTypeSpecStmt(line string) bool {
+	if strings.HasPrefix(line, "@") {
+		return true
+	}
+	for _, kw := range []string{
+		"import", "using", "namespace", "model", "interface",
+		"alias", "enum", "scalar", "op", "union",
+	} {
+		if line == kw {
+			return true
+		}
+		if !strings.HasPrefix(line, kw) || len(line) == len(kw) {
+			continue
+		}
+		switch line[len(kw)] {
+		case ' ', '\t', '{', ';', '(':
+			return true
 		}
 	}
 	return false

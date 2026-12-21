@@ -8,6 +8,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/getkin/kin-openapi/openapi3"
 )
@@ -133,6 +135,7 @@ func (g *generator) renderSchema(s *openapi3.Schema) string {
 		return unknownType
 	}
 	if g.visiting[s] > 0 {
+		g.cycleCuts++
 		return unknownType
 	}
 	g.visiting[s]++
@@ -731,16 +734,58 @@ func unionMergeShapes(shapes []modelShape) modelShape {
 		out.records = append(out.records, unknownType)
 	}
 	for _, a := range accs {
+		types := a.types
+		id := ident(a.name)
+		for _, sh := range shapes {
+			if modelShapeHasProp(sh, id) {
+				continue
+			}
+			if t := missingPropFallback(sh); t != "" {
+				types = append(types, t)
+			}
+		}
 		out.props = append(out.props, propDecl{
 			name:     a.name,
 			required: a.present == n && a.required == n,
-			typ:      unionPropTypes(a.types),
+			typ:      unionPropTypes(types),
 		})
 	}
 	if len(out.props) == 0 && len(compactParts(out.records)) == 0 && anyUnknown {
 		out.records = []string{unknownType}
 	}
 	return out
+}
+
+func modelShapeHasProp(sh modelShape, id string) bool {
+	if !sh.ok {
+		return false
+	}
+	for _, p := range sh.props {
+		if ident(p.name) == id {
+			return true
+		}
+	}
+	return false
+}
+
+func missingPropFallback(sh modelShape) string {
+	if !sh.ok {
+		return unknownType
+	}
+	recs := compactParts(sh.records)
+	if len(sh.props) == 0 && len(recs) == 0 {
+		return unknownType
+	}
+	if len(recs) == 0 {
+		return ""
+	}
+	rec := recs[0]
+	for _, r := range recs[1:] {
+		if r != rec {
+			return unknownType
+		}
+	}
+	return rec
 }
 
 func unionPropTypes(types []string) string {
@@ -925,19 +970,28 @@ func (g *generator) exprShape(s string) modelShape {
 	if s == "" {
 		return modelShape{}
 	}
+	if cached, ok := g.exprShapeCache[s]; ok {
+		return cloneModelShape(cached)
+	}
 	if g.shapeVisiting[s] {
+		g.cycleCuts++
 		return modelShape{}
 	}
 	if g.shapeVisiting == nil {
 		g.shapeVisiting = map[string]bool{}
 	}
+	if g.exprShapeCache == nil {
+		g.exprShapeCache = map[string]modelShape{}
+	}
 	g.shapeVisiting[s] = true
+	cuts := g.cycleCuts
 	defer delete(g.shapeVisiting, s)
 
-	if isTopLevelUnion(s) {
-		return modelShape{}
-	}
-	if isTopLevelIntersect(s) {
+	var sh modelShape
+	switch {
+	case isTopLevelUnion(s):
+		sh = modelShape{}
+	case isTopLevelIntersect(s):
 		var shapes []modelShape
 		for _, p := range splitTopLevel(s, '&') {
 			p = strings.TrimSpace(p)
@@ -946,22 +1000,34 @@ func (g *generator) exprShape(s string) modelShape {
 			}
 			shapes = append(shapes, g.exprShape(p))
 		}
-		return g.mergeShapes(shapes)
-	}
-	if strings.HasPrefix(s, "{") {
-		sh, ok := parseInlineModel(s)
-		if !ok {
-			return modelShape{}
+		sh = g.mergeShapes(shapes)
+	case strings.HasPrefix(s, "{"):
+		parsed, ok := parseInlineModel(s)
+		if ok {
+			sh = parsed
 		}
-		return sh
+	default:
+		if elem, ok := recordElemType(s); ok {
+			sh = modelShape{records: []string{elem}, ok: true}
+		} else if ref, ok := g.identSchema[s]; ok {
+			sh = g.schemaRefShape(ref)
+		}
 	}
-	if elem, ok := recordElemType(s); ok {
-		return modelShape{records: []string{elem}, ok: true}
+	if g.cycleCuts == cuts {
+		g.exprShapeCache[s] = cloneModelShape(sh)
 	}
-	if ref, ok := g.identSchema[s]; ok {
-		return g.schemaRefShape(ref)
+	return sh
+}
+
+func cloneModelShape(sh modelShape) modelShape {
+	out := modelShape{ok: sh.ok}
+	if sh.props != nil {
+		out.props = append([]propDecl(nil), sh.props...)
 	}
-	return modelShape{}
+	if sh.records != nil {
+		out.records = append([]string(nil), sh.records...)
+	}
+	return out
 }
 
 func (g *generator) schemaRefShape(ref *openapi3.SchemaRef) modelShape {
@@ -978,16 +1044,30 @@ func (g *generator) schemaShape(s *openapi3.Schema) modelShape {
 	if s == nil {
 		return modelShape{}
 	}
+	if cached, ok := g.schemaShapeCache[s]; ok {
+		return cloneModelShape(cached)
+	}
 	if g.visiting[s] > 0 {
+		g.cycleCuts++
 		return modelShape{}
 	}
-	if len(s.AllOf) > 0 || len(s.AnyOf) > 0 || len(s.OneOf) > 0 {
-		return g.exprShape(g.renderSchema(s))
+	if g.schemaShapeCache == nil {
+		g.schemaShapeCache = map[*openapi3.Schema]modelShape{}
 	}
-	if isPlainObjectModel(s) || hasObjectShape(s) {
-		return g.objectSchemaShape(s)
+	cuts := g.cycleCuts
+	var sh modelShape
+	switch {
+	case len(s.AllOf) > 0 || len(s.AnyOf) > 0 || len(s.OneOf) > 0:
+		sh = g.exprShape(g.renderSchema(s))
+	case isPlainObjectModel(s) || hasObjectShape(s):
+		sh = g.objectSchemaShape(s)
+	default:
+		sh = g.exprShape(g.renderSchema(s))
 	}
-	return g.exprShape(g.renderSchema(s))
+	if g.cycleCuts == cuts {
+		g.schemaShapeCache[s] = cloneModelShape(sh)
+	}
+	return sh
 }
 
 func (g *generator) objectSchemaShape(s *openapi3.Schema) modelShape {
@@ -1070,9 +1150,14 @@ func parseInlineModel(s string) (modelShape, bool) {
 func stripLeadingDecorators(s string) string {
 	s = strings.TrimSpace(s)
 	for strings.HasPrefix(s, "@") {
-		i := 1
-		for i < len(s) && (s[i] == '_' || s[i] == '.' || isASCIILetter(s[i]) || isASCIIDigit(s[i])) {
-			i++
+		i := len("@")
+		for i < len(s) {
+			r, size := utf8.DecodeRuneInString(s[i:])
+			if r == '_' || r == '.' || unicode.IsLetter(r) || unicode.IsDigit(r) {
+				i += size
+				continue
+			}
+			break
 		}
 		s = strings.TrimSpace(s[i:])
 		if strings.HasPrefix(s, "(") {
@@ -1178,22 +1263,19 @@ func splitIdent(s string) (name, rest string, ok bool) {
 		}
 		return "", "", false
 	}
-	i := 0
-	if !(s[0] == '_' || isASCIILetter(s[0])) {
+	r, size := utf8.DecodeRuneInString(s)
+	if !unicode.IsLetter(r) && r != '_' {
 		return "", "", false
 	}
-	for i < len(s) && (s[i] == '_' || isASCIILetter(s[i]) || isASCIIDigit(s[i])) {
-		i++
+	i := size
+	for i < len(s) {
+		r, size = utf8.DecodeRuneInString(s[i:])
+		if !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_' {
+			break
+		}
+		i += size
 	}
 	return s[:i], s[i:], true
-}
-
-func isASCIILetter(c byte) bool {
-	return c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z'
-}
-
-func isASCIIDigit(c byte) bool {
-	return c >= '0' && c <= '9'
 }
 
 func (g *generator) isModelExpr(s string) bool {

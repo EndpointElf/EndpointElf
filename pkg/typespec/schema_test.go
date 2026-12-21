@@ -722,6 +722,234 @@ func TestSchemaAllOfManyUnionsSharedPropTypeUnion(t *testing.T) {
 	compileTSP(t, got)
 }
 
+func TestUnionMergeShapes_RecordAndUnconstrainedFallbacks(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name     string
+		shapes   []modelShape
+		wantTyp  string
+		required bool
+		records  []string
+	}{
+		{
+			name: "record spread alternative",
+			shapes: []modelShape{
+				{records: []string{"string"}, ok: true},
+				{props: []propDecl{{name: "x", required: true, typ: "int32"}}, ok: true},
+			},
+			wantTyp:  "int32 | string",
+			required: false,
+			records:  []string{"string"},
+		},
+		{
+			name: "unconstrained empty object",
+			shapes: []modelShape{
+				{ok: true},
+				{props: []propDecl{{name: "x", required: true, typ: "int32"}}, ok: true},
+			},
+			wantTyp:  "int32 | unknown",
+			required: false,
+		},
+		{
+			name: "unknown alternative",
+			shapes: []modelShape{
+				{},
+				{props: []propDecl{{name: "x", required: true, typ: "int32"}}, ok: true},
+			},
+			wantTyp:  "int32 | unknown",
+			required: false,
+			records:  []string{"unknown"},
+		},
+		{
+			name: "closed other properties stay optional without extra type",
+			shapes: []modelShape{
+				{props: []propDecl{{name: "y", required: true, typ: "string"}}, ok: true},
+				{props: []propDecl{{name: "x", required: true, typ: "int32"}}, ok: true},
+			},
+			wantTyp:  "int32",
+			required: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := unionMergeShapes(tc.shapes)
+			require.True(t, got.ok)
+			var x *propDecl
+			for i := range got.props {
+				if got.props[i].name == "x" {
+					x = &got.props[i]
+					break
+				}
+			}
+			require.NotNil(t, x)
+			require.Equal(t, tc.wantTyp, x.typ)
+			require.Equal(t, tc.required, x.required)
+			require.Equal(t, compactParts(tc.records), compactParts(got.records))
+		})
+	}
+}
+
+func TestSchemaAllOfManyUnionsRecordSpreadFallback(t *testing.T) {
+	t.Parallel()
+	doc := recordSpreadUnionBoundedDoc()
+	got, err := Marshal(doc)
+	require.NoError(t, err)
+	text := string(got)
+	require.Contains(t, text, "x?: ")
+	require.Contains(t, text, "int32")
+	require.Contains(t, text, "string")
+	require.Regexp(t, `x\?: (int32 \| string|string \| int32)`, text)
+	require.Contains(t, text, "...Record<")
+	compileTSP(t, got)
+}
+
+func TestSchemaDiamondAllOfAliasChainMemoized(t *testing.T) {
+	t.Parallel()
+	const depth = 36
+	doc := diamondAllOfChainDoc(depth)
+	start := time.Now()
+	got, err := Marshal(doc)
+	require.NoError(t, err)
+	require.Less(t, time.Since(start), 3*time.Second, "diamond allOf chain must not resolve exponentially")
+	text := string(got)
+	require.Contains(t, text, "model A0 {")
+	require.Contains(t, text, "p0: string")
+	require.Contains(t, text, fmt.Sprintf("model A%d {", depth))
+	require.Contains(t, text, fmt.Sprintf("p%d: string", depth))
+	require.Contains(t, text, fmt.Sprintf("alias L%d = L%d & A%d;", depth, depth-1, depth))
+	require.Contains(t, text, "alias L1 = A0 & A1;")
+}
+
+func TestSchemaAllOfUnicodePropertyRetained(t *testing.T) {
+	t.Parallel()
+	doc := unicodeCafeAllOfDoc()
+	got, err := Marshal(doc)
+	require.NoError(t, err)
+	text := string(got)
+	require.Contains(t, text, "café: string")
+	require.NotContains(t, text, "café?:")
+	require.Contains(t, text, "id: string")
+	require.NotContains(t, text, "id?:")
+	require.NotContains(t, text, "...Record<unknown>")
+	compileTSP(t, got)
+}
+
+func TestParseInlineModel_UnicodeIdentAndDecorator(t *testing.T) {
+	t.Parallel()
+	sh, ok := parseInlineModel("{ café: string; id: string }")
+	require.True(t, ok)
+	require.True(t, sh.ok)
+	require.Equal(t, []propDecl{
+		{name: "café", required: true, typ: "string"},
+		{name: "id", required: true, typ: "string"},
+	}, sh.props)
+
+	sh, ok = parseInlineModel("{ @café(\"n\") id: string }")
+	require.True(t, ok)
+	require.Equal(t, []propDecl{{name: "id", required: true, typ: "string"}}, sh.props)
+}
+
+func TestSplitIdent_Unicode(t *testing.T) {
+	t.Parallel()
+	name, rest, ok := splitIdent("café: string")
+	require.True(t, ok)
+	require.Equal(t, "café", name)
+	require.Equal(t, ": string", rest)
+}
+
+func recordSpreadUnionBoundedDoc() *openapi3.T {
+	allOf := openapi3.SchemaRefs{
+		{Value: &openapi3.Schema{
+			AnyOf: openapi3.SchemaRefs{
+				{Value: &openapi3.Schema{
+					Type: &openapi3.Types{openapi3.TypeObject},
+					AdditionalProperties: openapi3.AdditionalProperties{
+						Schema: &openapi3.SchemaRef{Value: openapi3.NewStringSchema()},
+					},
+				}},
+				{Value: &openapi3.Schema{
+					Type: &openapi3.Types{openapi3.TypeObject},
+					Properties: openapi3.Schemas{
+						"x": {Value: openapi3.NewIntegerSchema()},
+					},
+					Required: []string{"x"},
+				}},
+			},
+		}},
+	}
+	for i := 0; i < 6; i++ {
+		allOf = append(allOf, twoWayRequiredUnion(
+			fmt.Sprintf("a%d", i), fmt.Sprintf("b%d", i),
+			openapi3.NewStringSchema(), openapi3.NewStringSchema(),
+		))
+	}
+	return schemaDoc("WideRecord", &openapi3.Schema{AllOf: allOf})
+}
+
+func unicodeCafeAllOfDoc() *openapi3.T {
+	return &openapi3.T{
+		Info: &openapi3.Info{Title: "S"},
+		Components: &openapi3.Components{
+			Schemas: openapi3.Schemas{
+				"Mix": {Value: &openapi3.Schema{
+					AllOf: openapi3.SchemaRefs{
+						{Value: &openapi3.Schema{
+							Type: &openapi3.Types{openapi3.TypeObject},
+							Properties: openapi3.Schemas{
+								"café": {Value: openapi3.NewStringSchema()},
+							},
+							Required: []string{"café"},
+						}},
+						{Value: &openapi3.Schema{
+							Type: &openapi3.Types{openapi3.TypeObject},
+							Properties: openapi3.Schemas{
+								"id": {Value: openapi3.NewStringSchema()},
+							},
+							Required: []string{"id"},
+						}},
+					},
+				}},
+			},
+		},
+	}
+}
+
+func diamondAllOfChainDoc(depth int) *openapi3.T {
+	schemas := make(openapi3.Schemas, depth*2+1)
+	schemas["A0"] = &openapi3.SchemaRef{Value: &openapi3.Schema{
+		Type: &openapi3.Types{openapi3.TypeObject},
+		Properties: openapi3.Schemas{
+			"p0": {Value: openapi3.NewStringSchema()},
+		},
+		Required: []string{"p0"},
+	}}
+	prev := "A0"
+	for i := 1; i <= depth; i++ {
+		aName := fmt.Sprintf("A%d", i)
+		lName := fmt.Sprintf("L%d", i)
+		pName := fmt.Sprintf("p%d", i)
+		schemas[aName] = &openapi3.SchemaRef{Value: &openapi3.Schema{
+			Type: &openapi3.Types{openapi3.TypeObject},
+			Properties: openapi3.Schemas{
+				pName: {Value: openapi3.NewStringSchema()},
+			},
+			Required: []string{pName},
+		}}
+		schemas[lName] = &openapi3.SchemaRef{Value: &openapi3.Schema{
+			AllOf: openapi3.SchemaRefs{
+				{Ref: "#/components/schemas/" + prev},
+				{Ref: "#/components/schemas/" + aName},
+			},
+		}}
+		prev = lName
+	}
+	return &openapi3.T{
+		Info:       &openapi3.Info{Title: "S"},
+		Components: &openapi3.Components{Schemas: schemas},
+	}
+}
+
 func twoWayRequiredUnion(a, b string, aSchema, bSchema *openapi3.Schema) *openapi3.SchemaRef {
 	return &openapi3.SchemaRef{Value: &openapi3.Schema{
 		AnyOf: openapi3.SchemaRefs{

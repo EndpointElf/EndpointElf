@@ -553,14 +553,49 @@ func TestImplicitOpenAPIBase_UnreadableFile(t *testing.T) {
 
 func TestLooksLikeTypeSpecSource(t *testing.T) {
 	t.Parallel()
-	require.True(t, looksLikeTypeSpecSource([]byte("import \"@typespec/http\";\nnamespace X;\n")))
-	require.True(t, looksLikeTypeSpecSource([]byte("\n// comment\nusing TypeSpec.Http;\n")))
-	require.True(t, looksLikeTypeSpecSource([]byte("/*\n * Copyright\n */\nimport \"@typespec/http\";\n")))
-	require.True(t, looksLikeTypeSpecSource([]byte("/* Copyright */ import \"@typespec/http\";\n")))
-	require.True(t, looksLikeTypeSpecSource([]byte("/* a */ /* b */\nusing TypeSpec.Http;\n")))
-	require.False(t, looksLikeTypeSpecSource([]byte("openapi: 3.0.3\ninfo:\n  title: API\n")))
-	require.False(t, looksLikeTypeSpecSource([]byte("")))
-	require.False(t, looksLikeTypeSpecSource([]byte("/*\n * Copyright\n */\nopenapi: 3.0.3\n")))
+	cases := []struct {
+		name string
+		in   string
+		want bool
+	}{
+		{"import typespec", "import \"@typespec/http\";\nnamespace X;\n", true},
+		{"using after comment", "\n// comment\nusing TypeSpec.Http;\n", true},
+		{"block comment then import", "/*\n * Copyright\n */\nimport \"@typespec/http\";\n", true},
+		{"inline block then import", "/* Copyright */ import \"@typespec/http\";\n", true},
+		{"stacked blocks then using", "/* a */ /* b */\nusing TypeSpec.Http;\n", true},
+		{"namespace only", "namespace Demo;\n", true},
+		{"model only", "model Pet {\n  name: string;\n}\n", true},
+		{"interface", "interface Routes {\n  op ping(): void;\n}\n", true},
+		{"alias", "alias Id = string;\n", true},
+		{"enum", "enum Kind { A, B }\n", true},
+		{"scalar", "scalar uuid extends string;\n", true},
+		{"op", "op ping(): void;\n", true},
+		{"union", "union Status { A, B }\n", true},
+		{"service decorator", "@service(#{ title: \"API\" })\nnamespace X;\n", true},
+		{"route decorator", "@route(\"/pets\")\ninterface Pets {}\n", true},
+		{"doc decorator", "@doc(\"hi\")\nmodel Pet {}\n", true},
+		{"filename directive", "// @filename: main.tsp\nmodel Pet {}\n", true},
+		{"filename directive only", "// @filename: main.tsp\n", true},
+		{"comment then model", "// copyright\n\nmodel Pet {\n  name: string;\n}\n", true},
+		{"block comment then namespace", "/* header */\nnamespace X;\n", true},
+		{"BOM namespace", "\ufeffnamespace X;\n", true},
+		{"suppress then model", "#suppress \"foo\"\nmodel Pet {}\n", true},
+		{"openapi yaml", "openapi: 3.0.3\ninfo:\n  title: API\n", false},
+		{"swagger yaml", "swagger: \"2.0\"\ninfo:\n  title: API\n", false},
+		{"info first", "info:\n  title: API\npaths: {}\n", false},
+		{"paths first", "paths: {}\nopenapi: 3.0.3\n", false},
+		{"json object", "{\n  \"openapi\": \"3.0.3\",\n  \"info\": {\"title\": \"API\", \"version\": \"1.0.0\"}\n}\n", false},
+		{"json compact", `{"openapi":"3.0.3","info":{"title":"API"}}`, false},
+		{"comment then openapi", "/*\n * Copyright\n */\nopenapi: 3.0.3\n", false},
+		{"yaml doc start then openapi", "---\nopenapi: 3.0.3\ninfo:\n  title: API\n", false},
+		{"empty", "", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			require.Equal(t, tc.want, looksLikeTypeSpecSource([]byte(tc.in)), tc.in)
+		})
+	}
 }
 
 func TestImplicitOpenAPIBase_MultilineTypeSpecHeader(t *testing.T) {
@@ -573,6 +608,41 @@ func TestImplicitOpenAPIBase_MultilineTypeSpecHeader(t *testing.T) {
 	openapiAtTsp := filepath.Join(dir, "spec.tsp")
 	require.NoError(t, os.WriteFile(openapiAtTsp, []byte("/* not typespec */\nopenapi: 3.0.3\ninfo:\n  title: API\n  version: 1.0.0\n"), 0o644))
 	require.Equal(t, openapiAtTsp, implicitOpenAPIBase(openapiAtTsp))
+}
+
+func TestImplicitOpenAPIBase_HeaderlessTypeSpec(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	tsp := filepath.Join(dir, "api.tsp")
+	require.NoError(t, os.WriteFile(tsp, []byte("namespace Demo;\nmodel Pet {\n  name: string;\n}\n"), 0o644))
+	require.Equal(t, "", implicitOpenAPIBase(tsp))
+}
+
+func TestImplicitOpenAPIBase_JSONAtTspPath(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "api.tsp")
+	require.NoError(t, os.WriteFile(path, []byte(`{"openapi":"3.0.3","info":{"title":"API","version":"1.0.0"},"paths":{}}`), 0o644))
+	require.Equal(t, path, implicitOpenAPIBase(path))
+}
+
+func TestRun_OpenAPIFormatSkipsHeaderlessTypeSpecAtTspPath(t *testing.T) {
+	src := filepath.Join("..", "..", "..", "pkg", "extract", "testdata", "stdlib", "basic")
+	dir := t.TempDir()
+	out := filepath.Join(dir, "api.tsp")
+	require.NoError(t, os.WriteFile(out, []byte("namespace Demo;\nmodel Pet {\n  name: string;\n}\n"), 0o644))
+
+	err := Run([]string{src}, Options{
+		Config: endpointelf.Config{OutputPath: out, OutputFormat: "openapi", Engine: "stdlib"},
+		Logger: syncbuf.NewTestLogger(),
+	})
+	require.NoError(t, err)
+	raw, err := os.ReadFile(out)
+	require.NoError(t, err)
+	text := string(raw)
+	require.True(t, strings.HasPrefix(text, "openapi:"))
+	require.NotContains(t, text, "namespace Demo")
+	require.Contains(t, text, "/home:")
 }
 
 func replaceTitle(yamlText, title string) string {

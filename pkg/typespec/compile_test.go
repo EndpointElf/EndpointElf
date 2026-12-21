@@ -165,6 +165,21 @@ func TestCompile(t *testing.T) {
 		require.NoError(t, err)
 		compileTSP(t, got)
 	})
+	t.Run("recordUnionBounded", func(t *testing.T) {
+		got, err := Marshal(recordSpreadUnionBoundedDoc())
+		require.NoError(t, err)
+		compileTSP(t, got)
+	})
+	t.Run("unicodePropertyAllOf", func(t *testing.T) {
+		got, err := Marshal(unicodeCafeAllOfDoc())
+		require.NoError(t, err)
+		compileTSP(t, got)
+	})
+	t.Run("unrepresentableDocumentAuth", func(t *testing.T) {
+		got, err := Marshal(unrepresentableDocumentAuthDoc())
+		require.NoError(t, err)
+		compileTSP(t, got)
+	})
 	t.Run("emittedPropertyIdentOverlap", func(t *testing.T) {
 		doc := &openapi3.T{
 			Info: &openapi3.Info{Title: "S"},

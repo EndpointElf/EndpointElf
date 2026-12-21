@@ -180,6 +180,72 @@ func TestMarshal_UnrepresentableOperationAuthCommentedOut(t *testing.T) {
 	compileTSP(t, got)
 }
 
+func TestMarshal_UnrepresentableDocumentAuthOmitsInheritingOps(t *testing.T) {
+	t.Parallel()
+	doc := unrepresentableDocumentAuthDoc()
+	got, err := Marshal(doc)
+	require.NoError(t, err)
+	text := string(got)
+	require.Contains(t, text, `// operation "inheritedOp" omitted: document security requirement cannot be represented by @typespec/http: "digest"`)
+	require.Contains(t, text, `// @get op inheritedOp()`)
+	require.NotContains(t, text, "  @get op inheritedOp()")
+	require.Contains(t, text, "@useAuth(NoAuth)")
+	require.Contains(t, text, "op publicOp()")
+	require.NotContains(t, text, `// @get op publicOp()`)
+	require.Contains(t, text, "@useAuth(BearerAuth)")
+	require.Contains(t, text, "op bearerOp()")
+	require.Contains(t, text, `// operation "digestOp" omitted: explicit security requirement cannot be represented by @typespec/http: "digest"`)
+	require.Contains(t, text, `// @get op digestOp()`)
+	require.NotContains(t, text, "  @get op digestOp()")
+	require.NotRegexp(t, `(?m)^@useAuth\(`, text)
+	compileTSP(t, got)
+}
+
+func unrepresentableDocumentAuthDoc() *openapi3.T {
+	doc := &openapi3.T{
+		Info:     &openapi3.Info{Title: "API"},
+		Paths:    openapi3.NewPaths(),
+		Security: openapi3.SecurityRequirements{{"digest": {}}},
+		Components: &openapi3.Components{
+			SecuritySchemes: openapi3.SecuritySchemes{
+				"digest": {Value: &openapi3.SecurityScheme{
+					Type:   "http",
+					Scheme: "digest",
+				}},
+				"bearer": {Value: &openapi3.SecurityScheme{
+					Type:   "http",
+					Scheme: "bearer",
+				}},
+			},
+		},
+	}
+	doc.Paths.Set("/inherited", &openapi3.PathItem{
+		Get: &openapi3.Operation{OperationID: "inheritedOp", Responses: okResponse()},
+	})
+	doc.Paths.Set("/public", &openapi3.PathItem{
+		Get: &openapi3.Operation{
+			OperationID: "publicOp",
+			Security:    &openapi3.SecurityRequirements{},
+			Responses:   okResponse(),
+		},
+	})
+	doc.Paths.Set("/bearer", &openapi3.PathItem{
+		Get: &openapi3.Operation{
+			OperationID: "bearerOp",
+			Security:    &openapi3.SecurityRequirements{{"bearer": {}}},
+			Responses:   okResponse(),
+		},
+	})
+	doc.Paths.Set("/digest", &openapi3.PathItem{
+		Get: &openapi3.Operation{
+			OperationID: "digestOp",
+			Security:    &openapi3.SecurityRequirements{{"digest": {}}},
+			Responses:   okResponse(),
+		},
+	})
+	return doc
+}
+
 func TestMarshal_ApiKeyAuthComponentReserved(t *testing.T) {
 	t.Parallel()
 	doc := &openapi3.T{

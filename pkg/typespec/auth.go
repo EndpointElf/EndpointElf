@@ -49,6 +49,17 @@ func (g *generator) operationAuthUnrepresentable(op *openapi3.Operation) (reason
 	return formatSecurityRequirements(*op.Security), comments, true
 }
 
+func (g *generator) documentAuthUnrepresentable() (reason string, comments []string, ok bool) {
+	if g.doc == nil || len(g.doc.Security) == 0 {
+		return "", nil, false
+	}
+	expr, comments := g.authExpr(g.doc.Security)
+	if expr != "" {
+		return "", comments, false
+	}
+	return formatSecurityRequirements(g.doc.Security), comments, true
+}
+
 func (g *generator) authExpr(reqs openapi3.SecurityRequirements) (expr string, comments []string) {
 	var orParts []string
 	for _, req := range reqs {

@@ -68,6 +68,9 @@ type generator struct {
 	visitingIdent       map[string]bool
 	visiting            map[*openapi3.Schema]int
 	shapeVisiting       map[string]bool
+	exprShapeCache      map[string]modelShape
+	schemaShapeCache    map[*openapi3.Schema]modelShape
+	cycleCuts           int
 	used                map[string]struct{}
 	namespace           string
 	authWarned          map[string]struct{}
@@ -99,14 +102,16 @@ func newGenerator(doc *openapi3.T) *generator {
 		used[name] = struct{}{}
 	}
 	g := &generator{
-		doc:           doc,
-		schemaNames:   map[string]string{},
-		identSchema:   map[string]*openapi3.SchemaRef{},
-		modelIdent:    map[string]bool{},
-		visitingIdent: map[string]bool{},
-		visiting:      map[*openapi3.Schema]int{},
-		shapeVisiting: map[string]bool{},
-		used:          used,
+		doc:              doc,
+		schemaNames:      map[string]string{},
+		identSchema:      map[string]*openapi3.SchemaRef{},
+		modelIdent:       map[string]bool{},
+		visitingIdent:    map[string]bool{},
+		visiting:         map[*openapi3.Schema]int{},
+		shapeVisiting:    map[string]bool{},
+		exprShapeCache:   map[string]modelShape{},
+		schemaShapeCache: map[*openapi3.Schema]modelShape{},
+		used:             used,
 	}
 	g.assignSchemaNames()
 	g.assignNamespace()

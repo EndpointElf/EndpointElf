@@ -132,19 +132,35 @@ func (g *generator) writeOp(b *strings.Builder, indent string, po pathOp) {
 	op := po.op
 	reason, authComments, unrepresentable := g.operationAuthUnrepresentable(op)
 	if unrepresentable {
-		fmt.Fprintf(b, "%s// operation %s omitted: explicit security requirement cannot be represented by @typespec/http: %s\n",
-			indent, quote(po.name), reason)
-		for _, c := range authComments {
-			fmt.Fprintf(b, "%s// %s\n", indent, c)
-		}
-		slog.Warn("typespec: omitting operation with unrepresentable explicit security",
-			"operation", po.name, "requirement", reason)
-		var decl strings.Builder
-		g.writeOpDecl(&decl, indent, po, false)
-		writeCommentedLines(b, indent, decl.String())
+		g.writeUnrepresentableAuthOp(b, indent, po, "explicit", reason, authComments)
 		return
 	}
+	if op.Security == nil {
+		reason, authComments, unrepresentable = g.documentAuthUnrepresentable()
+		if unrepresentable {
+			g.writeUnrepresentableAuthOp(b, indent, po, "document", reason, authComments)
+			return
+		}
+	}
 	g.writeOpDecl(b, indent, po, true)
+}
+
+func (g *generator) writeUnrepresentableAuthOp(b *strings.Builder, indent string, po pathOp, kind, reason string, comments []string) {
+	fmt.Fprintf(b, "%s// operation %s omitted: %s security requirement cannot be represented by @typespec/http: %s\n",
+		indent, quote(po.name), kind, reason)
+	for _, c := range comments {
+		fmt.Fprintf(b, "%s// %s\n", indent, c)
+	}
+	if kind == "explicit" {
+		slog.Warn("typespec: omitting operation with unrepresentable explicit security",
+			"operation", po.name, "requirement", reason)
+	} else {
+		slog.Warn("typespec: omitting operation that inherits unrepresentable document security",
+			"operation", po.name, "requirement", reason)
+	}
+	var decl strings.Builder
+	g.writeOpDecl(&decl, indent, po, false)
+	writeCommentedLines(b, indent, decl.String())
 }
 
 func writeCommentedLines(b *strings.Builder, indent, text string) {
