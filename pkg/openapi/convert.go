@@ -332,7 +332,15 @@ func applyNullable31(s *openapi3.Schema) *openapi3.Schema {
 		return wrapAnyOfNull(&openapi3.SchemaRef{Ref: inner.Ref})
 	}
 
-	if hasCombinators(s) || s.Type == nil || len(*s.Type) == 0 {
+	typed := s.Type != nil && len(*s.Type) > 0
+	// A typed schema whose only combinator is not must keep not on the same
+	// schema as the type union so the negation still applies to null.
+	// Untyped schemas with not stay unwrapped for the same reason.
+	onlyNot := s.Not != nil && len(s.AllOf) == 0 && len(s.AnyOf) == 0 && len(s.OneOf) == 0
+	if onlyNot && !typed {
+		return s
+	}
+	if !onlyNot && (hasCombinators(s) || !typed) {
 		inner := *s
 		return wrapAnyOfNull(&openapi3.SchemaRef{Value: &inner})
 	}
@@ -672,10 +680,13 @@ func mergeUnwrappedSchema(inner, outer *openapi3.Schema) *openapi3.Schema {
 		return wrapUnwrappedAnyOf30(&openapi3.SchemaRef{Value: &innerCopy}, outer, allowNull)
 	}
 	fillSchemaIfUnset(inner, outer)
+	var merged *openapi3.Schema
 	if !allowNull {
-		return inner
+		merged = inner
+	} else {
+		merged = nullableMergedSchema(inner)
 	}
-	return nullableMergedSchema(inner)
+	return applyOuterCombinators30(merged, outer)
 }
 
 // nullableMergedSchema marks a typed schema nullable. OpenAPI 3.0.3 nullable
@@ -685,14 +696,32 @@ func nullableMergedSchema(s *openapi3.Schema) *openapi3.Schema {
 	if s == nil {
 		return wrapNullableAnyOf30(emptySchemaRef(), nil)
 	}
-	if hasCombinators(s) {
-		return wrapNullableAnyOf30(&openapi3.SchemaRef{Value: s}, nil)
-	}
-	if len(s.Enum) > 0 && !enumContainsNil(s.Enum) {
+	if hasCombinators(s) || (len(s.Enum) > 0 && !enumContainsNil(s.Enum)) {
+		// Convert inherited 3.1 type arrays before nesting; convertTypesTo30
+		// on the untyped wrapper would miss them and the writer would emit
+		// an array-valued type, which OpenAPI 3.0.3 does not allow.
+		convertTypesTo30(s)
 		return wrapNullableAnyOf30(&openapi3.SchemaRef{Value: s}, nil)
 	}
 	s.Nullable = true
 	return s
+}
+
+// applyOuterCombinators30 keeps outer allOf/oneOf/not outside a nullable union
+// so those constraints apply to every alternative, including null.
+func applyOuterCombinators30(inner, outer *openapi3.Schema) *openapi3.Schema {
+	if inner == nil || outer == nil {
+		return inner
+	}
+	if len(outer.AllOf) == 0 && len(outer.OneOf) == 0 && outer.Not == nil {
+		return inner
+	}
+	out := &openapi3.Schema{
+		OneOf: outer.OneOf,
+		Not:   outer.Not,
+	}
+	out.AllOf = append(append(openapi3.SchemaRefs{}, outer.AllOf...), &openapi3.SchemaRef{Value: inner})
+	return out
 }
 
 func wrapNullableAnyOf30(inner *openapi3.SchemaRef, outer *openapi3.Schema) *openapi3.Schema {
@@ -700,8 +729,10 @@ func wrapNullableAnyOf30(inner *openapi3.SchemaRef, outer *openapi3.Schema) *ope
 }
 
 // wrapUnwrappedAnyOf30 intersects inner with outer keywords. When allowNull is
-// true the result is a 3.0.3-valid nullable union:
+// true the result is a 3.0.3-valid nullable union; outer allOf/oneOf/not stay
+// on the wrapper so they apply to every alternative:
 //
+//	allOf/oneOf/not: <outer combinators>
 //	anyOf:
 //	  - {outer keywords, allOf: [inner]}  // or inner if outer has no other keywords
 //	  - {enum: [null], nullable: true}
@@ -728,7 +759,21 @@ func wrapUnwrappedAnyOf30(inner *openapi3.SchemaRef, outer *openapi3.Schema, all
 	nonNull := *outer
 	nonNull.AnyOf = nil
 	nonNull.Nullable = false
+	outerAllOf := nonNull.AllOf
+	outerOneOf := nonNull.OneOf
+	outerNot := nonNull.Not
+	if allowNull {
+		// Outer combinators must stay outside the nullable union so they
+		// still constrain the null alternative.
+		nonNull.AllOf = nil
+		nonNull.OneOf = nil
+		nonNull.Not = nil
+	}
 	nonNull.AllOf = append(openapi3.SchemaRefs{inner}, nonNull.AllOf...)
+	if !allowNull && nonNull.Type != nil {
+		nonNullTypes := typesWithoutNull(*nonNull.Type)
+		nonNull.Type = (*openapi3.Types)(&nonNullTypes)
+	}
 	// convertTypesTo30 on the parent does not walk this new branch, so
 	// normalize any copied 3.1 type array before nesting it.
 	convertTypesTo30(&nonNull)
@@ -736,6 +781,9 @@ func wrapUnwrappedAnyOf30(inner *openapi3.SchemaRef, outer *openapi3.Schema, all
 		return &nonNull
 	}
 	return &openapi3.Schema{
+		AllOf: outerAllOf,
+		OneOf: outerOneOf,
+		Not:   outerNot,
 		AnyOf: openapi3.SchemaRefs{
 			{Value: &nonNull},
 			nullEnumRef30(),
@@ -993,7 +1041,9 @@ func unionProperties(inner, outer openapi3.Schemas) openapi3.Schemas {
 
 // fillSchemaIfUnset copies keywords from src onto dst when dst does not already
 // set them. AnyOf is not copied (the nullable wrapper's AnyOf must not leak).
-// Required lists and properties maps are unioned so outer constraints are kept.
+// allOf/oneOf/not are left on src so applyOuterCombinators30 can keep them
+// outside the nullable union. Required lists and properties maps are unioned
+// so outer constraints are kept.
 func fillSchemaIfUnset(dst, src *openapi3.Schema) {
 	if dst == nil || src == nil {
 		return
@@ -1048,15 +1098,8 @@ func fillSchemaIfUnset(dst, src *openapi3.Schema) {
 			dst.AdditionalProperties = src.AdditionalProperties
 		}
 	}
-	if len(dst.AllOf) == 0 {
-		dst.AllOf = src.AllOf
-	}
-	if len(dst.OneOf) == 0 {
-		dst.OneOf = src.OneOf
-	}
-	if dst.Not == nil {
-		dst.Not = src.Not
-	}
+	// allOf/oneOf/not stay on the outer schema so applyOuterCombinators30
+	// can keep them outside the nullable union.
 	if dst.MinLength == 0 {
 		dst.MinLength = src.MinLength
 	}

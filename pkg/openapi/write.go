@@ -593,13 +593,20 @@ func enumValueNode(v any) *yaml.Node {
 	case uint64:
 		return uintNode(x)
 	case json.Number:
-		if jsonIntegerLiteral(x.String()) {
-			return yamlInt(x.String())
+		lit := x.String()
+		if jsonIntegerLiteral(lit) {
+			if yamlIntegerInRange(lit) {
+				return yamlInt(lit)
+			}
+			// yaml.v3 cannot decode !!int outside MinInt64..MaxUint64
+			// ("cannot decode !!float ... as a !!int"). Tag as !!float
+			// with the original digits so reload succeeds as a number.
+			return yamlFloatLiteral(lit)
 		}
 		if f, err := x.Float64(); err == nil {
 			return floatNode(f)
 		}
-		return scalar(x.String())
+		return scalar(lit)
 	default:
 		return anyNode(v)
 	}
@@ -638,6 +645,10 @@ func yamlInt(s string) *yaml.Node {
 	return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!int", Value: s}
 }
 
+func yamlFloatLiteral(s string) *yaml.Node {
+	return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!float", Value: s}
+}
+
 func jsonIntegerLiteral(s string) bool {
 	if s == "" {
 		return false
@@ -655,6 +666,20 @@ func jsonIntegerLiteral(s string) bool {
 		}
 	}
 	return true
+}
+
+// yamlIntegerInRange reports whether s is an integer literal yaml.v3 can
+// decode as !!int (MinInt64..MaxUint64, including leading zeros).
+func yamlIntegerInRange(s string) bool {
+	if s == "" {
+		return false
+	}
+	if s[0] == '-' {
+		_, err := strconv.ParseInt(s, 10, 64)
+		return err == nil
+	}
+	_, err := strconv.ParseUint(s, 10, 64)
+	return err == nil
 }
 
 func componentsNode(c *openapi3.Components) *yaml.Node {
