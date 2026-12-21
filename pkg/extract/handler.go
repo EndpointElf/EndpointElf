@@ -432,12 +432,12 @@ func (in *inspector) walkSwitchStmt(s *ast.SwitchStmt) {
 	in.walkExpr(s.Tag)
 	methodSwitch := in.isMethodSwitch(s)
 	if in.filterMethod != "" && methodSwitch {
-		if _, ok := in.effectiveMethod(); ok {
+		if _, ok := in.switchTagMethod(s); ok {
 			in.walkMethodSwitchFiltered(s)
 			return
 		}
-		// Current method is unknown (r.Method was written to an
-		// unresolvable value): join every case, including default.
+		// Tag method is unknown (alias snapshot invalid, or r.Method was
+		// written to an unresolvable value): join every case, including default.
 	}
 	if in.filterMethod != "" && s.Tag == nil {
 		in.walkTaglessSwitchFiltered(s)
@@ -528,7 +528,7 @@ func (in *inspector) walkMethodSwitchFiltered(s *ast.SwitchStmt) {
 	if s.Body == nil {
 		return
 	}
-	method, ok := in.effectiveMethod()
+	method, ok := in.switchTagMethod(s)
 	if !ok {
 		return
 	}
@@ -2609,10 +2609,27 @@ func (in *inspector) methodOperandValue(e *ast.BinaryExpr) (string, bool) {
 	default:
 		return "", false
 	}
-	if in.isLiveRequestMethod(operand) {
+	return in.exprMethodValue(operand)
+}
+
+// switchTagMethod is the method value of a switch tag. A captured alias
+// (method := r.Method) uses its snapshot, not a later write to r.Method.
+func (in *inspector) switchTagMethod(s *ast.SwitchStmt) (string, bool) {
+	if s == nil || s.Tag == nil {
+		return "", false
+	}
+	return in.exprMethodValue(s.Tag)
+}
+
+func (in *inspector) exprMethodValue(expr ast.Expr) (string, bool) {
+	if expr == nil {
+		return "", false
+	}
+	expr = unparen(expr)
+	if in.isLiveRequestMethod(expr) {
 		return in.effectiveMethod()
 	}
-	if k, ok := in.identMethodSnapshot(operand); ok {
+	if k, ok := in.identMethodSnapshot(expr); ok {
 		if k.invalid || !k.known {
 			return "", false
 		}

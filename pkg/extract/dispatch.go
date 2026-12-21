@@ -18,6 +18,9 @@ type dispatchArm struct {
 	stmts   []ast.Stmt
 	pos     token.Pos
 	host    resolvedHandler
+	// gotCont means continuation was already spliced into stmts (before
+	// post-guard statements of a path-neq arm).
+	gotCont bool
 }
 
 type dispatchResult struct {
@@ -63,9 +66,14 @@ func isCatchAllOrPrefix(path string) bool {
 // actually be received by the enclosing registration (HandleFunc prefix,
 // gorilla PathPrefix, or raw mount). Absolute request paths are not rewritten
 // by prepending the registration path.
-func dispatchPathAllowed(publicPath, registeredPath string) bool {
+func dispatchPathAllowed(publicPath, registeredPath, framework string) bool {
 	if publicPath == "" || registeredPath == "" || registeredPath == "/" {
 		return true
+	}
+	if framework == FrameworkGorilla {
+		// gorilla mux PathPrefix is a plain strings.HasPrefix match; it does
+		// not require a slash boundary, so PathPrefix("/api") matches "/apix".
+		return strings.HasPrefix(publicPath, registeredPath)
 	}
 	return pathReachableUnderMount(publicPath, registeredPath)
 }
@@ -270,7 +278,7 @@ func (p *Program) routesFromDispatchArm(h resolvedHandler, arm dispatchArm, sche
 	} else if opts.stripPrefix != "" {
 		path = joinPaths(opts.stripPrefix, path)
 	}
-	if !dispatchPathAllowed(path, opts.registeredPath) {
+	if !dispatchPathAllowed(path, opts.registeredPath, opts.framework) {
 		return nil
 	}
 	path, pathParams := openAPIPath(path)
@@ -892,11 +900,14 @@ func (in *inspector) collectDispatchStmts(stmts []ast.Stmt, inherited []string) 
 						res.fallback = concatStmts(res.fallback, continuation)
 					}
 					res.fallback = append(res.fallback, elseStmts(s.Body)...)
+					// Same for the matching path: continuation ran before
+					// post-guard statements, which may themselves return.
 					res.arms = append(res.arms, dispatchArm{
 						path:    neq,
 						methods: append([]string(nil), inherited...),
-						stmts:   append([]ast.Stmt(nil), stmts[i+1:]...),
+						stmts:   concatStmts(continuation, stmts[i+1:]),
 						pos:     s.Pos(),
+						gotCont: true,
 					})
 					finishDispatchResult(&res, prelude, continuation)
 					return res
@@ -934,7 +945,7 @@ func finishDispatchResult(res *dispatchResult, prelude, continuation []ast.Stmt)
 	}
 	for i := range res.arms {
 		stmts := res.arms[i].stmts
-		if !stmtsDefinitelyReturn(stmts) {
+		if !res.arms[i].gotCont && !stmtsDefinitelyReturn(stmts) {
 			stmts = concatStmts(stmts, continuation)
 		}
 		res.arms[i].stmts = concatStmts(prelude, stmts)

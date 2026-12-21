@@ -261,6 +261,7 @@ func dispatch(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path != "/y" {
 		return
 	}
+	return
 }
 `)
 	got := indexRoutes(spec)
@@ -441,7 +442,6 @@ func handler(w http.ResponseWriter, r *http.Request) {
 func TestExtract_JoinReturnStateAtLoop(t *testing.T) {
 	spec := extractStdlibSrc(t, `package main
 import "net/http"
-var n int
 func main() {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /x", handler)
@@ -452,7 +452,7 @@ func handler(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusCreated)
 		return
 	}
-	for i := 0; i < n; i++ {
+	for i := 0; i < len(r.Header.Get("X-Mode")); i++ {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
@@ -886,6 +886,14 @@ func TestExtract_DispatchDropsUnreachableGorillaPathPrefix(t *testing.T) {
 	require.True(t, hasStatus(got["GET /api/inside"], http.StatusCreated))
 }
 
+func TestExtract_GorillaPathPrefixMatchesWithoutSlashBoundary(t *testing.T) {
+	spec := mustExtract(t, "gorilla/dispatchprefix", extract.Options{Engine: "gorilla"})
+	got := indexRoutes(spec)
+	require.Contains(t, got, "GET /apix")
+	require.True(t, hasStatus(got["GET /apix"], http.StatusAccepted))
+	require.NotContains(t, got, "GET /outside")
+}
+
 func TestExtract_DispatchFollowORTautology(t *testing.T) {
 	spec := extractStdlibSrc(t, `package main
 import "net/http"
@@ -1117,6 +1125,82 @@ func handler(w http.ResponseWriter, r *http.Request) {
 	require.Contains(t, got, "POST /x")
 	require.False(t, hasStatus(got["POST /x"], http.StatusCreated))
 	require.True(t, hasStatus(got["POST /x"], http.StatusNoContent))
+}
+
+func TestExtract_CapturedMethodAliasSwitchIgnoresLaterFieldWrite(t *testing.T) {
+	spec := extractStdlibSrc(t, `package main
+import "net/http"
+func main() {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /x", handler)
+	http.ListenAndServe(":8080", mux)
+}
+func handler(w http.ResponseWriter, r *http.Request) {
+	method := r.Method
+	r.Method = http.MethodGet
+	switch method {
+	case http.MethodPost:
+		w.WriteHeader(http.StatusCreated)
+	default:
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+`)
+	got := indexRoutes(spec)
+	require.Contains(t, got, "POST /x")
+	require.True(t, hasStatus(got["POST /x"], http.StatusCreated))
+	require.False(t, hasStatus(got["POST /x"], http.StatusNoContent))
+}
+
+func TestExtract_CapturedMethodAliasTaglessSwitchIgnoresLaterFieldWrite(t *testing.T) {
+	spec := extractStdlibSrc(t, `package main
+import "net/http"
+func main() {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /x", handler)
+	http.ListenAndServe(":8080", mux)
+}
+func handler(w http.ResponseWriter, r *http.Request) {
+	method := r.Method
+	r.Method = http.MethodGet
+	switch {
+	case method == http.MethodPost:
+		w.WriteHeader(http.StatusCreated)
+	default:
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+`)
+	got := indexRoutes(spec)
+	require.Contains(t, got, "POST /x")
+	require.True(t, hasStatus(got["POST /x"], http.StatusCreated))
+	require.False(t, hasStatus(got["POST /x"], http.StatusNoContent))
+}
+
+func TestExtract_CapturedMethodAliasSwitchReassignment(t *testing.T) {
+	spec := extractStdlibSrc(t, `package main
+import "net/http"
+func main() {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /x", handler)
+	http.ListenAndServe(":8080", mux)
+}
+func handler(w http.ResponseWriter, r *http.Request) {
+	method := r.Method
+	method = http.MethodGet
+	switch method {
+	case http.MethodGet:
+		w.WriteHeader(http.StatusCreated)
+		return
+	default:
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+`)
+	got := indexRoutes(spec)
+	require.Contains(t, got, "POST /x")
+	require.True(t, hasStatus(got["POST /x"], http.StatusCreated))
+	require.False(t, hasStatus(got["POST /x"], http.StatusNoContent))
 }
 
 func TestExtract_CapturedMethodAliasIgnoresLaterFieldWrite(t *testing.T) {

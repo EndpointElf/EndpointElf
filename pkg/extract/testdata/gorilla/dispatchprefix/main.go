@@ -17,6 +17,10 @@ func dispatch(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		return
 	}
+	if r.URL.Path == "/apix" {
+		w.WriteHeader(http.StatusAccepted)
+		return
+	}
 	if r.URL.Path == "/api/inside" {
 		w.WriteHeader(http.StatusCreated)
 		return
