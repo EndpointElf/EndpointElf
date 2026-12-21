@@ -205,6 +205,63 @@ func (c *converter) components(comp *openapi3.Components) *openapi3.Components {
 			out.Headers[k] = c.header(v)
 		}
 	}
+	if comp.Examples != nil {
+		out.Examples = make(openapi3.Examples, len(comp.Examples))
+		for k, v := range comp.Examples {
+			out.Examples[k] = c.example(v)
+		}
+	}
+	if comp.Links != nil {
+		out.Links = make(openapi3.Links, len(comp.Links))
+		for k, v := range comp.Links {
+			out.Links[k] = c.link(v)
+		}
+	}
+	if comp.Callbacks != nil {
+		out.Callbacks = make(openapi3.Callbacks, len(comp.Callbacks))
+		for k, v := range comp.Callbacks {
+			out.Callbacks[k] = c.callback(v)
+		}
+	}
+	return &out
+}
+
+func (c *converter) example(ref *openapi3.ExampleRef) *openapi3.ExampleRef {
+	if ref == nil {
+		return nil
+	}
+	out := *ref
+	if ref.Value != nil {
+		val := *ref.Value
+		out.Value = &val
+	}
+	return &out
+}
+
+func (c *converter) link(ref *openapi3.LinkRef) *openapi3.LinkRef {
+	if ref == nil {
+		return nil
+	}
+	out := *ref
+	if ref.Value != nil {
+		val := *ref.Value
+		out.Value = &val
+	}
+	return &out
+}
+
+func (c *converter) callback(ref *openapi3.CallbackRef) *openapi3.CallbackRef {
+	if ref == nil {
+		return nil
+	}
+	out := *ref
+	if ref.Value != nil {
+		cb := openapi3.NewCallbackWithCapacity(ref.Value.Len())
+		for k, item := range ref.Value.Map() {
+			cb.Set(k, c.pathItem(item))
+		}
+		out.Value = cb
+	}
 	return &out
 }
 

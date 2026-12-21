@@ -217,9 +217,7 @@ func mergePathItem(base, gen *openapi3.PathItem) *openapi3.PathItem {
 	if base.Servers != nil {
 		out.Servers = base.Servers
 	}
-	if len(base.Parameters) > 0 && len(gen.Parameters) == 0 {
-		out.Parameters = base.Parameters
-	}
+	out.Parameters = mergeParametersKeepExtra(base.Parameters, gen.Parameters)
 
 	ops := map[string]*openapi3.Operation{}
 	for method, op := range gen.Operations() {
@@ -235,7 +233,7 @@ func mergePathItem(base, gen *openapi3.PathItem) *openapi3.PathItem {
 	out.Get, out.Put, out.Post, out.Delete = nil, nil, nil, nil
 	out.Options, out.Head, out.Patch, out.Trace = nil, nil, nil, nil
 	for method, op := range ops {
-		out.SetOperation(method, op)
+		out.SetOperation(method, withoutPathItemParameters(op, out.Parameters))
 	}
 	return &out
 }
@@ -280,18 +278,64 @@ func mergeParametersKeepExtra(base, gen openapi3.Parameters) openapi3.Parameters
 	seen := map[string]bool{}
 	var out openapi3.Parameters
 	for _, p := range gen {
-		if p == nil || p.Value == nil {
+		key, ok := parameterIdentity(p)
+		if !ok || seen[key] {
 			continue
 		}
-		seen[p.Value.In+"|"+p.Value.Name] = true
+		seen[key] = true
 		out = append(out, p)
 	}
 	for _, p := range base {
-		if p == nil || p.Value == nil {
+		key, ok := parameterIdentity(p)
+		if !ok || seen[key] {
 			continue
 		}
-		key := p.Value.In + "|" + p.Value.Name
-		if seen[key] {
+		seen[key] = true
+		out = append(out, p)
+	}
+	return out
+}
+
+func parameterIdentity(p *openapi3.ParameterRef) (string, bool) {
+	if p == nil {
+		return "", false
+	}
+	if p.Value != nil && p.Value.In != "" && p.Value.Name != "" {
+		return p.Value.In + "|" + p.Value.Name, true
+	}
+	if p.Ref != "" {
+		return "ref|" + p.Ref, true
+	}
+	return "", false
+}
+
+func withoutPathItemParameters(op *openapi3.Operation, pathParams openapi3.Parameters) *openapi3.Operation {
+	if op == nil || len(pathParams) == 0 {
+		return op
+	}
+	stripped := stripParametersPresent(op.Parameters, pathParams)
+	if len(stripped) == len(op.Parameters) {
+		return op
+	}
+	cp := *op
+	cp.Parameters = stripped
+	return &cp
+}
+
+func stripParametersPresent(params, present openapi3.Parameters) openapi3.Parameters {
+	if len(params) == 0 || len(present) == 0 {
+		return params
+	}
+	seen := make(map[string]bool, len(present))
+	for _, p := range present {
+		if key, ok := parameterIdentity(p); ok {
+			seen[key] = true
+		}
+	}
+	out := make(openapi3.Parameters, 0, len(params))
+	for _, p := range params {
+		key, ok := parameterIdentity(p)
+		if ok && seen[key] {
 			continue
 		}
 		out = append(out, p)
@@ -362,22 +406,36 @@ func mergeComponents(base, gen *openapi3.Components) *openapi3.Components {
 	}
 	out := *gen
 	out.Schemas = mergeSchemas(base.Schemas, gen.Schemas)
-	if out.Responses == nil {
-		out.Responses = base.Responses
-	}
-	if out.Parameters == nil {
-		out.Parameters = base.Parameters
-	}
-	if out.RequestBodies == nil {
-		out.RequestBodies = base.RequestBodies
-	}
-	if out.Headers == nil {
-		out.Headers = base.Headers
-	}
-	if out.SecuritySchemes == nil {
-		out.SecuritySchemes = base.SecuritySchemes
-	}
+	out.Responses = mergeComponentMap(base.Responses, gen.Responses)
+	out.Parameters = mergeComponentMap(base.Parameters, gen.Parameters)
+	out.RequestBodies = mergeComponentMap(base.RequestBodies, gen.RequestBodies)
+	out.Headers = mergeComponentMap(base.Headers, gen.Headers)
+	out.SecuritySchemes = mergeComponentMap(base.SecuritySchemes, gen.SecuritySchemes)
+	out.Examples = mergeComponentMap(base.Examples, gen.Examples)
+	out.Links = mergeComponentMap(base.Links, gen.Links)
+	out.Callbacks = mergeComponentMap(base.Callbacks, gen.Callbacks)
 	return &out
+}
+
+// mergeComponentMap keeps every base entry and lets generated values win on
+// matching names, matching mergeSchemas' keep-and-overlay rule.
+func mergeComponentMap[M ~map[string]V, V any](base, gen M) M {
+	if len(base) == 0 {
+		return gen
+	}
+	if len(gen) == 0 {
+		return base
+	}
+	out := make(M, len(base)+len(gen))
+	for k, v := range gen {
+		out[k] = v
+	}
+	for k, v := range base {
+		if _, ok := out[k]; !ok {
+			out[k] = v
+		}
+	}
+	return out
 }
 
 func mergeSchemas(base, gen openapi3.Schemas) openapi3.Schemas {
