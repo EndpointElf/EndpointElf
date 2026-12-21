@@ -409,6 +409,552 @@ func TestMergePreserving_PathItemParametersByShapeAndCollapse(t *testing.T) {
 	require.NoError(t, loaded.Validate(context.Background()))
 }
 
+const referencedPathParamBaseYAML = `
+openapi: 3.0.3
+info:
+  title: Files
+  version: 1.0.0
+paths:
+  /files/{id}:
+    parameters:
+      - $ref: '#/components/parameters/ID'
+    get:
+      operationId: getFile
+      responses:
+        '200':
+          description: ok
+    delete:
+      operationId: deleteFile
+      responses:
+        '200':
+          description: ok
+  /other/{id}:
+    parameters:
+      - $ref: '#/components/parameters/ID'
+    get:
+      operationId: getOther
+      responses:
+        '200':
+          description: ok
+components:
+  parameters:
+    ID:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
+`
+
+func TestMergePreserving_RenamedReferencedPathParamInlined(t *testing.T) {
+	base, err := openapi3.NewLoader().LoadFromData([]byte(referencedPathParamBaseYAML))
+	require.NoError(t, err)
+	require.NoError(t, base.Validate(context.Background()))
+
+	generated := FromSpec(&extract.Spec{
+		Title:   "Files",
+		Version: "1.0.0",
+		Routes: []extract.Route{
+			validateRoute(http.MethodGet, "/files/{fileID}"),
+			validateRoute(http.MethodDelete, "/files/{fileID}"),
+		},
+	})
+
+	merged := MergePreserving(base, generated)
+	require.Contains(t, merged.Paths.Map(), "/files/{fileID}")
+	require.NotContains(t, merged.Paths.Map(), "/files/{id}")
+	require.Contains(t, merged.Paths.Map(), "/other/{id}")
+
+	idComp := merged.Components.Parameters["ID"]
+	require.NotNil(t, idComp)
+	require.NotNil(t, idComp.Value)
+	require.Equal(t, "id", idComp.Value.Name)
+
+	other := merged.Paths.Value("/other/{id}")
+	require.NotNil(t, other)
+	require.NotEmpty(t, other.Parameters)
+	require.Equal(t, "#/components/parameters/ID", other.Parameters[0].Ref)
+	require.Equal(t, "id", other.Parameters[0].Value.Name)
+
+	raw, err := MarshalYAML(merged)
+	require.NoError(t, err)
+	loaded, err := openapi3.NewLoader().LoadFromData(raw)
+	require.NoError(t, err)
+	require.NoError(t, loaded.Validate(context.Background()))
+
+	files := loaded.Paths.Value("/files/{fileID}")
+	require.NotNil(t, files)
+	require.NotEmpty(t, files.Parameters)
+	require.Empty(t, files.Parameters[0].Ref, "renamed referenced path param must be inlined")
+	require.Equal(t, "fileID", files.Parameters[0].Value.Name)
+	require.Equal(t, openapi3.ParameterInPath, files.Parameters[0].Value.In)
+	require.True(t, files.Parameters[0].Value.Required)
+
+	require.Equal(t, "id", loaded.Components.Parameters["ID"].Value.Name)
+	require.Equal(t, "#/components/parameters/ID", loaded.Paths.Value("/other/{id}").Parameters[0].Ref)
+
+	text := string(raw)
+	filesBlock := yamlPathBlock(t, text, "/files/{fileID}")
+	require.NotContains(t, filesBlock, "name: id")
+	require.Contains(t, filesBlock, "name: fileID")
+}
+
+const referencedOpPathParamBaseYAML = `
+openapi: 3.0.3
+info:
+  title: Files
+  version: 1.0.0
+paths:
+  /files/{id}:
+    get:
+      operationId: getFile
+      parameters:
+        - $ref: '#/components/parameters/ID'
+      responses:
+        '200':
+          description: ok
+    delete:
+      operationId: deleteFile
+      parameters:
+        - $ref: '#/components/parameters/ID'
+      responses:
+        '200':
+          description: ok
+components:
+  parameters:
+    ID:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
+`
+
+func TestMergePreserving_RenamedReferencedOperationPathParamInlined(t *testing.T) {
+	base, err := openapi3.NewLoader().LoadFromData([]byte(referencedOpPathParamBaseYAML))
+	require.NoError(t, err)
+	require.NoError(t, base.Validate(context.Background()))
+
+	generated := FromSpec(&extract.Spec{
+		Title:   "Files",
+		Version: "1.0.0",
+		Routes: []extract.Route{
+			validateRoute(http.MethodGet, "/files/{fileID}"),
+			validateRoute(http.MethodDelete, "/files/{fileID}"),
+		},
+	})
+
+	merged := MergePreserving(base, generated)
+	require.Equal(t, "id", merged.Components.Parameters["ID"].Value.Name)
+
+	raw, err := MarshalYAML(merged)
+	require.NoError(t, err)
+	loaded, err := openapi3.NewLoader().LoadFromData(raw)
+	require.NoError(t, err)
+	require.NoError(t, loaded.Validate(context.Background()))
+
+	files := loaded.Paths.Value("/files/{fileID}")
+	require.NotNil(t, files)
+	require.NotNil(t, files.Get)
+	require.NotNil(t, files.Delete)
+	for _, op := range []*openapi3.Operation{files.Get, files.Delete} {
+		names := mergePathParamNames(t, op)
+		if len(files.Parameters) > 0 {
+			require.Equal(t, "fileID", files.Parameters[0].Value.Name)
+			continue
+		}
+		require.Equal(t, []string{"fileID"}, names)
+		for _, p := range op.Parameters {
+			if p.Value != nil && p.Value.In == openapi3.ParameterInPath {
+				require.Empty(t, p.Ref)
+			}
+		}
+	}
+	require.Equal(t, "id", loaded.Components.Parameters["ID"].Value.Name)
+}
+
+func TestRewritePathItemTemplateNames_InlinesRenamedRefs(t *testing.T) {
+	id := &openapi3.Parameter{
+		Name:     "id",
+		In:       openapi3.ParameterInPath,
+		Required: true,
+		Schema:   &openapi3.SchemaRef{Value: openapi3.NewStringSchema()},
+	}
+	item := &openapi3.PathItem{
+		Parameters: openapi3.Parameters{{
+			Ref:   "#/components/parameters/ID",
+			Value: id,
+		}},
+		Get: &openapi3.Operation{
+			Parameters: openapi3.Parameters{{
+				Ref:   "#/components/parameters/ID",
+				Value: id,
+			}},
+			Responses: openapi3.NewResponses(openapi3.WithStatus(200, &openapi3.ResponseRef{
+				Value: &openapi3.Response{Description: strPtr("ok")},
+			})),
+		},
+	}
+
+	out := rewritePathItemTemplateNames(item, "/files/{id}", "/files/{fileID}")
+	require.Empty(t, out.Parameters[0].Ref)
+	require.Equal(t, "fileID", out.Parameters[0].Value.Name)
+	require.True(t, out.Parameters[0].Value.Required)
+	require.Empty(t, out.Get.Parameters[0].Ref)
+	require.Equal(t, "fileID", out.Get.Parameters[0].Value.Name)
+	require.Equal(t, "id", id.Name)
+	require.Equal(t, "#/components/parameters/ID", item.Parameters[0].Ref)
+	require.Equal(t, "id", item.Parameters[0].Value.Name)
+	require.Equal(t, "#/components/parameters/ID", item.Get.Parameters[0].Ref)
+}
+
+func TestMergePreserving_GeneratedReferencedPathParamRewritten(t *testing.T) {
+	base := FromSpec(&extract.Spec{
+		Title:   "Files",
+		Version: "1.0.0",
+		Routes: []extract.Route{
+			validateRoute(http.MethodGet, "/files/{fileID}"),
+		},
+	})
+
+	generatedYAML := `
+openapi: 3.0.3
+info:
+  title: Files
+  version: 1.0.0
+paths:
+  /files/{id}:
+    parameters:
+      - $ref: '#/components/parameters/ID'
+    get:
+      operationId: getFile
+      responses:
+        '200':
+          description: ok
+    post:
+      operationId: postFile
+      responses:
+        '200':
+          description: ok
+components:
+  parameters:
+    ID:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
+`
+	generated, err := openapi3.NewLoader().LoadFromData([]byte(generatedYAML))
+	require.NoError(t, err)
+	require.NoError(t, generated.Validate(context.Background()))
+
+	merged := MergePreserving(base, generated)
+	require.Equal(t, "id", merged.Components.Parameters["ID"].Value.Name)
+
+	raw, err := MarshalYAML(merged)
+	require.NoError(t, err)
+	loaded, err := openapi3.NewLoader().LoadFromData(raw)
+	require.NoError(t, err)
+	require.NoError(t, loaded.Validate(context.Background()))
+
+	var pathKey string
+	var item *openapi3.PathItem
+	for k, v := range loaded.Paths.Map() {
+		if templatedPathShape(k) == "/files/{}" {
+			pathKey = k
+			item = v
+			break
+		}
+	}
+	require.NotEmpty(t, pathKey)
+	require.NotNil(t, item)
+	placeholder := pathTemplateNames(pathKey)
+	require.Len(t, placeholder, 1)
+
+	var declared []string
+	for _, p := range item.Parameters {
+		require.NotNil(t, p.Value)
+		if p.Value.In == openapi3.ParameterInPath {
+			declared = append(declared, p.Value.Name)
+			if p.Value.Name != placeholder[0] {
+				require.Empty(t, p.Ref, "renamed $ref must be inlined so the written name matches %s", placeholder[0])
+			}
+		}
+	}
+	for _, op := range item.Operations() {
+		for _, p := range op.Parameters {
+			if p == nil || p.Value == nil || p.Value.In != openapi3.ParameterInPath {
+				continue
+			}
+			declared = append(declared, p.Value.Name)
+			if p.Value.Name != placeholder[0] && p.Ref != "" {
+				t.Fatalf("written %s still $ref %s with name %s", pathKey, p.Ref, p.Value.Name)
+			}
+		}
+	}
+	require.Contains(t, declared, placeholder[0])
+	require.Equal(t, "id", loaded.Components.Parameters["ID"].Value.Name)
+}
+
+func yamlPathBlock(t *testing.T, text, path string) string {
+	t.Helper()
+	markers := []string{
+		"  " + path + ":\n",
+		"  \"" + path + "\":\n",
+		"  '" + path + "':\n",
+	}
+	start := -1
+	markerLen := 0
+	for _, marker := range markers {
+		if i := strings.Index(text, marker); i >= 0 {
+			start = i
+			markerLen = len(marker)
+			break
+		}
+	}
+	require.GreaterOrEqual(t, start, 0, "path %s not in YAML", path)
+	rest := text[start+markerLen:]
+	end := len(rest)
+	for _, next := range []string{"\n  /", "\n  \"/", "\n  '/", "\ncomponents:"} {
+		if i := strings.Index(rest, next); i >= 0 && i < end {
+			end = i
+		}
+	}
+	return rest[:end]
+}
+
+const itemsOverrideBaseYAML = `
+openapi: 3.0.3
+info:
+  title: Items
+  version: 1.0.0
+paths:
+  /items:
+    parameters:
+      - name: limit
+        in: query
+        description: page size
+        schema:
+          type: integer
+          maximum: 100
+    get:
+      operationId: listItems
+      parameters:
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            maximum: 10
+      responses:
+        '200':
+          description: ok
+    delete:
+      operationId: deleteItems
+      parameters:
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            maximum: 10
+      responses:
+        '200':
+          description: ok
+`
+
+func TestMergePreserving_OperationLevelParameterOverride(t *testing.T) {
+	base, err := openapi3.NewLoader().LoadFromData([]byte(itemsOverrideBaseYAML))
+	require.NoError(t, err)
+	require.NoError(t, base.Validate(context.Background()))
+
+	const generatedYAML = `
+openapi: 3.0.3
+info:
+  title: Items
+  version: 1.0.0
+paths:
+  /items:
+    get:
+      operationId: listItems
+      parameters:
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            maximum: 100
+      responses:
+        '200':
+          description: ok
+    post:
+      operationId: createItem
+      parameters:
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            maximum: 100
+      responses:
+        '200':
+          description: ok
+`
+	generated, err := openapi3.NewLoader().LoadFromData([]byte(generatedYAML))
+	require.NoError(t, err)
+	require.NoError(t, generated.Validate(context.Background()))
+
+	merged := MergePreserving(base, generated)
+	item := merged.Paths.Value("/items")
+	require.NotNil(t, item)
+	require.NotNil(t, item.Get)
+	require.NotNil(t, item.Post)
+	require.NotNil(t, item.Delete)
+
+	requireQueryMaximum(t, item.Parameters, "limit", 100)
+	requireQueryMaximum(t, item.Get.Parameters, "limit", 10)
+	requireQueryMaximum(t, item.Delete.Parameters, "limit", 10)
+	require.Nil(t, item.Post.Parameters.GetByInAndName(openapi3.ParameterInQuery, "limit"))
+
+	raw, err := MarshalYAML(merged)
+	require.NoError(t, err)
+	loaded, err := openapi3.NewLoader().LoadFromData(raw)
+	require.NoError(t, err)
+	require.NoError(t, loaded.Validate(context.Background()))
+
+	got := loaded.Paths.Value("/items")
+	requireQueryMaximum(t, got.Parameters, "limit", 100)
+	requireQueryMaximum(t, got.Get.Parameters, "limit", 10)
+	requireQueryMaximum(t, got.Delete.Parameters, "limit", 10)
+	require.Equal(t, "page size", got.Parameters.GetByInAndName(openapi3.ParameterInQuery, "limit").Description)
+}
+
+func TestMergePreserving_GeneratedOperationParamDiffersWins(t *testing.T) {
+	base, err := openapi3.NewLoader().LoadFromData([]byte(itemsOverrideBaseYAML))
+	require.NoError(t, err)
+	require.NoError(t, base.Validate(context.Background()))
+
+	const generatedYAML = `
+openapi: 3.0.3
+info:
+  title: Items
+  version: 1.0.0
+paths:
+  /items:
+    get:
+      operationId: listItems
+      parameters:
+        - name: limit
+          in: query
+          schema:
+            type: string
+      responses:
+        '200':
+          description: ok
+`
+	generated, err := openapi3.NewLoader().LoadFromData([]byte(generatedYAML))
+	require.NoError(t, err)
+	require.NoError(t, generated.Validate(context.Background()))
+
+	merged := MergePreserving(base, generated)
+	item := merged.Paths.Value("/items")
+	require.NotNil(t, item.Get)
+	getLimit := item.Get.Parameters.GetByInAndName(openapi3.ParameterInQuery, "limit")
+	require.NotNil(t, getLimit)
+	require.NotNil(t, getLimit.Schema)
+	require.NotNil(t, getLimit.Schema.Value)
+	require.True(t, getLimit.Schema.Value.Type.Is(openapi3.TypeString))
+	require.Nil(t, getLimit.Schema.Value.Max)
+	requireQueryMaximum(t, item.Delete.Parameters, "limit", 10)
+	requireQueryMaximum(t, item.Parameters, "limit", 100)
+
+	raw, err := MarshalYAML(merged)
+	require.NoError(t, err)
+	loaded, err := openapi3.NewLoader().LoadFromData(raw)
+	require.NoError(t, err)
+	require.NoError(t, loaded.Validate(context.Background()))
+	got := loaded.Paths.Value("/items").Get.Parameters.GetByInAndName(openapi3.ParameterInQuery, "limit")
+	require.NotNil(t, got)
+	require.True(t, got.Schema.Value.Type.Is(openapi3.TypeString))
+}
+
+func TestMergePreserving_DocOnlyOperationParamDeduped(t *testing.T) {
+	const baseYAML = `
+openapi: 3.0.3
+info:
+  title: Items
+  version: 1.0.0
+paths:
+  /items:
+    parameters:
+      - name: limit
+        in: query
+        description: page size
+        example: 20
+        schema:
+          title: Limit
+          description: max rows
+          type: integer
+          example: 20
+    get:
+      operationId: listItems
+      responses:
+        '200':
+          description: ok
+`
+	base, err := openapi3.NewLoader().LoadFromData([]byte(baseYAML))
+	require.NoError(t, err)
+	require.NoError(t, base.Validate(context.Background()))
+
+	const generatedYAML = `
+openapi: 3.0.3
+info:
+  title: Items
+  version: 1.0.0
+paths:
+  /items:
+    get:
+      operationId: listItems
+      parameters:
+        - name: limit
+          in: query
+          schema:
+            type: integer
+      responses:
+        '200':
+          description: ok
+`
+	generated, err := openapi3.NewLoader().LoadFromData([]byte(generatedYAML))
+	require.NoError(t, err)
+	require.NoError(t, generated.Validate(context.Background()))
+
+	merged := MergePreserving(base, generated)
+	item := merged.Paths.Value("/items")
+	require.NotNil(t, item)
+	pathLimit := item.Parameters.GetByInAndName(openapi3.ParameterInQuery, "limit")
+	require.NotNil(t, pathLimit)
+	require.Equal(t, "page size", pathLimit.Description)
+	require.NotNil(t, item.Get)
+	require.Nil(t, item.Get.Parameters.GetByInAndName(openapi3.ParameterInQuery, "limit"),
+		"generated copy that differs only in documentation must be stripped")
+
+	raw, err := MarshalYAML(merged)
+	require.NoError(t, err)
+	loaded, err := openapi3.NewLoader().LoadFromData(raw)
+	require.NoError(t, err)
+	require.NoError(t, loaded.Validate(context.Background()))
+	got := loaded.Paths.Value("/items")
+	require.Nil(t, got.Get.Parameters.GetByInAndName(openapi3.ParameterInQuery, "limit"))
+	require.Equal(t, "page size", got.Parameters.GetByInAndName(openapi3.ParameterInQuery, "limit").Description)
+}
+
+func requireQueryMaximum(t *testing.T, params openapi3.Parameters, name string, max float64) {
+	t.Helper()
+	p := params.GetByInAndName(openapi3.ParameterInQuery, name)
+	require.NotNil(t, p, "missing query parameter %s", name)
+	require.NotNil(t, p.Schema)
+	require.NotNil(t, p.Schema.Value)
+	require.NotNil(t, p.Schema.Value.Max)
+	require.Equal(t, max, *p.Schema.Value.Max)
+}
+
 func TestMergePreserving_ComponentMapsKeepBaseWhenGeneratedEmpty(t *testing.T) {
 	ping := extract.Route{Method: http.MethodGet, Path: "/ping", Responses: []extract.Response{{Status: http.StatusOK}}}
 	base := FromSpec(&extract.Spec{
@@ -497,16 +1043,11 @@ func assertPathItemParamsUnique(t *testing.T, item *openapi3.PathItem, want int)
 	require.NotNil(t, item)
 	require.Len(t, item.Parameters, want)
 	assertNoDuplicateParamIdentities(t, item.Parameters)
-	seen := map[string]bool{}
-	for _, p := range item.Parameters {
-		key, ok := parameterIdentity(p)
-		require.True(t, ok)
-		seen[key] = true
-	}
 	for method, op := range item.Operations() {
+		assertNoDuplicateParamIdentities(t, op.Parameters)
 		for _, p := range op.Parameters {
-			key, ok := parameterIdentity(p)
-			if ok && seen[key] {
+			if parameterCoveredBy(p, item.Parameters) {
+				key, _ := parameterIdentity(p)
 				t.Fatalf("path-level parameter %s duplicated onto %s", key, method)
 			}
 		}

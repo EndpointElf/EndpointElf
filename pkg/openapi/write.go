@@ -130,16 +130,49 @@ func serversNode(servers openapi3.Servers) *yaml.Node {
 		if s == nil {
 			continue
 		}
-		item := mapping()
-		if s.URL != "" {
-			put(item, "url", scalar(s.URL))
-		}
-		if s.Description != "" {
-			put(item, "description", scalar(s.Description))
-		}
-		seq.Content = append(seq.Content, item)
+		seq.Content = append(seq.Content, serverNode(s))
 	}
 	return seq
+}
+
+func serverNode(s *openapi3.Server) *yaml.Node {
+	item := mapping()
+	if s == nil {
+		return item
+	}
+	if s.URL != "" {
+		put(item, "url", scalar(s.URL))
+	}
+	if s.Description != "" {
+		put(item, "description", scalar(s.Description))
+	}
+	if len(s.Variables) > 0 {
+		putSortedMap(item, "variables", keysOf(s.Variables), func(k string) *yaml.Node {
+			return serverVariableNode(s.Variables[k])
+		})
+	}
+	return item
+}
+
+func serverVariableNode(v *openapi3.ServerVariable) *yaml.Node {
+	n := mapping()
+	if v == nil {
+		return n
+	}
+	if v.Default != "" {
+		put(n, "default", scalar(v.Default))
+	}
+	if len(v.Enum) > 0 {
+		seq := sequence()
+		for _, e := range v.Enum {
+			seq.Content = append(seq.Content, scalar(e))
+		}
+		put(n, "enum", seq)
+	}
+	if v.Description != "" {
+		put(n, "description", scalar(v.Description))
+	}
+	return n
 }
 
 func tagsNode(tags openapi3.Tags) *yaml.Node {
@@ -408,11 +441,35 @@ func headerRefNode(ref *openapi3.HeaderRef) *yaml.Node {
 	if ref.Value == nil {
 		return n
 	}
-	if ref.Value.Description != "" {
-		put(n, "description", scalar(ref.Value.Description))
+	h := ref.Value
+	if h.Description != "" {
+		put(n, "description", scalar(h.Description))
 	}
-	if ref.Value.Schema != nil {
-		put(n, "schema", schemaRefNode(ref.Value.Schema))
+	if h.Required {
+		put(n, "required", boolNode(true))
+	}
+	if h.Deprecated {
+		put(n, "deprecated", boolNode(true))
+	}
+	if h.Style != "" {
+		put(n, "style", scalar(h.Style))
+	}
+	if h.Explode != nil {
+		put(n, "explode", boolNode(*h.Explode))
+	}
+	if h.Schema != nil {
+		put(n, "schema", schemaRefNode(h.Schema))
+	}
+	if len(h.Content) > 0 {
+		put(n, "content", contentNode(h.Content))
+	}
+	if h.Example != nil {
+		put(n, "example", anyNode(h.Example))
+	}
+	if len(h.Examples) > 0 {
+		putSortedMap(n, "examples", keysOf(h.Examples), func(k string) *yaml.Node {
+			return exampleRefNode(h.Examples[k])
+		})
 	}
 	return n
 }
@@ -992,16 +1049,7 @@ func linkRefNode(ref *openapi3.LinkRef) *yaml.Node {
 		put(n, "requestBody", anyNode(l.RequestBody))
 	}
 	if l.Server != nil {
-		item := mapping()
-		if l.Server.URL != "" {
-			put(item, "url", scalar(l.Server.URL))
-		}
-		if l.Server.Description != "" {
-			put(item, "description", scalar(l.Server.Description))
-		}
-		if len(item.Content) > 0 {
-			put(n, "server", item)
-		}
+		put(n, "server", serverNode(l.Server))
 	}
 	return n
 }
@@ -1023,7 +1071,23 @@ func callbackRefNode(ref *openapi3.CallbackRef) *yaml.Node {
 	keys := keysOf(m)
 	sort.Strings(keys)
 	for _, k := range keys {
-		put(n, k, pathItemNode(m[k]))
+		put(n, k, callbackPathItemNode(m[k]))
+	}
+	return n
+}
+
+func callbackPathItemNode(item *openapi3.PathItem) *yaml.Node {
+	if item == nil {
+		return mapping()
+	}
+	if item.Ref != "" {
+		n := mapping()
+		put(n, "$ref", scalar(item.Ref))
+		return n
+	}
+	n := pathItemNode(item)
+	if len(item.Servers) > 0 {
+		put(n, "servers", serversNode(item.Servers))
 	}
 	return n
 }

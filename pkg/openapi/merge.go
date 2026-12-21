@@ -1,6 +1,7 @@
 package openapi
 
 import (
+	"bytes"
 	"cmp"
 	"fmt"
 	"strings"
@@ -185,11 +186,11 @@ func rewriteOpenAPIParameters(params openapi3.Parameters, fromPath, toPath strin
 		name := p.Value.Name
 		if p.Value.In == openapi3.ParameterInPath {
 			if next, ok := mapping[name]; ok {
-				ref := *p
+				// Inline a renamed copy. Clearing Ref avoids writing a
+				// $ref whose shared component still declares the old name.
 				val := *p.Value
 				val.Name = next
-				ref.Value = &val
-				p = &ref
+				p = &openapi3.ParameterRef{Value: &val}
 				name = next
 			}
 		}
@@ -221,7 +222,7 @@ func mergePathItem(base, gen *openapi3.PathItem) *openapi3.PathItem {
 
 	ops := map[string]*openapi3.Operation{}
 	for method, op := range gen.Operations() {
-		ops[method] = mergeOperation(base.GetOperation(method), op)
+		ops[method] = mergeOperation(base.GetOperation(method), op, out.Parameters)
 	}
 	// Keep extra methods the user documented that we did not generate.
 	for method, op := range base.Operations() {
@@ -238,7 +239,7 @@ func mergePathItem(base, gen *openapi3.PathItem) *openapi3.PathItem {
 	return &out
 }
 
-func mergeOperation(base, gen *openapi3.Operation) *openapi3.Operation {
+func mergeOperation(base, gen *openapi3.Operation, pathParams openapi3.Parameters) *openapi3.Operation {
 	if gen == nil {
 		return base
 	}
@@ -264,14 +265,52 @@ func mergeOperation(base, gen *openapi3.Operation) *openapi3.Operation {
 	if base.ExternalDocs != nil {
 		out.ExternalDocs = base.ExternalDocs
 	}
-	// Prefer generated parameters (they reflect source) but keep any extra
-	// user-added parameters that we did not discover.
-	out.Parameters = mergeParametersKeepExtra(base.Parameters, gen.Parameters)
+	out.Parameters = mergeOperationParameters(base.Parameters, gen.Parameters, pathParams)
 	if gen.RequestBody == nil && base.RequestBody != nil {
 		out.RequestBody = base.RequestBody
 	}
 	out.Responses = mergeResponsesPreserve(base.Responses, gen.Responses)
 	return &out
+}
+
+// mergeOperationParameters prefers generated parameters, but keeps a base
+// operation-level override when generated only rediscovered the path-level
+// definition.
+func mergeOperationParameters(base, gen, pathParams openapi3.Parameters) openapi3.Parameters {
+	seen := map[string]bool{}
+	var out openapi3.Parameters
+	for _, g := range gen {
+		key, ok := parameterIdentity(g)
+		if !ok || seen[key] {
+			continue
+		}
+		seen[key] = true
+		if b := parameterByIdentity(base, key); b != nil &&
+			parameterCoveredBy(g, pathParams) && !parameterCoveredBy(b, pathParams) {
+			out = append(out, b)
+			continue
+		}
+		out = append(out, g)
+	}
+	for _, b := range base {
+		key, ok := parameterIdentity(b)
+		if !ok || seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, b)
+	}
+	return out
+}
+
+func parameterByIdentity(params openapi3.Parameters, key string) *openapi3.ParameterRef {
+	for _, p := range params {
+		k, ok := parameterIdentity(p)
+		if ok && k == key {
+			return p
+		}
+	}
+	return nil
 }
 
 func mergeParametersKeepExtra(base, gen openapi3.Parameters) openapi3.Parameters {
@@ -326,21 +365,203 @@ func stripParametersPresent(params, present openapi3.Parameters) openapi3.Parame
 	if len(params) == 0 || len(present) == 0 {
 		return params
 	}
-	seen := make(map[string]bool, len(present))
-	for _, p := range present {
-		if key, ok := parameterIdentity(p); ok {
-			seen[key] = true
-		}
-	}
 	out := make(openapi3.Parameters, 0, len(params))
 	for _, p := range params {
-		key, ok := parameterIdentity(p)
-		if ok && seen[key] {
+		if parameterCoveredBy(p, present) {
 			continue
 		}
 		out = append(out, p)
 	}
 	return out
+}
+
+// parameterCoveredBy reports whether p is an equivalent duplicate of a
+// path-level parameter and can be omitted. A same-name/location parameter
+// with a different definition is an operation-level override and is kept.
+func parameterCoveredBy(p *openapi3.ParameterRef, present openapi3.Parameters) bool {
+	key, ok := parameterIdentity(p)
+	if !ok {
+		return false
+	}
+	for _, q := range present {
+		qKey, qOk := parameterIdentity(q)
+		if !qOk || qKey != key {
+			continue
+		}
+		return parametersEquivalent(p, q)
+	}
+	return false
+}
+
+func parametersEquivalent(a, b *openapi3.ParameterRef) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	if a.Ref != "" && a.Ref == b.Ref {
+		return true
+	}
+	return parameterDefsEquivalent(a.Value, b.Value)
+}
+
+func parameterDefsEquivalent(a, b *openapi3.Parameter) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	if a == b {
+		return true
+	}
+	// Description, Example, and Examples are documentation-only and ignored.
+	if a.Name != b.Name || a.In != b.In {
+		return false
+	}
+	if a.Required != b.Required || a.Deprecated != b.Deprecated {
+		return false
+	}
+	if a.Style != b.Style || a.AllowEmptyValue != b.AllowEmptyValue || a.AllowReserved != b.AllowReserved {
+		return false
+	}
+	if !boolPtrEqual(a.Explode, b.Explode) {
+		return false
+	}
+	if !schemaRefsEquivalent(a.Schema, b.Schema) {
+		return false
+	}
+	return contentEquivalent(a.Content, b.Content)
+}
+
+func boolPtrEqual(a, b *bool) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
+func schemaRefsEquivalent(a, b *openapi3.SchemaRef) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	if a.Ref != "" && a.Ref == b.Ref {
+		return true
+	}
+	return schemasEquivalent(a.Value, b.Value)
+}
+
+func schemasEquivalent(a, b *openapi3.Schema) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	if a == b {
+		return true
+	}
+	left, err := marshalSchemaIgnoringDocs(a)
+	if err != nil {
+		return false
+	}
+	right, err := marshalSchemaIgnoringDocs(b)
+	if err != nil {
+		return false
+	}
+	return bytes.Equal(left, right)
+}
+
+func marshalSchemaIgnoringDocs(s *openapi3.Schema) ([]byte, error) {
+	return stripSchemaDocs(s, make(map[*openapi3.Schema]*openapi3.Schema)).MarshalJSON()
+}
+
+// stripSchemaDocs returns a copy of s with documentation-only fields cleared
+// so structural comparison can ignore description/example/title.
+func stripSchemaDocs(s *openapi3.Schema, seen map[*openapi3.Schema]*openapi3.Schema) *openapi3.Schema {
+	if s == nil {
+		return nil
+	}
+	if prev, ok := seen[s]; ok {
+		return prev
+	}
+	cp := *s
+	out := &cp
+	seen[s] = out
+	out.Title = ""
+	out.Description = ""
+	out.Example = nil
+	out.Examples = nil
+	out.OneOf = stripSchemaRefsDocs(s.OneOf, seen)
+	out.AnyOf = stripSchemaRefsDocs(s.AnyOf, seen)
+	out.AllOf = stripSchemaRefsDocs(s.AllOf, seen)
+	out.Not = stripSchemaRefDocs(s.Not, seen)
+	out.Items = stripSchemaRefDocs(s.Items, seen)
+	out.Properties = stripSchemasDocs(s.Properties, seen)
+	out.AdditionalProperties = openapi3.AdditionalProperties{
+		Has:    s.AdditionalProperties.Has,
+		Schema: stripSchemaRefDocs(s.AdditionalProperties.Schema, seen),
+	}
+	out.PrefixItems = stripSchemaRefsDocs(s.PrefixItems, seen)
+	out.Contains = stripSchemaRefDocs(s.Contains, seen)
+	out.PatternProperties = stripSchemasDocs(s.PatternProperties, seen)
+	out.DependentSchemas = stripSchemasDocs(s.DependentSchemas, seen)
+	out.PropertyNames = stripSchemaRefDocs(s.PropertyNames, seen)
+	out.If = stripSchemaRefDocs(s.If, seen)
+	out.Then = stripSchemaRefDocs(s.Then, seen)
+	out.Else = stripSchemaRefDocs(s.Else, seen)
+	out.UnevaluatedItems = openapi3.BoolSchema{
+		Has:    s.UnevaluatedItems.Has,
+		Schema: stripSchemaRefDocs(s.UnevaluatedItems.Schema, seen),
+	}
+	out.UnevaluatedProperties = openapi3.BoolSchema{
+		Has:    s.UnevaluatedProperties.Has,
+		Schema: stripSchemaRefDocs(s.UnevaluatedProperties.Schema, seen),
+	}
+	return out
+}
+
+func stripSchemaRefDocs(ref *openapi3.SchemaRef, seen map[*openapi3.Schema]*openapi3.Schema) *openapi3.SchemaRef {
+	if ref == nil {
+		return nil
+	}
+	return &openapi3.SchemaRef{Ref: ref.Ref, Value: stripSchemaDocs(ref.Value, seen)}
+}
+
+func stripSchemaRefsDocs(refs openapi3.SchemaRefs, seen map[*openapi3.Schema]*openapi3.Schema) openapi3.SchemaRefs {
+	if len(refs) == 0 {
+		return refs
+	}
+	out := make(openapi3.SchemaRefs, len(refs))
+	for i, r := range refs {
+		out[i] = stripSchemaRefDocs(r, seen)
+	}
+	return out
+}
+
+func stripSchemasDocs(schemas openapi3.Schemas, seen map[*openapi3.Schema]*openapi3.Schema) openapi3.Schemas {
+	if len(schemas) == 0 {
+		return schemas
+	}
+	out := make(openapi3.Schemas, len(schemas))
+	for k, v := range schemas {
+		out[k] = stripSchemaRefDocs(v, seen)
+	}
+	return out
+}
+
+func contentEquivalent(a, b openapi3.Content) bool {
+	if len(a) != len(b) {
+		return len(a) == 0 && len(b) == 0
+	}
+	for k, av := range a {
+		bv, ok := b[k]
+		if !ok {
+			return false
+		}
+		if av == nil || bv == nil {
+			if av != bv {
+				return false
+			}
+			continue
+		}
+		if !schemaRefsEquivalent(av.Schema, bv.Schema) {
+			return false
+		}
+	}
+	return true
 }
 
 func mergeResponsesPreserve(base, gen *openapi3.Responses) *openapi3.Responses {
