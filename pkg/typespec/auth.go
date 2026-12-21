@@ -38,6 +38,17 @@ func (g *generator) writeAuthDirective(b *strings.Builder, indent string, reqs o
 	fmt.Fprintf(b, "%s@useAuth(%s)\n", indent, expr)
 }
 
+func (g *generator) operationAuthUnrepresentable(op *openapi3.Operation) (reason string, comments []string, ok bool) {
+	if op == nil || op.Security == nil || len(*op.Security) == 0 {
+		return "", nil, false
+	}
+	expr, comments := g.authExpr(*op.Security)
+	if expr != "" {
+		return "", comments, false
+	}
+	return formatSecurityRequirements(*op.Security), comments, true
+}
+
 func (g *generator) authExpr(reqs openapi3.SecurityRequirements) (expr string, comments []string) {
 	var orParts []string
 	for _, req := range reqs {
@@ -64,6 +75,7 @@ func (g *generator) authExpr(reqs openapi3.SecurityRequirements) (expr string, c
 			andParts = append(andParts, part)
 		}
 		if !ok {
+			comments = append(comments, "dropped security requirement "+formatSecurityRequirement(req))
 			continue
 		}
 		switch len(andParts) {
@@ -92,20 +104,20 @@ func (g *generator) schemeExpr(name string, scopes []string) (expr, comment stri
 			g.warnAuth(name, reason)
 			return "", "security scheme " + quote(name) + ": " + reason, false
 		}
-		return fmt.Sprintf("ApiKeyAuth<ApiKeyLocation.%s, %s>", loc, quote(s.Name)), "", true
+		return fmt.Sprintf("ApiKeyAuth<ApiKeyLocation.%s, %s>", loc, quote(s.Name)), g.roleListComment(name, scopes), true
 	case "http":
 		switch strings.ToLower(s.Scheme) {
 		case "basic":
-			return "BasicAuth", "", true
+			return "BasicAuth", g.roleListComment(name, scopes), true
 		case "bearer":
-			return "BearerAuth", "", true
+			return "BearerAuth", g.roleListComment(name, scopes), true
 		default:
 			reason := fmt.Sprintf("http scheme %q is not supported by @typespec/http", s.Scheme)
 			g.warnAuth(name, reason)
 			return "", "security scheme " + quote(name) + ": " + reason, false
 		}
 	case "oauth2":
-		flows, flowOK := oauth2FlowExprs(s.Flows)
+		flows, flowOK := oauth2FlowExprs(s.Flows, scopes)
 		if !flowOK {
 			reason := "oauth2 scheme has no supported flows"
 			g.warnAuth(name, reason)
@@ -134,6 +146,14 @@ func (g *generator) schemeExpr(name string, scopes []string) (expr, comment stri
 		g.warnAuth(name, reason)
 		return "", "security scheme " + quote(name) + ": " + reason, false
 	}
+}
+
+func (g *generator) roleListComment(name string, scopes []string) string {
+	if len(scopes) == 0 {
+		return ""
+	}
+	slog.Warn("typespec: omitting role/scope list from non-oauth2 security scheme", "scheme", name)
+	return fmt.Sprintf("security scheme %s: OpenAPI role/scope list %s is not representable on this scheme and was omitted", quote(name), stringLiteralArray(scopes))
 }
 
 func (g *generator) resolveSecurityScheme(name string) *openapi3.SecurityScheme {
@@ -186,27 +206,27 @@ func apiKeyLocation(in string) (string, bool) {
 	}
 }
 
-func oauth2FlowExprs(flows *openapi3.OAuthFlows) ([]string, bool) {
+func oauth2FlowExprs(flows *openapi3.OAuthFlows, requiredScopes []string) ([]string, bool) {
 	if flows == nil {
 		return nil, false
 	}
 	var out []string
 	if f := flows.AuthorizationCode; f != nil {
-		out = append(out, oauth2FlowExpr("authorizationCode", f, true, true))
+		out = append(out, oauth2FlowExpr("authorizationCode", f, true, true, requiredScopes))
 	}
 	if f := flows.Implicit; f != nil {
-		out = append(out, oauth2FlowExpr("implicit", f, true, false))
+		out = append(out, oauth2FlowExpr("implicit", f, true, false, requiredScopes))
 	}
 	if f := flows.Password; f != nil {
-		out = append(out, oauth2FlowExpr("password", f, false, true))
+		out = append(out, oauth2FlowExpr("password", f, false, true, requiredScopes))
 	}
 	if f := flows.ClientCredentials; f != nil {
-		out = append(out, oauth2FlowExpr("clientCredentials", f, false, true))
+		out = append(out, oauth2FlowExpr("clientCredentials", f, false, true, requiredScopes))
 	}
 	return out, len(out) > 0
 }
 
-func oauth2FlowExpr(kind string, flow *openapi3.OAuthFlow, authURL, tokenURL bool) string {
+func oauth2FlowExpr(kind string, flow *openapi3.OAuthFlow, authURL, tokenURL bool, requiredScopes []string) string {
 	var b strings.Builder
 	b.WriteString("{ type: OAuth2FlowType.")
 	b.WriteString(kind)
@@ -226,14 +246,9 @@ func oauth2FlowExpr(kind string, flow *openapi3.OAuthFlow, authURL, tokenURL boo
 		b.WriteString(quote(flow.RefreshURL))
 		b.WriteByte(';')
 	}
-	if len(flow.Scopes) > 0 {
-		keys := make([]string, 0, len(flow.Scopes))
-		for k := range flow.Scopes {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
+	if len(requiredScopes) > 0 {
 		b.WriteString(" scopes: ")
-		b.WriteString(stringLiteralArray(keys))
+		b.WriteString(stringLiteralArray(requiredScopes))
 		b.WriteByte(';')
 	}
 	b.WriteString(" }")
@@ -244,6 +259,37 @@ func stringLiteralArray(values []string) string {
 	parts := make([]string, len(values))
 	for i, v := range values {
 		parts[i] = quote(v)
+	}
+	return "[" + strings.Join(parts, ", ") + "]"
+}
+
+func formatSecurityRequirements(reqs openapi3.SecurityRequirements) string {
+	parts := make([]string, 0, len(reqs))
+	for _, req := range reqs {
+		parts = append(parts, formatSecurityRequirement(req))
+	}
+	return strings.Join(parts, " | ")
+}
+
+func formatSecurityRequirement(req openapi3.SecurityRequirement) string {
+	keys := make([]string, 0, len(req))
+	for k := range req {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		if len(req[k]) > 0 {
+			parts = append(parts, quote(k)+" "+stringLiteralArray(req[k]))
+		} else {
+			parts = append(parts, quote(k))
+		}
+	}
+	if len(parts) == 0 {
+		return "NoAuth"
+	}
+	if len(parts) == 1 {
+		return parts[0]
 	}
 	return "[" + strings.Join(parts, ", ") + "]"
 }

@@ -555,8 +555,24 @@ func TestLooksLikeTypeSpecSource(t *testing.T) {
 	t.Parallel()
 	require.True(t, looksLikeTypeSpecSource([]byte("import \"@typespec/http\";\nnamespace X;\n")))
 	require.True(t, looksLikeTypeSpecSource([]byte("\n// comment\nusing TypeSpec.Http;\n")))
+	require.True(t, looksLikeTypeSpecSource([]byte("/*\n * Copyright\n */\nimport \"@typespec/http\";\n")))
+	require.True(t, looksLikeTypeSpecSource([]byte("/* Copyright */ import \"@typespec/http\";\n")))
+	require.True(t, looksLikeTypeSpecSource([]byte("/* a */ /* b */\nusing TypeSpec.Http;\n")))
 	require.False(t, looksLikeTypeSpecSource([]byte("openapi: 3.0.3\ninfo:\n  title: API\n")))
 	require.False(t, looksLikeTypeSpecSource([]byte("")))
+	require.False(t, looksLikeTypeSpecSource([]byte("/*\n * Copyright\n */\nopenapi: 3.0.3\n")))
+}
+
+func TestImplicitOpenAPIBase_MultilineTypeSpecHeader(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	tsp := filepath.Join(dir, "api.tsp")
+	require.NoError(t, os.WriteFile(tsp, []byte("/*\n * Copyright\n */\nimport \"@typespec/http\";\nnamespace X;\n"), 0o644))
+	require.Equal(t, "", implicitOpenAPIBase(tsp))
+
+	openapiAtTsp := filepath.Join(dir, "spec.tsp")
+	require.NoError(t, os.WriteFile(openapiAtTsp, []byte("/* not typespec */\nopenapi: 3.0.3\ninfo:\n  title: API\n  version: 1.0.0\n"), 0o644))
+	require.Equal(t, openapiAtTsp, implicitOpenAPIBase(openapiAtTsp))
 }
 
 func replaceTitle(yamlText, title string) string {

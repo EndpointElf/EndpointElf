@@ -572,6 +572,8 @@ func (g *generator) combineAllOfOneOf(inter, unions []string) string {
 	return joinUnion(parts)
 }
 
+const maxIntersectCombos = 64
+
 func (g *generator) intersectExprs(parts []string) string {
 	parts = compactParts(parts)
 	var groups [][]string
@@ -604,9 +606,12 @@ func (g *generator) intersectExprs(parts []string) string {
 	if len(groups) == 0 {
 		return joinUnion(dropped)
 	}
+	if _, ok := cartesianComboCount(groups); !ok {
+		return g.mergeModelExprs(flattenExprGroups(groups))
+	}
 	combos := [][]string{{}}
 	for _, grp := range groups {
-		var next [][]string
+		next := make([][]string, 0, len(combos)*len(grp))
 		for _, c := range combos {
 			for _, m := range grp {
 				next = append(next, append(append([]string{}, c...), m))
@@ -616,9 +621,467 @@ func (g *generator) intersectExprs(parts []string) string {
 	}
 	out := make([]string, 0, len(combos))
 	for _, c := range combos {
-		out = append(out, joinInter(c))
+		out = append(out, g.renderIntersectCombo(c))
 	}
 	return joinUnion(out)
+}
+
+func cartesianComboCount(groups [][]string) (int, bool) {
+	n := 1
+	for _, grp := range groups {
+		k := len(grp)
+		if k == 0 {
+			return 0, false
+		}
+		if n > math.MaxInt/k {
+			return 0, false
+		}
+		next := n * k
+		if next > maxIntersectCombos {
+			return next, false
+		}
+		n = next
+	}
+	return n, true
+}
+
+func flattenExprGroups(groups [][]string) []string {
+	var out []string
+	for _, grp := range groups {
+		out = append(out, grp...)
+	}
+	return compactParts(out)
+}
+
+func (g *generator) mergeModelExprs(exprs []string) string {
+	return g.renderIntersectCombo(exprs)
+}
+
+func (g *generator) renderIntersectCombo(operands []string) string {
+	operands = compactParts(operands)
+	if len(operands) == 0 {
+		return unknownType
+	}
+	if len(operands) == 1 {
+		return operands[0]
+	}
+	shapes := make([]modelShape, len(operands))
+	allOK := true
+	for i, op := range operands {
+		shapes[i] = g.exprShape(op)
+		if !shapes[i].ok {
+			allOK = false
+		}
+	}
+	if allOK && namedPropsPairwiseDisjoint(shapes) && !anyRecordSpread(shapes) {
+		return joinInter(operands)
+	}
+	merged := g.mergeShapes(shapes)
+	if !merged.ok {
+		return unknownType
+	}
+	return renderModelShape(merged)
+}
+
+type propDecl struct {
+	name     string
+	required bool
+	typ      string
+}
+
+type modelShape struct {
+	props   []propDecl
+	records []string
+	ok      bool
+}
+
+func namedPropsPairwiseDisjoint(shapes []modelShape) bool {
+	seen := map[string]struct{}{}
+	for _, sh := range shapes {
+		for _, p := range sh.props {
+			id := ident(p.name)
+			if _, ok := seen[id]; ok {
+				return false
+			}
+			seen[id] = struct{}{}
+		}
+	}
+	return true
+}
+
+func anyRecordSpread(shapes []modelShape) bool {
+	for _, sh := range shapes {
+		if len(sh.records) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (g *generator) mergeShapes(shapes []modelShape) modelShape {
+	out := modelShape{ok: true}
+	byName := map[string]int{}
+	anyUnknown := false
+	for _, sh := range shapes {
+		if !sh.ok {
+			anyUnknown = true
+			continue
+		}
+		for _, p := range sh.props {
+			id := ident(p.name)
+			if i, exists := byName[id]; exists {
+				existing := &out.props[i]
+				existing.required = existing.required || p.required
+				existing.typ = g.combinePropType(existing.typ, p.typ)
+				continue
+			}
+			byName[id] = len(out.props)
+			out.props = append(out.props, p)
+		}
+		out.records = append(out.records, sh.records...)
+	}
+	if anyUnknown {
+		out.records = append(out.records, unknownType)
+	}
+	if len(out.props) == 0 && len(compactParts(out.records)) == 0 && anyUnknown {
+		out.records = []string{unknownType}
+	}
+	return out
+}
+
+func (g *generator) combinePropType(first, second string) string {
+	if first == second {
+		return first
+	}
+	if !g.isModelExpr(first) || !g.isModelExpr(second) {
+		return first
+	}
+	s1 := g.exprShape(first)
+	s2 := g.exprShape(second)
+	if s1.ok && s2.ok && namedPropsPairwiseDisjoint([]modelShape{s1, s2}) && !anyRecordSpread([]modelShape{s1, s2}) {
+		return joinInter([]string{first, second})
+	}
+	return first
+}
+
+func renderModelShape(sh modelShape) string {
+	var fields []string
+	for _, p := range sh.props {
+		opt := "?"
+		if p.required {
+			opt = ""
+		}
+		fields = append(fields, ident(p.name)+opt+": "+p.typ)
+	}
+	rec := recordTypeForProps(sh.props, compactParts(sh.records))
+	if rec != "" {
+		fields = append(fields, "...Record<"+rec+">")
+	}
+	if len(fields) == 0 {
+		return "{}"
+	}
+	if len(sh.props) == 0 && rec != "" {
+		return "Record<" + rec + ">"
+	}
+	return "{ " + strings.Join(fields, "; ") + " }"
+}
+
+func recordTypeForProps(props []propDecl, records []string) string {
+	if len(records) == 0 {
+		return ""
+	}
+	rec := records[0]
+	for _, r := range records[1:] {
+		if r != rec {
+			rec = unknownType
+			break
+		}
+	}
+	if rec == unknownType {
+		return rec
+	}
+	for _, p := range props {
+		if p.typ != rec {
+			return unknownType
+		}
+	}
+	return rec
+}
+
+func (g *generator) exprShape(s string) modelShape {
+	s = unwrapParens(s)
+	if s == "" {
+		return modelShape{}
+	}
+	if g.shapeVisiting[s] {
+		return modelShape{}
+	}
+	if g.shapeVisiting == nil {
+		g.shapeVisiting = map[string]bool{}
+	}
+	g.shapeVisiting[s] = true
+	defer delete(g.shapeVisiting, s)
+
+	if isTopLevelUnion(s) {
+		return modelShape{}
+	}
+	if isTopLevelIntersect(s) {
+		var shapes []modelShape
+		for _, p := range splitTopLevel(s, '&') {
+			p = strings.TrimSpace(p)
+			if p == "" {
+				continue
+			}
+			shapes = append(shapes, g.exprShape(p))
+		}
+		return g.mergeShapes(shapes)
+	}
+	if strings.HasPrefix(s, "{") {
+		sh, ok := parseInlineModel(s)
+		if !ok {
+			return modelShape{}
+		}
+		return sh
+	}
+	if elem, ok := recordElemType(s); ok {
+		return modelShape{records: []string{elem}, ok: true}
+	}
+	if ref, ok := g.identSchema[s]; ok {
+		return g.schemaRefShape(ref)
+	}
+	return modelShape{}
+}
+
+func (g *generator) schemaRefShape(ref *openapi3.SchemaRef) modelShape {
+	if ref == nil || (ref.Ref == "" && ref.Value == nil) {
+		return modelShape{}
+	}
+	if ref.Ref != "" {
+		return g.exprShape(g.typeExpr(ref))
+	}
+	return g.schemaShape(ref.Value)
+}
+
+func (g *generator) schemaShape(s *openapi3.Schema) modelShape {
+	if s == nil {
+		return modelShape{}
+	}
+	if g.visiting[s] > 0 {
+		return modelShape{}
+	}
+	if len(s.AllOf) > 0 || len(s.AnyOf) > 0 || len(s.OneOf) > 0 {
+		return g.exprShape(g.renderSchema(s))
+	}
+	if isPlainObjectModel(s) || hasObjectShape(s) {
+		return g.objectSchemaShape(s)
+	}
+	return g.exprShape(g.renderSchema(s))
+}
+
+func (g *generator) objectSchemaShape(s *openapi3.Schema) modelShape {
+	sh := modelShape{ok: true}
+	req := requiredSet(s.Required)
+	for _, k := range sortedSchemaKeys(s.Properties) {
+		prop := s.Properties[k]
+		if prop == nil {
+			continue
+		}
+		sh.props = append(sh.props, propDecl{
+			name:     k,
+			required: req[k],
+			typ:      g.typeExpr(prop),
+		})
+	}
+	if t, ok := g.additionalRecordType(s); ok {
+		sh.records = append(sh.records, t)
+	}
+	return sh
+}
+
+func unwrapParens(s string) string {
+	s = strings.TrimSpace(s)
+	for len(s) >= 2 && s[0] == '(' && s[len(s)-1] == ')' && balancedParens(s) {
+		s = strings.TrimSpace(s[1 : len(s)-1])
+	}
+	return s
+}
+
+func recordElemType(s string) (string, bool) {
+	s = strings.TrimSpace(s)
+	if !strings.HasPrefix(s, "Record<") || !strings.HasSuffix(s, ">") {
+		return "", false
+	}
+	inner := s[len("Record<") : len(s)-1]
+	if hasTopLevel(s[len("Record"):], '|') || hasTopLevel(s[len("Record"):], '&') {
+		return "", false
+	}
+	return strings.TrimSpace(inner), true
+}
+
+func parseInlineModel(s string) (modelShape, bool) {
+	s = strings.TrimSpace(s)
+	if !strings.HasPrefix(s, "{") || !strings.HasSuffix(s, "}") {
+		return modelShape{}, false
+	}
+	inner := strings.TrimSpace(s[1 : len(s)-1])
+	sh := modelShape{ok: true}
+	if inner == "" {
+		return sh, true
+	}
+	for _, part := range splitTopLevel(inner, ';') {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		part = stripLeadingDecorators(part)
+		if part == "" {
+			continue
+		}
+		if strings.HasPrefix(part, "...") {
+			rest := strings.TrimSpace(part[3:])
+			elem, ok := recordElemType(rest)
+			if !ok {
+				return modelShape{}, false
+			}
+			sh.records = append(sh.records, elem)
+			continue
+		}
+		p, ok := parsePropDecl(part)
+		if !ok {
+			return modelShape{}, false
+		}
+		sh.props = append(sh.props, p)
+	}
+	return sh, true
+}
+
+func stripLeadingDecorators(s string) string {
+	s = strings.TrimSpace(s)
+	for strings.HasPrefix(s, "@") {
+		i := 1
+		for i < len(s) && (s[i] == '_' || s[i] == '.' || isASCIILetter(s[i]) || isASCIIDigit(s[i])) {
+			i++
+		}
+		s = strings.TrimSpace(s[i:])
+		if strings.HasPrefix(s, "(") {
+			end := matchingDelim(s, 0)
+			if end < 0 {
+				return s
+			}
+			s = strings.TrimSpace(s[end+1:])
+		}
+	}
+	return s
+}
+
+func matchingDelim(s string, open int) int {
+	if open < 0 || open >= len(s) {
+		return -1
+	}
+	pairs := map[byte]byte{'(': ')', '{': '}', '[': ']', '<': '>'}
+	want, ok := pairs[s[open]]
+	if !ok {
+		return -1
+	}
+	depth, angle := 0, 0
+	var q byte
+	for i := open; i < len(s); i++ {
+		c := s[i]
+		if q != 0 {
+			if c == '\\' && i+1 < len(s) {
+				i++
+				continue
+			}
+			if c == q {
+				q = 0
+			}
+			continue
+		}
+		if c == '"' || c == '`' {
+			q = c
+			continue
+		}
+		switch c {
+		case '(', '{', '[':
+			depth++
+		case ')', '}', ']':
+			if depth > 0 {
+				depth--
+			}
+			if c == want && depth == 0 && angle == 0 && i > open {
+				return i
+			}
+		case '<':
+			angle++
+		case '>':
+			if angle > 0 {
+				angle--
+			}
+			if c == want && depth == 0 && angle == 0 && i > open {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+func parsePropDecl(s string) (propDecl, bool) {
+	name, rest, ok := splitIdent(s)
+	if !ok {
+		return propDecl{}, false
+	}
+	rest = strings.TrimSpace(rest)
+	required := true
+	if strings.HasPrefix(rest, "?") {
+		required = false
+		rest = strings.TrimSpace(rest[1:])
+	}
+	if !strings.HasPrefix(rest, ":") {
+		return propDecl{}, false
+	}
+	typ := strings.TrimSpace(rest[1:])
+	if typ == "" {
+		return propDecl{}, false
+	}
+	return propDecl{name: name, required: required, typ: typ}, true
+}
+
+func splitIdent(s string) (name, rest string, ok bool) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return "", "", false
+	}
+	if s[0] == '`' {
+		var b strings.Builder
+		for i := 1; i < len(s); i++ {
+			if s[i] == '\\' && i+1 < len(s) {
+				b.WriteByte(s[i+1])
+				i++
+				continue
+			}
+			if s[i] == '`' {
+				return b.String(), s[i+1:], true
+			}
+			b.WriteByte(s[i])
+		}
+		return "", "", false
+	}
+	i := 0
+	if !(s[0] == '_' || isASCIILetter(s[0])) {
+		return "", "", false
+	}
+	for i < len(s) && (s[i] == '_' || isASCIILetter(s[i]) || isASCIIDigit(s[i])) {
+		i++
+	}
+	return s[:i], s[i:], true
+}
+
+func isASCIILetter(c byte) bool {
+	return c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z'
+}
+
+func isASCIIDigit(c byte) bool {
+	return c >= '0' && c <= '9'
 }
 
 func (g *generator) isModelExpr(s string) bool {

@@ -177,18 +177,39 @@ func implicitOpenAPIBase(path string) string {
 func looksLikeTypeSpecSource(data []byte) bool {
 	s := strings.TrimSpace(string(data))
 	s = strings.TrimPrefix(s, "\ufeff")
-	for _, line := range strings.Split(s, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "//") || strings.HasPrefix(line, "/*") {
-			continue
+	inBlock := false
+	for _, raw := range strings.Split(s, "\n") {
+		line := strings.TrimSpace(raw)
+		if inBlock {
+			idx := strings.Index(line, "*/")
+			if idx < 0 {
+				continue
+			}
+			inBlock = false
+			line = strings.TrimSpace(line[idx+2:])
 		}
-		if strings.HasPrefix(line, "import ") && strings.Contains(line, "@typespec/") {
-			return true
+		for line != "" {
+			if strings.HasPrefix(line, "//") {
+				break
+			}
+			if strings.HasPrefix(line, "/*") {
+				rest := line[2:]
+				idx := strings.Index(rest, "*/")
+				if idx < 0 {
+					inBlock = true
+					break
+				}
+				line = strings.TrimSpace(rest[idx+2:])
+				continue
+			}
+			if strings.HasPrefix(line, "import ") && strings.Contains(line, "@typespec/") {
+				return true
+			}
+			if strings.HasPrefix(line, "using TypeSpec.") {
+				return true
+			}
+			return false
 		}
-		if strings.HasPrefix(line, "using TypeSpec.") {
-			return true
-		}
-		return false
 	}
 	return false
 }

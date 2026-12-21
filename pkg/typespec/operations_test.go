@@ -797,13 +797,20 @@ func TestOperations_EmptyDefaultResponseModel(t *testing.T) {
 	text := string(got)
 	require.Contains(t, text, "model DefaultResponse {")
 	require.Contains(t, text, "@doc(\"default response\")")
+	require.Contains(t, text, "@error")
 	require.Contains(t, text, "model DefaultResponse2 {}")
 	require.Contains(t, text, "op emptyDefault(): DefaultResponse2;")
 	require.NotContains(t, text, "op emptyDefault(): {")
 	require.Contains(t, text, `@header("X-Request-Id")`)
 	require.Contains(t, text, "@body body: string;")
 	require.NotContains(t, text, "@statusCode statusCode: int32;")
-	compileTSP(t, got)
+	require.Contains(t, text, "op payloadDefault(): DefaultResponse3;")
+	oa, ok := emitOpenAPI3(t, got)
+	if !ok {
+		return
+	}
+	require.Contains(t, openAPIResponseKeys(t, oa, "/empty", "get"), "default")
+	require.Contains(t, openAPIResponseKeys(t, oa, "/payload", "get"), "default")
 }
 
 func okResponse() *openapi3.Responses {

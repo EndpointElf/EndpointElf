@@ -55,6 +55,11 @@ func WriteDocument(doc *openapi3.T, filename string) error {
 	return nil
 }
 
+type defaultErrorModel struct {
+	name   string
+	fields []string
+}
+
 type generator struct {
 	doc                 *openapi3.T
 	schemaNames         map[string]string
@@ -62,13 +67,37 @@ type generator struct {
 	modelIdent          map[string]bool
 	visitingIdent       map[string]bool
 	visiting            map[*openapi3.Schema]int
+	shapeVisiting       map[string]bool
 	used                map[string]struct{}
 	namespace           string
 	authWarned          map[string]struct{}
 	defaultResponseName string
+	defaultPayloads     []defaultErrorModel
+	defaultModelByOp    map[*openapi3.Operation]string
+}
+
+// Names that must stay free so generated @useAuth expressions and
+// Record<T> spreads resolve to @typespec/http / built-in templates.
+var reservedEmittedNames = []string{
+	"Record",
+	"NoAuth",
+	"BasicAuth",
+	"BearerAuth",
+	"ApiKeyAuth",
+	"ApiKeyLocation",
+	"OAuth2Auth",
+	"OAuth2Flow",
+	"OAuth2FlowType",
+	"OpenIdConnectAuth",
+	"HttpAuth",
+	"AuthType",
 }
 
 func newGenerator(doc *openapi3.T) *generator {
+	used := make(map[string]struct{}, len(reservedEmittedNames))
+	for _, name := range reservedEmittedNames {
+		used[name] = struct{}{}
+	}
 	g := &generator{
 		doc:           doc,
 		schemaNames:   map[string]string{},
@@ -76,10 +105,8 @@ func newGenerator(doc *openapi3.T) *generator {
 		modelIdent:    map[string]bool{},
 		visitingIdent: map[string]bool{},
 		visiting:      map[*openapi3.Schema]int{},
-		// Record is a TypeSpec built-in used for additionalProperties
-		// (Record<T>). A component of that name is renamed so the spread
-		// does not hit invalid-template-args.
-		used: map[string]struct{}{"Record": {}},
+		shapeVisiting: map[string]bool{},
+		used:          used,
 	}
 	g.assignSchemaNames()
 	g.assignNamespace()
@@ -140,11 +167,7 @@ func (g *generator) marshal() []byte {
 		b.WriteByte('\n')
 		b.WriteString(models)
 	}
-	if g.defaultResponseName != "" {
-		b.WriteByte('\n')
-		b.WriteString("@doc(" + quote("default response") + ")\n")
-		b.WriteString("model " + ident(g.defaultResponseName) + " {}\n")
-	}
+	g.writeDefaultResponseModels(&b)
 	if ops != "" {
 		b.WriteByte('\n')
 		b.WriteString(ops)
@@ -173,6 +196,25 @@ func (g *generator) schemaDecls() string {
 		g.writeSchemaDecl(&b, g.schemaNames[raw], g.doc.Components.Schemas[raw])
 	}
 	return b.String()
+}
+
+func (g *generator) writeDefaultResponseModels(b *strings.Builder) {
+	if g.defaultResponseName != "" {
+		b.WriteByte('\n')
+		b.WriteString("@error\n")
+		b.WriteString("@doc(" + quote("default response") + ")\n")
+		b.WriteString("model " + ident(g.defaultResponseName) + " {}\n")
+	}
+	for _, m := range g.defaultPayloads {
+		b.WriteByte('\n')
+		b.WriteString("@error\n")
+		b.WriteString("@doc(" + quote("default response") + ")\n")
+		b.WriteString("model " + ident(m.name) + " {\n")
+		for _, f := range m.fields {
+			b.WriteString("  " + f + "\n")
+		}
+		b.WriteString("}\n")
+	}
 }
 
 func uniqueIdent(base, fallback string, used map[string]struct{}) string {

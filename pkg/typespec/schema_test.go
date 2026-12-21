@@ -1,8 +1,10 @@
 package typespec
 
 import (
+	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/getkin/kin-openapi/openapi3"
 	"github.com/stretchr/testify/require"
@@ -443,7 +445,186 @@ func TestSchemaNamedModelAliasInComposition(t *testing.T) {
 	require.NoError(t, err)
 	text := string(got)
 	require.Contains(t, text, "alias UserAlias = Base;")
-	require.Contains(t, text, "alias Mix = (Base & UserAlias & Cat) | (Base & UserAlias & Dog);")
+	// Base and UserAlias both declare id, so the intersection is merged.
+	require.Contains(t, text, "alias Mix = { id: string; meow: boolean } | { id: string; bark: boolean };")
+	compileTSP(t, got)
+}
+
+func TestSchemaAllOfOverlappingProperties(t *testing.T) {
+	t.Parallel()
+	cat := &openapi3.Schema{
+		Type: &openapi3.Types{openapi3.TypeObject},
+		Properties: openapi3.Schemas{
+			"id":   &openapi3.SchemaRef{Value: openapi3.NewStringSchema()},
+			"meow": &openapi3.SchemaRef{Value: &openapi3.Schema{Type: &openapi3.Types{openapi3.TypeBoolean}}},
+		},
+		Required: []string{"id", "meow"},
+	}
+	dog := &openapi3.Schema{
+		Type: &openapi3.Types{openapi3.TypeObject},
+		Properties: openapi3.Schemas{
+			"id":   &openapi3.SchemaRef{Value: openapi3.NewIntegerSchema()},
+			"bark": &openapi3.SchemaRef{Value: &openapi3.Schema{Type: &openapi3.Types{openapi3.TypeBoolean}}},
+		},
+		Required: []string{"bark"},
+	}
+	doc := compositionDoc(map[string]*openapi3.SchemaRef{
+		"Cat": {Value: cat},
+		"Dog": {Value: dog},
+		"Pet": {Value: &openapi3.Schema{
+			AllOf: openapi3.SchemaRefs{{Ref: "#/components/schemas/Base"}},
+			OneOf: openapi3.SchemaRefs{
+				{Ref: "#/components/schemas/Cat"},
+				{Ref: "#/components/schemas/Dog"},
+			},
+		}},
+	})
+	got, err := Marshal(doc)
+	require.NoError(t, err)
+	text := string(got)
+	require.Contains(t, text, "alias Pet = { id: string; meow: boolean } | { id: string; bark: boolean };")
+	require.NotContains(t, text, "Base & Cat")
+	require.NotContains(t, text, "intersect-duplicate-property")
+	compileTSP(t, got)
+}
+
+func TestSchemaAllOfEmittedPropertyIdentOverlap(t *testing.T) {
+	t.Parallel()
+	reserved := &openapi3.Schema{
+		Type: &openapi3.Types{openapi3.TypeObject},
+		Properties: openapi3.Schemas{
+			"model": &openapi3.SchemaRef{Value: openapi3.NewStringSchema()},
+			"ok":    &openapi3.SchemaRef{Value: &openapi3.Schema{Type: &openapi3.Types{openapi3.TypeBoolean}}},
+		},
+		Required: []string{"model"},
+	}
+	hyphen := &openapi3.Schema{
+		Type: &openapi3.Types{openapi3.TypeObject},
+		Properties: openapi3.Schemas{
+			"foo-bar": &openapi3.SchemaRef{Value: openapi3.NewStringSchema()},
+			"extra":   &openapi3.SchemaRef{Value: &openapi3.Schema{Type: &openapi3.Types{openapi3.TypeBoolean}}},
+		},
+		Required: []string{"foo-bar", "extra"},
+	}
+	emptyName := &openapi3.Schema{
+		Type: &openapi3.Types{openapi3.TypeObject},
+		Properties: openapi3.Schemas{
+			"": &openapi3.SchemaRef{Value: openapi3.NewStringSchema()},
+		},
+		Required: []string{""},
+	}
+	underscore := &openapi3.Schema{
+		Type: &openapi3.Types{openapi3.TypeObject},
+		Properties: openapi3.Schemas{
+			"_":     &openapi3.SchemaRef{Value: openapi3.NewIntegerSchema()},
+			"other": &openapi3.SchemaRef{Value: openapi3.NewStringSchema()},
+		},
+		Required: []string{"_"},
+	}
+	disjointHyphen := &openapi3.Schema{
+		Type: &openapi3.Types{openapi3.TypeObject},
+		Properties: openapi3.Schemas{
+			"foo_bar": &openapi3.SchemaRef{Value: openapi3.NewStringSchema()},
+		},
+		Required: []string{"foo_bar"},
+	}
+	doc := &openapi3.T{
+		Info: &openapi3.Info{Title: "S"},
+		Components: &openapi3.Components{
+			Schemas: openapi3.Schemas{
+				"ReservedA": {Value: &openapi3.Schema{
+					Type: &openapi3.Types{openapi3.TypeObject},
+					Properties: openapi3.Schemas{
+						"model": &openapi3.SchemaRef{Value: openapi3.NewStringSchema()},
+					},
+					Required: []string{"model"},
+				}},
+				"ReservedB": {Value: reserved},
+				"HyphenA": {Value: &openapi3.Schema{
+					Type: &openapi3.Types{openapi3.TypeObject},
+					Properties: openapi3.Schemas{
+						"foo-bar": &openapi3.SchemaRef{Value: openapi3.NewStringSchema()},
+					},
+					Required: []string{"foo-bar"},
+				}},
+				"HyphenB":        {Value: hyphen},
+				"EmptyName":      {Value: emptyName},
+				"Underscore":     {Value: underscore},
+				"DisjointHyphen": {Value: disjointHyphen},
+				"ReservedMix": {Value: &openapi3.Schema{
+					AllOf: openapi3.SchemaRefs{
+						{Ref: "#/components/schemas/ReservedA"},
+						{Ref: "#/components/schemas/ReservedB"},
+					},
+				}},
+				"HyphenMix": {Value: &openapi3.Schema{
+					AllOf: openapi3.SchemaRefs{
+						{Ref: "#/components/schemas/HyphenA"},
+						{Ref: "#/components/schemas/HyphenB"},
+					},
+				}},
+				"EmptyMix": {Value: &openapi3.Schema{
+					AllOf: openapi3.SchemaRefs{
+						{Ref: "#/components/schemas/EmptyName"},
+						{Ref: "#/components/schemas/Underscore"},
+					},
+				}},
+				"KeepAmp": {Value: &openapi3.Schema{
+					AllOf: openapi3.SchemaRefs{
+						{Ref: "#/components/schemas/HyphenA"},
+						{Ref: "#/components/schemas/DisjointHyphen"},
+					},
+				}},
+			},
+		},
+	}
+	got, err := Marshal(doc)
+	require.NoError(t, err)
+	text := string(got)
+	require.Contains(t, text, "alias ReservedMix = { `model`: string; ok?: boolean };")
+	require.NotContains(t, text, "ReservedA & ReservedB")
+	require.Contains(t, text, "alias HyphenMix = { `foo-bar`: string; extra: boolean };")
+	require.NotContains(t, text, "HyphenA & HyphenB")
+	require.Contains(t, text, "alias EmptyMix = { _: string; other?: string };")
+	require.NotContains(t, text, "EmptyName & Underscore")
+	require.Contains(t, text, "alias KeepAmp = HyphenA & DisjointHyphen;")
+	compileTSP(t, got)
+}
+
+func TestSchemaAllOfManyUnionsBounded(t *testing.T) {
+	t.Parallel()
+	allOf := make(openapi3.SchemaRefs, 0, 24)
+	for i := 0; i < 24; i++ {
+		a := fmt.Sprintf("a%d", i)
+		b := fmt.Sprintf("b%d", i)
+		allOf = append(allOf, &openapi3.SchemaRef{Value: &openapi3.Schema{
+			AnyOf: openapi3.SchemaRefs{
+				{Value: &openapi3.Schema{
+					Type: &openapi3.Types{openapi3.TypeObject},
+					Properties: openapi3.Schemas{
+						a: {Value: openapi3.NewStringSchema()},
+					},
+				}},
+				{Value: &openapi3.Schema{
+					Type: &openapi3.Types{openapi3.TypeObject},
+					Properties: openapi3.Schemas{
+						b: {Value: openapi3.NewStringSchema()},
+					},
+				}},
+			},
+		}})
+	}
+	doc := schemaDoc("Wide", &openapi3.Schema{AllOf: allOf})
+	start := time.Now()
+	got, err := Marshal(doc)
+	require.NoError(t, err)
+	require.Less(t, time.Since(start), 3*time.Second, "Cartesian expansion must stay bounded")
+	text := string(got)
+	require.Contains(t, text, "alias Wide = {")
+	require.Contains(t, text, "a0?: string")
+	require.Contains(t, text, "b23?: string")
+	require.NotContains(t, text, "alias Wide = (")
+	require.Less(t, strings.Count(text, " | "), 5)
 	compileTSP(t, got)
 }
 

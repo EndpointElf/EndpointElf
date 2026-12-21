@@ -2,6 +2,7 @@ package typespec
 
 import (
 	"fmt"
+	"log/slog"
 	"sort"
 	"strconv"
 	"strings"
@@ -129,6 +130,36 @@ func (g *generator) writeOp(b *strings.Builder, indent string, po pathOp) {
 		return
 	}
 	op := po.op
+	reason, authComments, unrepresentable := g.operationAuthUnrepresentable(op)
+	if unrepresentable {
+		fmt.Fprintf(b, "%s// operation %s omitted: explicit security requirement cannot be represented by @typespec/http: %s\n",
+			indent, quote(po.name), reason)
+		for _, c := range authComments {
+			fmt.Fprintf(b, "%s// %s\n", indent, c)
+		}
+		slog.Warn("typespec: omitting operation with unrepresentable explicit security",
+			"operation", po.name, "requirement", reason)
+		var decl strings.Builder
+		g.writeOpDecl(&decl, indent, po, false)
+		writeCommentedLines(b, indent, decl.String())
+		return
+	}
+	g.writeOpDecl(b, indent, po, true)
+}
+
+func writeCommentedLines(b *strings.Builder, indent, text string) {
+	text = strings.TrimSuffix(text, "\n")
+	if text == "" {
+		return
+	}
+	for _, line := range strings.Split(text, "\n") {
+		rest := strings.TrimPrefix(line, indent)
+		fmt.Fprintf(b, "%s// %s\n", indent, rest)
+	}
+}
+
+func (g *generator) writeOpDecl(b *strings.Builder, indent string, po pathOp, withAuth bool) {
+	op := po.op
 	if op.Deprecated {
 		b.WriteString(indent + "#deprecated \"Deprecated.\"\n")
 	}
@@ -145,7 +176,9 @@ func (g *generator) writeOp(b *strings.Builder, indent string, po pathOp) {
 		}
 		fmt.Fprintf(b, "%s// tags: %s\n", indent, strings.Join(tags, ", "))
 	}
-	g.writeOperationAuth(b, indent, op)
+	if withAuth {
+		g.writeOperationAuth(b, indent, op)
+	}
 
 	params := g.opParams(po.item, op, po.tmplParams)
 	placeholders := pathPlaceholderSet(po.tmplParams)
@@ -469,7 +502,7 @@ func (g *generator) responseType(op *openapi3.Operation) string {
 	})
 	parts := make([]string, 0, len(keys))
 	for _, status := range keys {
-		parts = append(parts, g.responseModel(op.Responses.Value(status), status))
+		parts = append(parts, g.responseModel(op, op.Responses.Value(status), status))
 	}
 	if len(parts) == 1 {
 		return parts[0]
@@ -477,50 +510,27 @@ func (g *generator) responseType(op *openapi3.Operation) string {
 	return strings.Join(parts, " | ")
 }
 
-func (g *generator) responseModel(ref *openapi3.ResponseRef, status string) string {
+func (g *generator) responseModel(op *openapi3.Operation, ref *openapi3.ResponseRef, status string) string {
 	r := g.resolveResponse(ref)
-	var fields []string
-	used := map[string]struct{}{"statusCode": {}}
 	if status == "default" {
+		if name, ok := g.defaultModelByOp[op]; ok {
+			return ident(name)
+		}
 		if !responseHasPayload(r) {
 			return ident(g.ensureDefaultResponseName())
 		}
-		fields = append(fields, "@doc("+quote("default response")+")")
-	} else if n, err := strconv.Atoi(status); err == nil {
+		return ident(g.ensurePayloadDefaultModel(op, r))
+	}
+	var fields []string
+	used := map[string]struct{}{"statusCode": {}}
+	if n, err := strconv.Atoi(status); err == nil {
 		fields = append(fields, fmt.Sprintf("@statusCode statusCode: %d;", n))
 	} else if min, max, ok := statusRangeBounds(status); ok {
 		fields = append(fields, fmt.Sprintf("@minValue(%d) @maxValue(%d) @statusCode statusCode: int32;", min, max))
 	} else {
 		fields = append(fields, "@doc("+quote("status "+status)+")")
 	}
-	if r != nil {
-		headerKeys := make([]string, 0, len(r.Headers))
-		for k := range r.Headers {
-			headerKeys = append(headerKeys, k)
-		}
-		sort.Strings(headerKeys)
-		for _, k := range headerKeys {
-			h := g.resolveHeader(r.Headers[k])
-			typ := unknownType
-			if h != nil {
-				if h.Schema != nil {
-					typ = g.typeExpr(h.Schema)
-				} else if mt := preferredMedia(h.Content); mt != nil && mt.Schema != nil {
-					typ = g.typeExpr(mt.Schema)
-				}
-			}
-			opt := "?"
-			if h != nil && h.Required {
-				opt = ""
-			}
-			prop := uniqueIdent(k, "header", used)
-			fields = append(fields, "@header("+quote(k)+") "+ident(prop)+opt+": "+typ+";")
-		}
-		if mt := preferredMedia(r.Content); mt != nil && mt.Schema != nil {
-			name := uniqueIdent("body", "body", used)
-			fields = append(fields, "@body "+ident(name)+": "+g.typeExpr(mt.Schema)+";")
-		}
-	}
+	fields = append(fields, g.payloadResponseFields(r, used)...)
 	if len(fields) == 1 && strings.HasPrefix(fields[0], "@statusCode") {
 		return "{ " + fields[0] + " }"
 	}
@@ -531,6 +541,43 @@ func (g *generator) responseModel(ref *openapi3.ResponseRef, status string) stri
 	}
 	b.WriteString("}")
 	return b.String()
+}
+
+func (g *generator) payloadResponseFields(r *openapi3.Response, used map[string]struct{}) []string {
+	if r == nil {
+		return nil
+	}
+	if used == nil {
+		used = map[string]struct{}{"statusCode": {}}
+	}
+	var fields []string
+	headerKeys := make([]string, 0, len(r.Headers))
+	for k := range r.Headers {
+		headerKeys = append(headerKeys, k)
+	}
+	sort.Strings(headerKeys)
+	for _, k := range headerKeys {
+		h := g.resolveHeader(r.Headers[k])
+		typ := unknownType
+		if h != nil {
+			if h.Schema != nil {
+				typ = g.typeExpr(h.Schema)
+			} else if mt := preferredMedia(h.Content); mt != nil && mt.Schema != nil {
+				typ = g.typeExpr(mt.Schema)
+			}
+		}
+		opt := "?"
+		if h != nil && h.Required {
+			opt = ""
+		}
+		prop := uniqueIdent(k, "header", used)
+		fields = append(fields, "@header("+quote(k)+") "+ident(prop)+opt+": "+typ+";")
+	}
+	if mt := preferredMedia(r.Content); mt != nil && mt.Schema != nil {
+		name := uniqueIdent("body", "body", used)
+		fields = append(fields, "@body "+ident(name)+": "+g.typeExpr(mt.Schema)+";")
+	}
+	return fields
 }
 
 func responseHasPayload(r *openapi3.Response) bool {
@@ -553,10 +600,16 @@ func (g *generator) prepareDefaultResponse() {
 		if !ok {
 			continue
 		}
-		if !responseHasPayload(g.resolveResponse(ref)) {
-			g.ensureDefaultResponseName()
-			return
+		r := g.resolveResponse(ref)
+		if !responseHasPayload(r) {
+			name := g.ensureDefaultResponseName()
+			if g.defaultModelByOp == nil {
+				g.defaultModelByOp = map[*openapi3.Operation]string{}
+			}
+			g.defaultModelByOp[po.op] = name
+			continue
 		}
+		g.ensurePayloadDefaultModel(po.op, r)
 	}
 }
 
@@ -565,6 +618,22 @@ func (g *generator) ensureDefaultResponseName() string {
 		g.defaultResponseName = uniqueIdent("DefaultResponse", "DefaultResponse", g.used)
 	}
 	return g.defaultResponseName
+}
+
+func (g *generator) ensurePayloadDefaultModel(op *openapi3.Operation, r *openapi3.Response) string {
+	if g.defaultModelByOp == nil {
+		g.defaultModelByOp = map[*openapi3.Operation]string{}
+	}
+	if name, ok := g.defaultModelByOp[op]; ok {
+		return name
+	}
+	name := uniqueIdent("DefaultResponse", "DefaultResponse", g.used)
+	g.defaultPayloads = append(g.defaultPayloads, defaultErrorModel{
+		name:   name,
+		fields: g.payloadResponseFields(r, map[string]struct{}{"statusCode": {}}),
+	})
+	g.defaultModelByOp[op] = name
+	return name
 }
 
 func statusSortKey(s string) int {

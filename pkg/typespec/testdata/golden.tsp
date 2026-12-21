@@ -21,6 +21,7 @@ model Widget {
 
 alias WidgetMap = Record<string>;
 
+@error
 @doc("default response")
 model DefaultResponse {}
 

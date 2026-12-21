@@ -6,13 +6,18 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/getkin/kin-openapi/openapi3"
 	"github.com/stretchr/testify/require"
+	"gopkg.in/yaml.v3"
 )
 
 func compileTSP(t *testing.T, src []byte) {
 	t.Helper()
 	tsp, env, modules, ok := tspToolchain()
 	if !ok {
+		if os.Getenv("TSP_BIN") != "" || os.Getenv("TSP_NODE_MODULES") != "" {
+			t.Fatal("tsp compiler not available despite TSP_BIN/TSP_NODE_MODULES")
+		}
 		t.Skip("tsp compiler not available")
 	}
 	dir := t.TempDir()
@@ -26,6 +31,36 @@ func compileTSP(t *testing.T, src []byte) {
 	out, err := cmd.CombinedOutput()
 	require.NoError(t, err, "tsp compile failed:\n%s", out)
 	require.NotContains(t, string(out), " - error ", "tsp compile reported errors:\n%s", out)
+}
+
+func emitOpenAPI3(t *testing.T, src []byte) (map[string]any, bool) {
+	t.Helper()
+	tsp, env, modules, ok := tspToolchain()
+	if !ok {
+		compileTSP(t, src)
+		return nil, false
+	}
+	if _, err := os.Stat(filepath.Join(modules, "@typespec", "openapi3")); err != nil {
+		compileTSP(t, src)
+		return nil, false
+	}
+	dir := t.TempDir()
+	if err := os.Symlink(modules, filepath.Join(dir, "node_modules")); err != nil {
+		t.Skipf("linking @typespec modules: %v", err)
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "main.tsp"), src, 0o644))
+	cmd := exec.Command(tsp, "compile", "main.tsp", "--emit", "@typespec/openapi3", "--pretty", "false")
+	cmd.Dir = dir
+	cmd.Env = env
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, "tsp compile --emit @typespec/openapi3 failed:\n%s", out)
+	require.NotContains(t, string(out), " - error ", "tsp compile reported errors:\n%s", out)
+
+	raw, err := os.ReadFile(filepath.Join(dir, "tsp-output", "@typespec", "openapi3", "openapi.yaml"))
+	require.NoError(t, err)
+	var doc map[string]any
+	require.NoError(t, yaml.Unmarshal(raw, &doc))
+	return doc, true
 }
 
 func tspToolchain() (tsp string, env []string, modules string, ok bool) {
@@ -64,11 +99,18 @@ func tspToolchain() (tsp string, env []string, modules string, ok bool) {
 }
 
 func inferNodeModules(tsp string) string {
-	resolved, err := filepath.EvalSymlinks(tsp)
-	if err != nil {
-		resolved = tsp
+	if m := nodeModulesFromBin(tsp); m != "" {
+		return m
 	}
-	dir := filepath.Dir(resolved)
+	resolved, err := filepath.EvalSymlinks(tsp)
+	if err != nil || resolved == tsp {
+		return ""
+	}
+	return nodeModulesFromBin(resolved)
+}
+
+func nodeModulesFromBin(tsp string) string {
+	dir := filepath.Dir(tsp)
 	if filepath.Base(dir) != ".bin" {
 		return ""
 	}
@@ -77,4 +119,141 @@ func inferNodeModules(tsp string) string {
 		return ""
 	}
 	return candidate
+}
+
+func TestCompile(t *testing.T) {
+	t.Run("golden", func(t *testing.T) {
+		got, err := Marshal(representativeDoc())
+		require.NoError(t, err)
+		compileTSP(t, got)
+	})
+	t.Run("namedModelAlias", func(t *testing.T) {
+		doc := compositionDoc(map[string]*openapi3.SchemaRef{
+			"UserAlias": {Ref: "#/components/schemas/Base"},
+			"Mix": {Value: &openapi3.Schema{
+				AllOf: openapi3.SchemaRefs{
+					{Ref: "#/components/schemas/Base"},
+					{Ref: "#/components/schemas/UserAlias"},
+				},
+				OneOf: openapi3.SchemaRefs{
+					{Ref: "#/components/schemas/Cat"},
+					{Ref: "#/components/schemas/Dog"},
+				},
+			}},
+		})
+		got, err := Marshal(doc)
+		require.NoError(t, err)
+		compileTSP(t, got)
+	})
+	t.Run("overlappingProperties", func(t *testing.T) {
+		cat := &openapi3.Schema{
+			Type: &openapi3.Types{openapi3.TypeObject},
+			Properties: openapi3.Schemas{
+				"id":   &openapi3.SchemaRef{Value: openapi3.NewStringSchema()},
+				"meow": &openapi3.SchemaRef{Value: &openapi3.Schema{Type: &openapi3.Types{openapi3.TypeBoolean}}},
+			},
+			Required: []string{"id", "meow"},
+		}
+		doc := compositionDoc(map[string]*openapi3.SchemaRef{
+			"Cat": {Value: cat},
+			"Pet": {Value: &openapi3.Schema{
+				AllOf: openapi3.SchemaRefs{{Ref: "#/components/schemas/Base"}},
+				OneOf: openapi3.SchemaRefs{{Ref: "#/components/schemas/Cat"}},
+			}},
+		})
+		got, err := Marshal(doc)
+		require.NoError(t, err)
+		compileTSP(t, got)
+	})
+	t.Run("emittedPropertyIdentOverlap", func(t *testing.T) {
+		doc := &openapi3.T{
+			Info: &openapi3.Info{Title: "S"},
+			Components: &openapi3.Components{
+				Schemas: openapi3.Schemas{
+					"EmptyName": {Value: &openapi3.Schema{
+						Type: &openapi3.Types{openapi3.TypeObject},
+						Properties: openapi3.Schemas{
+							"": {Value: openapi3.NewStringSchema()},
+						},
+						Required: []string{""},
+					}},
+					"Underscore": {Value: &openapi3.Schema{
+						Type: &openapi3.Types{openapi3.TypeObject},
+						Properties: openapi3.Schemas{
+							"_": {Value: openapi3.NewIntegerSchema()},
+						},
+						Required: []string{"_"},
+					}},
+					"Mix": {Value: &openapi3.Schema{
+						AllOf: openapi3.SchemaRefs{
+							{Ref: "#/components/schemas/EmptyName"},
+							{Ref: "#/components/schemas/Underscore"},
+						},
+					}},
+				},
+			},
+		}
+		got, err := Marshal(doc)
+		require.NoError(t, err)
+		compileTSP(t, got)
+	})
+}
+
+func openAPIResponseKeys(t *testing.T, doc map[string]any, path, method string) []string {
+	t.Helper()
+	paths, _ := doc["paths"].(map[string]any)
+	require.NotNil(t, paths)
+	item, _ := paths[path].(map[string]any)
+	require.NotNil(t, item, "missing path %s", path)
+	op, _ := item[method].(map[string]any)
+	require.NotNil(t, op, "missing %s %s", method, path)
+	resp, _ := op["responses"].(map[string]any)
+	require.NotNil(t, resp)
+	keys := make([]string, 0, len(resp))
+	for k := range resp {
+		keys = append(keys, k)
+	}
+	return keys
+}
+
+func openAPISecurityScopes(t *testing.T, doc map[string]any, path, method, scheme string) []any {
+	t.Helper()
+	paths, _ := doc["paths"].(map[string]any)
+	require.NotNil(t, paths)
+	item, _ := paths[path].(map[string]any)
+	require.NotNil(t, item, "missing path %s", path)
+	op, _ := item[method].(map[string]any)
+	require.NotNil(t, op, "missing %s %s", method, path)
+	sec, _ := op["security"].([]any)
+	require.NotEmpty(t, sec)
+	first, _ := sec[0].(map[string]any)
+	require.NotNil(t, first)
+	scopes, ok := first[scheme]
+	require.True(t, ok, "missing scheme %s in %v", scheme, first)
+	if scopes == nil {
+		return []any{}
+	}
+	list, ok := scopes.([]any)
+	require.True(t, ok, "scopes for %s: %T", scheme, scopes)
+	return list
+}
+
+func TestInferNodeModules_BinBeforeSymlink(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	httpDir := filepath.Join(root, "@typespec", "http")
+	cmdDir := filepath.Join(root, "@typespec", "compiler", "cmd")
+	binDir := filepath.Join(root, ".bin")
+	require.NoError(t, os.MkdirAll(httpDir, 0o755))
+	require.NoError(t, os.MkdirAll(cmdDir, 0o755))
+	require.NoError(t, os.MkdirAll(binDir, 0o755))
+	target := filepath.Join(cmdDir, "tsp.js")
+	require.NoError(t, os.WriteFile(target, []byte("#!/usr/bin/env node\n"), 0o644))
+	link := filepath.Join(binDir, "tsp")
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("creating tsp symlink: %v", err)
+	}
+
+	got := inferNodeModules(link)
+	require.Equal(t, root, got)
 }
