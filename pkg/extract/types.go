@@ -13,6 +13,8 @@ const (
 	pkgNetURL       = "net/url"
 	pkgGorillaMux   = "github.com/gorilla/mux"
 	pkgGin          = "github.com/gin-gonic/gin"
+	pkgChi          = "github.com/go-chi/chi"
+	pkgChiV5        = "github.com/go-chi/chi/v5"
 	pkgEncodingJSON = "encoding/json"
 	pkgEncodingXML  = "encoding/xml"
 	pkgFmt          = "fmt"
@@ -82,6 +84,10 @@ func isServeMux(t types.Type) bool {
 	return isNamed(t, pkgNetHTTP, "ServeMux")
 }
 
+func isHTTPServer(t types.Type) bool {
+	return isNamed(t, pkgNetHTTP, "Server")
+}
+
 func isGinRouter(t types.Type) bool {
 	return isNamed(t, pkgGin, "Engine") ||
 		isNamed(t, pkgGin, "RouterGroup") ||
@@ -91,6 +97,65 @@ func isGinRouter(t types.Type) bool {
 
 func isGinContextType(t types.Type) bool {
 	return isNamed(t, pkgGin, "Context")
+}
+
+func isChiPkgPath(path string) bool {
+	return path == pkgChi || path == pkgChiV5 ||
+		strings.HasPrefix(path, pkgChi+"/") ||
+		strings.HasPrefix(path, pkgChiV5+"/")
+}
+
+func isChiRouter(t types.Type) bool {
+	if !isChiPkgPath(typePkgPath(t)) {
+		return false
+	}
+	switch typeName(t) {
+	case "Mux", "Router":
+		return true
+	default:
+		return false
+	}
+}
+
+func isHTTPHandlerType(t types.Type) bool {
+	return isNamed(t, pkgNetHTTP, "Handler") || isNamed(t, pkgNetHTTP, "HandlerFunc")
+}
+
+func (p *Program) isChiPkgName(pkg *packages.Package, expr ast.Expr) bool {
+	ident, ok := unparen(expr).(*ast.Ident)
+	if !ok {
+		return false
+	}
+	if pkg != nil && pkg.TypesInfo != nil {
+		if obj := pkg.TypesInfo.ObjectOf(ident); obj != nil {
+			if pn, ok := obj.(*types.PkgName); ok {
+				return pn.Imported() != nil && isChiPkgPath(pn.Imported().Path())
+			}
+			return false
+		}
+	}
+	return p.fileImportsChiIdent(pkg, ident)
+}
+
+func (p *Program) fileImportsChiIdent(pkg *packages.Package, ident *ast.Ident) bool {
+	file := p.fileContaining(pkg, ident.Pos())
+	if file == nil {
+		return false
+	}
+	for _, spec := range file.Imports {
+		path := strings.Trim(spec.Path.Value, `"`)
+		if !isChiPkgPath(path) {
+			continue
+		}
+		if spec.Name == nil {
+			return ident.Name == "chi"
+		}
+		if spec.Name.Name == "_" || spec.Name.Name == "." {
+			continue
+		}
+		return spec.Name.Name == ident.Name
+	}
+	return false
 }
 
 func (p *Program) typeOf(pkg *packages.Package, expr ast.Expr) types.Type {
@@ -230,6 +295,12 @@ func (p *Program) resolveCall(pkg *packages.Package, call *ast.CallExpr) staticC
 				sc.PkgPath = pkgGorillaMux
 			} else if p.isPkgName(pkg, ident, pkgGin) {
 				sc.PkgPath = pkgGin
+			} else if p.isChiPkgName(pkg, ident) {
+				if path := p.chiImportPathOf(pkg, ident); path != "" {
+					sc.PkgPath = path
+				} else {
+					sc.PkgPath = pkgChiV5
+				}
 			} else if p.isPkgName(pkg, ident, pkgEncodingJSON) {
 				sc.PkgPath = pkgEncodingJSON
 			} else if p.isPkgName(pkg, ident, pkgEncodingXML) {
@@ -268,6 +339,29 @@ func (c staticCall) is(pkgPath, recv, name string) bool {
 		return false
 	}
 	return true
+}
+
+func (p *Program) chiImportPathOf(pkg *packages.Package, ident *ast.Ident) string {
+	file := p.fileContaining(pkg, ident.Pos())
+	if file == nil {
+		return ""
+	}
+	for _, spec := range file.Imports {
+		path := strings.Trim(spec.Path.Value, `"`)
+		if !isChiPkgPath(path) {
+			continue
+		}
+		if spec.Name == nil {
+			if ident.Name == "chi" {
+				return path
+			}
+			continue
+		}
+		if spec.Name.Name == ident.Name {
+			return path
+		}
+	}
+	return ""
 }
 
 func (p *Program) importsPath(pkgPath string) bool {

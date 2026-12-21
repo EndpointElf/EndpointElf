@@ -99,6 +99,7 @@ const (
 	FrameworkStdlib  = "stdlib"
 	FrameworkGorilla = "gorilla"
 	FrameworkGin     = "gin"
+	FrameworkChi     = "chi"
 )
 
 // Parameter locations.

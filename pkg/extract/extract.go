@@ -8,7 +8,7 @@ import (
 )
 
 // Extract type-checks the Go packages under paths and returns the HTTP routes
-// they register. Engine may be "", "auto", "stdlib", "gorilla", or "gin".
+// they register. Engine may be "", "auto", "stdlib", "gorilla", "gin", or "chi".
 func Extract(paths []string, opts Options) (*Spec, error) {
 	prog, err := LoadWithOptions(paths, opts)
 	if err != nil {
@@ -24,9 +24,9 @@ func (p *Program) Extract(opts Options) (*Spec, error) {
 		engine = "auto"
 	}
 	switch engine {
-	case "auto", "stdlib", "gorilla", "gin":
+	case "auto", "stdlib", "gorilla", "gin", "chi":
 	default:
-		return nil, fmt.Errorf("unknown engine %q (want auto, stdlib, gorilla, or gin)", opts.Engine)
+		return nil, fmt.Errorf("unknown engine %q (want auto, stdlib, gorilla, gin, or chi)", opts.Engine)
 	}
 
 	p.opts = opts
@@ -35,6 +35,7 @@ func (p *Program) Extract(opts Options) (*Spec, error) {
 	// Middleware collected during a previous Extract can leak onto routes
 	// after a package is excluded. Rebuild from the current package filter.
 	p.routerUses = make(map[string][]gorillaMW)
+	p.chiUsesCollected = false
 
 	schemas := make(map[string]*Schema)
 	var routes []Route
@@ -50,6 +51,11 @@ func (p *Program) Extract(opts Options) (*Spec, error) {
 	if engine == "auto" || engine == "gin" {
 		if engine == "gin" || p.importsPath(pkgGin) {
 			routes = append(routes, p.detectGin(schemas)...)
+		}
+	}
+	if engine == "auto" || engine == "chi" {
+		if engine == "chi" || p.importsChi() {
+			routes = append(routes, p.detectChi(schemas)...)
 		}
 	}
 

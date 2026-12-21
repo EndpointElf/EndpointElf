@@ -34,6 +34,27 @@ type Program struct {
 	routerParent map[string]string
 	// routerUses maps a gorilla router identity to middleware registered via Use.
 	routerUses map[string][]gorillaMW
+	// chiUsesCollected is set after collectChiUses fills routerUses so a later
+	// detector does not append the same chi Use/With entries twice.
+	chiUsesCollected bool
+	// chiInline marks With/Group routers. Chi copies an inline parent's
+	// middleware stack at With() time; later Use on that parent must not
+	// apply to the child. Mux-wide Use still applies through the shared tree.
+	chiInline map[string]bool
+	// chiCtor marks identities created by chi.NewRouter/NewMux so factory
+	// call sites can clone a distinct instance of that constructor.
+	chiCtor map[string]bool
+	// chiFactoryProto marks a chi identity returned from a factory that
+	// created it (local NewRouter/Route/Group/With). Call sites clone a
+	// distinct instance. A factory that returns a package-level router is
+	// not marked, so every call shares that router.
+	chiFactoryProto map[string]bool
+	// chiPrototype maps a factory call-site instance to the router identity
+	// returned inside the factory (usually the NewRouter inside it).
+	chiPrototype map[string]string
+	// chiInstances is the inverse of chiPrototype: constructor/prototype →
+	// call-site instances that inherit its routes and middleware.
+	chiInstances map[string][]string
 	// inspectingFactories tracks *mux.Router factory functions currently being
 	// inspected so recursive factories cannot overflow the stack.
 	inspectingFactories map[types.Object]bool
@@ -79,11 +100,12 @@ const (
 	kindRoute
 	kindServeMux
 	kindGin
+	kindChi
 )
 
 // Options control extraction.
 type Options struct {
-	// Engine selects which detectors to run: "auto" (default), "stdlib", "gorilla", or "gin".
+	// Engine selects which detectors to run: "auto" (default), "stdlib", "gorilla", "gin", or "chi".
 	Engine string
 	// IncludeTests includes *_test.go files when loading packages.
 	IncludeTests bool
@@ -482,6 +504,8 @@ func (p *Program) indexAssign(pkg *packages.Package, stmt *ast.AssignStmt) bool 
 					st, ok = objectState{kind: kindServeMux, muxID: p.objectKey(obj)}, true
 				case isGinRouter(t):
 					st, ok = objectState{kind: kindGin, routerID: p.objectKey(obj)}, true
+				case isChiRouter(t):
+					st, ok = objectState{kind: kindChi, routerID: p.objectKey(obj)}, true
 				}
 			}
 		}
@@ -549,6 +573,8 @@ func (p *Program) indexValueSpec(pkg *packages.Package, spec *ast.ValueSpec) boo
 					st, ok = objectState{kind: kindServeMux, muxID: p.objectKey(obj)}, true
 				case isGinRouter(t):
 					st, ok = objectState{kind: kindGin, routerID: p.objectKey(obj)}, true
+				case isChiRouter(t):
+					st, ok = objectState{kind: kindChi, routerID: p.objectKey(obj)}, true
 				}
 			}
 		}
@@ -594,6 +620,8 @@ func (p *Program) stateFromExpr(pkg *packages.Package, expr ast.Expr) (objectSta
 				return objectState{kind: kindServeMux, muxID: p.serveMuxKey(pkg, e)}, true
 			case isGinRouter(t):
 				return objectState{kind: kindGin}, true
+			case isChiRouter(t):
+				return objectState{kind: kindChi}, true
 			}
 		}
 	case *ast.UnaryExpr:
@@ -613,6 +641,8 @@ func (p *Program) stateFromExpr(pkg *packages.Package, expr ast.Expr) (objectSta
 			return objectState{kind: kindServeMux, muxID: p.serveMuxKey(pkg, expr)}, true
 		case isGinRouter(t):
 			return objectState{kind: kindGin}, true
+		case isChiRouter(t):
+			return objectState{kind: kindChi}, true
 		}
 	}
 	return objectState{}, false
@@ -623,8 +653,11 @@ func (p *Program) stateFromCall(pkg *packages.Package, call *ast.CallExpr) (obje
 	if st, ok := p.stateFromGinCall(pkg, call, sc); ok {
 		return st, true
 	}
+	if st, ok := p.stateFromChiCall(pkg, call, sc); ok {
+		return st, true
+	}
 	switch {
-	case sc.is(pkgGorillaMux, "", "NewRouter") || (sc.Name == "NewRouter" && sc.Recv == ""):
+	case sc.is(pkgGorillaMux, "", "NewRouter") || (sc.Name == "NewRouter" && sc.Recv == "" && (sc.RecvExpr == nil || !p.isChiPkgName(pkg, sc.RecvExpr))):
 		return objectState{kind: kindRouter, routerID: p.posKey(call.Pos())}, true
 	case sc.is(pkgNetHTTP, "", "NewServeMux") || sc.Name == "NewServeMux":
 		return objectState{kind: kindServeMux, muxID: p.posKey(call.Pos())}, true
@@ -683,9 +716,55 @@ func (p *Program) stateFromCall(pkg *packages.Package, call *ast.CallExpr) (obje
 		return objectState{}, false
 	}
 	if st, ok := p.returnedRouterState(pkg, call); ok {
-		return st, true
+		return p.chiCallInstance(call, st), true
 	}
 	return objectState{}, false
+}
+
+// chiCallInstance gives each call site of a factory that returns a fresh chi
+// router its own identity. Routes and Use registered inside the factory stay
+// on the prototype (the NewRouter/NewMux inside it) and are inherited by every
+// instance. Caller-added Use/Get/Mount on r1 then cannot bleed onto r2.
+func (p *Program) chiCallInstance(call *ast.CallExpr, st objectState) objectState {
+	if st.kind != kindChi || st.routerID == "" || call == nil {
+		return st
+	}
+	proto := st.routerID
+	seen := map[string]bool{}
+	for next := p.chiPrototype[proto]; next != "" && !seen[next]; next = p.chiPrototype[next] {
+		seen[next] = true
+		proto = next
+	}
+	if p.chiFactoryProto == nil || !p.chiFactoryProto[proto] {
+		return st
+	}
+	inst := p.posKey(call.Pos())
+	if inst == "" || inst == st.routerID {
+		return st
+	}
+	if p.chiPrototype == nil {
+		p.chiPrototype = make(map[string]string)
+	}
+	if p.chiInstances == nil {
+		p.chiInstances = make(map[string][]string)
+	}
+	if existing := p.chiPrototype[inst]; existing != "" {
+		st.routerID = inst
+		return st
+	}
+	p.chiPrototype[inst] = st.routerID
+	found := false
+	for _, id := range p.chiInstances[st.routerID] {
+		if id == inst {
+			found = true
+			break
+		}
+	}
+	if !found {
+		p.chiInstances[st.routerID] = append(p.chiInstances[st.routerID], inst)
+	}
+	st.routerID = inst
+	return st
 }
 
 func isMuxRouterOpt(name string) bool {
@@ -723,6 +802,9 @@ func (p *Program) indexCallArgs(pkg *packages.Package, call *ast.CallExpr) bool 
 	if sc.Name == "" {
 		return false
 	}
+	if changed := p.indexChiCallback(pkg, call, sc); changed {
+		return true
+	}
 	if p.isResolvedFrameworkCall(pkg, sc) {
 		return false
 	}
@@ -731,7 +813,7 @@ func (p *Program) indexCallArgs(pkg *packages.Package, call *ast.CallExpr) bool 
 	if !ok {
 		return false
 	}
-	if fn.Pkg() != nil && (fn.Pkg().Path() == pkgGorillaMux || fn.Pkg().Path() == pkgNetHTTP || fn.Pkg().Path() == pkgGin) {
+	if fn.Pkg() != nil && (fn.Pkg().Path() == pkgGorillaMux || fn.Pkg().Path() == pkgNetHTTP || fn.Pkg().Path() == pkgGin || isChiPkgPath(fn.Pkg().Path())) {
 		return false
 	}
 	pkg2, decl := p.findFuncDecl(fn)
@@ -782,18 +864,18 @@ func (p *Program) indexCallArgs(pkg *packages.Package, call *ast.CallExpr) bool 
 // operation, based on the resolved package or receiver type rather than the
 // method name alone.
 func (p *Program) isResolvedFrameworkCall(pkg *packages.Package, sc staticCall) bool {
-	if sc.PkgPath == pkgGorillaMux || sc.PkgPath == pkgNetHTTP || sc.PkgPath == pkgGin {
+	if sc.PkgPath == pkgGorillaMux || sc.PkgPath == pkgNetHTTP || sc.PkgPath == pkgGin || isChiPkgPath(sc.PkgPath) {
 		return true
 	}
 	if sc.RecvExpr == nil {
 		return false
 	}
 	t := p.typeOf(pkg, sc.RecvExpr)
-	return isMuxRouter(t) || isMuxRoute(t) || isServeMux(t) || isGinRouter(t)
+	return isMuxRouter(t) || isMuxRoute(t) || isServeMux(t) || isGinRouter(t) || isChiRouter(t)
 }
 
 func isTrackedRouter(st objectState) bool {
-	return st.kind == kindRouter || st.kind == kindRoute || st.kind == kindGin
+	return st.kind == kindRouter || st.kind == kindRoute || st.kind == kindGin || st.kind == kindChi
 }
 
 func (p *Program) bindRouterState(obj types.Object, st objectState) bool {
@@ -895,13 +977,37 @@ func hasRouterResults(results [][]objectState) bool {
 // re-entry into the same factory is ignored so a factory that calls itself
 // cannot overflow the stack; non-recursive return paths are still collected.
 func (p *Program) returnedRouterStates(pkg *packages.Package, call *ast.CallExpr) [][]objectState {
+	return p.inspectReturnedRouters(pkg, call, funcReturnsRouter)
+}
+
+func (p *Program) returnedChiHandlerStates(pkg *packages.Package, call *ast.CallExpr) [][]objectState {
+	return p.inspectReturnedRouters(pkg, call, funcReturnsHTTPHandler)
+}
+
+func funcReturnsHTTPHandler(fn *types.Func) bool {
+	if fn == nil {
+		return false
+	}
+	sig, ok := fn.Type().(*types.Signature)
+	if !ok || sig.Results() == nil {
+		return false
+	}
+	for i := 0; i < sig.Results().Len(); i++ {
+		if isHTTPHandlerType(sig.Results().At(i).Type()) {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *Program) inspectReturnedRouters(pkg *packages.Package, call *ast.CallExpr, allow func(*types.Func) bool) [][]objectState {
 	sc := p.resolveCall(pkg, call)
-	if sc.PkgPath == pkgGorillaMux || sc.PkgPath == pkgNetHTTP || sc.PkgPath == pkgGin {
+	if sc.PkgPath == pkgGorillaMux || sc.PkgPath == pkgNetHTTP || sc.PkgPath == pkgGin || isChiPkgPath(sc.PkgPath) {
 		return nil
 	}
 	obj := p.objectOf(pkg, call.Fun)
 	fn, ok := obj.(*types.Func)
-	if !ok || !funcReturnsRouter(fn) {
+	if !ok || allow == nil || !allow(fn) {
 		return nil
 	}
 	if p.inspectingFactories[fn] {
@@ -938,26 +1044,89 @@ func (p *Program) returnedRouterStates(pkg *packages.Package, call *ast.CallExpr
 				break
 			}
 			if !p.safeRouterReturn(pkg2, r) {
+				if call, ok := unparen(r).(*ast.CallExpr); ok {
+					p.mergeReturnedRouterIndex(&out[i], p.inspectReturnedRouters(pkg2, call, allow))
+				}
 				continue
 			}
 			st, ok := p.stateFromExpr(pkg2, r)
 			if !ok || !isTrackedRouter(st) {
+				if call, ok := unparen(r).(*ast.CallExpr); ok {
+					p.mergeReturnedRouterIndex(&out[i], p.inspectReturnedRouters(pkg2, call, allow))
+				}
 				continue
 			}
-			dup := false
-			for _, ex := range out[i] {
-				if sameRouterState(ex, st) {
-					dup = true
-					break
+			p.appendUniqueRouter(&out[i], st)
+			if st.kind == kindChi && st.routerID != "" && p.chiExprCreatedIn(pkg2, r, decl) {
+				if p.chiFactoryProto == nil {
+					p.chiFactoryProto = make(map[string]bool)
 				}
-			}
-			if !dup {
-				out[i] = append(out[i], st)
+				p.chiFactoryProto[st.routerID] = true
 			}
 		}
 		return true
 	})
 	return out
+}
+
+// chiExprCreatedIn reports whether expr names a chi router constructed in
+// decl (a local NewRouter/Route/Group/With), not a package-level binding.
+func (p *Program) chiExprCreatedIn(pkg *packages.Package, expr ast.Expr, decl *ast.FuncDecl) bool {
+	if decl == nil || decl.Body == nil || expr == nil {
+		return false
+	}
+	expr = unparen(expr)
+	switch e := expr.(type) {
+	case *ast.Ident, *ast.SelectorExpr:
+		obj := p.objectOf(pkg, e)
+		if obj == nil || !obj.Pos().IsValid() {
+			return false
+		}
+		return decl.Body.Pos() <= obj.Pos() && obj.Pos() < decl.Body.End()
+	case *ast.CallExpr:
+		sc := p.resolveCall(pkg, e)
+		switch sc.Name {
+		case "NewRouter", "NewMux":
+			return p.isChiFactoryCall(pkg, e)
+		case "With", "Group", "Route":
+			// A subrouter is a fresh mux only when its receiver was
+			// constructed in this factory. r.Route on a parameter mounts
+			// onto the caller's router and must not be cloned.
+			if sc.RecvExpr == nil {
+				return false
+			}
+			return p.chiExprCreatedIn(pkg, sc.RecvExpr, decl)
+		default:
+			return false
+		}
+	default:
+		return decl.Body.Pos() <= expr.Pos() && expr.Pos() < decl.Body.End()
+	}
+}
+
+func (p *Program) mergeReturnedRouterIndex(dst *[]objectState, nested [][]objectState) {
+	if dst == nil {
+		return
+	}
+	for _, sts := range nested {
+		for _, st := range sts {
+			if isTrackedRouter(st) {
+				p.appendUniqueRouter(dst, st)
+			}
+		}
+	}
+}
+
+func (p *Program) appendUniqueRouter(dst *[]objectState, st objectState) {
+	if dst == nil {
+		return
+	}
+	for _, ex := range *dst {
+		if sameRouterState(ex, st) {
+			return
+		}
+	}
+	*dst = append(*dst, st)
 }
 
 func (p *Program) safeRouterReturn(pkg *packages.Package, expr ast.Expr) bool {
@@ -971,6 +1140,9 @@ func (p *Program) safeRouterReturn(pkg *packages.Package, expr ast.Expr) bool {
 			return true
 		}
 		if p.isGinFactoryCall(pkg, e) {
+			return true
+		}
+		if p.isChiFactoryCall(pkg, e) {
 			return true
 		}
 		obj := p.objectOf(pkg, e.Fun)
@@ -993,7 +1165,7 @@ func funcReturnsRouter(fn *types.Func) bool {
 	}
 	for i := 0; i < sig.Results().Len(); i++ {
 		t := sig.Results().At(i).Type()
-		if isMuxRouter(t) || isGinRouter(t) {
+		if isMuxRouter(t) || isGinRouter(t) || isChiRouter(t) {
 			return true
 		}
 	}

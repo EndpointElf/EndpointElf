@@ -45,7 +45,7 @@ func TestUpdate_StdlibAndGorilla(t *testing.T) {
 
 func TestUpdate_MissingEngine(t *testing.T) {
 	isolateLicenseSources(t)
-	err := newApp().Run([]string{"endpointelf", "update", "--engine", "chi", "."})
+	err := newApp().Run([]string{"endpointelf", "update", "--engine", "echo", "."})
 	require.Error(t, err)
 }
 

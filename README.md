@@ -10,6 +10,7 @@ Supported today:
 - Go `net/http` (`http.Handle`, `http.HandleFunc`, `http.ServeMux`, including Go 1.22+ method+path patterns)
 - [gorilla/mux](https://github.com/gorilla/mux) (chained `Methods`/`Path`/`Headers`/`Queries`, subrouters, method values)
 - [gin](https://github.com/gin-gonic/gin) (`gin.Engine` / `gin.RouterGroup`, groups, bindings, `*gin.Context` handlers)
+- [go-chi/chi](https://github.com/go-chi/chi) (`chi.NewRouter` / `chi.Mux`, `Route`/`Group`/`Mount`, `{param}` and `{param:regex}`)
 
 ## Install
 
@@ -36,7 +37,7 @@ If the output file already exists it is used as the base document so hand-edited
 ```yaml
 baseDocument: existing.yaml
 outputPath: api.yaml
-engine: auto   # auto | stdlib | gorilla | gin
+engine: auto   # auto | stdlib | gorilla | gin | chi
 
 # Directories to skip, relative to the analyzed path (prefixes or globs).
 excludePaths: []
