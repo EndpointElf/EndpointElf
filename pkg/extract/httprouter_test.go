@@ -198,3 +198,68 @@ func TestExtract_HttpRouterDeterministic(t *testing.T) {
 	require.Equal(t, routeKeys(a), routeKeys(b))
 	require.Equal(t, paramNames(a), paramNames(b))
 }
+
+func TestExtract_HttpRouterMethodExpr(t *testing.T) {
+	spec := mustExtract(t, "httprouter/methodexpr", extract.Options{Engine: "httprouter"})
+	got := indexRoutes(spec)
+
+	require.Contains(t, got, "GET /ping")
+	require.Contains(t, got, "GET /handle")
+	require.Contains(t, got, "PUT /handler")
+	require.Contains(t, got, "PATCH /handler-func")
+	require.Contains(t, got, "GET /static/{filepath}")
+	require.Contains(t, got, "GET /value")
+
+	static := got["GET /static/{filepath}"]
+	require.Equal(t, extract.FrameworkHttpRouter, static.Framework)
+	require.True(t, hasParam(static, extract.InPath, "filepath"))
+	require.True(t, paramRequired(static, extract.InPath, "filepath"))
+	require.True(t, hasStatus(static, http.StatusOK))
+
+	require.Equal(t, extract.FrameworkHttpRouter, got["GET /ping"].Framework)
+	require.True(t, hasStatus(got["PUT /handler"], http.StatusNoContent))
+	require.True(t, hasStatus(got["PATCH /handler-func"], http.StatusAccepted))
+
+	for _, w := range spec.Warnings {
+		require.NotContains(t, w, "could not resolve route path")
+	}
+	assertRouteOrder(t, spec)
+}
+
+func TestExtract_HttpRouterSharedHandlerPathParams(t *testing.T) {
+	spec := mustExtract(t, "httprouter/sharedhandler", extract.Options{Engine: "httprouter"})
+	got := indexRoutes(spec)
+
+	require.Contains(t, got, "GET /users")
+	require.Contains(t, got, "GET /users/{id}")
+	require.Contains(t, got, "GET /files")
+	require.Contains(t, got, "GET /files/{filepath}")
+
+	users := got["GET /users"]
+	require.False(t, hasParam(users, extract.InPath, "id"))
+	require.False(t, hasParam(users, extract.InPath, "filepath"))
+	require.True(t, hasParam(users, extract.InQuery, "expand"))
+	require.True(t, hasParam(users, extract.InHeader, "X-Request-Id"))
+
+	user := got["GET /users/{id}"]
+	require.True(t, hasParam(user, extract.InPath, "id"))
+	require.True(t, paramRequired(user, extract.InPath, "id"))
+	require.False(t, hasParam(user, extract.InPath, "filepath"))
+	require.True(t, hasParam(user, extract.InQuery, "expand"))
+	require.True(t, hasParam(user, extract.InHeader, "X-Request-Id"))
+
+	files := got["GET /files"]
+	require.False(t, hasParam(files, extract.InPath, "id"))
+	require.False(t, hasParam(files, extract.InPath, "filepath"))
+	require.True(t, hasParam(files, extract.InQuery, "expand"))
+	require.True(t, hasParam(files, extract.InHeader, "X-Request-Id"))
+
+	file := got["GET /files/{filepath}"]
+	require.True(t, hasParam(file, extract.InPath, "filepath"))
+	require.True(t, paramRequired(file, extract.InPath, "filepath"))
+	require.False(t, hasParam(file, extract.InPath, "id"))
+	require.True(t, hasParam(file, extract.InQuery, "expand"))
+	require.True(t, hasParam(file, extract.InHeader, "X-Request-Id"))
+
+	assertRouteOrder(t, spec)
+}

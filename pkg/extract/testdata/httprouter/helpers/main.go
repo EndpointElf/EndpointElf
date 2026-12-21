@@ -42,7 +42,7 @@ func asHandler() http.Handler {
 	return r
 }
 
-func logging(next http.Handler) http.Handler {
+func logging(next http.Handler) http.HandlerFunc {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		next.ServeHTTP(w, r)
 	})

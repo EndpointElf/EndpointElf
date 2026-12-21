@@ -101,6 +101,7 @@ func (p *Program) routesFromHttpRouterCall(pkg *packages.Package, file *ast.File
 		return nil
 	}
 	sc := p.resolveCall(pkg, call)
+	sc = shiftHttpRouterMethodExpr(pkg, call, sc)
 	env := localEnvAround(pkg, file, call.Pos())
 
 	strArg := func(i int) (string, bool) {
@@ -178,7 +179,7 @@ func (p *Program) routesFromHttpRouterCall(pkg *packages.Package, file *ast.File
 		}
 		full := joinPaths(templateOfState(ref), relPath)
 		path, pathParams := httpRouterOpenAPIPath(full)
-		params := mergeParams(pathParams, info.params)
+		params := mergeHttpRouterParams(pathParams, info.params)
 		for _, method := range methods {
 			routes = append(routes, Route{
 				Method:      method,
@@ -254,8 +255,110 @@ func (p *Program) importsHttpRouter() bool {
 	return false
 }
 
+// shiftHttpRouterMethodExpr rewrites types.MethodExpr calls such as
+// (*httprouter.Router).GET(r, "/ping", ping) so RecvExpr is the explicit
+// receiver and Args are the registration arguments. Ordinary method calls
+// (r.GET(...)) are left unchanged.
+func shiftHttpRouterMethodExpr(pkg *packages.Package, call *ast.CallExpr, sc staticCall) staticCall {
+	if pkg == nil || pkg.TypesInfo == nil || call == nil || len(sc.Args) == 0 {
+		return sc
+	}
+	sel, ok := unparen(call.Fun).(*ast.SelectorExpr)
+	if !ok {
+		return sc
+	}
+	seln, ok := pkg.TypesInfo.Selections[sel]
+	if !ok || seln.Kind() != types.MethodExpr {
+		return sc
+	}
+	sc.RecvExpr = sc.Args[0]
+	sc.Args = sc.Args[1:]
+	return sc
+}
+
+// mergeHttpRouterParams copies handler-derived parameters onto the route.
+// Path parameters are kept only when the current route template already
+// declares that name, so a handler shared by /users and /users/:id does
+// not attach "id" to GET /users. Query and header parameters are unchanged.
+func mergeHttpRouterParams(pathParams, handlerParams []Param) []Param {
+	declared := make(map[string]struct{}, len(pathParams))
+	for _, p := range pathParams {
+		if p.In == InPath {
+			declared[p.Name] = struct{}{}
+		}
+	}
+	var extra []Param
+	for _, p := range handlerParams {
+		if p.In == InPath {
+			if _, ok := declared[p.Name]; !ok {
+				continue
+			}
+		}
+		extra = append(extra, p)
+	}
+	return mergeParams(pathParams, extra)
+}
+
+func httpRouterPathParam(name string) Param {
+	return Param{
+		Name:     name,
+		In:       InPath,
+		Required: true,
+		Schema:   &Schema{Type: "string"},
+	}
+}
+
+// httpRouterOpenAPIPath converts an httprouter path to an OpenAPI template.
+// A wildcard starts at ':' or '*' and its name runs to the next '/' or end
+// of path, including a static prefix in the same segment (/v:version).
+// Already-braced {name} segments are passed through with the name verbatim
+// so a second conversion is a no-op and ServeMux {$} / {name...} rules are
+// not applied.
 func httpRouterOpenAPIPath(path string) (string, []Param) {
-	return openAPIPathNames(convertGinWildcards(path), false)
+	if path == "" {
+		return "/", nil
+	}
+	var params []Param
+	var b strings.Builder
+	b.Grow(len(path) + 4)
+	emit := func(name string) {
+		if name == "" {
+			return
+		}
+		b.WriteByte('{')
+		b.WriteString(name)
+		b.WriteByte('}')
+		params = append(params, httpRouterPathParam(name))
+	}
+	i := 0
+	for i < len(path) {
+		switch path[i] {
+		case '{':
+			end := scanParamEnd(path, i)
+			if end < 0 {
+				b.WriteString(path[i:])
+				i = len(path)
+				continue
+			}
+			emit(path[i+1 : end])
+			i = end + 1
+		case ':', '*':
+			j := i + 1
+			for j < len(path) && path[j] != '/' {
+				j++
+			}
+			emit(path[i+1 : j])
+			i = j
+		default:
+			b.WriteByte(path[i])
+			i++
+		}
+	}
+	out := b.String()
+	if out == "" {
+		out = "/"
+	}
+	return out, params
 }
 
 func (in *inspector) handleHttpRouterCall(call *ast.CallExpr, sc staticCall) bool {

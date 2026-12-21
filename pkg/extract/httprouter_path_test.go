@@ -4,27 +4,52 @@ import "testing"
 
 func TestHttpRouterOpenAPIPath(t *testing.T) {
 	t.Parallel()
-	path, params := httpRouterOpenAPIPath("/users/:id/files/*filepath")
-	if path != "/users/{id}/files/{filepath}" {
-		t.Fatalf("path=%q", path)
+	cases := []struct {
+		in    string
+		path  string
+		names []string
+	}{
+		{"/users/:id/files/*filepath", "/users/{id}/files/{filepath}", []string{"id", "filepath"}},
+		{"/users/{id}/files/{filepath}", "/users/{id}/files/{filepath}", []string{"id", "filepath"}},
+		{"/users/:user-id", "/users/{user-id}", []string{"user-id"}},
+		{"/v:version", "/v{version}", []string{"version"}},
+		{"/:id...", "/{id...}", []string{"id..."}},
+		{"/:$", "/{$}", []string{"$"}},
+		{"/*path...", "/{path...}", []string{"path..."}},
+		{"/{id...}", "/{id...}", []string{"id..."}},
+		{"/{$}", "/{$}", []string{"$"}},
 	}
-	if len(params) != 2 || params[0].Name != "id" || params[1].Name != "filepath" {
-		t.Fatalf("params=%v", params)
-	}
+	for _, tc := range cases {
+		path, params := httpRouterOpenAPIPath(tc.in)
+		if path != tc.path {
+			t.Fatalf("%s: path=%q want %q", tc.in, path, tc.path)
+		}
+		if len(params) != len(tc.names) {
+			t.Fatalf("%s: params=%v want names %v", tc.in, params, tc.names)
+		}
+		for i, name := range tc.names {
+			if params[i].Name != name {
+				t.Fatalf("%s: param[%d]=%q want %q", tc.in, i, params[i].Name, name)
+			}
+			if params[i].In != InPath || !params[i].Required {
+				t.Fatalf("%s: param[%d]=%+v", tc.in, i, params[i])
+			}
+			if params[i].Schema == nil || params[i].Schema.Type != "string" {
+				t.Fatalf("%s: param[%d] schema=%v", tc.in, i, params[i].Schema)
+			}
+		}
 
-	again, againParams := httpRouterOpenAPIPath(path)
-	if again != path {
-		t.Fatalf("double-convert path=%q", again)
-	}
-	if len(againParams) != 2 || againParams[0].Name != "id" || againParams[1].Name != "filepath" {
-		t.Fatalf("double-convert params=%v", againParams)
-	}
-
-	hyphen, hp := httpRouterOpenAPIPath("/users/:user-id")
-	if hyphen != "/users/{user-id}" {
-		t.Fatalf("hyphen path=%q", hyphen)
-	}
-	if len(hp) != 1 || hp[0].Name != "user-id" {
-		t.Fatalf("hyphen params=%v", hp)
+		again, againParams := httpRouterOpenAPIPath(path)
+		if again != path {
+			t.Fatalf("%s: double-convert path=%q", tc.in, again)
+		}
+		if len(againParams) != len(params) {
+			t.Fatalf("%s: double-convert params=%v", tc.in, againParams)
+		}
+		for i := range params {
+			if againParams[i].Name != params[i].Name {
+				t.Fatalf("%s: double-convert param[%d]=%q want %q", tc.in, i, againParams[i].Name, params[i].Name)
+			}
+		}
 	}
 }
