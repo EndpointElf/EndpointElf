@@ -1,0 +1,109 @@
+openapi: 3.0.3
+info:
+  title: nullable
+  version: 1.0.0
+paths:
+  /users:
+    post:
+      operationId: postUsers
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateUser"
+      responses:
+        "201":
+          description: Created
+          headers:
+            Content-Type:
+              description: application/json
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/User"
+              example: {}
+        "400":
+          description: Bad Request
+  "/users/{id}":
+    get:
+      operationId: getUsersId
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: fail
+          in: query
+          schema:
+            type: string
+        - name: include
+          in: query
+          schema:
+            type: string
+        - name: X-Trace
+          in: header
+          schema:
+            type: string
+      responses:
+        "200":
+          description: OK
+          headers:
+            Content-Type:
+              description: application/json
+              schema:
+                type: string
+            X-Request-Id:
+              description: abc
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/User"
+              example: {}
+        "400":
+          description: Bad Request
+          headers:
+            Content-Type:
+              description: application/json
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties:
+                  type: string
+              example:
+                error: bad request
+components:
+  schemas:
+    CreateUser:
+      type: object
+      properties:
+        name:
+          type: string
+          nullable: true
+    Profile:
+      type: object
+      properties:
+        bio:
+          type: string
+      required:
+        - bio
+    User:
+      type: object
+      properties:
+        labels:
+          type: array
+          items:
+            type: string
+        name:
+          type: string
+          nullable: true
+        profile:
+          $ref: "#/components/schemas/Profile"

@@ -40,6 +40,11 @@ var (
 		Usage:       "Route detector: auto, stdlib, gorilla, gin, chi, or httprouter",
 		DefaultText: "auto",
 	}
+	flagOpenAPIVersion = &cli.StringFlag{
+		Name:        "openapi-version",
+		Usage:       "OpenAPI version to emit: 3.0.3 (default) or 3.1.1; aliases 3.0 and 3.1",
+		DefaultText: "3.0.3",
+	}
 	flagLicenseKey = &cli.StringFlag{
 		Name:  "license-key",
 		Usage: "Offline license key (overrides config license.key; ENDPOINTELF_LICENSE_KEY is also honored)",
@@ -94,6 +99,7 @@ func newApp() *cli.App {
 					flagOutputFormat,
 					flagConfig,
 					flagEngine,
+					flagOpenAPIVersion,
 					flagLicenseKey,
 				},
 				Action: runUpdate,
@@ -147,6 +153,9 @@ func runUpdate(ctx *cli.Context) error {
 	}
 	if v := ctx.String(flagEngine.Name); v != "" {
 		config.Engine = v
+	}
+	if v := ctx.String(flagOpenAPIVersion.Name); v != "" {
+		config.OpenAPIVersion = v
 	}
 	if flagKey != "" {
 		lic, licErr := endpointelf.ApplyLicenseKey(config.License, flagKey)

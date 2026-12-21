@@ -16,6 +16,9 @@ type Config struct {
 	OutputFormat string `yaml:"outputFormat"`
 	// Engine selects the detector: auto (default), stdlib, gorilla, gin, chi, or httprouter.
 	Engine string `yaml:"engine"`
+	// OpenAPIVersion selects the emitted OpenAPI spec version: 3.0.3 (default)
+	// or 3.1.1. Aliases "3.0" and "3.1" are accepted.
+	OpenAPIVersion string `yaml:"openapiVersion"`
 
 	License License `yaml:"license"`
 

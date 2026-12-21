@@ -2,7 +2,9 @@ package openapi
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -52,7 +54,7 @@ func MarshalYAML(doc *openapi3.T) ([]byte, error) {
 
 func documentNode(doc *openapi3.T) *yaml.Node {
 	n := mapping()
-	put(n, "openapi", scalar(firstNonEmpty(doc.OpenAPI, "3.0.3")))
+	put(n, "openapi", scalar(firstNonEmpty(doc.OpenAPI, Version303)))
 	if doc.Info != nil {
 		put(n, "info", infoNode(doc.Info))
 	}
@@ -448,8 +450,23 @@ func schemaNode(s *openapi3.Schema) *yaml.Node {
 	if s.Description != "" {
 		put(n, "description", scalar(s.Description))
 	}
+	if len(s.Enum) > 0 {
+		put(n, "enum", enumNode(s.Enum))
+	}
 	if s.Pattern != "" {
 		put(n, "pattern", scalar(s.Pattern))
+	}
+	if s.Min != nil {
+		put(n, "minimum", floatNode(*s.Min))
+	}
+	if nmin := exclusiveBoundNode(s.ExclusiveMin); nmin != nil {
+		put(n, "exclusiveMinimum", nmin)
+	}
+	if s.Max != nil {
+		put(n, "maximum", floatNode(*s.Max))
+	}
+	if nmax := exclusiveBoundNode(s.ExclusiveMax); nmax != nil {
+		put(n, "exclusiveMaximum", nmax)
 	}
 	if s.Nullable {
 		put(n, "nullable", boolNode(true))
@@ -481,8 +498,105 @@ func schemaNode(s *openapi3.Schema) *yaml.Node {
 	}
 	if s.AdditionalProperties.Schema != nil {
 		put(n, "additionalProperties", schemaRefNode(s.AdditionalProperties.Schema))
+	} else if s.AdditionalProperties.Has != nil {
+		put(n, "additionalProperties", boolNode(*s.AdditionalProperties.Has))
+	}
+	if len(s.AllOf) > 0 {
+		put(n, "allOf", schemaRefsNode(s.AllOf))
+	}
+	if len(s.AnyOf) > 0 {
+		put(n, "anyOf", schemaRefsNode(s.AnyOf))
+	}
+	if len(s.OneOf) > 0 {
+		put(n, "oneOf", schemaRefsNode(s.OneOf))
+	}
+	if s.Not != nil {
+		put(n, "not", schemaRefNode(s.Not))
 	}
 	return n
+}
+
+func schemaRefsNode(refs openapi3.SchemaRefs) *yaml.Node {
+	seq := sequence()
+	for _, r := range refs {
+		seq.Content = append(seq.Content, schemaRefNode(r))
+	}
+	return seq
+}
+
+func enumNode(values []any) *yaml.Node {
+	seq := sequence()
+	for _, v := range values {
+		seq.Content = append(seq.Content, enumValueNode(v))
+	}
+	return seq
+}
+
+func enumValueNode(v any) *yaml.Node {
+	if v == nil {
+		return nullNode()
+	}
+	switch x := v.(type) {
+	case string:
+		return scalar(x)
+	case bool:
+		return boolNode(x)
+	case float64:
+		return floatNode(x)
+	case float32:
+		return floatNode(float64(x))
+	case int:
+		return floatNode(float64(x))
+	case int8:
+		return floatNode(float64(x))
+	case int16:
+		return floatNode(float64(x))
+	case int32:
+		return floatNode(float64(x))
+	case int64:
+		return floatNode(float64(x))
+	case uint:
+		return floatNode(float64(x))
+	case uint8:
+		return floatNode(float64(x))
+	case uint16:
+		return floatNode(float64(x))
+	case uint32:
+		return floatNode(float64(x))
+	case uint64:
+		return floatNode(float64(x))
+	case json.Number:
+		if i, err := x.Int64(); err == nil {
+			return floatNode(float64(i))
+		}
+		if f, err := x.Float64(); err == nil {
+			return floatNode(f)
+		}
+		return scalar(x.String())
+	default:
+		return anyNode(v)
+	}
+}
+
+func nullNode() *yaml.Node {
+	return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!null", Value: "null"}
+}
+
+func exclusiveBoundNode(eb openapi3.ExclusiveBound) *yaml.Node {
+	if eb.Value != nil {
+		return floatNode(*eb.Value)
+	}
+	if eb.Bool != nil {
+		return boolNode(*eb.Bool)
+	}
+	return nil
+}
+
+func floatNode(v float64) *yaml.Node {
+	if !math.IsNaN(v) && !math.IsInf(v, 0) && v == float64(int64(v)) {
+		return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!int", Value: strconv.FormatInt(int64(v), 10)}
+	}
+	return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!float", Value: strconv.FormatFloat(v, 'g', -1, 64)}
 }
 
 func componentsNode(c *openapi3.Components) *yaml.Node {

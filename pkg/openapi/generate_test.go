@@ -15,6 +15,18 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestFromSpec_DefaultOpenAPI303AndNullable(t *testing.T) {
+	spec, err := extract.Extract([]string{filepath.Join("testdata", "e2e", "stdlib", "nullable")}, extract.Options{Engine: "stdlib"})
+	require.NoError(t, err)
+	doc := openapi.FromSpec(spec)
+	require.Equal(t, "3.0.3", doc.OpenAPI)
+	raw, err := openapi.MarshalYAML(doc)
+	require.NoError(t, err)
+	text := string(raw)
+	require.Contains(t, text, "openapi: 3.0.3")
+	require.Contains(t, text, "nullable: true")
+}
+
 func TestFromSpec_StdlibBasic(t *testing.T) {
 	spec, err := extract.Extract([]string{filepath.Join("..", "extract", "testdata", "stdlib", "basic")}, extract.Options{Engine: "stdlib"})
 	require.NoError(t, err)

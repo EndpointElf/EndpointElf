@@ -25,11 +25,16 @@ go install github.com/EndpointElf/EndpointElf/cmd/endpointelf@latest
 endpointelf update ./cmd/api
 endpointelf update -o api.yaml -engine gorilla ./pkg/server
 endpointelf update --base existing.yaml --output api.yaml .
+endpointelf update --openapi-version 3.1.1 ./cmd/api
 ```
 
 `update` writes `openapi.yaml` in the current directory unless `-o`/`outputPath` is set.
 If the output file already exists it is used as the base document so hand-edited
 `info`, `summary`, `description`, and `tags` are kept.
+
+Output is OpenAPI 3.0.3 by default. Pass `--openapi-version 3.1.1` (or `3.1`) to emit
+OpenAPI 3.1.1. Re-running `update` on a 3.1 document keeps 3.1.1 unless you explicitly
+select 3.0.3.
 
 ### Config file
 
@@ -39,6 +44,7 @@ If the output file already exists it is used as the base document so hand-edited
 baseDocument: existing.yaml
 outputPath: api.yaml
 engine: auto   # auto | stdlib | gorilla | gin | chi | httprouter
+openapiVersion: 3.0.3  # 3.0.3 (default) or 3.1.1; aliases 3.0 and 3.1
 
 # Directories to skip, relative to the analyzed path (prefixes or globs).
 excludePaths: []
@@ -53,7 +59,7 @@ includePaths: []
 2. Find route registrations (`http.HandleFunc`, `mux.NewRouter().Path(...).HandlerFunc`, …).
 3. Resolve the handler (func literal, named func, method value, factory, `ServeHTTP`).
 4. Inspect the handler body for status codes, headers, path/query/header params, and JSON bodies.
-5. Emit OpenAPI 3.0.3 and merge with any existing document.
+5. Emit OpenAPI 3.0.3 (or 3.1.1 when `openapiVersion` / `--openapi-version` is set) and merge with any existing document.
 
 Tree-sitter is not used. For Go, `go/types` is what makes handler resolution and
 cross-file mux wiring reliable.

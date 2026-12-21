@@ -43,6 +43,78 @@ func TestUpdate_StdlibAndGorilla(t *testing.T) {
 	require.Contains(t, text, "X-User-Id")
 }
 
+func TestUpdate_OpenAPIVersionFlag(t *testing.T) {
+	isolateLicenseSources(t)
+	src := filepath.Join("..", "..", "pkg", "openapi", "testdata", "e2e", "stdlib", "nullable")
+
+	t.Run("default is 3.0.3", func(t *testing.T) {
+		isolateLicenseSources(t)
+		dir := t.TempDir()
+		out := filepath.Join(dir, "openapi.yaml")
+		err := newApp().Run([]string{"endpointelf", "update", "--output", out, "--engine", "stdlib", src})
+		require.NoError(t, err)
+		raw, err := os.ReadFile(out)
+		require.NoError(t, err)
+		text := string(raw)
+		require.Contains(t, text, "openapi: 3.0.3")
+		require.Contains(t, text, "nullable: true")
+	})
+
+	t.Run("flag 3.1 alias", func(t *testing.T) {
+		isolateLicenseSources(t)
+		dir := t.TempDir()
+		out := filepath.Join(dir, "openapi.yaml")
+		err := newApp().Run([]string{"endpointelf", "update", "--openapi-version", "3.1", "--output", out, "--engine", "stdlib", src})
+		require.NoError(t, err)
+		raw, err := os.ReadFile(out)
+		require.NoError(t, err)
+		text := string(raw)
+		require.Contains(t, text, "openapi: 3.1.1")
+		require.NotContains(t, text, "nullable:")
+	})
+
+	t.Run("flag overrides config", func(t *testing.T) {
+		isolateLicenseSources(t)
+		dir := t.TempDir()
+		cfg := writeConfig(t, dir, "engine: stdlib\nopenapiVersion: 3.0.3\n")
+		out := filepath.Join(dir, "openapi.yaml")
+		err := newApp().Run([]string{"endpointelf", "update", "--config", cfg, "--openapi-version", "3.1.1", "--output", out, src})
+		require.NoError(t, err)
+		raw, err := os.ReadFile(out)
+		require.NoError(t, err)
+		require.Contains(t, string(raw), "openapi: 3.1.1")
+	})
+
+	t.Run("config without flag", func(t *testing.T) {
+		isolateLicenseSources(t)
+		dir := t.TempDir()
+		cfg := writeConfig(t, dir, "engine: stdlib\nopenapiVersion: 3.1\n")
+		out := filepath.Join(dir, "openapi.yaml")
+		err := newApp().Run([]string{"endpointelf", "update", "--config", cfg, "--output", out, src})
+		require.NoError(t, err)
+		raw, err := os.ReadFile(out)
+		require.NoError(t, err)
+		require.Contains(t, string(raw), "openapi: 3.1.1")
+	})
+
+	t.Run("invalid version does not overwrite", func(t *testing.T) {
+		isolateLicenseSources(t)
+		dir := t.TempDir()
+		out := filepath.Join(dir, "openapi.yaml")
+		require.NoError(t, os.WriteFile(out, []byte("sentinel\n"), 0o644))
+		for _, ver := range []string{"2.0", "3.2.0", "3.1.0", "foo"} {
+			err := newApp().Run([]string{"endpointelf", "update", "--openapi-version", ver, "--output", out, "--engine", "stdlib", src})
+			require.Error(t, err, ver)
+			require.Contains(t, err.Error(), "unsupported OpenAPI version")
+			require.Contains(t, err.Error(), "3.0.3")
+			require.Contains(t, err.Error(), "3.1.1")
+			raw, err := os.ReadFile(out)
+			require.NoError(t, err)
+			require.Equal(t, "sentinel\n", string(raw), ver)
+		}
+	})
+}
+
 func TestUpdate_MissingEngine(t *testing.T) {
 	isolateLicenseSources(t)
 	err := newApp().Run([]string{"endpointelf", "update", "--engine", "echo", "."})

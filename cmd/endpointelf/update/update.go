@@ -49,11 +49,11 @@ func Run(sourceDirs []string, options Options) error {
 		engine = options.Config.AST.Engine
 	}
 
-	if options.Logger != nil {
-		options.Logger.Info("extracting HTTP routes from %s (engine=%s)", strings.Join(sourceDirs, ", "), orDefault(engine, "auto"))
+	openapiVersion, specified, err := openapi.ParseOpenAPIVersion(options.Config.OpenAPIVersion)
+	if err != nil {
+		return err
 	}
-
-	res, err := openapi.GenerateFileWithOptions(sourceDirs, openapi.GenerateOptions{
+	opts := openapi.GenerateOptions{
 		Extract: extract.Options{
 			Engine:       engine,
 			ExcludePaths: options.Config.ExcludePaths,
@@ -61,7 +61,16 @@ func Run(sourceDirs []string, options Options) error {
 		},
 		BaseFilename:  base,
 		MaxOperations: options.Config.License.MaxOperations(),
-	}, outputFilename)
+	}
+	if specified {
+		opts.OpenAPIVersion = openapiVersion
+	}
+
+	if options.Logger != nil {
+		options.Logger.Info("extracting HTTP routes from %s (engine=%s)", strings.Join(sourceDirs, ", "), orDefault(engine, "auto"))
+	}
+
+	res, err := openapi.GenerateFileWithOptions(sourceDirs, opts, outputFilename)
 	if err != nil {
 		return err
 	}

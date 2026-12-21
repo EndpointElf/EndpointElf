@@ -1,5 +1,5 @@
-// Package openapi turns extracted HTTP routes into OpenAPI 3 documents
-// and merges them with existing specs while preserving hand-edited fields.
+// Package openapi turns extracted HTTP routes into OpenAPI 3.0.3 or 3.1.1
+// documents and merges them with existing specs while preserving hand-edited fields.
 package openapi
 
 import (
@@ -20,6 +20,11 @@ type GenerateOptions struct {
 	Extract       extract.Options
 	BaseFilename  string
 	MaxOperations int
+	// OpenAPIVersion is the canonical version to emit ("3.0.3" or "3.1.1").
+	// Empty keeps 3.0.3, except that an unspecified version will follow a
+	// 3.1.x base document (emitting 3.1.1) so re-running update does not
+	// silently downgrade it.
+	OpenAPIVersion string
 }
 
 // GenerateResult is the document produced by GenerateWithOptions plus cap and
@@ -65,22 +70,43 @@ func Generate(sourceDirs []string, opts extract.Options, baseFilename string) (*
 // route sorting and canonical path deduplication. Operations preserved from
 // a base document by the merge are retained and not refreshed.
 func GenerateWithOptions(sourceDirs []string, opts GenerateOptions) (GenerateResult, error) {
+	target, specified, err := ParseOpenAPIVersion(opts.OpenAPIVersion)
+	if err != nil {
+		return GenerateResult{}, err
+	}
 	spec, err := extract.Extract(sourceDirs, opts.Extract)
 	if err != nil {
 		return GenerateResult{}, err
 	}
 	res := FromSpecWithOptions(spec, opts.MaxOperations)
-	if opts.BaseFilename == "" {
-		return res, nil
+	var base *openapi3.T
+	if opts.BaseFilename != "" {
+		base, err = OpenDocument(opts.BaseFilename)
+		if err != nil {
+			return GenerateResult{}, fmt.Errorf("opening base document: %w", err)
+		}
+		generated := res.Document
+		res.Document = MergePreserving(base, generated)
+		reconcileMergeMetadata(&res, base, generated)
 	}
-	base, err := OpenDocument(opts.BaseFilename)
-	if err != nil {
-		return GenerateResult{}, fmt.Errorf("opening base document: %w", err)
+	baseOpenAPI := ""
+	if base != nil {
+		baseOpenAPI = base.OpenAPI
 	}
-	generated := res.Document
-	res.Document = MergePreserving(base, generated)
-	reconcileMergeMetadata(&res, base, generated)
+	target = resolveOpenAPIVersion(target, specified, baseOpenAPI)
+	if shouldConvertDocument(target, baseOpenAPI) {
+		res.Document = convertDocument(res.Document, target)
+	} else if res.Document != nil {
+		res.Document.OpenAPI = target
+	}
 	return res, nil
+}
+
+func shouldConvertDocument(target, baseOpenAPI string) bool {
+	if target == Version311 {
+		return true
+	}
+	return isOpenAPI31x(baseOpenAPI)
 }
 
 func reconcileMergeMetadata(res *GenerateResult, base, generated *openapi3.T) {
