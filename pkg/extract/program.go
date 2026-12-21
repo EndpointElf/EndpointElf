@@ -37,6 +37,17 @@ type Program struct {
 	// inspectingFactories tracks *mux.Router factory functions currently being
 	// inspected so recursive factories cannot overflow the stack.
 	inspectingFactories map[types.Object]bool
+
+	opts         Options
+	skipped      map[*packages.Package]bool
+	warnings     []string
+	flagDefaults map[types.Object]string
+	varInits     map[types.Object][]varInit
+}
+
+type varInit struct {
+	expr ast.Expr
+	pos  token.Pos
 }
 
 type gorillaMW struct {
@@ -76,6 +87,11 @@ type Options struct {
 	Engine string
 	// IncludeTests includes *_test.go files when loading packages.
 	IncludeTests bool
+	// ExcludePaths are prefixes or globs relative to the analyzed directory.
+	// Matching packages are skipped.
+	ExcludePaths []string
+	// IncludePaths re-includes directories that default skip rules would omit.
+	IncludePaths []string
 }
 
 // Load type-checks the Go packages under the given file or directory paths.
@@ -129,6 +145,9 @@ func LoadWithOptions(paths []string, opts Options) (*Program, error) {
 		routerParent:        make(map[string]string),
 		routerUses:          make(map[string][]gorillaMW),
 		inspectingFactories: make(map[types.Object]bool),
+		opts:                opts,
+		flagDefaults:        make(map[types.Object]string),
+		varInits:            make(map[types.Object][]varInit),
 	}
 	if len(pkgs) > 0 && pkgs[0].Fset != nil {
 		p.fset = pkgs[0].Fset
@@ -158,6 +177,7 @@ func LoadWithOptions(paths []string, opts Options) (*Program, error) {
 		return nil, fmt.Errorf("no type-checkable Go packages found in %s:%s", strings.Join(paths, ", "), b.String())
 	}
 
+	p.indexStringSources()
 	p.indexObjects()
 	return p, nil
 }
@@ -245,9 +265,14 @@ func resolveLoadTargets(paths []string) (roots, patterns []string, err error) {
 		}
 		if info.IsDir() {
 			roots = append(roots, abs)
-			// testdata is ignored by go list ./... so load it as the package itself.
+			// testdata is ignored by go list ./... so load each package dir
+			// explicitly, including subpackages such as e2e helpers.
 			if isTestdataPath(abs) {
-				patterns = append(patterns, abs)
+				dirs, walkErr := collectPackageDirs(abs)
+				if walkErr != nil {
+					return nil, nil, fmt.Errorf("walking %s: %w", p, walkErr)
+				}
+				patterns = append(patterns, dirs...)
 			} else {
 				patterns = append(patterns, abs+"/...")
 			}
@@ -297,7 +322,17 @@ func (p *Program) inRoots(pkg *packages.Package) bool {
 }
 
 func (p *Program) userPackages() []*packages.Package {
-	return p.pkgs
+	if len(p.skipped) == 0 {
+		return p.pkgs
+	}
+	out := make([]*packages.Package, 0, len(p.pkgs))
+	for _, pkg := range p.pkgs {
+		if p.skipped[pkg] {
+			continue
+		}
+		out = append(out, pkg)
+	}
+	return out
 }
 
 func (p *Program) fileContaining(pkg *packages.Package, pos token.Pos) *ast.File {
@@ -603,8 +638,8 @@ func (p *Program) stateFromCall(pkg *packages.Package, call *ast.CallExpr) (obje
 		if recv.routerID != "" && recv.routerID != id {
 			p.routerParent[id] = recv.routerID
 		}
-		return objectState{kind: kindRouter, prefix: prefix, routerID: id}, true
-	case (sc.Name == "PathPrefix" || sc.Name == "Path") && len(sc.Args) > 0:
+		return objectState{kind: kindRouter, prefix: prefix, routerID: id, unresolved: recv.unresolved}, true
+	case (sc.Name == "PathPrefix" || sc.Name == "Path") && len(sc.Args) > 0 && (sc.PkgPath == pkgGorillaMux || sc.PkgPath == ""):
 		// gorilla concatenates each Path/PathPrefix onto the route template
 		// accumulated so far (including a parent subrouter or PathPrefix).
 		recv, _ := p.stateFromExpr(pkg, sc.RecvExpr)
@@ -613,14 +648,16 @@ func (p *Program) stateFromCall(pkg *packages.Package, call *ast.CallExpr) (obje
 			parent = ""
 		}
 		parentID := recv.routerID
-		seg, ok := p.stringValue(pkg, sc.Args[0])
-		if !ok || seg == "" {
-			if parent == "" {
-				return objectState{kind: kindRoute, routerID: parentID}, true
-			}
-			return objectState{kind: kindRoute, path: parent, routerID: parentID}, true
+		file := p.fileContaining(pkg, call.Pos())
+		env := localEnvAround(pkg, file, call.Pos())
+		seg, ok := p.stringValueEnv(pkg, sc.Args[0], env)
+		if !ok {
+			return objectState{kind: kindRoute, routerID: parentID, unresolved: true}, true
 		}
-		return objectState{kind: kindRoute, path: joinPaths(parent, seg), routerID: parentID}, true
+		if seg == "" {
+			return objectState{kind: kindRoute, path: parent, routerID: parentID, unresolved: recv.unresolved}, true
+		}
+		return objectState{kind: kindRoute, path: joinPaths(parent, seg), routerID: parentID, unresolved: recv.unresolved}, true
 	case sc.Name == "NewRoute":
 		if st, ok := p.stateFromExpr(pkg, sc.RecvExpr); ok {
 			st.kind = kindRoute

@@ -1,0 +1,54 @@
+openapi: 3.0.3
+info:
+  title: prefixflag
+  version: 1.0.0
+paths:
+  /:
+    get:
+      description: HTTP method was not specified in source; defaulted to GET.
+      operationId: get
+      responses:
+        "200":
+          description: OK
+  /-/healthy:
+    get:
+      description: HTTP method was not specified in source; defaulted to GET.
+      operationId: getHealthy
+      responses:
+        "200":
+          description: OK
+  /-/reload:
+    get:
+      description: HTTP method was not specified in source; defaulted to GET.
+      operationId: getReload
+      responses:
+        "200":
+          description: OK
+  /config:
+    get:
+      description: HTTP method was not specified in source; defaulted to GET.
+      operationId: getConfig
+      responses:
+        "200":
+          description: OK
+  /logs:
+    get:
+      description: HTTP method was not specified in source; defaulted to GET.
+      operationId: getLogs
+      responses:
+        "200":
+          description: OK
+  /metrics:
+    get:
+      description: HTTP method was not specified in source; defaulted to GET.
+      operationId: getMetrics
+      responses:
+        "200":
+          description: OK
+  /probe:
+    get:
+      description: HTTP method was not specified in source; defaulted to GET.
+      operationId: getProbe
+      responses:
+        "200":
+          description: OK

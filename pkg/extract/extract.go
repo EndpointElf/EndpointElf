@@ -29,6 +29,13 @@ func (p *Program) Extract(opts Options) (*Spec, error) {
 		return nil, fmt.Errorf("unknown engine %q (want auto, stdlib, gorilla, or gin)", opts.Engine)
 	}
 
+	p.opts = opts
+	p.warnings = nil
+	p.skipped = p.computeSkipped()
+	// Middleware collected during a previous Extract can leak onto routes
+	// after a package is excluded. Rebuild from the current package filter.
+	p.routerUses = make(map[string][]gorillaMW)
+
 	schemas := make(map[string]*Schema)
 	var routes []Route
 
@@ -47,12 +54,19 @@ func (p *Program) Extract(opts Options) (*Spec, error) {
 	}
 
 	spec := &Spec{
-		Title:   p.title(),
-		Version: "1.0.0",
-		Routes:  dedupRoutes(routes),
-		Schemas: schemas,
+		Title:    p.title(),
+		Version:  "1.0.0",
+		Routes:   dedupRoutes(routes),
+		Schemas:  schemas,
+		Warnings: sortedWarnings(p.warnings),
 	}
 	return spec, nil
+}
+
+func sortedWarnings(warnings []string) []string {
+	out := unique(append([]string(nil), warnings...))
+	sort.Strings(out)
+	return out
 }
 
 func (p *Program) title() string {

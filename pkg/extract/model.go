@@ -10,6 +10,9 @@ type Spec struct {
 	Routes []Route
 	// Schemas are named request/response types keyed by OpenAPI component name.
 	Schemas map[string]*Schema
+	// Warnings are deterministic messages about issues such as route paths
+	// that could not be resolved. They do not fail extraction.
+	Warnings []string
 }
 
 // Route is one HTTP operation extracted from source.

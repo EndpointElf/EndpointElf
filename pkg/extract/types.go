@@ -17,6 +17,11 @@ const (
 	pkgEncodingXML  = "encoding/xml"
 	pkgFmt          = "fmt"
 	pkgIO           = "io"
+	pkgStdPath      = "path"
+	pkgFilepath     = "path/filepath"
+	pkgStrings      = "strings"
+	pkgFlag         = "flag"
+	pkgPflag        = "github.com/spf13/pflag"
 )
 
 func unparen(expr ast.Expr) ast.Expr {

@@ -54,12 +54,27 @@ func Run(sourceDirs []string, options Options) error {
 	}
 
 	res, err := openapi.GenerateFileWithOptions(sourceDirs, openapi.GenerateOptions{
-		Extract:       extract.Options{Engine: engine},
+		Extract: extract.Options{
+			Engine:       engine,
+			ExcludePaths: options.Config.ExcludePaths,
+			IncludePaths: options.Config.IncludePaths,
+		},
 		BaseFilename:  base,
 		MaxOperations: options.Config.License.MaxOperations(),
 	}, outputFilename)
 	if err != nil {
 		return err
+	}
+
+	w := options.Stderr
+	if w == nil {
+		w = os.Stderr
+	}
+	for _, msg := range res.Warnings {
+		fmt.Fprintln(w, msg)
+		if options.Logger != nil {
+			options.Logger.Info("%s", msg)
+		}
 	}
 
 	if res.Truncated {
@@ -73,10 +88,6 @@ func Run(sourceDirs []string, options Options) error {
 		}
 		if res.RetainedOperations > 0 {
 			msg += fmt.Sprintf(" %d operation(s) from the existing document were kept without being refreshed.", res.RetainedOperations)
-		}
-		w := options.Stderr
-		if w == nil {
-			w = os.Stderr
 		}
 		fmt.Fprintln(w, msg)
 		if options.Logger != nil {

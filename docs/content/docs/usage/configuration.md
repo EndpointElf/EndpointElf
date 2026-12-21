@@ -16,6 +16,14 @@ outputPath: api.yaml
 
 # Which detector to run: auto (default), stdlib, gorilla, or gin
 engine: auto
+
+# Directories to skip, relative to the analyzed path (prefixes or globs)
+excludePaths: []
+
+# Directories to keep even if default skip rules would omit them
+# (e2e, test, tests, testing, testutil, testutils, testhelper,
+# testhelpers, examples, example)
+includePaths: []
 ```
 
 Older `ai`, `useAI`, `useAST`, and `ast.engine` keys are ignored (or mapped:

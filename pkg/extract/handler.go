@@ -2253,11 +2253,13 @@ func (p *Program) findFuncDecl(fn *types.Func) (*packages.Package, *ast.FuncDecl
 				candidates = append(candidates, pkg)
 			}
 		}
-	}
-	if len(candidates) == 0 {
+	} else {
 		candidates = p.pkgs
 	}
 	for _, pkg := range candidates {
+		if pkg.TypesInfo == nil {
+			continue
+		}
 		for _, file := range pkg.Syntax {
 			for _, decl := range file.Decls {
 				fd, ok := decl.(*ast.FuncDecl)
@@ -2267,46 +2269,13 @@ func (p *Program) findFuncDecl(fn *types.Func) (*packages.Package, *ast.FuncDecl
 				if obj := pkg.TypesInfo.Defs[fd.Name]; obj == fn {
 					return pkg, fd
 				}
-			}
-		}
-	}
-	// Fallback: match by name + receiver.
-	wantRecv := ""
-	if sig, ok := fn.Type().(*types.Signature); ok && sig.Recv() != nil {
-		wantRecv = typeName(sig.Recv().Type())
-	}
-	for _, pkg := range candidates {
-		for _, file := range pkg.Syntax {
-			for _, decl := range file.Decls {
-				fd, ok := decl.(*ast.FuncDecl)
-				if !ok || fd.Name.Name != fn.Name() {
-					continue
-				}
-				gotRecv := ""
-				if fd.Recv != nil && len(fd.Recv.List) > 0 {
-					gotRecv = recvTypeName(fd.Recv.List[0].Type)
-				}
-				if gotRecv == wantRecv {
+				if fn.Pos().IsValid() && fd.Name.Pos() == fn.Pos() {
 					return pkg, fd
 				}
 			}
 		}
 	}
 	return nil, nil
-}
-
-func recvTypeName(expr ast.Expr) string {
-	switch t := expr.(type) {
-	case *ast.StarExpr:
-		return recvTypeName(t.X)
-	case *ast.Ident:
-		return t.Name
-	case *ast.IndexExpr:
-		return recvTypeName(t.X)
-	case *ast.SelectorExpr:
-		return t.Sel.Name
-	}
-	return ""
 }
 
 func findFuncByName(pkg *packages.Package, name string) *ast.FuncDecl {

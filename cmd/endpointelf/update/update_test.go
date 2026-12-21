@@ -81,6 +81,23 @@ func TestRun_NoDirs(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestRun_UnresolvedPathWarning(t *testing.T) {
+	dir := t.TempDir()
+	out := filepath.Join(dir, "openapi.yaml")
+	src := filepath.Join("..", "..", "..", "pkg", "extract", "testdata", "stdlib", "unresolved")
+
+	var stderr bytes.Buffer
+	err := Run([]string{src}, Options{
+		Config: endpointelf.Config{OutputPath: out, Engine: "stdlib"},
+		Logger: syncbuf.NewTestLogger(),
+		Stderr: &stderr,
+	})
+	require.NoError(t, err)
+	notice := stderr.String()
+	require.Contains(t, notice, "warning: could not resolve route path at")
+	require.Contains(t, notice, "path.Join")
+}
+
 func TestRun_FreeTierCapsOperations(t *testing.T) {
 	dir := t.TempDir()
 	out := filepath.Join(dir, "openapi.yaml")
