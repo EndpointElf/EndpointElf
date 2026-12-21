@@ -106,27 +106,28 @@ func (p *Program) inspectResolved(h resolvedHandler, schemas map[string]*Schema,
 func (p *Program) newInspector(h resolvedHandler, schemas map[string]*Schema, visited map[string]bool, depth int, filterMethod string) *inspector {
 	wName, rName, cName := handlerParamNames(h.pkg, h.fn)
 	return &inspector{
-		p:            p,
-		pkg:          h.pkg,
-		file:         h.file,
-		schemas:      schemas,
-		visited:      visited,
-		wName:        wName,
-		rName:        rName,
-		cName:        cName,
-		depth:        depth,
-		filterMethod: filterMethod,
-		encoderVars:  map[string]string{},
-		marshalVars:  map[string]*Body{},
-		valueVars:    map[string]ast.Expr{},
-		muxVars:      map[types.Object]bool{},
-		ginCtxVars:   map[types.Object]bool{},
-		queryVars:    map[types.Object]bool{},
-		urlVars:      map[types.Object]bool{},
-		reqVars:      map[types.Object]bool{},
-		methodVars:   map[types.Object]bool{},
-		pathVars:     map[types.Object]bool{},
-		queryVisited: map[string]bool{},
+		p:               p,
+		pkg:             h.pkg,
+		file:            h.file,
+		schemas:         schemas,
+		visited:         visited,
+		wName:           wName,
+		rName:           rName,
+		cName:           cName,
+		depth:           depth,
+		filterMethod:    filterMethod,
+		encoderVars:     map[string]string{},
+		marshalVars:     map[string]*Body{},
+		valueVars:       map[string]ast.Expr{},
+		muxVars:         map[types.Object]bool{},
+		ginCtxVars:      map[types.Object]bool{},
+		queryVars:       map[types.Object]bool{},
+		urlVars:         map[types.Object]bool{},
+		reqVars:         map[types.Object]bool{},
+		methodVars:      map[types.Object]bool{},
+		pathVars:        map[types.Object]bool{},
+		methodSnapshots: map[types.Object]methodKnow{},
+		queryVisited:    map[string]bool{},
 	}
 }
 
@@ -253,7 +254,10 @@ type inspector struct {
 	methodKnown   bool
 	knownMethod   string
 	methodInvalid bool
-	unknownStatus bool
+	// methodSnapshots stores the method value captured by each alias
+	// (method := r.Method) separately from the live r.Method field.
+	methodSnapshots map[types.Object]methodKnow
+	unknownStatus   bool
 
 	headers   []Header
 	params    []Param
@@ -603,6 +607,9 @@ func (in *inspector) walkTaglessSwitchFiltered(s *ast.SwitchStmt) {
 	hasDefault := false
 	caseUnreach := false
 	for i, cc := range cases {
+		in.restoreTrack(snap)
+		in.restoreMethodKnow(methodBefore)
+		in.unreachable = unreachBefore
 		if cc.List == nil {
 			hasDefault = true
 			continue
@@ -617,9 +624,6 @@ func (in *inspector) walkTaglessSwitchFiltered(s *ast.SwitchStmt) {
 		if reach == triTrue {
 			matchedTrue = true
 		}
-		in.restoreTrack(snap)
-		in.restoreMethodKnow(methodBefore)
-		in.unreachable = unreachBefore
 		in.walkSwitchCasesFrom(cases, i)
 		if accValid {
 			acc = joinTrack(acc, in.snapshotTrack())
@@ -1283,11 +1287,12 @@ const (
 )
 
 type objTrack struct {
-	query  map[types.Object]bool
-	url    map[types.Object]bool
-	req    map[types.Object]bool
-	method map[types.Object]bool
-	path   map[types.Object]bool
+	query      map[types.Object]bool
+	url        map[types.Object]bool
+	req        map[types.Object]bool
+	method     map[types.Object]bool
+	path       map[types.Object]bool
+	methodSnap map[types.Object]methodKnow
 }
 
 func emptyTrack() objTrack {
@@ -1326,11 +1331,12 @@ func unionObjBoolMap(a, b map[types.Object]bool) map[types.Object]bool {
 
 func (in *inspector) snapshotTrack() objTrack {
 	return objTrack{
-		query:  cloneObjBoolMap(in.queryVars),
-		url:    cloneObjBoolMap(in.urlVars),
-		req:    cloneObjBoolMap(in.reqVars),
-		method: cloneObjBoolMap(in.methodVars),
-		path:   cloneObjBoolMap(in.pathVars),
+		query:      cloneObjBoolMap(in.queryVars),
+		url:        cloneObjBoolMap(in.urlVars),
+		req:        cloneObjBoolMap(in.reqVars),
+		method:     cloneObjBoolMap(in.methodVars),
+		path:       cloneObjBoolMap(in.pathVars),
+		methodSnap: cloneMethodKnowMap(in.methodSnapshots),
 	}
 }
 
@@ -1340,26 +1346,58 @@ func (in *inspector) restoreTrack(t objTrack) {
 	in.reqVars = cloneObjBoolMap(t.req)
 	in.methodVars = cloneObjBoolMap(t.method)
 	in.pathVars = cloneObjBoolMap(t.path)
+	in.methodSnapshots = cloneMethodKnowMap(t.methodSnap)
 }
 
 func unionTrack(a, b objTrack) objTrack {
 	return objTrack{
-		query:  unionObjBoolMap(a.query, b.query),
-		url:    unionObjBoolMap(a.url, b.url),
-		req:    unionObjBoolMap(a.req, b.req),
-		method: unionObjBoolMap(a.method, b.method),
-		path:   unionObjBoolMap(a.path, b.path),
+		query:      unionObjBoolMap(a.query, b.query),
+		url:        unionObjBoolMap(a.url, b.url),
+		req:        unionObjBoolMap(a.req, b.req),
+		method:     unionObjBoolMap(a.method, b.method),
+		path:       unionObjBoolMap(a.path, b.path),
+		methodSnap: joinMethodKnowMap(a.methodSnap, b.methodSnap),
 	}
 }
 
 func joinTrack(a, b objTrack) objTrack {
 	return objTrack{
-		query:  unionObjBoolMap(a.query, b.query),
-		url:    unionObjBoolMap(a.url, b.url),
-		req:    unionObjBoolMap(a.req, b.req),
-		method: intersectObjBoolMap(a.method, b.method),
-		path:   intersectObjBoolMap(a.path, b.path),
+		query:      unionObjBoolMap(a.query, b.query),
+		url:        unionObjBoolMap(a.url, b.url),
+		req:        unionObjBoolMap(a.req, b.req),
+		method:     intersectObjBoolMap(a.method, b.method),
+		path:       intersectObjBoolMap(a.path, b.path),
+		methodSnap: joinMethodKnowMap(a.methodSnap, b.methodSnap),
 	}
+}
+
+func cloneMethodKnowMap(m map[types.Object]methodKnow) map[types.Object]methodKnow {
+	if m == nil {
+		return nil
+	}
+	out := make(map[types.Object]methodKnow, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
+}
+
+func joinMethodKnowMap(a, b map[types.Object]methodKnow) map[types.Object]methodKnow {
+	if a == nil || b == nil {
+		return nil
+	}
+	var out map[types.Object]methodKnow
+	for k, va := range a {
+		vb, ok := b[k]
+		if !ok {
+			continue
+		}
+		if out == nil {
+			out = map[types.Object]methodKnow{}
+		}
+		out[k] = joinMethodKnow(va, vb)
+	}
+	return out
 }
 
 func intersectObjBoolMap(a, b map[types.Object]bool) map[types.Object]bool {
@@ -1856,10 +1894,15 @@ func (in *inspector) isMethodSwitch(s *ast.SwitchStmt) bool {
 	return false
 }
 
+func (in *inspector) isLiveRequestMethod(expr ast.Expr) bool {
+	sel, ok := unparen(expr).(*ast.SelectorExpr)
+	return ok && sel.Sel.Name == "Method" && in.isTrackedRequest(sel.X)
+}
+
 func (in *inspector) isRequestMethod(expr ast.Expr) bool {
 	expr = unparen(expr)
-	if sel, ok := expr.(*ast.SelectorExpr); ok {
-		return sel.Sel.Name == "Method" && in.isTrackedRequest(sel.X)
+	if in.isLiveRequestMethod(expr) {
+		return true
 	}
 	ident, ok := expr.(*ast.Ident)
 	if !ok || ident.Name == "_" {
@@ -1965,10 +2008,11 @@ func (in *inspector) recordQueryTracking(lhs, rhs []ast.Expr) {
 		return
 	}
 	type pending struct {
-		obj         types.Object
-		kind        queryTrackKind
-		methodAlias bool
-		pathAlias   bool
+		obj       types.Object
+		kind      queryTrackKind
+		pathAlias bool
+		hasSnap   bool
+		snap      methodKnow
 	}
 	updates := make([]pending, 0, len(lhs))
 	for i, lhsExpr := range lhs {
@@ -1988,43 +2032,113 @@ func (in *inspector) recordQueryTracking(lhs, rhs []ast.Expr) {
 		} else {
 			continue
 		}
-		updates = append(updates, pending{
-			obj:         obj,
-			kind:        in.classifyQueryTrack(rhsExpr),
-			methodAlias: in.isRequestMethod(rhsExpr),
-			pathAlias:   in.isRequestPath(rhsExpr),
-		})
+		u := pending{
+			obj:       obj,
+			kind:      in.classifyQueryTrack(rhsExpr),
+			pathAlias: in.isRequestPath(rhsExpr),
+		}
+		if in.isRequestMethod(rhsExpr) {
+			u.hasSnap = true
+			u.snap = in.aliasMethodKnow(rhsExpr)
+		} else if snap, ok := in.resolvedMethodSnapshot(rhsExpr); ok {
+			u.hasSnap = true
+			u.snap = snap
+		}
+		updates = append(updates, u)
 	}
 	for _, u := range updates {
 		in.applyQueryTrack(u.obj, u.kind)
-		in.applyAliasTrackClassified(u.obj, u.methodAlias, u.pathAlias)
+		in.applyMethodSnapshotUpdate(u.obj, u.hasSnap, u.snap)
+		in.applyPathAliasUpdate(u.obj, u.pathAlias)
 	}
 }
 
-func (in *inspector) applyAliasTrack(obj types.Object, rhs ast.Expr) {
-	in.applyAliasTrackClassified(obj, in.isRequestMethod(rhs), in.isRequestPath(rhs))
-}
-
-func (in *inspector) applyAliasTrackClassified(obj types.Object, methodAlias, pathAlias bool) {
+func (in *inspector) applyMethodSnapshotUpdate(obj types.Object, hasSnap bool, snap methodKnow) {
 	if obj == nil {
 		return
 	}
-	if methodAlias {
+	if hasSnap {
 		if in.methodVars == nil {
 			in.methodVars = map[types.Object]bool{}
 		}
 		in.methodVars[obj] = true
-	} else if in.methodVars != nil {
+		in.setMethodSnapshot(obj, snap)
+		return
+	}
+	if in.methodVars != nil {
 		delete(in.methodVars, obj)
+	}
+	if in.methodSnapshots != nil {
+		delete(in.methodSnapshots, obj)
+	}
+}
+
+func (in *inspector) applyPathAliasUpdate(obj types.Object, pathAlias bool) {
+	if obj == nil {
+		return
 	}
 	if pathAlias {
 		if in.pathVars == nil {
 			in.pathVars = map[types.Object]bool{}
 		}
 		in.pathVars[obj] = true
-	} else if in.pathVars != nil {
+		return
+	}
+	if in.pathVars != nil {
 		delete(in.pathVars, obj)
 	}
+}
+
+func (in *inspector) setMethodSnapshot(obj types.Object, k methodKnow) {
+	if obj == nil {
+		return
+	}
+	if in.methodSnapshots == nil {
+		in.methodSnapshots = map[types.Object]methodKnow{}
+	}
+	in.methodSnapshots[obj] = k
+}
+
+func (in *inspector) aliasMethodKnow(rhs ast.Expr) methodKnow {
+	if in.isLiveRequestMethod(rhs) {
+		if m, ok := in.effectiveMethod(); ok {
+			return methodKnow{known: true, value: m}
+		}
+		if in.methodInvalid {
+			return methodKnow{invalid: true}
+		}
+		return methodKnow{}
+	}
+	if k, ok := in.identMethodSnapshot(rhs); ok {
+		return k
+	}
+	if m, ok := in.effectiveMethod(); ok {
+		return methodKnow{known: true, value: m}
+	}
+	return methodKnow{}
+}
+
+func (in *inspector) resolvedMethodSnapshot(rhs ast.Expr) (methodKnow, bool) {
+	if k, ok := in.identMethodSnapshot(rhs); ok {
+		return k, true
+	}
+	if s, ok := in.p.assignedMethodString(in.pkg, rhs); ok {
+		return methodKnow{known: true, value: s}, true
+	}
+	return methodKnow{}, false
+}
+
+func (in *inspector) identMethodSnapshot(expr ast.Expr) (methodKnow, bool) {
+	ident, ok := unparen(expr).(*ast.Ident)
+	if !ok || ident.Name == "_" || in.pkg == nil || in.pkg.TypesInfo == nil || in.methodSnapshots == nil {
+		return methodKnow{}, false
+	}
+	obj := in.pkg.TypesInfo.ObjectOf(ident)
+	if obj == nil {
+		return methodKnow{}, false
+	}
+	k, ok := in.methodSnapshots[obj]
+	return k, ok
 }
 
 func (in *inspector) recordMethodMutation(stmt *ast.AssignStmt) {
@@ -2044,9 +2158,29 @@ func (in *inspector) recordMethodMutation(stmt *ast.AssignStmt) {
 		} else {
 			continue
 		}
-		if m, mok := in.p.methodValue(in.pkg, rhs); mok && isHTTPMethod(m) {
+		assigned, aok := in.p.assignedMethodString(in.pkg, rhs)
+		if stmt.Tok == token.ADD_ASSIGN {
+			cur, cok := in.effectiveMethod()
+			if cok && aok {
+				in.methodKnown = true
+				in.knownMethod = cur + assigned
+				in.methodInvalid = false
+				continue
+			}
+			in.methodKnown = false
+			in.knownMethod = ""
+			in.methodInvalid = true
+			continue
+		}
+		if stmt.Tok != token.ASSIGN && stmt.Tok != token.DEFINE {
+			in.methodKnown = false
+			in.knownMethod = ""
+			in.methodInvalid = true
+			continue
+		}
+		if aok {
 			in.methodKnown = true
-			in.knownMethod = m
+			in.knownMethod = assigned
 			in.methodInvalid = false
 			continue
 		}
@@ -2237,27 +2371,28 @@ func (in *inspector) callPassesTrackedQuerySource(sc staticCall) bool {
 func (in *inspector) newQueryChild(h resolvedHandler) *inspector {
 	wName, rName, cName := handlerParamNames(h.pkg, h.fn)
 	return &inspector{
-		p:            in.p,
-		pkg:          h.pkg,
-		file:         h.file,
-		schemas:      in.schemas,
-		visited:      in.visited,
-		wName:        wName,
-		rName:        rName,
-		cName:        cName,
-		depth:        in.depth + 1,
-		queryDepth:   in.queryDepth + 1,
-		encoderVars:  map[string]string{},
-		marshalVars:  map[string]*Body{},
-		valueVars:    map[string]ast.Expr{},
-		muxVars:      map[types.Object]bool{},
-		ginCtxVars:   map[types.Object]bool{},
-		queryVars:    map[types.Object]bool{},
-		urlVars:      map[types.Object]bool{},
-		reqVars:      map[types.Object]bool{},
-		methodVars:   map[types.Object]bool{},
-		pathVars:     map[types.Object]bool{},
-		queryVisited: in.queryVisited,
+		p:               in.p,
+		pkg:             h.pkg,
+		file:            h.file,
+		schemas:         in.schemas,
+		visited:         in.visited,
+		wName:           wName,
+		rName:           rName,
+		cName:           cName,
+		depth:           in.depth + 1,
+		queryDepth:      in.queryDepth + 1,
+		encoderVars:     map[string]string{},
+		marshalVars:     map[string]*Body{},
+		valueVars:       map[string]ast.Expr{},
+		muxVars:         map[types.Object]bool{},
+		ginCtxVars:      map[types.Object]bool{},
+		queryVars:       map[types.Object]bool{},
+		urlVars:         map[types.Object]bool{},
+		reqVars:         map[types.Object]bool{},
+		methodVars:      map[types.Object]bool{},
+		pathVars:        map[types.Object]bool{},
+		methodSnapshots: map[types.Object]methodKnow{},
+		queryVisited:    in.queryVisited,
 	}
 }
 
@@ -2430,8 +2565,7 @@ func (in *inspector) effectiveMethod() (string, bool) {
 }
 
 func (in *inspector) condReachable(expr ast.Expr) tribool {
-	method, ok := in.effectiveMethod()
-	if expr == nil || !ok {
+	if expr == nil {
 		return triUnknown
 	}
 	expr = unparen(expr)
@@ -2444,7 +2578,11 @@ func (in *inspector) condReachable(expr ast.Expr) tribool {
 			return triOr(in.condReachable(e.X), in.condReachable(e.Y))
 		case e.Op == token.EQL || e.Op == token.NEQ:
 			if m, eq, mok := in.methodEquality(e); mok {
-				if methodBranchTaken(m, eq, method) {
+				candidate, cok := in.methodOperandValue(e)
+				if !cok {
+					return triUnknown
+				}
+				if methodBranchTaken(m, eq, candidate) {
 					return triTrue
 				}
 				return triFalse
@@ -2456,6 +2594,31 @@ func (in *inspector) condReachable(expr ast.Expr) tribool {
 		}
 	}
 	return triUnknown
+}
+
+func (in *inspector) methodOperandValue(e *ast.BinaryExpr) (string, bool) {
+	if e == nil {
+		return "", false
+	}
+	var operand ast.Expr
+	switch {
+	case in.isLiveRequestMethod(e.X) || in.isRequestMethod(e.X):
+		operand = e.X
+	case in.isLiveRequestMethod(e.Y) || in.isRequestMethod(e.Y):
+		operand = e.Y
+	default:
+		return "", false
+	}
+	if in.isLiveRequestMethod(operand) {
+		return in.effectiveMethod()
+	}
+	if k, ok := in.identMethodSnapshot(operand); ok {
+		if k.invalid || !k.known {
+			return "", false
+		}
+		return k.value, true
+	}
+	return in.effectiveMethod()
 }
 
 func (in *inspector) walkCondEffects(expr ast.Expr) {

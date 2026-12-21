@@ -235,7 +235,7 @@ func (p *Program) routesFromGorillaCall(pkg *packages.Package, file *ast.File, c
 
 		for _, method := range methods {
 			scoped := applyMW(p.infoForMethod(pkg, chain.handler, schemas, method, info))
-			params := mergeParams(pathParams, chain.headers)
+			params := mergeParams(append([]Param(nil), pathParams...), chain.headers)
 			params = mergeParams(params, chain.queries)
 			params = mergeParams(params, scoped.params)
 			r := Route{
