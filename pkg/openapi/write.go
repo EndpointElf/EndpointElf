@@ -39,6 +39,9 @@ func WriteDocument(doc *openapi3.T, filename string) error {
 
 // MarshalYAML renders an OpenAPI document with stable key order.
 func MarshalYAML(doc *openapi3.T) ([]byte, error) {
+	if err := checkUnrepresentableEnumNumbers(doc); err != nil {
+		return nil, err
+	}
 	node := documentNode(doc)
 	var buf bytes.Buffer
 	enc := yaml.NewEncoder(&buf)
@@ -600,7 +603,9 @@ func enumValueNode(v any) *yaml.Node {
 			}
 			// yaml.v3 cannot decode !!int outside MinInt64..MaxUint64
 			// ("cannot decode !!float ... as a !!int"). Tag as !!float
-			// with the original digits so reload succeeds as a number.
+			// with the original digits when that is a finite float64 so
+			// reload succeeds as a number. MarshalYAML rejects integers
+			// that cannot be parsed as a finite float64 before encoding.
 			return yamlFloatLiteral(lit)
 		}
 		if f, err := x.Float64(); err == nil {
@@ -680,6 +685,176 @@ func yamlIntegerInRange(s string) bool {
 	}
 	_, err := strconv.ParseUint(s, 10, 64)
 	return err == nil
+}
+
+// checkUnrepresentableEnumNumbers reports whether any serialized enum value
+// is a json.Number integer outside MinInt64..MaxUint64 that is not a finite
+// float64. yaml.v3 cannot decode those literals as !!float.
+func checkUnrepresentableEnumNumbers(doc *openapi3.T) error {
+	if doc == nil {
+		return nil
+	}
+	seen := make(map[*openapi3.Schema]struct{})
+	var err error
+	visit := func(s *openapi3.Schema) {
+		if err != nil || s == nil {
+			return
+		}
+		for _, v := range s.Enum {
+			if e := unrepresentableEnumNumber(v); e != nil {
+				err = e
+				return
+			}
+		}
+	}
+	if doc.Components != nil {
+		for _, ref := range doc.Components.Schemas {
+			walkSchemaRefEnums(ref, seen, visit)
+		}
+		for _, ref := range doc.Components.Parameters {
+			walkParameterEnums(ref, seen, visit)
+		}
+		for _, ref := range doc.Components.Headers {
+			walkHeaderEnums(ref, seen, visit)
+		}
+		for _, ref := range doc.Components.RequestBodies {
+			walkRequestBodyEnums(ref, seen, visit)
+		}
+		for _, ref := range doc.Components.Responses {
+			walkResponseEnums(ref, seen, visit)
+		}
+	}
+	if doc.Paths != nil {
+		for _, item := range doc.Paths.Map() {
+			walkPathItemEnums(item, seen, visit)
+		}
+	}
+	for _, item := range doc.Webhooks {
+		walkPathItemEnums(item, seen, visit)
+	}
+	return err
+}
+
+func unrepresentableEnumNumber(v any) error {
+	n, ok := v.(json.Number)
+	if !ok {
+		return nil
+	}
+	lit := n.String()
+	if !jsonIntegerLiteral(lit) || yamlIntegerInRange(lit) {
+		return nil
+	}
+	f, err := strconv.ParseFloat(lit, 64)
+	if err == nil && !math.IsInf(f, 0) && !math.IsNaN(f) {
+		return nil
+	}
+	if err == nil {
+		err = strconv.ErrRange
+	}
+	return fmt.Errorf("cannot encode enum integer %s as YAML: %w", lit, err)
+}
+
+func walkPathItemEnums(item *openapi3.PathItem, seen map[*openapi3.Schema]struct{}, visit func(*openapi3.Schema)) {
+	if item == nil {
+		return
+	}
+	for _, p := range item.Parameters {
+		walkParameterEnums(p, seen, visit)
+	}
+	for _, method := range []string{"get", "put", "post", "delete", "options", "head", "patch", "trace"} {
+		walkOperationEnums(item.GetOperation(strings.ToUpper(method)), seen, visit)
+	}
+}
+
+func walkOperationEnums(op *openapi3.Operation, seen map[*openapi3.Schema]struct{}, visit func(*openapi3.Schema)) {
+	if op == nil {
+		return
+	}
+	for _, p := range op.Parameters {
+		walkParameterEnums(p, seen, visit)
+	}
+	walkRequestBodyEnums(op.RequestBody, seen, visit)
+	if op.Responses != nil {
+		for _, r := range op.Responses.Map() {
+			walkResponseEnums(r, seen, visit)
+		}
+	}
+}
+
+func walkParameterEnums(ref *openapi3.ParameterRef, seen map[*openapi3.Schema]struct{}, visit func(*openapi3.Schema)) {
+	if ref == nil || ref.Ref != "" || ref.Value == nil {
+		return
+	}
+	walkSchemaRefEnums(ref.Value.Schema, seen, visit)
+	walkContentEnums(ref.Value.Content, seen, visit)
+}
+
+func walkRequestBodyEnums(ref *openapi3.RequestBodyRef, seen map[*openapi3.Schema]struct{}, visit func(*openapi3.Schema)) {
+	if ref == nil || ref.Ref != "" || ref.Value == nil {
+		return
+	}
+	walkContentEnums(ref.Value.Content, seen, visit)
+}
+
+func walkResponseEnums(ref *openapi3.ResponseRef, seen map[*openapi3.Schema]struct{}, visit func(*openapi3.Schema)) {
+	if ref == nil || ref.Ref != "" || ref.Value == nil {
+		return
+	}
+	walkContentEnums(ref.Value.Content, seen, visit)
+	for _, h := range ref.Value.Headers {
+		walkHeaderEnums(h, seen, visit)
+	}
+}
+
+func walkHeaderEnums(ref *openapi3.HeaderRef, seen map[*openapi3.Schema]struct{}, visit func(*openapi3.Schema)) {
+	if ref == nil || ref.Ref != "" || ref.Value == nil {
+		return
+	}
+	walkSchemaRefEnums(ref.Value.Schema, seen, visit)
+	walkContentEnums(ref.Value.Content, seen, visit)
+}
+
+func walkContentEnums(content openapi3.Content, seen map[*openapi3.Schema]struct{}, visit func(*openapi3.Schema)) {
+	for _, mt := range content {
+		if mt != nil {
+			walkSchemaRefEnums(mt.Schema, seen, visit)
+		}
+	}
+}
+
+func walkSchemaRefEnums(ref *openapi3.SchemaRef, seen map[*openapi3.Schema]struct{}, visit func(*openapi3.Schema)) {
+	if ref == nil || ref.Ref != "" || ref.Value == nil {
+		return
+	}
+	walkSchemaEnums(ref.Value, seen, visit)
+}
+
+func walkSchemaEnums(s *openapi3.Schema, seen map[*openapi3.Schema]struct{}, visit func(*openapi3.Schema)) {
+	if s == nil {
+		return
+	}
+	if _, ok := seen[s]; ok {
+		return
+	}
+	seen[s] = struct{}{}
+	visit(s)
+	walkSchemaRefEnums(s.Items, seen, visit)
+	walkSchemaRefEnums(s.Not, seen, visit)
+	for _, r := range s.AllOf {
+		walkSchemaRefEnums(r, seen, visit)
+	}
+	for _, r := range s.AnyOf {
+		walkSchemaRefEnums(r, seen, visit)
+	}
+	for _, r := range s.OneOf {
+		walkSchemaRefEnums(r, seen, visit)
+	}
+	for _, r := range s.Properties {
+		walkSchemaRefEnums(r, seen, visit)
+	}
+	if s.AdditionalProperties.Schema != nil {
+		walkSchemaRefEnums(s.AdditionalProperties.Schema, seen, visit)
+	}
 }
 
 func componentsNode(c *openapi3.Components) *yaml.Node {

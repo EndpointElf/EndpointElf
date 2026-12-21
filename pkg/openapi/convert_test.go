@@ -1680,6 +1680,21 @@ func TestConvert_WrapUnwrappedAnyOfStripsNullWhenDisallowed30(t *testing.T) {
 	})
 }
 
+func TestConvert_WrapUnwrappedAnyOfNullOnlyTypeUnsatisfiable30(t *testing.T) {
+	got, raw := convertComponent(t, &openapi3.Schema{
+		Type: &openapi3.Types{openapi3.TypeNull},
+		Enum: []any{"hello"},
+		AnyOf: openapi3.SchemaRefs{
+			{Value: &openapi3.Schema{Type: &openapi3.Types{"string"}}},
+			{Value: &openapi3.Schema{Type: &openapi3.Types{openapi3.TypeNull}}},
+		},
+	}, Version303)
+	requireValidOpenAPI30Types(t, got)
+	loaded := loadedComponent(t, raw)
+	requireValidOpenAPI30Types(t, loaded)
+	requireVisitJSON(t, loaded, nil, []any{"hello", nil, 1, true, map[string]any{}, []any{}})
+}
+
 func TestWrite_OutOfRangeIntegerEnumReloads30(t *testing.T) {
 	const (
 		overMaxUint64 = "18446744073709551616"
@@ -1703,6 +1718,60 @@ func TestWrite_OutOfRangeIntegerEnumReloads30(t *testing.T) {
 		[]any{json.Number(overMaxUint64), json.Number(belowMinInt64), float64(18446744073709551616), float64(-9223372036854775809)},
 		[]any{float64(0), "x", nil},
 	)
+}
+
+func TestWrite_UnrepresentableIntegerEnumErrors(t *testing.T) {
+	huge := json.Number("1" + strings.Repeat("0", 309))
+	schema := &openapi3.Schema{
+		Type: &openapi3.Types{"number"},
+		Enum: []any{huge},
+	}
+
+	t.Run("component schema", func(t *testing.T) {
+		doc := componentDoc(schema)
+		_, err := MarshalYAML(doc)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), string(huge))
+		require.Contains(t, err.Error(), "YAML")
+	})
+
+	t.Run("parameter schema", func(t *testing.T) {
+		doc := emptyDocument()
+		desc := "OK"
+		doc.Paths.Set("/x", &openapi3.PathItem{
+			Get: &openapi3.Operation{
+				Parameters: openapi3.Parameters{
+					{Value: &openapi3.Parameter{
+						Name: "n",
+						In:   openapi3.ParameterInQuery,
+						Schema: &openapi3.SchemaRef{
+							Value: &openapi3.Schema{
+								Type: &openapi3.Types{"number"},
+								Enum: []any{huge},
+							},
+						},
+					}},
+				},
+				Responses: openapi3.NewResponses(),
+			},
+		})
+		doc.Paths.Value("/x").Get.Responses.Set("200", &openapi3.ResponseRef{
+			Value: &openapi3.Response{Description: &desc},
+		})
+		_, err := MarshalYAML(doc)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), string(huge))
+	})
+
+	t.Run("WriteDocument writes no file", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "out.yaml")
+		err := WriteDocument(componentDoc(schema), path)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), string(huge))
+		_, statErr := os.Stat(path)
+		require.Error(t, statErr)
+		require.True(t, os.IsNotExist(statErr))
+	})
 }
 
 func TestConvert_TypedNullableNotKeepsBindingOnNull31(t *testing.T) {

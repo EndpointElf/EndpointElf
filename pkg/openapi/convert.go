@@ -772,7 +772,13 @@ func wrapUnwrappedAnyOf30(inner *openapi3.SchemaRef, outer *openapi3.Schema, all
 	nonNull.AllOf = append(openapi3.SchemaRefs{inner}, nonNull.AllOf...)
 	if !allowNull && nonNull.Type != nil {
 		nonNullTypes := typesWithoutNull(*nonNull.Type)
-		nonNull.Type = (*openapi3.Types)(&nonNullTypes)
+		if len(nonNullTypes) > 0 {
+			nonNull.Type = (*openapi3.Types)(&nonNullTypes)
+		}
+		// If the outer type was only "null", stripping would leave an empty
+		// type array and the writer would omit the constraint. Keep type
+		// ["null"] so convertTypesTo30 can represent the unsatisfiable
+		// intersection (see representNullType30).
 	}
 	// convertTypesTo30 on the parent does not walk this new branch, so
 	// normalize any copied 3.1 type array before nesting it.
