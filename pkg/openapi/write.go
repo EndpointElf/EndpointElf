@@ -508,6 +508,9 @@ func schemaNode(s *openapi3.Schema) *yaml.Node {
 	if len(s.OneOf) > 0 {
 		put(n, "oneOf", schemaRefsNode(s.OneOf))
 	}
+	if s.Not != nil {
+		put(n, "not", schemaRefNode(s.Not))
+	}
 	return n
 }
 

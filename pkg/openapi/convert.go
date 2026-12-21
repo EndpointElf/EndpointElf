@@ -379,19 +379,51 @@ func convertTypesTo30(s *openapi3.Schema) *openapi3.Schema {
 		s.Type = &openapi3.Types{rest[0]}
 		return s
 	}
-	if len(s.AnyOf) == 0 {
-		s.AnyOf = scalarTypeAnyOf(rest, hadNull)
-	}
+	intersectTypeUnion30(s, scalarTypeAnyOf(rest, hadNull))
 	s.Type = nil
 	return s
 }
 
+// intersectTypeUnion30 keeps a multi-type array as anyOf of scalar types.
+// When the schema already has combinators, the type union is ANDed with them
+// via allOf so neither constraint is dropped.
+func intersectTypeUnion30(s *openapi3.Schema, typeUnion openapi3.SchemaRefs) {
+	if len(s.AnyOf) == 0 && len(s.OneOf) == 0 && len(s.AllOf) == 0 {
+		s.AnyOf = typeUnion
+		return
+	}
+	parts := openapi3.SchemaRefs{
+		{Value: &openapi3.Schema{AnyOf: typeUnion}},
+	}
+	if len(s.AnyOf) > 0 {
+		parts = append(parts, &openapi3.SchemaRef{Value: &openapi3.Schema{AnyOf: s.AnyOf}})
+		s.AnyOf = nil
+	}
+	if len(s.OneOf) > 0 {
+		parts = append(parts, &openapi3.SchemaRef{Value: &openapi3.Schema{OneOf: s.OneOf}})
+		s.OneOf = nil
+	}
+	s.AllOf = append(parts, s.AllOf...)
+}
+
 func representNullType30(s *openapi3.Schema) *openapi3.Schema {
 	s.Type = nil
-	s.Nullable = true
-	if !enumContainsNil(s.Enum) {
-		s.Enum = append(append([]any(nil), s.Enum...), nil)
+	if len(s.Enum) == 0 {
+		s.Nullable = true
+		s.Enum = []any{nil}
+		return s
 	}
+	if enumContainsNil(s.Enum) {
+		s.Nullable = true
+		s.Enum = []any{nil}
+		return s
+	}
+	// type: null AND an enum that does not include null is unsatisfiable.
+	// not: {} is empty to kin-openapi (and {} rejects null in OAS 3.0), so
+	// not of a tautology that includes null is used instead.
+	s.Nullable = false
+	s.Enum = nil
+	s.Not = &openapi3.SchemaRef{Value: &openapi3.Schema{Nullable: true}}
 	return s
 }
 
@@ -443,10 +475,7 @@ func unwrapNullAnyOfRef(s *openapi3.Schema) (*openapi3.SchemaRef, bool) {
 	}
 	if other.Value != nil {
 		val := *other.Value
-		fillSchemaIfUnset(&val, s)
-		val.AnyOf = other.Value.AnyOf
-		val.Nullable = true
-		return &openapi3.SchemaRef{Value: &val}, true
+		return &openapi3.SchemaRef{Value: mergeUnwrappedSchema(&val, s)}, true
 	}
 	return nil, false
 }
@@ -477,10 +506,7 @@ func unwrapNullAnyOfSchema(s *openapi3.Schema) (*openapi3.Schema, bool) {
 	}
 	if len(rest) == 1 && rest[0] != nil && rest[0].Ref == "" && rest[0].Value != nil {
 		inner := *rest[0].Value
-		fillSchemaIfUnset(&inner, s)
-		inner.AnyOf = rest[0].Value.AnyOf
-		inner.Nullable = true
-		return &inner, true
+		return mergeUnwrappedSchema(&inner, s), true
 	}
 	if len(rest) > 0 {
 		out := *s
@@ -491,18 +517,17 @@ func unwrapNullAnyOfSchema(s *openapi3.Schema) (*openapi3.Schema, bool) {
 	return nil, false
 }
 
-// nullableAnyOfBranches sets nullable on each non-ref alternative. $ref
-// branches cannot carry sibling nullable in OpenAPI 3.0, so a null-accepting
-// enum alternative is added when any $ref remains.
+// nullableAnyOfBranches sets nullable on each non-ref alternative and always
+// adds a null-accepting enum alternative. OpenAPI 3.0 nullable does not
+// override enum (or $ref / combinators), so a dedicated null branch is
+// required for the union to keep accepting null.
 func nullableAnyOfBranches(rest openapi3.SchemaRefs) openapi3.SchemaRefs {
 	out := make(openapi3.SchemaRefs, 0, len(rest)+1)
-	hasRef := false
 	for _, r := range rest {
 		if r == nil {
 			continue
 		}
 		if r.Ref != "" {
-			hasRef = true
 			out = append(out, r)
 			continue
 		}
@@ -514,9 +539,7 @@ func nullableAnyOfBranches(rest openapi3.SchemaRefs) openapi3.SchemaRefs {
 		}
 		out = append(out, r)
 	}
-	if hasRef {
-		out = append(out, nullEnumRef30())
-	}
+	out = append(out, nullEnumRef30())
 	return out
 }
 
@@ -616,8 +639,236 @@ func schemaHasSiblings(s *openapi3.Schema) bool {
 	return false
 }
 
+// mergeUnwrappedSchema applies outer (nullable-wrapper) keywords onto inner
+// (the non-null anyOf branch). Additive keywords are unioned. If a constraint
+// would be dropped, both sides are kept via allOf.
+func mergeUnwrappedSchema(inner, outer *openapi3.Schema) *openapi3.Schema {
+	if inner == nil {
+		inner = &openapi3.Schema{}
+	}
+	if outer == nil {
+		inner.Nullable = true
+		return inner
+	}
+	if unwrapConstraintsConflict(inner, outer) {
+		out := *outer
+		out.AnyOf = nil
+		out.Nullable = true
+		innerCopy := *inner
+		out.AllOf = append(openapi3.SchemaRefs{{Value: &innerCopy}}, out.AllOf...)
+		return &out
+	}
+	fillSchemaIfUnset(inner, outer)
+	inner.Nullable = true
+	return inner
+}
+
+// unwrapConstraintsConflict reports whether inner and outer both set the same
+// non-additive constraint in incompatible ways. Required lists and disjoint
+// properties are merged instead of treated as conflicts.
+func unwrapConstraintsConflict(inner, outer *openapi3.Schema) bool {
+	if inner == nil || outer == nil {
+		return false
+	}
+	if propertiesConflict(inner.Properties, outer.Properties) {
+		return true
+	}
+	if typesConflict(inner.Type, outer.Type) {
+		return true
+	}
+	if bothNonEmptyDiffer(inner.Format, outer.Format) || bothNonEmptyDiffer(inner.Pattern, outer.Pattern) {
+		return true
+	}
+	if floatPtrsConflict(inner.Min, outer.Min) || floatPtrsConflict(inner.Max, outer.Max) {
+		return true
+	}
+	if exclusiveConflict(inner.ExclusiveMin, outer.ExclusiveMin) || exclusiveConflict(inner.ExclusiveMax, outer.ExclusiveMax) {
+		return true
+	}
+	if len(inner.Enum) > 0 && len(outer.Enum) > 0 && !enumsEqual(inner.Enum, outer.Enum) {
+		return true
+	}
+	if inner.Items != nil && outer.Items != nil && !schemaRefEqual(inner.Items, outer.Items) {
+		return true
+	}
+	if additionalPropsConflict(inner.AdditionalProperties, outer.AdditionalProperties) {
+		return true
+	}
+	if len(inner.AllOf) > 0 && len(outer.AllOf) > 0 {
+		return true
+	}
+	if len(inner.OneOf) > 0 && len(outer.OneOf) > 0 {
+		return true
+	}
+	if inner.Not != nil && outer.Not != nil {
+		return true
+	}
+	if inner.MinLength > 0 && outer.MinLength > 0 && inner.MinLength != outer.MinLength {
+		return true
+	}
+	if uint64PtrsConflict(inner.MaxLength, outer.MaxLength) {
+		return true
+	}
+	if inner.MinItems > 0 && outer.MinItems > 0 && inner.MinItems != outer.MinItems {
+		return true
+	}
+	if uint64PtrsConflict(inner.MaxItems, outer.MaxItems) {
+		return true
+	}
+	if inner.MinProps > 0 && outer.MinProps > 0 && inner.MinProps != outer.MinProps {
+		return true
+	}
+	if uint64PtrsConflict(inner.MaxProps, outer.MaxProps) {
+		return true
+	}
+	if floatPtrsConflict(inner.MultipleOf, outer.MultipleOf) {
+		return true
+	}
+	return false
+}
+
+func propertiesConflict(a, b openapi3.Schemas) bool {
+	if len(a) == 0 || len(b) == 0 {
+		return false
+	}
+	for k, av := range a {
+		bv, ok := b[k]
+		if !ok {
+			continue
+		}
+		if !schemaRefEqual(av, bv) {
+			return true
+		}
+	}
+	return false
+}
+
+func typesConflict(a, b *openapi3.Types) bool {
+	if a == nil || len(*a) == 0 || b == nil || len(*b) == 0 {
+		return false
+	}
+	if len(*a) != len(*b) {
+		return true
+	}
+	for i := range *a {
+		if (*a)[i] != (*b)[i] {
+			return true
+		}
+	}
+	return false
+}
+
+func bothNonEmptyDiffer(a, b string) bool {
+	return a != "" && b != "" && a != b
+}
+
+func floatPtrsConflict(a, b *float64) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return *a != *b
+}
+
+func uint64PtrsConflict(a, b *uint64) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return *a != *b
+}
+
+func exclusiveConflict(a, b openapi3.ExclusiveBound) bool {
+	if !a.IsSet() || !b.IsSet() {
+		return false
+	}
+	if a.Bool != nil && b.Bool != nil && a.Value == nil && b.Value == nil {
+		return *a.Bool != *b.Bool
+	}
+	if a.Value != nil && b.Value != nil && a.Bool == nil && b.Bool == nil {
+		return *a.Value != *b.Value
+	}
+	return true
+}
+
+func enumsEqual(a, b []any) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func schemaRefEqual(a, b *openapi3.SchemaRef) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	if a.Ref != "" || b.Ref != "" {
+		return a.Ref == b.Ref
+	}
+	return a.Value == b.Value
+}
+
+func additionalPropsConflict(a, b openapi3.AdditionalProperties) bool {
+	aSet := a.Schema != nil || a.Has != nil
+	bSet := b.Schema != nil || b.Has != nil
+	if !aSet || !bSet {
+		return false
+	}
+	if (a.Has == nil) != (b.Has == nil) {
+		return true
+	}
+	if a.Has != nil && *a.Has != *b.Has {
+		return true
+	}
+	return !schemaRefEqual(a.Schema, b.Schema)
+}
+
+func unionRequired(inner, outer []string) []string {
+	if len(inner) == 0 && len(outer) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(inner)+len(outer))
+	out := make([]string, 0, len(inner)+len(outer))
+	for _, r := range inner {
+		if _, ok := seen[r]; ok {
+			continue
+		}
+		seen[r] = struct{}{}
+		out = append(out, r)
+	}
+	for _, r := range outer {
+		if _, ok := seen[r]; ok {
+			continue
+		}
+		seen[r] = struct{}{}
+		out = append(out, r)
+	}
+	return out
+}
+
+func unionProperties(inner, outer openapi3.Schemas) openapi3.Schemas {
+	out := make(openapi3.Schemas, len(inner)+len(outer))
+	for k, v := range inner {
+		out[k] = v
+	}
+	for k, v := range outer {
+		if _, ok := out[k]; ok {
+			continue
+		}
+		out[k] = v
+	}
+	return out
+}
+
 // fillSchemaIfUnset copies keywords from src onto dst when dst does not already
 // set them. AnyOf is not copied (the nullable wrapper's AnyOf must not leak).
+// Required lists and properties maps are unioned so outer constraints are kept.
 func fillSchemaIfUnset(dst, src *openapi3.Schema) {
 	if dst == nil || src == nil {
 		return
@@ -663,10 +914,10 @@ func fillSchemaIfUnset(dst, src *openapi3.Schema) {
 	}
 	if len(dst.Properties) == 0 {
 		dst.Properties = src.Properties
+	} else if len(src.Properties) > 0 {
+		dst.Properties = unionProperties(dst.Properties, src.Properties)
 	}
-	if len(dst.Required) == 0 {
-		dst.Required = src.Required
-	}
+	dst.Required = unionRequired(dst.Required, src.Required)
 	if dst.AdditionalProperties.Schema == nil && dst.AdditionalProperties.Has == nil {
 		if src.AdditionalProperties.Schema != nil || src.AdditionalProperties.Has != nil {
 			dst.AdditionalProperties = src.AdditionalProperties
