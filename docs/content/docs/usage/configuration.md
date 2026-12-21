@@ -14,7 +14,7 @@ baseDocument: existing.yaml
 # Where to write the generated OpenAPI document
 outputPath: api.yaml
 
-# Which detector to run: auto (default), stdlib, gorilla, gin, or chi
+# Which detector to run: auto (default), stdlib, gorilla, gin, chi, or httprouter
 engine: auto
 
 # Directories to skip, relative to the analyzed path (prefixes or globs)

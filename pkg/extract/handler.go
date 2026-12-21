@@ -624,6 +624,10 @@ func (in *inspector) handleCall(call *ast.CallExpr) {
 		return
 	}
 
+	if in.handleHttpRouterCall(call, sc) {
+		return
+	}
+
 	// fmt.Fprint/Fprintf/Fprintln to w → implicit 200
 	if strings.HasPrefix(sc.Name, "Fprint") && (sc.PkgPath == pkgFmt || sc.PkgPath == "") {
 		if len(sc.Args) > 0 && in.isWriterRecv(sc.Args[0]) {

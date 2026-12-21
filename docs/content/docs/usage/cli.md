@@ -20,7 +20,7 @@ If no source directory is given, the current directory is used.
 | `-o, --output` | Output file. Default: `openapi.yaml` |
 | `-b, --base` | Existing OpenAPI file to merge into |
 | `-c, --config` | Path to `endpointelf.yaml` |
-| `--engine` | `auto` (default), `stdlib`, `gorilla`, `gin`, or `chi` |
+| `--engine` | `auto` (default), `stdlib`, `gorilla`, `gin`, `chi`, or `httprouter` |
 | `-v, --verbose` | Verbose logging |
 
 If `--base` is omitted and the output file already exists, that file is used as

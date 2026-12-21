@@ -671,7 +671,7 @@ func (p *Program) serveMuxFromHandlerExprSeen(pkg *packages.Package, expr ast.Ex
 
 func (p *Program) serveMuxFromHandlerFactory(pkg *packages.Package, call *ast.CallExpr, seenObj map[types.Object]bool, depth int) (string, string) {
 	sc := p.resolveCall(pkg, call)
-	if sc.PkgPath == pkgGorillaMux || sc.PkgPath == pkgNetHTTP || sc.PkgPath == pkgGin || isChiPkgPath(sc.PkgPath) {
+	if sc.PkgPath == pkgGorillaMux || sc.PkgPath == pkgNetHTTP || sc.PkgPath == pkgGin || sc.PkgPath == pkgHttpRouter || isChiPkgPath(sc.PkgPath) {
 		return "", ""
 	}
 	obj := p.objectOf(pkg, call.Fun)

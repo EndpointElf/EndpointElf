@@ -8,7 +8,7 @@ import (
 )
 
 // Extract type-checks the Go packages under paths and returns the HTTP routes
-// they register. Engine may be "", "auto", "stdlib", "gorilla", "gin", or "chi".
+// they register. Engine may be "", "auto", "stdlib", "gorilla", "gin", "chi", or "httprouter".
 func Extract(paths []string, opts Options) (*Spec, error) {
 	prog, err := LoadWithOptions(paths, opts)
 	if err != nil {
@@ -24,9 +24,9 @@ func (p *Program) Extract(opts Options) (*Spec, error) {
 		engine = "auto"
 	}
 	switch engine {
-	case "auto", "stdlib", "gorilla", "gin", "chi":
+	case "auto", "stdlib", "gorilla", "gin", "chi", "httprouter":
 	default:
-		return nil, fmt.Errorf("unknown engine %q (want auto, stdlib, gorilla, gin, or chi)", opts.Engine)
+		return nil, fmt.Errorf("unknown engine %q (want auto, stdlib, gorilla, gin, chi, or httprouter)", opts.Engine)
 	}
 
 	p.opts = opts
@@ -56,6 +56,11 @@ func (p *Program) Extract(opts Options) (*Spec, error) {
 	if engine == "auto" || engine == "chi" {
 		if engine == "chi" || p.importsChi() {
 			routes = append(routes, p.detectChi(schemas)...)
+		}
+	}
+	if engine == "auto" || engine == "httprouter" {
+		if engine == "httprouter" || p.importsHttpRouter() {
+			routes = append(routes, p.detectHttpRouter(schemas)...)
 		}
 	}
 
