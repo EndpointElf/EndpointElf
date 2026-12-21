@@ -324,13 +324,13 @@ func localEnvAround(pkg *packages.Package, file *ast.File, pos token.Pos) map[st
 		switch fn := n.(type) {
 		case *ast.FuncDecl:
 			if fn.Body != nil && fn.Pos() <= pos && pos <= fn.End() {
-				for k, v := range localStringEnv(fn) {
+				for k, v := range localStringEnv(fn, pos) {
 					env[k] = v
 				}
 			}
 		case *ast.FuncLit:
 			if fn.Body != nil && fn.Pos() <= pos && pos <= fn.End() {
-				for k, v := range localStringEnv(fn) {
+				for k, v := range localStringEnv(fn, pos) {
 					env[k] = v
 				}
 			}

@@ -69,7 +69,7 @@ func (p *Program) indexStringSources() {
 		p.flagDefaults = make(map[types.Object]string)
 	}
 	if p.varInits == nil {
-		p.varInits = make(map[types.Object]ast.Expr)
+		p.varInits = make(map[types.Object][]varInit)
 	}
 	for _, pkg := range p.pkgs {
 		for _, file := range pkg.Syntax {
@@ -80,6 +80,16 @@ func (p *Program) indexStringSources() {
 				case *ast.ValueSpec:
 					p.indexStringValueSpec(pkg, stmt)
 				}
+				return true
+			})
+		}
+	}
+	// StringVar defaults can reference package variables declared later in
+	// the file. Go initializes those variables before init() runs, so index
+	// every initializer before resolving flag/pflag StringVar defaults.
+	for _, pkg := range p.pkgs {
+		for _, file := range pkg.Syntax {
+			ast.Inspect(file, func(n ast.Node) bool {
 				if call, ok := n.(*ast.CallExpr); ok {
 					p.indexStringVarCall(pkg, call)
 				}
@@ -114,13 +124,52 @@ func (p *Program) indexStringValueSpec(pkg *packages.Package, spec *ast.ValueSpe
 
 func (p *Program) recordStringInit(pkg *packages.Package, lhs ast.Expr, rhs ast.Expr) {
 	obj := p.objectOf(pkg, lhs)
-	if obj == nil || !isStringOrStringPtr(obj.Type()) {
+	if obj == nil {
 		return
 	}
-	p.varInits[obj] = rhs
+	p.varInits[obj] = append(p.varInits[obj], varInit{expr: rhs, pos: lhs.Pos()})
+	if !isStringOrStringPtr(obj.Type()) {
+		return
+	}
 	if s, ok := p.flagDefaultFromExpr(pkg, rhs); ok {
 		p.flagDefaults[obj] = s
 	}
+}
+
+func (p *Program) varInitAt(obj types.Object, at token.Pos) (ast.Expr, bool) {
+	inits := p.varInits[obj]
+	if len(inits) == 0 {
+		return nil, false
+	}
+	if !at.IsValid() {
+		return inits[len(inits)-1].expr, true
+	}
+	var best ast.Expr
+	found := false
+	bestPos := token.NoPos
+	for _, in := range inits {
+		if in.pos < at && (!found || in.pos >= bestPos) {
+			best = in.expr
+			bestPos = in.pos
+			found = true
+		}
+	}
+	if found {
+		return best, true
+	}
+	// Package variables are initialized before init() and main(), so a use
+	// that appears earlier in the file still sees the declaration value.
+	if isPackageLevel(obj) {
+		return inits[0].expr, true
+	}
+	return nil, false
+}
+
+func isPackageLevel(obj types.Object) bool {
+	if obj == nil || obj.Pkg() == nil {
+		return false
+	}
+	return obj.Parent() == obj.Pkg().Scope()
 }
 
 func (p *Program) indexStringVarCall(pkg *packages.Package, call *ast.CallExpr) {

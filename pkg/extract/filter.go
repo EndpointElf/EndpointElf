@@ -1,11 +1,13 @@
 package extract
 
 import (
+	"go/ast"
 	"go/parser"
 	"go/token"
 	"os"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"golang.org/x/tools/go/packages"
@@ -48,11 +50,13 @@ func (p *Program) computeSkipped() map[*packages.Package]bool {
 		if p.relMatch(rel, p.opts.IncludePaths) {
 			continue
 		}
-		if p.relMatch(rel, p.opts.ExcludePaths) {
-			skipped[pkg] = true
+		// Directories passed explicitly on the command line are always analyzed,
+		// even when they also match ExcludePaths.
+		if isRoot {
 			continue
 		}
-		if isRoot {
+		if p.relMatch(rel, p.opts.ExcludePaths) {
+			skipped[pkg] = true
 			continue
 		}
 		if relHasSkipDir(rel) {
@@ -65,7 +69,10 @@ func (p *Program) computeSkipped() map[*packages.Package]bool {
 		}
 		// IncludeTests means test code is in scope, so a helper imported only
 		// by _test.go files is part of the analysis rather than a skip.
-		if !p.opts.IncludeTests && pkg.Name != "main" && testOnly[pkg.PkgPath] {
+		// The test-only heuristic is only safe when this scan can see every
+		// possible importer of pkg within the module; otherwise a production
+		// importer outside the scan root would be invisible.
+		if !p.opts.IncludeTests && pkg.Name != "main" && testOnly[pkg.PkgPath] && p.hasFullImporterVisibility(pkg) {
 			skipped[pkg] = true
 		}
 	}
@@ -157,7 +164,10 @@ func (p *Program) testOnlyImportPaths() map[string]bool {
 			}
 			isTest := strings.HasSuffix(name, "_test.go")
 			for _, spec := range file.Imports {
-				imp := strings.Trim(spec.Path.Value, `"`)
+				imp, ok := importPath(spec)
+				if !ok {
+					continue
+				}
 				if isTest {
 					testImp[imp] = true
 				} else {
@@ -188,7 +198,11 @@ func (p *Program) testOnlyImportPaths() map[string]bool {
 				continue
 			}
 			for _, spec := range f.Imports {
-				testImp[strings.Trim(spec.Path.Value, `"`)] = true
+				imp, ok := importPath(spec)
+				if !ok {
+					continue
+				}
+				testImp[imp] = true
 			}
 		}
 	}
@@ -216,9 +230,89 @@ func packageDir(pkg *packages.Package) string {
 	return filepath.Dir(files[0])
 }
 
-func collectPackageDirs(root string) []string {
+// hasFullImporterVisibility reports whether this scan can see every package
+// that could legally import pkg within its module. The test-only-import
+// heuristic is only applied when that is true.
+func (p *Program) hasFullImporterVisibility(pkg *packages.Package) bool {
+	if pkg == nil {
+		return false
+	}
+	for _, root := range p.roots {
+		if isTestdataPath(root) {
+			return true
+		}
+	}
+	if pkg.Module != nil && pkg.Module.Dir != "" {
+		modDir := filepath.Clean(pkg.Module.Dir)
+		for _, root := range p.roots {
+			if isDirAncestorOrEqual(filepath.Clean(root), modDir) {
+				return true
+			}
+		}
+	}
+	if dir := packageDir(pkg); dir != "" {
+		if parent, ok := internalScopeParent(dir); ok {
+			for _, root := range p.roots {
+				if isDirAncestorOrEqual(filepath.Clean(root), parent) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func isDirAncestorOrEqual(anc, path string) bool {
+	if anc == "" || path == "" {
+		return false
+	}
+	rel, err := filepath.Rel(anc, path)
+	if err != nil {
+		return false
+	}
+	return rel == "." || !strings.HasPrefix(rel, "..")
+}
+
+// internalScopeParent is the directory that contains the innermost "internal"
+// path segment of dir. Go only allows importers under that parent.
+func internalScopeParent(dir string) (string, bool) {
+	dir = filepath.Clean(dir)
+	internalDir := ""
+	for d := dir; ; {
+		if filepath.Base(d) == "internal" {
+			internalDir = d
+			break
+		}
+		next := filepath.Dir(d)
+		if next == d {
+			break
+		}
+		d = next
+	}
+	if internalDir == "" {
+		return "", false
+	}
+	parent := filepath.Dir(internalDir)
+	if parent == "" || parent == internalDir {
+		return "", false
+	}
+	return parent, true
+}
+
+func importPath(spec *ast.ImportSpec) (string, bool) {
+	if spec == nil || spec.Path == nil {
+		return "", false
+	}
+	s, err := strconv.Unquote(spec.Path.Value)
+	if err != nil {
+		return "", false
+	}
+	return s, true
+}
+
+func collectPackageDirs(root string) ([]string, error) {
 	var dirs []string
-	_ = filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -234,10 +328,13 @@ func collectPackageDirs(root string) []string {
 		}
 		return nil
 	})
-	if len(dirs) == 0 {
-		return []string{root}
+	if err != nil {
+		return nil, err
 	}
-	return dirs
+	if len(dirs) == 0 {
+		return []string{root}, nil
+	}
+	return dirs, nil
 }
 
 func hasGoFiles(dir string) bool {

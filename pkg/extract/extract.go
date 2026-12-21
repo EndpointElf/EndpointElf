@@ -32,6 +32,9 @@ func (p *Program) Extract(opts Options) (*Spec, error) {
 	p.opts = opts
 	p.warnings = nil
 	p.skipped = p.computeSkipped()
+	// Middleware collected during a previous Extract can leak onto routes
+	// after a package is excluded. Rebuild from the current package filter.
+	p.routerUses = make(map[string][]gorillaMW)
 
 	schemas := make(map[string]*Schema)
 	var routes []Route

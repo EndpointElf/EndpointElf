@@ -42,7 +42,12 @@ type Program struct {
 	skipped      map[*packages.Package]bool
 	warnings     []string
 	flagDefaults map[types.Object]string
-	varInits     map[types.Object]ast.Expr
+	varInits     map[types.Object][]varInit
+}
+
+type varInit struct {
+	expr ast.Expr
+	pos  token.Pos
 }
 
 type gorillaMW struct {
@@ -142,7 +147,7 @@ func LoadWithOptions(paths []string, opts Options) (*Program, error) {
 		inspectingFactories: make(map[types.Object]bool),
 		opts:                opts,
 		flagDefaults:        make(map[types.Object]string),
-		varInits:            make(map[types.Object]ast.Expr),
+		varInits:            make(map[types.Object][]varInit),
 	}
 	if len(pkgs) > 0 && pkgs[0].Fset != nil {
 		p.fset = pkgs[0].Fset
@@ -263,7 +268,11 @@ func resolveLoadTargets(paths []string) (roots, patterns []string, err error) {
 			// testdata is ignored by go list ./... so load each package dir
 			// explicitly, including subpackages such as e2e helpers.
 			if isTestdataPath(abs) {
-				patterns = append(patterns, collectPackageDirs(abs)...)
+				dirs, walkErr := collectPackageDirs(abs)
+				if walkErr != nil {
+					return nil, nil, fmt.Errorf("walking %s: %w", p, walkErr)
+				}
+				patterns = append(patterns, dirs...)
 			} else {
 				patterns = append(patterns, abs+"/...")
 			}
@@ -630,7 +639,7 @@ func (p *Program) stateFromCall(pkg *packages.Package, call *ast.CallExpr) (obje
 			p.routerParent[id] = recv.routerID
 		}
 		return objectState{kind: kindRouter, prefix: prefix, routerID: id, unresolved: recv.unresolved}, true
-	case (sc.Name == "PathPrefix" || sc.Name == "Path") && len(sc.Args) > 0:
+	case (sc.Name == "PathPrefix" || sc.Name == "Path") && len(sc.Args) > 0 && (sc.PkgPath == pkgGorillaMux || sc.PkgPath == ""):
 		// gorilla concatenates each Path/PathPrefix onto the route template
 		// accumulated so far (including a parent subrouter or PathPrefix).
 		recv, _ := p.stateFromExpr(pkg, sc.RecvExpr)

@@ -266,7 +266,7 @@ func (p *Program) fillGorillaChain(pkg *packages.Package, expr ast.Expr, chain *
 				}
 			}
 			if body != nil {
-				for k, v := range localStringEnv(n) {
+				for k, v := range localStringEnv(n, call.Pos()) {
 					env[k] = v
 				}
 			}
@@ -289,6 +289,9 @@ func (p *Program) fillGorillaChain(pkg *packages.Package, expr ast.Expr, chain *
 			}
 		}
 	case "Path", "PathPrefix":
+		if sc.PkgPath != "" && sc.PkgPath != pkgGorillaMux {
+			break
+		}
 		// Both append. mux.Route.Path/PathPrefix concatenate onto the template
 		// already stored on the route (subrouter prefix or an earlier segment).
 		if s, ok := strArg(0); ok {
@@ -298,6 +301,9 @@ func (p *Program) fillGorillaChain(pkg *packages.Package, expr ast.Expr, chain *
 			chain.pathExpr = sc.Args[0]
 		}
 	case "HandleFunc", "Handle":
+		if sc.PkgPath != "" && sc.PkgPath != pkgGorillaMux {
+			break
+		}
 		// Router.HandleFunc(path, handler) / Router.Handle(path, handler).
 		// The path is appended to any inherited subrouter template.
 		if len(sc.Args) >= 2 {

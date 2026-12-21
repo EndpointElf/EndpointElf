@@ -47,7 +47,7 @@ func (p *Program) evalString(pkg *packages.Package, expr ast.Expr, env map[strin
 	case *ast.Ident:
 		return p.evalIdentString(pkg, e, env, visiting, depth)
 	case *ast.SelectorExpr:
-		return p.evalObjectString(pkg, p.objectOf(pkg, e), env, visiting, depth)
+		return p.evalObjectString(pkg, p.objectOf(pkg, e), env, visiting, depth, e.Sel.Pos())
 	case *ast.BinaryExpr:
 		if e.Op == token.ADD {
 			left, ok1 := p.evalString(pkg, e.X, env, visiting, depth+1)
@@ -71,27 +71,36 @@ func (p *Program) evalString(pkg *packages.Package, expr ast.Expr, env map[strin
 }
 
 func (p *Program) evalIdentString(pkg *packages.Package, id *ast.Ident, env map[string]string, visiting map[types.Object]bool, depth int) (string, bool) {
-	if env != nil {
-		if s, ok := env[id.Name]; ok {
-			return s, true
+	if pkg == nil || pkg.TypesInfo == nil {
+		if env != nil {
+			if s, ok := env[id.Name]; ok {
+				return s, true
+			}
 		}
+		return "", false
 	}
 	obj := pkg.TypesInfo.ObjectOf(id)
-	return p.evalObjectString(pkg, obj, env, visiting, depth)
+	return p.evalObjectString(pkg, obj, env, visiting, depth, id.Pos())
 }
 
-func (p *Program) evalObjectString(pkg *packages.Package, obj types.Object, env map[string]string, visiting map[types.Object]bool, depth int) (string, bool) {
+func (p *Program) evalObjectString(pkg *packages.Package, obj types.Object, env map[string]string, visiting map[types.Object]bool, depth int, at token.Pos) (string, bool) {
 	if obj == nil {
 		return "", false
 	}
 	if c, ok := obj.(*types.Const); ok && c.Val().Kind() == constant.String {
 		return constant.StringVal(c.Val()), true
 	}
-	if s, ok := p.flagDefaults[obj]; ok {
-		return s, true
-	}
-	rhs, ok := p.varInits[obj]
-	if !ok {
+	pkgLevel := isPackageLevel(obj)
+	rhs, hasInit := p.varInitAt(obj, at)
+	if !hasInit {
+		if s, ok := p.flagDefaults[obj]; ok {
+			return s, true
+		}
+		if !pkgLevel && env != nil {
+			if s, ok := env[obj.Name()]; ok {
+				return s, true
+			}
+		}
 		return "", false
 	}
 	if visiting == nil {
@@ -105,7 +114,11 @@ func (p *Program) evalObjectString(pkg *packages.Package, obj types.Object, env 
 	if op := p.pkgOf(obj); op != nil {
 		initPkg = op
 	}
-	s, ok := p.evalString(initPkg, rhs, nil, visiting, depth+1)
+	initEnv := env
+	if pkgLevel {
+		initEnv = nil
+	}
+	s, ok := p.evalString(initPkg, rhs, initEnv, visiting, depth+1)
 	delete(visiting, obj)
 	return s, ok
 }
@@ -269,13 +282,14 @@ func (p *Program) kingpinDefault(pkg *packages.Package, call *ast.CallExpr, env 
 		seenDefault bool
 		defaultOK   = true
 		sawKingpin  bool
+		seenObj     = map[types.Object]bool{}
 	)
-	for call != nil {
+	for n := 0; call != nil && n < 32; n++ {
 		sc := p.resolveCall(pkg, call)
 		if isKingpinPkg(sc.PkgPath) {
 			sawKingpin = true
 		}
-		if sc.Name == "Default" {
+		if sc.Name == "Default" && !seenDefault {
 			seenDefault = true
 			if len(sc.Args) < 1 {
 				defaultOK = false
@@ -286,8 +300,36 @@ func (p *Program) kingpinDefault(pkg *packages.Package, call *ast.CallExpr, env 
 			}
 		}
 		recv := unparen(sc.RecvExpr)
-		next, ok := recv.(*ast.CallExpr)
+		if next, ok := recv.(*ast.CallExpr); ok {
+			call = next
+			continue
+		}
+		obj := p.objectOf(pkg, recv)
+		if obj == nil {
+			break
+		}
+		if _, isPkg := obj.(*types.PkgName); isPkg {
+			break
+		}
+		if seenObj[obj] {
+			if !seenDefault {
+				return "", false
+			}
+			break
+		}
+		seenObj[obj] = true
+		rhs, ok := p.varInitAt(obj, recv.Pos())
 		if !ok {
+			if _, isVar := obj.(*types.Var); isVar && !seenDefault {
+				return "", false
+			}
+			break
+		}
+		next, ok := unparen(rhs).(*ast.CallExpr)
+		if !ok {
+			if _, isVar := obj.(*types.Var); isVar && !seenDefault {
+				return "", false
+			}
 			break
 		}
 		call = next
@@ -339,7 +381,7 @@ func (p *Program) evalHelperStringCall(pkg *packages.Package, call *ast.CallExpr
 	visiting[fn] = true
 	defer delete(visiting, fn)
 
-	newEnv := copyEnv(env)
+	newEnv := make(map[string]string)
 	var names []string
 	if decl.Type != nil && decl.Type.Params != nil {
 		for _, field := range decl.Type.Params.List {
@@ -408,14 +450,6 @@ func forEachTopReturn(body *ast.BlockStmt, fn func(*ast.ReturnStmt)) {
 	})
 }
 
-func copyEnv(env map[string]string) map[string]string {
-	out := make(map[string]string, len(env)+4)
-	for k, v := range env {
-		out[k] = v
-	}
-	return out
-}
-
 func (p *Program) callIs(pkg *packages.Package, call *ast.CallExpr, sc staticCall, pkgPath, name string) bool {
 	if sc.Name != name {
 		return false
@@ -433,7 +467,7 @@ func (p *Program) callIs(pkg *packages.Package, call *ast.CallExpr, sc staticCal
 	return p.isPkgName(pkg, sel.X, pkgPath)
 }
 
-func localStringEnv(fn ast.Node) map[string]string {
+func localStringEnv(fn ast.Node, before token.Pos) map[string]string {
 	env := make(map[string]string)
 	var body *ast.BlockStmt
 	switch n := fn.(type) {
@@ -446,6 +480,9 @@ func localStringEnv(fn ast.Node) map[string]string {
 		return env
 	}
 	ast.Inspect(body, func(n ast.Node) bool {
+		if n != nil && before.IsValid() && n.Pos() >= before {
+			return false
+		}
 		switch stmt := n.(type) {
 		case *ast.AssignStmt:
 			for i, lhs := range stmt.Lhs {

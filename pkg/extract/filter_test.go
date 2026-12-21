@@ -1,6 +1,9 @@
 package extract
 
 import (
+	"go/ast"
+	"go/token"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -56,6 +59,38 @@ func TestSkipPackageName(t *testing.T) {
 	require.True(t, skipPackageName("testing", false))
 	require.False(t, skipPackageName("main", false))
 	require.False(t, skipPackageName("api", false))
+}
+
+func TestImportPathUnquote(t *testing.T) {
+	t.Parallel()
+	quoted, ok := importPath(&ast.ImportSpec{Path: &ast.BasicLit{Kind: token.STRING, Value: `"example.com/a"`}})
+	require.True(t, ok)
+	require.Equal(t, "example.com/a", quoted)
+	raw, ok := importPath(&ast.ImportSpec{Path: &ast.BasicLit{Kind: token.STRING, Value: "`example.com/b`"}})
+	require.True(t, ok)
+	require.Equal(t, "example.com/b", raw)
+}
+
+func TestInternalScopeParent(t *testing.T) {
+	t.Parallel()
+	parent, ok := internalScopeParent(filepath.Join("/mod", "svc", "internal", "helper"))
+	require.True(t, ok)
+	require.Equal(t, filepath.Join("/mod", "svc"), parent)
+	_, ok = internalScopeParent(filepath.Join("/mod", "svc", "lib"))
+	require.False(t, ok)
+}
+
+func TestCollectPackageDirsPropagatesWalkError(t *testing.T) {
+	root := t.TempDir()
+	hidden := filepath.Join(root, "hidden")
+	require.NoError(t, os.Mkdir(hidden, 0o755))
+	require.NoError(t, os.Chmod(hidden, 0))
+	t.Cleanup(func() { _ = os.Chmod(hidden, 0o755) })
+	if _, err := os.ReadDir(hidden); err == nil {
+		t.Skip("directory still readable after chmod 000")
+	}
+	_, err := collectPackageDirs(root)
+	require.Error(t, err)
 }
 
 func TestRelMatch(t *testing.T) {
