@@ -89,9 +89,15 @@ func TestGorillaPrefixMatch(t *testing.T) {
 		{"/outside", "/api/{tenant}", "", false},
 		{"/outside", "/api/{tenant}/", "", false},
 		{"/api/acme/ping", "/api/{tenant:[a-z]+}", "/api/{tenant:[a-z]+}/ping", true},
+		{"/api/123/ping", "/api/{tenant:[a-z]+}", "", false},
+		{"/api/42/ping", "/api/{id:[0-9]+}", "/api/{id:[0-9]+}/ping", true},
+		{"/api/abc/ping", "/api/{id:[0-9]+}", "", false},
+		{"/api/acme/ping", "/api/{tenant:[}", "/api/{tenant:[}/ping", true},
 		{"/join/acme/ping", "/join/{tenant}", "/join/{tenant}/ping", true},
 		{"/api/", "/api/{tenant}", "", false},
 		{"/api/acme", "/api/{tenant}", "/api/{tenant}", true},
+		{"/api/acme/", "/api/{tenant}", "/api/{tenant}/", true},
+		{"/ok/acme/", "/ok/{tenant}/", "/ok/{tenant}/", true},
 	}
 	for _, tc := range cases {
 		got, ok := gorillaPrefixMatch(tc.public, tc.tmpl)

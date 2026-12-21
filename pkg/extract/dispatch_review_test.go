@@ -1308,6 +1308,10 @@ func TestExtract_GorillaParameterizedPathPrefixDispatch(t *testing.T) {
 	require.True(t, hasStatus(got["GET /api/{tenant}/ping"], http.StatusAccepted))
 	require.True(t, hasParam(got["GET /api/{tenant}/ping"], extract.InPath, "tenant"))
 
+	require.Contains(t, got, "GET /api/{tenant}/")
+	require.True(t, hasStatus(got["GET /api/{tenant}/"], http.StatusNoContent))
+	require.True(t, hasParam(got["GET /api/{tenant}/"], extract.InPath, "tenant"))
+
 	require.Contains(t, got, "GET /ok/{tenant}/inside")
 	require.True(t, hasStatus(got["GET /ok/{tenant}/inside"], http.StatusCreated))
 	require.True(t, hasParam(got["GET /ok/{tenant}/inside"], extract.InPath, "tenant"))
@@ -1508,4 +1512,148 @@ func handler(w http.ResponseWriter, r *http.Request) {
 	require.Contains(t, got, "POST /x")
 	require.False(t, hasStatus(got["POST /x"], http.StatusCreated))
 	require.True(t, hasStatus(got["POST /x"], http.StatusNoContent))
+}
+
+func TestExtract_GorillaPathPrefixRegexConstraint(t *testing.T) {
+	spec := mustExtract(t, "gorilla/dispatchregexprefix", extract.Options{Engine: "gorilla"})
+	got := indexRoutes(spec)
+	require.Contains(t, got, "GET /api/{tenant}/ping")
+	require.True(t, hasStatus(got["GET /api/{tenant}/ping"], http.StatusAccepted))
+	require.True(t, hasParam(got["GET /api/{tenant}/ping"], extract.InPath, "tenant"))
+	require.False(t, hasStatus(got["GET /api/{tenant}/ping"], http.StatusOK))
+	require.NotContains(t, got, "GET /api/123/ping")
+	require.NotContains(t, got, "GET /api/acme/ping")
+}
+
+func TestExtract_DispatchFollowContradictoryPositiveAND(t *testing.T) {
+	spec := extractStdlibSrc(t, `package main
+import "net/http"
+func main() { http.HandleFunc("/", dispatch) }
+func dispatch(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet && r.Method == http.MethodPost {
+		v1(w, r)
+	}
+}
+func v1(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/v1" {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	http.NotFound(w, r)
+}
+`)
+	got := indexRoutes(spec)
+	require.NotContains(t, got, "GET /v1")
+	require.NotContains(t, got, "POST /v1")
+}
+
+func TestExtract_DispatchContradictoryPositiveANDBody(t *testing.T) {
+	spec := extractStdlibSrc(t, `package main
+import "net/http"
+func main() { http.HandleFunc("/", dispatch) }
+func dispatch(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet && r.Method == http.MethodPost {
+		if r.URL.Path == "/v1" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		http.NotFound(w, r)
+	}
+}
+`)
+	got := indexRoutes(spec)
+	require.NotContains(t, got, "GET /v1")
+	require.NotContains(t, got, "POST /v1")
+}
+
+func TestExtract_DispatchFollowContradictoryORReachableGET(t *testing.T) {
+	spec := extractStdlibSrc(t, `package main
+import "net/http"
+func main() { http.HandleFunc("/", dispatch) }
+func dispatch(w http.ResponseWriter, r *http.Request) {
+	if (r.Method == http.MethodGet && r.Method == http.MethodPost) || r.Method == http.MethodGet {
+		v1(w, r)
+	}
+}
+func v1(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/v1" {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	http.NotFound(w, r)
+}
+`)
+	got := indexRoutes(spec)
+	require.Contains(t, got, "GET /v1")
+	require.NotContains(t, got, "POST /v1")
+	require.True(t, hasStatus(got["GET /v1"], http.StatusOK))
+}
+
+func TestExtract_DispatchContradictoryORReachableGETBody(t *testing.T) {
+	spec := extractStdlibSrc(t, `package main
+import "net/http"
+func main() { http.HandleFunc("/", dispatch) }
+func dispatch(w http.ResponseWriter, r *http.Request) {
+	if (r.Method == http.MethodGet && r.Method == http.MethodPost) || r.Method == http.MethodGet {
+		if r.URL.Path == "/v1" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		http.NotFound(w, r)
+	}
+}
+`)
+	got := indexRoutes(spec)
+	require.Contains(t, got, "GET /v1")
+	require.NotContains(t, got, "POST /v1")
+	require.True(t, hasStatus(got["GET /v1"], http.StatusOK))
+}
+
+func TestExtract_DispatchFollowPositiveGETUnchanged(t *testing.T) {
+	spec := extractStdlibSrc(t, `package main
+import "net/http"
+func main() { http.HandleFunc("/", dispatch) }
+func dispatch(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		v1(w, r)
+	}
+}
+func v1(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/v1" {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	http.NotFound(w, r)
+}
+`)
+	got := indexRoutes(spec)
+	require.Contains(t, got, "GET /v1")
+	require.NotContains(t, got, "POST /v1")
+	require.True(t, hasStatus(got["GET /v1"], http.StatusOK))
+}
+
+func TestExtract_DispatchFollowMethodReassignment(t *testing.T) {
+	spec := extractStdlibSrc(t, `package main
+import "net/http"
+func main() { http.HandleFunc("/", dispatch) }
+func dispatch(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		r.Method = http.MethodPost
+		if r.Method == http.MethodPost {
+			child(w, r)
+		}
+	}
+}
+func child(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/ping" {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	http.NotFound(w, r)
+}
+`)
+	got := indexRoutes(spec)
+	require.Contains(t, got, "GET /ping")
+	require.NotContains(t, got, "POST /ping")
+	require.True(t, hasStatus(got["GET /ping"], http.StatusOK))
 }

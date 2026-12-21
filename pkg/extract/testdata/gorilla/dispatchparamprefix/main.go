@@ -20,6 +20,10 @@ func dispatchTenant(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		return
 	}
+	if r.URL.Path == "/api/acme/" {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
 	if r.URL.Path == "/api/acme/ping" {
 		w.WriteHeader(http.StatusAccepted)
 		return
