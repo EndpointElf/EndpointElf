@@ -3,15 +3,18 @@ package openapi
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/EndpointElf/EndpointElf/pkg/extract"
 	"github.com/getkin/kin-openapi/openapi3"
 	"github.com/stretchr/testify/require"
+	"gopkg.in/yaml.v3"
 )
 
 func TestConvert_NullableLocationsTo31(t *testing.T) {
@@ -63,8 +66,22 @@ func TestConvert_31RoundTripTo30(t *testing.T) {
 	user := doc30.Components.Schemas["User"].Value
 	require.True(t, user.Properties["name"].Value.Nullable)
 	require.True(t, user.Properties["name"].Value.Type.Is("string"))
-	require.Equal(t, "#/components/schemas/Profile", user.Properties["profile"].Ref)
-	require.True(t, user.Properties["profile"].Value.Nullable)
+	profile := user.Properties["profile"]
+	require.Empty(t, profile.Ref)
+	require.Len(t, profile.Value.AnyOf, 2)
+	require.Equal(t, "#/components/schemas/Profile", profile.Value.AnyOf[0].Ref)
+	require.True(t, isNullSchemaRef(profile.Value.AnyOf[1]))
+	requireValidOpenAPI30Types(t, user)
+
+	loaded, err := openapi3.NewLoader().LoadFromData(raw)
+	require.NoError(t, err)
+	require.NoError(t, loaded.Validate(context.Background()))
+	loadedProfile := loaded.Components.Schemas["User"].Value.Properties["profile"].Value
+	require.NotNil(t, loadedProfile.AnyOf[0].Value, "reloaded $ref must resolve")
+	requireVisitJSON(t, loadedProfile,
+		[]any{map[string]any{}, map[string]any{"bio": "x"}, nil},
+		[]any{"x", true, float64(1)},
+	)
 }
 
 func TestConvert_ExclusiveBounds(t *testing.T) {
@@ -1286,6 +1303,551 @@ func TestWrite_EnumValueTypesAndOrder(t *testing.T) {
 	require.Less(t, onePointFive, nullVal)
 	require.Less(t, nullVal, three)
 	require.Less(t, three, quotedNull)
+}
+
+func TestConvert_MultiTypeOuterAnyOfNullNormalizesNestedType30(t *testing.T) {
+	t.Run("type array without null", func(t *testing.T) {
+		got, raw := convertComponent(t, &openapi3.Schema{
+			Type: &openapi3.Types{"string", "integer"},
+			AnyOf: openapi3.SchemaRefs{
+				{Value: &openapi3.Schema{Type: &openapi3.Types{"string"}}},
+				{Value: &openapi3.Schema{Type: &openapi3.Types{openapi3.TypeNull}}},
+			},
+		}, Version303)
+		requireValidOpenAPI30Types(t, got)
+		loaded := loadedComponent(t, raw)
+		requireValidOpenAPI30Types(t, loaded)
+		// Outer [string, integer] is intersected with the remaining {type: string} branch.
+		requireVisitJSON(t, loaded, []any{"a"}, []any{true, float64(1), nil})
+	})
+	t.Run("type array includes null nests the converted union", func(t *testing.T) {
+		got, raw := convertComponent(t, &openapi3.Schema{
+			Type: &openapi3.Types{"string", "integer", openapi3.TypeNull},
+			AnyOf: openapi3.SchemaRefs{
+				{Value: &openapi3.Schema{Type: &openapi3.Types{"string"}}},
+				{Value: &openapi3.Schema{Type: &openapi3.Types{openapi3.TypeNull}}},
+			},
+		}, Version303)
+		requireValidOpenAPI30Types(t, got)
+		loaded := loadedComponent(t, raw)
+		requireValidOpenAPI30Types(t, loaded)
+		requireVisitJSON(t, loaded, []any{"a", nil}, []any{true, float64(1)})
+	})
+}
+
+func TestConvert_CompositeEnumEqualsDoesNotPanic30(t *testing.T) {
+	t.Run("equal object enum", func(t *testing.T) {
+		entry := map[string]any{"id": 1}
+		got, raw := convertComponent(t, &openapi3.Schema{
+			Enum: []any{entry},
+			AnyOf: openapi3.SchemaRefs{
+				{Value: &openapi3.Schema{
+					Type: &openapi3.Types{"object"},
+					Enum: []any{map[string]any{"id": 1}},
+				}},
+				{Value: &openapi3.Schema{Type: &openapi3.Types{openapi3.TypeNull}}},
+			},
+		}, Version303)
+		requireValidOpenAPI30Types(t, got)
+		loaded := loadedComponent(t, raw)
+		requireVisitJSON(t, loaded,
+			[]any{map[string]any{"id": float64(1)}},
+			[]any{map[string]any{"id": float64(2)}, "x", nil},
+		)
+	})
+	t.Run("differing object enum", func(t *testing.T) {
+		got, raw := convertComponent(t, &openapi3.Schema{
+			Enum: []any{map[string]any{"id": 1}},
+			AnyOf: openapi3.SchemaRefs{
+				{Value: &openapi3.Schema{
+					Type: &openapi3.Types{"object"},
+					Enum: []any{map[string]any{"id": 2}},
+				}},
+				{Value: &openapi3.Schema{Type: &openapi3.Types{openapi3.TypeNull}}},
+			},
+		}, Version303)
+		requireValidOpenAPI30Types(t, got)
+		loaded := loadedComponent(t, raw)
+		require.Error(t, loaded.VisitJSON(map[string]any{"id": float64(1)}))
+		require.Error(t, loaded.VisitJSON(map[string]any{"id": float64(2)}))
+	})
+	t.Run("equal array enum", func(t *testing.T) {
+		got, raw := convertComponent(t, &openapi3.Schema{
+			Enum: []any{[]any{1, 2}},
+			AnyOf: openapi3.SchemaRefs{
+				{Value: &openapi3.Schema{
+					Type:  &openapi3.Types{"array"},
+					Items: &openapi3.SchemaRef{Value: &openapi3.Schema{Type: &openapi3.Types{"integer"}}},
+					Enum:  []any{[]any{1, 2}},
+				}},
+				{Value: &openapi3.Schema{Type: &openapi3.Types{openapi3.TypeNull}}},
+			},
+		}, Version303)
+		requireValidOpenAPI30Types(t, got)
+		loaded := loadedComponent(t, raw)
+		requireVisitJSON(t, loaded,
+			[]any{[]any{float64(1), float64(2)}},
+			[]any{[]any{float64(1)}, "x", nil},
+		)
+	})
+	t.Run("differing array enum", func(t *testing.T) {
+		got, raw := convertComponent(t, &openapi3.Schema{
+			Enum: []any{[]any{1, 2}},
+			AnyOf: openapi3.SchemaRefs{
+				{Value: &openapi3.Schema{
+					Type:  &openapi3.Types{"array"},
+					Items: &openapi3.SchemaRef{Value: &openapi3.Schema{Type: &openapi3.Types{"integer"}}},
+					Enum:  []any{[]any{3, 4}},
+				}},
+				{Value: &openapi3.Schema{Type: &openapi3.Types{openapi3.TypeNull}}},
+			},
+		}, Version303)
+		requireValidOpenAPI30Types(t, got)
+		loaded := loadedComponent(t, raw)
+		require.Error(t, loaded.VisitJSON([]any{float64(1), float64(2)}))
+		require.Error(t, loaded.VisitJSON([]any{float64(3), float64(4)}))
+	})
+}
+
+func TestWrite_NotPreservesMinLength30(t *testing.T) {
+	got, raw := convertComponent(t, &openapi3.Schema{
+		Type: &openapi3.Types{"string"},
+		Not: &openapi3.SchemaRef{Value: &openapi3.Schema{
+			Type:      &openapi3.Types{"string"},
+			MinLength: 1,
+		}},
+	}, Version303)
+	requireValidOpenAPI30Types(t, got)
+	require.Contains(t, string(raw), "minLength: 1")
+	loaded := loadedComponent(t, raw)
+	requireVisitJSON(t, loaded, []any{""}, []any{"a"})
+}
+
+func TestWrite_SchemaValidationKeywords30(t *testing.T) {
+	maxLen := uint64(10)
+	maxItems := uint64(4)
+	maxProps := uint64(3)
+	multiple := 2.0
+	got, raw := convertComponent(t, &openapi3.Schema{
+		Title:       "Limits",
+		Type:        &openapi3.Types{"object"},
+		MinLength:   1,
+		MaxLength:   &maxLen,
+		MultipleOf:  &multiple,
+		MinItems:    2,
+		MaxItems:    &maxItems,
+		UniqueItems: true,
+		MinProps:    1,
+		MaxProps:    &maxProps,
+		Properties: openapi3.Schemas{
+			"n": {Value: &openapi3.Schema{Type: &openapi3.Types{"integer"}}},
+		},
+	}, Version303)
+	requireValidOpenAPI30Types(t, got)
+	text := string(raw)
+	for _, want := range []string{
+		"title: Limits",
+		"minLength: 1",
+		"maxLength: 10",
+		"multipleOf: 2",
+		"minItems: 2",
+		"maxItems: 4",
+		"uniqueItems: true",
+		"minProperties: 1",
+		"maxProperties: 3",
+	} {
+		require.Contains(t, text, want)
+	}
+	loaded := loadedComponent(t, raw)
+	requireVisitJSON(t, loaded,
+		[]any{map[string]any{"n": float64(1)}},
+		[]any{map[string]any{}, "x"},
+	)
+}
+
+func TestConvert_TypedAllOfRefKeepsNullUnion30(t *testing.T) {
+	doc := componentDoc(&openapi3.Schema{
+		AnyOf: openapi3.SchemaRefs{
+			{Value: &openapi3.Schema{
+				Type:  &openapi3.Types{"string"},
+				AllOf: openapi3.SchemaRefs{{Ref: "#/components/schemas/Code"}},
+			}},
+			{Value: &openapi3.Schema{Type: &openapi3.Types{openapi3.TypeNull}}},
+		},
+	})
+	doc.Components.Schemas["Code"] = &openapi3.SchemaRef{Value: &openapi3.Schema{
+		Type: &openapi3.Types{"string"},
+	}}
+	got := convertDocument(doc, Version303)
+	raw, err := MarshalYAML(got)
+	require.NoError(t, err)
+	s := got.Components.Schemas["S"].Value
+	requireValidOpenAPI30Types(t, s)
+	require.Len(t, s.AnyOf, 2)
+	require.True(t, isNullSchemaRef(s.AnyOf[1]))
+	loaded := loadedComponent(t, raw)
+	requireVisitJSON(t, loaded, []any{"a", nil}, []any{float64(1), true})
+}
+
+func TestConvert_EnumExcludingNullKeepsNullUnion30(t *testing.T) {
+	got, raw := convertComponent(t, &openapi3.Schema{
+		AnyOf: openapi3.SchemaRefs{
+			{Value: &openapi3.Schema{Type: &openapi3.Types{"string"}, Enum: []any{"a"}}},
+			{Value: &openapi3.Schema{Type: &openapi3.Types{openapi3.TypeNull}}},
+		},
+	}, Version303)
+	requireValidOpenAPI30Types(t, got)
+	require.Len(t, got.AnyOf, 2)
+	require.True(t, isNullSchemaRef(got.AnyOf[1]))
+	loaded := loadedComponent(t, raw)
+	requireVisitJSON(t, loaded, []any{"a", nil}, []any{"b", float64(1)})
+}
+
+func TestWrite_IntegerEnumPreservesLargeValues30(t *testing.T) {
+	const (
+		beyondFloat = int64(9007199254740993)
+		maxUint64   = uint64(18446744073709551615)
+	)
+	got, raw := convertComponent(t, &openapi3.Schema{
+		Type: &openapi3.Types{"integer"},
+		Enum: []any{beyondFloat, maxUint64},
+	}, Version303)
+	requireValidOpenAPI30Types(t, got)
+	text := string(raw)
+	require.Contains(t, text, "9007199254740993")
+	require.NotContains(t, text, "9007199254740992")
+	require.Contains(t, text, "18446744073709551615")
+	loaded := loadedComponent(t, raw)
+	requireValidOpenAPI30Types(t, loaded)
+	var decoded struct {
+		Components struct {
+			Schemas map[string]struct {
+				Enum []any `yaml:"enum"`
+			} `yaml:"schemas"`
+		} `yaml:"components"`
+	}
+	require.NoError(t, yaml.Unmarshal(raw, &decoded))
+	enum := decoded.Components.Schemas["S"].Enum
+	require.Len(t, enum, 2)
+	require.Equal(t, "9007199254740993", enumNumberLiteral(enum[0]))
+	require.Equal(t, "18446744073709551615", enumNumberLiteral(enum[1]))
+	requireVisitJSON(t, loaded,
+		[]any{json.Number("9007199254740993"), json.Number("18446744073709551615")},
+		[]any{float64(0), "x"},
+	)
+}
+
+func TestConvert_BareRefNullAnyOfKeepsNullability30(t *testing.T) {
+	doc := componentDoc(&openapi3.Schema{
+		AnyOf: openapi3.SchemaRefs{
+			{Ref: "#/components/schemas/Foo"},
+			{Value: &openapi3.Schema{Type: &openapi3.Types{openapi3.TypeNull}}},
+		},
+	})
+	doc.Components.Schemas["Foo"] = &openapi3.SchemaRef{Value: &openapi3.Schema{
+		Type:     &openapi3.Types{"object"},
+		Required: []string{"id"},
+		Properties: openapi3.Schemas{
+			"id": {Value: &openapi3.Schema{Type: &openapi3.Types{"integer"}}},
+		},
+	}}
+	got := convertDocument(doc, Version303)
+	raw, err := MarshalYAML(got)
+	require.NoError(t, err)
+	s := got.Components.Schemas["S"].Value
+	requireValidOpenAPI30Types(t, s)
+	require.Empty(t, got.Components.Schemas["S"].Ref)
+	require.Len(t, s.AnyOf, 2)
+	require.Equal(t, "#/components/schemas/Foo", s.AnyOf[0].Ref)
+	require.True(t, isNullSchemaRef(s.AnyOf[1]))
+	loaded := loadedComponent(t, raw)
+	require.NotNil(t, loaded.AnyOf[0].Value, "reloaded $ref must resolve")
+	requireVisitJSON(t, loaded,
+		[]any{map[string]any{"id": float64(1)}, nil},
+		[]any{map[string]any{}, "x", float64(1)},
+	)
+}
+
+func TestConvert_InheritedTypeArrayCombinatorNormalizes30(t *testing.T) {
+	got, raw := convertComponent(t, &openapi3.Schema{
+		Type: &openapi3.Types{"string", openapi3.TypeNull},
+		AnyOf: openapi3.SchemaRefs{
+			{Value: &openapi3.Schema{
+				OneOf: openapi3.SchemaRefs{
+					{Value: &openapi3.Schema{Type: &openapi3.Types{"string"}, Enum: []any{"a"}}},
+					{Value: &openapi3.Schema{Type: &openapi3.Types{"string"}, Enum: []any{"b"}}},
+				},
+			}},
+			{Value: &openapi3.Schema{Type: &openapi3.Types{openapi3.TypeNull}}},
+		},
+	}, Version303)
+	requireValidOpenAPI30Types(t, got)
+	loaded := loadedComponent(t, raw)
+	requireValidOpenAPI30Types(t, loaded)
+	requireVisitJSON(t, loaded, []any{"a", "b", nil}, []any{"c", float64(1), true})
+}
+
+func TestConvert_OuterCombinatorsStayOutsideNullableUnion30(t *testing.T) {
+	t.Run("allOf type string rejects null", func(t *testing.T) {
+		got, raw := convertComponent(t, &openapi3.Schema{
+			AllOf: openapi3.SchemaRefs{
+				{Value: &openapi3.Schema{Type: &openapi3.Types{"string"}}},
+			},
+			AnyOf: openapi3.SchemaRefs{
+				{Value: &openapi3.Schema{Type: &openapi3.Types{"string"}}},
+				{Value: &openapi3.Schema{Type: &openapi3.Types{openapi3.TypeNull}}},
+			},
+		}, Version303)
+		requireValidOpenAPI30Types(t, got)
+		loaded := loadedComponent(t, raw)
+		requireValidOpenAPI30Types(t, loaded)
+		requireVisitJSON(t, loaded, []any{"hello"}, []any{nil, float64(1), true})
+	})
+	t.Run("oneOf type string rejects null", func(t *testing.T) {
+		got, raw := convertComponent(t, &openapi3.Schema{
+			OneOf: openapi3.SchemaRefs{
+				{Value: &openapi3.Schema{Type: &openapi3.Types{"string"}}},
+			},
+			AnyOf: openapi3.SchemaRefs{
+				{Value: &openapi3.Schema{Type: &openapi3.Types{"string"}}},
+				{Value: &openapi3.Schema{Type: &openapi3.Types{openapi3.TypeNull}}},
+			},
+		}, Version303)
+		requireValidOpenAPI30Types(t, got)
+		loaded := loadedComponent(t, raw)
+		requireValidOpenAPI30Types(t, loaded)
+		requireVisitJSON(t, loaded, []any{"hello"}, []any{nil, float64(1), true})
+	})
+	t.Run("not type null rejects null", func(t *testing.T) {
+		got, raw := convertComponent(t, &openapi3.Schema{
+			Not: &openapi3.SchemaRef{Value: &openapi3.Schema{Type: &openapi3.Types{openapi3.TypeNull}}},
+			AnyOf: openapi3.SchemaRefs{
+				{Value: &openapi3.Schema{Type: &openapi3.Types{"string"}}},
+				{Value: &openapi3.Schema{Type: &openapi3.Types{openapi3.TypeNull}}},
+			},
+		}, Version303)
+		requireValidOpenAPI30Types(t, got)
+		loaded := loadedComponent(t, raw)
+		requireValidOpenAPI30Types(t, loaded)
+		requireVisitJSON(t, loaded, []any{"hello"}, []any{nil, float64(1), true})
+	})
+	t.Run("allOf nullable admits null", func(t *testing.T) {
+		got, raw := convertComponent(t, &openapi3.Schema{
+			AllOf: openapi3.SchemaRefs{
+				{Value: &openapi3.Schema{Type: &openapi3.Types{"string", openapi3.TypeNull}}},
+			},
+			AnyOf: openapi3.SchemaRefs{
+				{Value: &openapi3.Schema{Type: &openapi3.Types{"string"}}},
+				{Value: &openapi3.Schema{Type: &openapi3.Types{openapi3.TypeNull}}},
+			},
+		}, Version303)
+		requireValidOpenAPI30Types(t, got)
+		loaded := loadedComponent(t, raw)
+		requireValidOpenAPI30Types(t, loaded)
+		requireVisitJSON(t, loaded, []any{"hello", nil}, []any{float64(1), true})
+	})
+}
+
+func TestConvert_WrapUnwrappedAnyOfStripsNullWhenDisallowed30(t *testing.T) {
+	t.Run("allowNull false multi-type", func(t *testing.T) {
+		got, raw := convertComponent(t, &openapi3.Schema{
+			Type:      &openapi3.Types{"string", "integer", openapi3.TypeNull},
+			Enum:      []any{"hello"},
+			MinLength: 5,
+			AnyOf: openapi3.SchemaRefs{
+				{Value: &openapi3.Schema{Type: &openapi3.Types{"string"}, MinLength: 1}},
+				{Value: &openapi3.Schema{Type: &openapi3.Types{openapi3.TypeNull}}},
+			},
+		}, Version303)
+		requireValidOpenAPI30Types(t, got)
+		loaded := loadedComponent(t, raw)
+		requireValidOpenAPI30Types(t, loaded)
+		requireVisitJSON(t, loaded, []any{"hello"}, []any{nil, "hi", float64(1), true})
+	})
+	t.Run("allowNull true multi-type", func(t *testing.T) {
+		got, raw := convertComponent(t, &openapi3.Schema{
+			Type:      &openapi3.Types{"string", "integer", openapi3.TypeNull},
+			MinLength: 5,
+			AnyOf: openapi3.SchemaRefs{
+				{Value: &openapi3.Schema{Type: &openapi3.Types{"string"}, MinLength: 1}},
+				{Value: &openapi3.Schema{Type: &openapi3.Types{openapi3.TypeNull}}},
+			},
+		}, Version303)
+		requireValidOpenAPI30Types(t, got)
+		loaded := loadedComponent(t, raw)
+		requireValidOpenAPI30Types(t, loaded)
+		requireVisitJSON(t, loaded, []any{"hello", nil}, []any{"hi", true})
+	})
+}
+
+func TestConvert_WrapUnwrappedAnyOfNullOnlyTypeUnsatisfiable30(t *testing.T) {
+	got, raw := convertComponent(t, &openapi3.Schema{
+		Type: &openapi3.Types{openapi3.TypeNull},
+		Enum: []any{"hello"},
+		AnyOf: openapi3.SchemaRefs{
+			{Value: &openapi3.Schema{Type: &openapi3.Types{"string"}}},
+			{Value: &openapi3.Schema{Type: &openapi3.Types{openapi3.TypeNull}}},
+		},
+	}, Version303)
+	requireValidOpenAPI30Types(t, got)
+	loaded := loadedComponent(t, raw)
+	requireValidOpenAPI30Types(t, loaded)
+	requireVisitJSON(t, loaded, nil, []any{"hello", nil, 1, true, map[string]any{}, []any{}})
+}
+
+func TestWrite_OutOfRangeIntegerEnumReloads30(t *testing.T) {
+	const (
+		overMaxUint64 = "18446744073709551616"
+		belowMinInt64 = "-9223372036854775809"
+	)
+	got, raw := convertComponent(t, &openapi3.Schema{
+		Type: &openapi3.Types{"number"},
+		Enum: []any{json.Number(overMaxUint64), json.Number(belowMinInt64)},
+	}, Version303)
+	requireValidOpenAPI30Types(t, got)
+	text := string(raw)
+	require.Contains(t, text, overMaxUint64)
+	require.Contains(t, text, belowMinInt64)
+	require.NotContains(t, text, "!!int "+overMaxUint64)
+	require.NotContains(t, text, "!!int "+belowMinInt64)
+	loaded := loadedComponent(t, raw)
+	requireValidOpenAPI30Types(t, loaded)
+	var decoded any
+	require.NoError(t, yaml.Unmarshal(raw, &decoded), "yaml.v3 must decode the out-of-range enum literals")
+	requireVisitJSON(t, loaded,
+		[]any{json.Number(overMaxUint64), json.Number(belowMinInt64), float64(18446744073709551616), float64(-9223372036854775809)},
+		[]any{float64(0), "x", nil},
+	)
+}
+
+func TestWrite_UnrepresentableIntegerEnumErrors(t *testing.T) {
+	huge := json.Number("1" + strings.Repeat("0", 309))
+	schema := &openapi3.Schema{
+		Type: &openapi3.Types{"number"},
+		Enum: []any{huge},
+	}
+
+	t.Run("component schema", func(t *testing.T) {
+		doc := componentDoc(schema)
+		_, err := MarshalYAML(doc)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), string(huge))
+		require.Contains(t, err.Error(), "YAML")
+	})
+
+	t.Run("parameter schema", func(t *testing.T) {
+		doc := emptyDocument()
+		desc := "OK"
+		doc.Paths.Set("/x", &openapi3.PathItem{
+			Get: &openapi3.Operation{
+				Parameters: openapi3.Parameters{
+					{Value: &openapi3.Parameter{
+						Name: "n",
+						In:   openapi3.ParameterInQuery,
+						Schema: &openapi3.SchemaRef{
+							Value: &openapi3.Schema{
+								Type: &openapi3.Types{"number"},
+								Enum: []any{huge},
+							},
+						},
+					}},
+				},
+				Responses: openapi3.NewResponses(),
+			},
+		})
+		doc.Paths.Value("/x").Get.Responses.Set("200", &openapi3.ResponseRef{
+			Value: &openapi3.Response{Description: &desc},
+		})
+		_, err := MarshalYAML(doc)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), string(huge))
+	})
+
+	t.Run("WriteDocument writes no file", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "out.yaml")
+		err := WriteDocument(componentDoc(schema), path)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), string(huge))
+		_, statErr := os.Stat(path)
+		require.Error(t, statErr)
+		require.True(t, os.IsNotExist(statErr))
+	})
+}
+
+func TestConvert_TypedNullableNotKeepsBindingOnNull31(t *testing.T) {
+	t.Run("not enum null stays on typed schema", func(t *testing.T) {
+		got, raw := convertComponent(t, &openapi3.Schema{
+			Type:     &openapi3.Types{"string"},
+			Nullable: true,
+			Not:      &openapi3.SchemaRef{Value: &openapi3.Schema{Enum: []any{nil}}},
+		}, Version311)
+		require.Empty(t, got.AnyOf)
+		require.NotNil(t, got.Not)
+		require.Equal(t, []string{"string", openapi3.TypeNull}, got.Type.Slice())
+		require.NotContains(t, string(raw), "anyOf:")
+		loaded := loadedComponent(t, raw)
+		require.Empty(t, loaded.AnyOf)
+		require.NotNil(t, loaded.Not)
+		require.Equal(t, []string{"string", openapi3.TypeNull}, loaded.Type.Slice())
+		// kin-openapi admits null when type includes null before applying not;
+		// the structural checks above are what distinguish this from wrapping
+		// not inside one anyOf branch beside an unrestricted null alternative.
+		requireVisitJSON(t, loaded, []any{"hello"}, []any{float64(1), true})
+	})
+	t.Run("not minLength 5 admits null rejects long strings", func(t *testing.T) {
+		got, raw := convertComponent(t, &openapi3.Schema{
+			Type:     &openapi3.Types{"string"},
+			Nullable: true,
+			Not:      &openapi3.SchemaRef{Value: &openapi3.Schema{MinLength: 5}},
+		}, Version311)
+		require.Empty(t, got.AnyOf)
+		require.NotNil(t, got.Not)
+		require.Equal(t, []string{"string", openapi3.TypeNull}, got.Type.Slice())
+		loaded := loadedComponent(t, raw)
+		requireVisitJSON(t, loaded, []any{nil, "ab"}, []any{"abcde", "hello", float64(1)})
+	})
+	t.Run("untyped not stays unwrapped", func(t *testing.T) {
+		got, raw := convertComponent(t, &openapi3.Schema{
+			Nullable: true,
+			Not:      &openapi3.SchemaRef{Value: &openapi3.Schema{Enum: []any{nil}}},
+		}, Version311)
+		require.Empty(t, got.AnyOf)
+		require.NotNil(t, got.Not)
+		require.Nil(t, got.Type)
+		loaded := loadedComponent(t, raw)
+		requireVisitJSON(t, loaded, []any{"hello", float64(1)}, []any{nil})
+	})
+}
+
+func enumNumberLiteral(v any) string {
+	switch x := v.(type) {
+	case int:
+		return strconv.FormatInt(int64(x), 10)
+	case int8:
+		return strconv.FormatInt(int64(x), 10)
+	case int16:
+		return strconv.FormatInt(int64(x), 10)
+	case int32:
+		return strconv.FormatInt(int64(x), 10)
+	case int64:
+		return strconv.FormatInt(x, 10)
+	case uint:
+		return strconv.FormatUint(uint64(x), 10)
+	case uint8:
+		return strconv.FormatUint(uint64(x), 10)
+	case uint16:
+		return strconv.FormatUint(uint64(x), 10)
+	case uint32:
+		return strconv.FormatUint(uint64(x), 10)
+	case uint64:
+		return strconv.FormatUint(x, 10)
+	case float64:
+		return strconv.FormatFloat(x, 'f', -1, 64)
+	case json.Number:
+		return x.String()
+	default:
+		return fmt.Sprint(v)
+	}
 }
 
 func loadedComponent(t *testing.T, raw []byte) *openapi3.Schema {
