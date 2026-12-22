@@ -1,6 +1,7 @@
 package openapi
 
 import (
+	"errors"
 	"strings"
 
 	"github.com/getkin/kin-openapi/openapi3"
@@ -175,7 +176,7 @@ func mergeObjectSchemas(base, gen *openapi3.Schema, ctx *schemaMergeCtx, seen ma
 		}
 		out.Properties = props
 	}
-	out.Required = mergeObjectRequired(base.Required, gen.Required, base.Properties, gen.Properties)
+	out.Required = mergeObjectRequired(base.Required, gen.Required, base.Properties, gen.Properties, schemaExampleValues(&out))
 	if additionalPropertiesWeak(base.AdditionalProperties, ctx.base, make(map[*openapi3.Schema]int)) &&
 		!additionalPropertiesWeak(gen.AdditionalProperties, ctx.gen, make(map[*openapi3.Schema]int)) {
 		out.AdditionalProperties = gen.AdditionalProperties
@@ -184,8 +185,9 @@ func mergeObjectSchemas(base, gen *openapi3.Schema, ctx *schemaMergeCtx, seen ma
 }
 
 // mergeObjectRequired keeps the base required list and adds a generated
-// required name only when that property is newly introduced by generated.
-func mergeObjectRequired(baseRequired, genRequired []string, baseProps, genProps openapi3.Schemas) []string {
+// required name only when that property is newly introduced by generated
+// and every preserved example still satisfies the addition.
+func mergeObjectRequired(baseRequired, genRequired []string, baseProps, genProps openapi3.Schemas, examples []any) []string {
 	out := append([]string(nil), baseRequired...)
 	if len(genRequired) == 0 {
 		return out
@@ -204,6 +206,9 @@ func mergeObjectRequired(baseRequired, genRequired []string, baseProps, genProps
 		if _, added := genProps[name]; !added {
 			continue
 		}
+		if !examplesSatisfyRequired(examples, name) {
+			continue
+		}
 		seen[name] = true
 		out = append(out, name)
 	}
@@ -211,6 +216,49 @@ func mergeObjectRequired(baseRequired, genRequired []string, baseProps, genProps
 		return nil
 	}
 	return out
+}
+
+func schemaExampleValues(s *openapi3.Schema) []any {
+	if s == nil {
+		return nil
+	}
+	var out []any
+	if s.Example != nil {
+		out = append(out, s.Example)
+	}
+	out = append(out, s.Examples...)
+	return out
+}
+
+func examplesSatisfyRequired(examples []any, name string) bool {
+	if name == "" {
+		return true
+	}
+	for _, ex := range examples {
+		if !exampleHasRequiredProperty(ex, name) {
+			return false
+		}
+	}
+	return true
+}
+
+func exampleHasRequiredProperty(example any, name string) bool {
+	switch v := example.(type) {
+	case nil:
+		return true
+	case map[string]any:
+		_, ok := v[name]
+		return ok
+	case map[any]any:
+		for k := range v {
+			if ks, ok := k.(string); ok && ks == name {
+				return true
+			}
+		}
+		return false
+	default:
+		return true
+	}
 }
 
 func mergeArraySchemas(base, gen *openapi3.Schema, ctx *schemaMergeCtx, seen map[schemaPair]struct{}) *openapi3.Schema {
@@ -239,7 +287,7 @@ func mergeContent(base, gen openapi3.Content, ctx *schemaMergeCtx) openapi3.Cont
 			out[mt] = g
 			continue
 		}
-		out[mt] = mergeMediaType(b, g, ctx)
+		out[mt] = mergeMediaType(b, g, mt, ctx)
 	}
 	for mt, b := range base {
 		if _, ok := out[mt]; !ok {
@@ -260,7 +308,7 @@ func cloneContent(c openapi3.Content) openapi3.Content {
 	return out
 }
 
-func mergeMediaType(base, gen *openapi3.MediaType, ctx *schemaMergeCtx) *openapi3.MediaType {
+func mergeMediaType(base, gen *openapi3.MediaType, mediaType string, ctx *schemaMergeCtx) *openapi3.MediaType {
 	if gen == nil {
 		return base
 	}
@@ -269,30 +317,457 @@ func mergeMediaType(base, gen *openapi3.MediaType, ctx *schemaMergeCtx) *openapi
 	}
 	out := *gen
 	out.Schema = mergeSchemaRef(base.Schema, gen.Schema, ctx)
-	// Empty-string generated examples are extraction noise. Examples that
-	// belong to a different-kind generated schema (object example on a
-	// kept string/array schema) would fail validation if copied.
-	kindsDiffer := schemaRefKindsDiffer(base.Schema, gen.Schema, ctx)
-	if base.Example != nil {
-		out.Example = base.Example
-	} else if exampleIsEmptyString(gen.Example) || kindsDiffer {
-		out.Example = nil
-	}
-	filteredGenExamples := withoutEmptyStringExamples(gen.Examples)
-	if kindsDiffer {
-		filteredGenExamples = nil
-	}
-	if len(base.Examples) > 0 {
-		out.Examples = cloneMapKeepExtra(base.Examples, filteredGenExamples)
-	} else if len(filteredGenExamples) > 0 {
-		out.Examples = filteredGenExamples
-	} else {
-		out.Examples = nil
-	}
+	assignMergedMediaExamples(&out, base, gen, mediaType, ctx)
 	if len(base.Encoding) > 0 || len(gen.Encoding) > 0 {
 		out.Encoding = cloneMapKeepExtra(base.Encoding, gen.Encoding)
 	}
+	out.Schema = dropRequiredConflictingWithExamples(out.Schema, base.Schema, mediaExampleValues(&out))
 	return &out
+}
+
+// assignMergedMediaExamples picks one of Example or Examples. Base's
+// representation wins; generated examples are kept only when base has none
+// and they are compatible with the merged schema. The two fields are never
+// both set (kin-openapi rejects "example and examples are mutually exclusive").
+func assignMergedMediaExamples(out, base, gen *openapi3.MediaType, mediaType string, ctx *schemaMergeCtx) {
+	kindsDiffer := schemaRefKindsDiffer(base.Schema, gen.Schema, ctx)
+	filteredGen := withoutEmptyStringExamples(gen.Examples)
+	if kindsDiffer {
+		filteredGen = nil
+	} else {
+		filteredGen = compatibleNamedExamples(filteredGen, out.Schema, mediaType, ctx)
+	}
+
+	switch {
+	case len(base.Examples) > 0:
+		out.Examples = cloneMapKeepExtra(base.Examples, filteredGen)
+		out.Example = nil
+	case base.Example != nil:
+		out.Example = base.Example
+		out.Examples = nil
+	case len(filteredGen) > 0:
+		out.Examples = filteredGen
+		out.Example = nil
+	default:
+		out.Examples = nil
+		if exampleIsEmptyString(gen.Example) || kindsDiffer ||
+			!exampleValueCompatible(gen.Example, out.Schema, mediaType, ctx) {
+			out.Example = nil
+		}
+	}
+}
+
+func mediaExampleValues(mt *openapi3.MediaType) []any {
+	if mt == nil {
+		return nil
+	}
+	var out []any
+	if mt.Example != nil {
+		out = append(out, mt.Example)
+	}
+	for _, ref := range mt.Examples {
+		if ref == nil || ref.Value == nil || ref.Value.Value == nil {
+			continue
+		}
+		out = append(out, ref.Value.Value)
+	}
+	if mt.Schema != nil && mt.Schema.Value != nil {
+		out = append(out, schemaExampleValues(mt.Schema.Value)...)
+	}
+	return out
+}
+
+func compatibleNamedExamples(examples openapi3.Examples, schema *openapi3.SchemaRef, mediaType string, ctx *schemaMergeCtx) openapi3.Examples {
+	if len(examples) == 0 {
+		return nil
+	}
+	out := make(openapi3.Examples, len(examples))
+	for k, v := range examples {
+		if !exampleRefCompatible(v, schema, mediaType, ctx) {
+			continue
+		}
+		out[k] = v
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func exampleRefCompatible(ref *openapi3.ExampleRef, schema *openapi3.SchemaRef, mediaType string, ctx *schemaMergeCtx) bool {
+	if ref == nil || ref.Value == nil {
+		return true
+	}
+	return exampleValueCompatible(ref.Value.Value, schema, mediaType, ctx)
+}
+
+func exampleValueCompatible(value any, schema *openapi3.SchemaRef, mediaType string, ctx *schemaMergeCtx) bool {
+	if value == nil {
+		return true
+	}
+	s, ok := schemaForExampleCheck(schema, ctx)
+	if !ok {
+		return true
+	}
+	if !canJudgeMediaExample(mediaType, s) {
+		return true
+	}
+	err := s.VisitJSON(value)
+	if err == nil {
+		return true
+	}
+	var unresolved *openapi3.UnresolvedRefError
+	if errors.As(err, &unresolved) {
+		return true
+	}
+	return false
+}
+
+func schemaForExampleCheck(ref *openapi3.SchemaRef, ctx *schemaMergeCtx) (*openapi3.Schema, bool) {
+	if ref == nil {
+		return nil, false
+	}
+	var comps *openapi3.Components
+	if ctx != nil {
+		if name, ok := localComponentName(ref.Ref, "schemas"); ok {
+			if ctx.base != nil && ctx.base.Schemas[name] != nil {
+				comps = ctx.base
+			} else if ctx.gen != nil && ctx.gen.Schemas[name] != nil {
+				comps = ctx.gen
+			}
+		} else {
+			comps = ctx.base
+			if comps == nil {
+				comps = ctx.gen
+			}
+		}
+	}
+	s := resolveSchemaRef(ref, comps, map[string]bool{})
+	if s == nil {
+		return nil, false
+	}
+	return s, true
+}
+
+func canJudgeMediaExample(mediaType string, s *openapi3.Schema) bool {
+	if s == nil {
+		return false
+	}
+	if isBinaryOrNonJSONSchema(s) {
+		return false
+	}
+	if mediaType == "" {
+		return true
+	}
+	return mediaTypeFamily(mediaType) == "json"
+}
+
+func isBinaryOrNonJSONSchema(s *openapi3.Schema) bool {
+	if s == nil {
+		return false
+	}
+	switch s.Format {
+	case "binary", "byte":
+		return true
+	}
+	if s.ContentMediaType != "" && mediaTypeFamily(s.ContentMediaType) != "json" {
+		return true
+	}
+	return false
+}
+
+func dropRequiredConflictingWithExamples(merged, base *openapi3.SchemaRef, examples []any) *openapi3.SchemaRef {
+	if merged == nil || len(examples) == 0 {
+		return merged
+	}
+	s := merged.Value
+	if s == nil || len(s.Required) == 0 {
+		return merged
+	}
+	if merged.Ref != "" {
+		return merged
+	}
+	var baseRequired []string
+	if base != nil && base.Value != nil {
+		baseRequired = base.Value.Required
+	}
+	next := requiredCompatibleWithExamples(s.Required, baseRequired, examples)
+	if stringSlicesEqual(next, s.Required) {
+		return merged
+	}
+	cp := *s
+	cp.Required = next
+	out := *merged
+	out.Value = &cp
+	return &out
+}
+
+// reconcileComponentRequiredWithExamples drops generated-added required names
+// from merged component schemas when a preserved example that resolves to that
+// component (media-type example/examples, including through arrays/items and
+// nested properties, or a schema-level example) does not contain the field.
+// Component $refs skip the inline drop in mergeMediaType; this pass runs after
+// component merge and rebind. Schemas are copied so inputs are not mutated.
+func reconcileComponentRequiredWithExamples(doc, base *openapi3.T) bool {
+	if doc == nil || doc.Components == nil || len(doc.Components.Schemas) == 0 {
+		return false
+	}
+	examples := collectPreservedExamplesByComponent(doc)
+	changed := false
+	for name, ref := range doc.Components.Schemas {
+		if ref == nil || ref.Value == nil || len(ref.Value.Required) == 0 {
+			continue
+		}
+		if base == nil || base.Components == nil || base.Components.Schemas[name] == nil {
+			continue
+		}
+		var baseRequired []string
+		if br := base.Components.Schemas[name].Value; br != nil {
+			baseRequired = br.Required
+		}
+		ex := append([]any(nil), examples[name]...)
+		ex = append(ex, schemaExampleValues(ref.Value)...)
+		if len(ex) == 0 {
+			continue
+		}
+		next := requiredCompatibleWithExamples(ref.Value.Required, baseRequired, ex)
+		if stringSlicesEqual(next, ref.Value.Required) {
+			continue
+		}
+		cp := *ref.Value
+		cp.Required = next
+		outRef := *ref
+		outRef.Value = &cp
+		doc.Components.Schemas[name] = &outRef
+		changed = true
+	}
+	return changed
+}
+
+func collectPreservedExamplesByComponent(doc *openapi3.T) map[string][]any {
+	into := make(map[string][]any)
+	if doc == nil {
+		return into
+	}
+	walkDocMediaTypes(doc, func(mt *openapi3.MediaType) {
+		if mt == nil {
+			return
+		}
+		walking := map[*openapi3.Schema]int{}
+		for _, ex := range mediaTypeExampleValues(mt) {
+			collectComponentExamples(mt.Schema, ex, doc.Components, into, walking)
+		}
+		if mt.Schema != nil && mt.Schema.Value != nil && mt.Schema.Ref == "" {
+			for _, ex := range schemaExampleValues(mt.Schema.Value) {
+				collectComponentExamples(mt.Schema, ex, doc.Components, into, walking)
+			}
+		}
+	})
+	return into
+}
+
+func mediaTypeExampleValues(mt *openapi3.MediaType) []any {
+	if mt == nil {
+		return nil
+	}
+	var out []any
+	if mt.Example != nil {
+		out = append(out, mt.Example)
+	}
+	for _, ref := range mt.Examples {
+		if ref == nil || ref.Value == nil || ref.Value.Value == nil {
+			continue
+		}
+		out = append(out, ref.Value.Value)
+	}
+	return out
+}
+
+func walkDocMediaTypes(doc *openapi3.T, fn func(*openapi3.MediaType)) {
+	if doc == nil || fn == nil {
+		return
+	}
+	walkContent := func(content openapi3.Content) {
+		for _, mt := range content {
+			fn(mt)
+		}
+	}
+	walkItem := func(item *openapi3.PathItem) {
+		if item == nil {
+			return
+		}
+		for _, p := range item.Parameters {
+			if p != nil && p.Value != nil {
+				walkContent(p.Value.Content)
+			}
+		}
+		for _, op := range item.Operations() {
+			if op == nil {
+				continue
+			}
+			if op.RequestBody != nil && op.RequestBody.Value != nil {
+				walkContent(op.RequestBody.Value.Content)
+			}
+			if op.Responses != nil {
+				for _, resp := range op.Responses.Map() {
+					if resp == nil || resp.Value == nil {
+						continue
+					}
+					walkContent(resp.Value.Content)
+					for _, h := range resp.Value.Headers {
+						if h != nil && h.Value != nil {
+							walkContent(h.Value.Content)
+						}
+					}
+				}
+			}
+			for _, p := range op.Parameters {
+				if p != nil && p.Value != nil {
+					walkContent(p.Value.Content)
+				}
+			}
+		}
+	}
+	if doc.Paths != nil {
+		for _, item := range doc.Paths.Map() {
+			walkItem(item)
+		}
+	}
+	for _, item := range doc.Webhooks {
+		walkItem(item)
+	}
+	if doc.Components == nil {
+		return
+	}
+	for _, r := range doc.Components.RequestBodies {
+		if r != nil && r.Value != nil {
+			walkContent(r.Value.Content)
+		}
+	}
+	for _, r := range doc.Components.Responses {
+		if r != nil && r.Value != nil {
+			walkContent(r.Value.Content)
+		}
+	}
+	for _, p := range doc.Components.Parameters {
+		if p != nil && p.Value != nil {
+			walkContent(p.Value.Content)
+		}
+	}
+	for _, h := range doc.Components.Headers {
+		if h != nil && h.Value != nil {
+			walkContent(h.Value.Content)
+		}
+	}
+}
+
+func collectComponentExamples(ref *openapi3.SchemaRef, example any, comps *openapi3.Components, into map[string][]any, walking map[*openapi3.Schema]int) {
+	if ref == nil || example == nil {
+		return
+	}
+	if name, ok := localComponentName(ref.Ref, "schemas"); ok {
+		into[name] = append(into[name], example)
+		if comps != nil {
+			if target := comps.Schemas[name]; target != nil && target != ref {
+				collectComponentExamples(target, example, comps, into, walking)
+				return
+			}
+		}
+	}
+	s := ref.Value
+	if s == nil {
+		return
+	}
+	if walking[s] > 0 {
+		return
+	}
+	walking[s]++
+	defer func() { walking[s]-- }()
+
+	if s.Items != nil {
+		for _, item := range exampleSlice(example) {
+			collectComponentExamples(s.Items, item, comps, into, walking)
+		}
+	}
+	if m := exampleObject(example); m != nil {
+		for k, pref := range s.Properties {
+			if v, ok := m[k]; ok {
+				collectComponentExamples(pref, v, comps, into, walking)
+			}
+		}
+	}
+	for _, refs := range []openapi3.SchemaRefs{s.AllOf, s.OneOf, s.AnyOf} {
+		for _, r := range refs {
+			collectComponentExamples(r, example, comps, into, walking)
+		}
+	}
+}
+
+func exampleObject(v any) map[string]any {
+	switch x := v.(type) {
+	case map[string]any:
+		return x
+	case map[any]any:
+		out := make(map[string]any, len(x))
+		for k, val := range x {
+			ks, ok := k.(string)
+			if !ok {
+				continue
+			}
+			out[ks] = val
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+func exampleSlice(v any) []any {
+	switch x := v.(type) {
+	case []any:
+		return x
+	case []map[string]any:
+		out := make([]any, len(x))
+		for i := range x {
+			out[i] = x[i]
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+func requiredCompatibleWithExamples(required, baseRequired []string, examples []any) []string {
+	if len(required) == 0 {
+		return required
+	}
+	baseSet := make(map[string]bool, len(baseRequired))
+	for _, name := range baseRequired {
+		baseSet[name] = true
+	}
+	out := make([]string, 0, len(required))
+	for _, name := range required {
+		if !baseSet[name] && !examplesSatisfyRequired(examples, name) {
+			continue
+		}
+		out = append(out, name)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func stringSlicesEqual(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func exampleIsEmptyString(v any) bool {
@@ -548,7 +1023,69 @@ func generatedSchemaStronger(base, gen *openapi3.SchemaRef, ctx *schemaMergeCtx)
 	if bKind != kindNone && gKind != kindNone && bKind != gKind {
 		return false
 	}
-	return gSpec > bSpec
+	if gSpec > bSpec {
+		return true
+	}
+	return generatedSchemaAdds(base, gen, ctx, make(map[schemaPair]struct{}))
+}
+
+// generatedSchemaAdds reports mergeable additive changes on gen relative to
+// base: new properties, new required names, array item additions, or the
+// same nested inside properties/items. Kind conflicts are not additive.
+func generatedSchemaAdds(base, gen *openapi3.SchemaRef, ctx *schemaMergeCtx, seen map[schemaPair]struct{}) bool {
+	if gen == nil || base == nil {
+		return false
+	}
+	var baseComps, genComps *openapi3.Components
+	if ctx != nil {
+		baseComps = ctx.base
+		genComps = ctx.gen
+	}
+	bVal := resolveSchemaRef(base, baseComps, map[string]bool{})
+	gVal := resolveSchemaRef(gen, genComps, map[string]bool{})
+	if bVal == nil || gVal == nil {
+		return false
+	}
+	key := schemaPair{bVal, gVal}
+	if _, ok := seen[key]; ok {
+		return false
+	}
+	seen[key] = struct{}{}
+
+	if isObjectLike(bVal) && isObjectLike(gVal) {
+		for k, gv := range gVal.Properties {
+			bv, ok := bVal.Properties[k]
+			if !ok {
+				return true
+			}
+			if generatedSchemaAdds(bv, gv, ctx, seen) {
+				return true
+			}
+		}
+		baseReq := make(map[string]bool, len(bVal.Required))
+		for _, name := range bVal.Required {
+			baseReq[name] = true
+		}
+		for _, name := range gVal.Required {
+			if name == "" || baseReq[name] {
+				continue
+			}
+			if _, existed := bVal.Properties[name]; existed {
+				continue
+			}
+			if _, added := gVal.Properties[name]; added {
+				return true
+			}
+		}
+		return false
+	}
+	if isArrayLike(bVal) && isArrayLike(gVal) {
+		if bVal.Items == nil && gVal.Items != nil {
+			return true
+		}
+		return generatedSchemaAdds(bVal.Items, gVal.Items, ctx, seen)
+	}
+	return false
 }
 
 func schemaRefKindsDiffer(base, gen *openapi3.SchemaRef, ctx *schemaMergeCtx) bool {

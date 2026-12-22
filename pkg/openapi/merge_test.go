@@ -4939,6 +4939,13 @@ func loadOpenAPI(t *testing.T, yaml string) *openapi3.T {
 	return doc
 }
 
+func mustMarshalJSON(t *testing.T, doc *openapi3.T) []byte {
+	t.Helper()
+	raw, err := doc.MarshalJSON()
+	require.NoError(t, err)
+	return raw
+}
+
 func requireRoundTripValidate(t *testing.T, doc *openapi3.T) *openapi3.T {
 	t.Helper()
 	require.NoError(t, doc.Validate(context.Background()))
@@ -4947,6 +4954,17 @@ func requireRoundTripValidate(t *testing.T, doc *openapi3.T) *openapi3.T {
 	loaded, err := openapi3.NewLoader().LoadFromData(raw)
 	require.NoError(t, err)
 	require.NoError(t, loaded.Validate(context.Background()))
+	return loaded
+}
+
+func requireYAMLAndJSONValidate(t *testing.T, doc *openapi3.T) *openapi3.T {
+	t.Helper()
+	loaded := requireRoundTripValidate(t, doc)
+	raw, err := doc.MarshalJSON()
+	require.NoError(t, err)
+	jloaded, err := openapi3.NewLoader().LoadFromData(raw)
+	require.NoError(t, err)
+	require.NoError(t, jloaded.Validate(context.Background()))
 	return loaded
 }
 
@@ -5191,7 +5209,16 @@ func TestMergePreserving_RetainedSchemaNameCollision(t *testing.T) {
 		},
 	})
 
+	baseBefore := mustMarshalJSON(t, base)
+	genBefore := mustMarshalJSON(t, generated)
+
 	merged := MergePreserving(base, generated)
+	require.JSONEq(t, string(baseBefore), string(mustMarshalJSON(t, base)), "base input must not be mutated")
+	require.JSONEq(t, string(genBefore), string(mustMarshalJSON(t, generated)), "generated input must not be mutated")
+	require.Equal(t, "#/components/schemas/User", generated.Paths.Find("/item").Get.Responses.Value("200").Value.Content["application/json"].Schema.Ref)
+	require.Contains(t, generated.Components.Schemas, "User")
+	require.NotContains(t, generated.Components.Schemas, "User2")
+
 	require.NotNil(t, merged)
 	require.NotNil(t, merged.Components)
 	require.Contains(t, merged.Components.Schemas, "User")
