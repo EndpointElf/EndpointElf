@@ -24,6 +24,12 @@ var defaultSkipDirNames = map[string]bool{
 	"testhelpers": true,
 	"examples":    true,
 	"example":     true,
+	"research":    true,
+	"tools":       true,
+	"scripts":     true,
+	"benchmarks":  true,
+	"benchmark":   true,
+	"hack":        true,
 }
 
 var defaultSkipPkgNames = map[string]bool{
@@ -76,7 +82,238 @@ func (p *Program) computeSkipped() map[*packages.Package]bool {
 			skipped[pkg] = true
 		}
 	}
+	p.skipSecondaryMains(skipped, rootDirs)
 	return skipped
+}
+
+// skipSecondaryMains drops auxiliary binaries when analyzing a module root.
+//
+// Only when every load root is a module directory and the module contains two
+// or more non-skipped package main packages, a main S is secondary if some
+// other main P has a reachable set that covers S's, either strictly or as an
+// equal set with P preferred by tie-break (module-root main, then cmd/server,
+// then lexicographically smaller package path). Secondary mains are skipped,
+// plus non-main packages reachable only from secondary mains. Library packages
+// that no main imports stay. Independent mains (none secondary) are unchanged.
+// Explicit subpackage targets never apply this.
+func (p *Program) skipSecondaryMains(skipped map[*packages.Package]bool, rootDirs map[string]bool) {
+	if !p.analyzingModuleRoot() {
+		return
+	}
+
+	var mains []*packages.Package
+	for _, pkg := range p.pkgs {
+		if pkg == nil || skipped[pkg] || pkg.Name != "main" {
+			continue
+		}
+		mains = append(mains, pkg)
+	}
+	if len(mains) < 2 {
+		return
+	}
+
+	user := userPkgByPath(p.pkgs)
+	reach := make([]map[string]bool, len(mains))
+	for i, m := range mains {
+		reach[i] = reachableUserPkgs(m, user, skipped)
+	}
+
+	secondary := make([]bool, len(mains))
+	any := false
+	for i := range mains {
+		if isSecondaryMain(i, mains, reach, rootDirs) {
+			secondary[i] = true
+			any = true
+		}
+	}
+	if !any {
+		return
+	}
+
+	for i, m := range mains {
+		if secondary[i] {
+			p.markSkipped(skipped, rootDirs, m)
+		}
+	}
+
+	keptReach := map[string]bool{}
+	for i, m := range mains {
+		if skipped[m] {
+			continue
+		}
+		for path := range reach[i] {
+			keptReach[path] = true
+		}
+	}
+	for i, m := range mains {
+		if !skipped[m] {
+			continue
+		}
+		for path := range reach[i] {
+			if keptReach[path] {
+				continue
+			}
+			if pkg := user[path]; pkg != nil && pkg.Name != "main" {
+				p.markSkipped(skipped, rootDirs, pkg)
+			}
+		}
+	}
+}
+
+// isSecondaryMain reports whether mains[i] is covered by some other main:
+// its reach is a subset of that main's, and either a strict subset or the
+// other main wins the equal-set tie-break.
+func isSecondaryMain(i int, mains []*packages.Package, reach []map[string]bool, rootDirs map[string]bool) bool {
+	for j := range mains {
+		if i == j {
+			continue
+		}
+		if !isSubset(reach[i], reach[j]) {
+			continue
+		}
+		if isSubset(reach[j], reach[i]) {
+			if preferredMain(mains[j], mains[i], rootDirs) {
+				return true
+			}
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+// preferredMain reports whether p is preferred over s when their reachable
+// sets are equal. Preference is module-root main, then cmd/server, then
+// lexicographically smaller package path.
+func preferredMain(p, s *packages.Package, rootDirs map[string]bool) bool {
+	pRoot, sRoot := isModuleRootPkg(p, rootDirs), isModuleRootPkg(s, rootDirs)
+	if pRoot != sRoot {
+		return pRoot
+	}
+	pSrv, sSrv := isCmdServerPkg(p), isCmdServerPkg(s)
+	if pSrv != sSrv {
+		return pSrv
+	}
+	return p.PkgPath < s.PkgPath
+}
+
+func isModuleRootPkg(pkg *packages.Package, rootDirs map[string]bool) bool {
+	if pkg == nil {
+		return false
+	}
+	dir := packageDir(pkg)
+	return dir != "" && rootDirs[filepath.Clean(dir)]
+}
+
+func isCmdServerPkg(pkg *packages.Package) bool {
+	if pkg == nil {
+		return false
+	}
+	if pkg.PkgPath == "cmd/server" || strings.HasSuffix(pkg.PkgPath, "/cmd/server") {
+		return true
+	}
+	if pkg.Module == nil || pkg.Module.Dir == "" {
+		return false
+	}
+	dir := packageDir(pkg)
+	if dir == "" {
+		return false
+	}
+	rel, err := filepath.Rel(pkg.Module.Dir, dir)
+	return err == nil && filepath.ToSlash(rel) == "cmd/server"
+}
+
+func isSubset(a, b map[string]bool) bool {
+	for path := range a {
+		if !b[path] {
+			return false
+		}
+	}
+	return true
+}
+
+func (p *Program) markSkipped(skipped map[*packages.Package]bool, rootDirs map[string]bool, pkg *packages.Package) {
+	if pkg == nil || skipped[pkg] {
+		return
+	}
+	dir := packageDir(pkg)
+	if dir != "" && rootDirs[filepath.Clean(dir)] {
+		return
+	}
+	if p.relMatch(p.pkgRel(dir), p.opts.IncludePaths) {
+		return
+	}
+	skipped[pkg] = true
+}
+
+// analyzingModuleRoot reports whether every load root is a module directory.
+// Targeting a subpackage (./cmd/server, ./server) keeps current behavior.
+func (p *Program) analyzingModuleRoot() bool {
+	if len(p.roots) == 0 {
+		return false
+	}
+	modDirs := map[string]bool{}
+	for _, pkg := range p.pkgs {
+		if pkg == nil || pkg.Module == nil || pkg.Module.Dir == "" {
+			continue
+		}
+		modDirs[filepath.Clean(pkg.Module.Dir)] = true
+	}
+	if len(modDirs) == 0 {
+		return false
+	}
+	for _, root := range p.roots {
+		if !modDirs[filepath.Clean(root)] {
+			return false
+		}
+	}
+	return true
+}
+
+func userPkgByPath(pkgs []*packages.Package) map[string]*packages.Package {
+	out := make(map[string]*packages.Package, len(pkgs))
+	for _, pkg := range pkgs {
+		if pkg == nil || pkg.PkgPath == "" {
+			continue
+		}
+		out[pkg.PkgPath] = pkg
+	}
+	return out
+}
+
+// reachableUserPkgs is the set of user packages transitively imported by start
+// via pkg.Imports. start itself and other package main packages are omitted
+// from the result (they are still walked). Already-skipped packages are walked
+// but omitted so they do not affect secondary-main selection. Nil or failed
+// imports are ignored.
+func reachableUserPkgs(start *packages.Package, user map[string]*packages.Package, skipped map[*packages.Package]bool) map[string]bool {
+	out := map[string]bool{}
+	if start == nil {
+		return out
+	}
+	seen := map[string]bool{}
+	var walk func(*packages.Package)
+	walk = func(pkg *packages.Package) {
+		if pkg == nil {
+			return
+		}
+		for _, imp := range pkg.Imports {
+			if imp == nil || imp.PkgPath == "" || seen[imp.PkgPath] {
+				continue
+			}
+			seen[imp.PkgPath] = true
+			u, ok := user[imp.PkgPath]
+			if !ok {
+				continue
+			}
+			if !skipped[u] && u.Name != "main" {
+				out[imp.PkgPath] = true
+			}
+			walk(u)
+		}
+	}
+	walk(start)
+	return out
 }
 
 func (p *Program) pkgRel(dir string) string {

@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"golang.org/x/tools/go/packages"
 )
 
 func TestRelHasSkipDir(t *testing.T) {
@@ -30,6 +31,13 @@ func TestRelHasSkipDir(t *testing.T) {
 		{"test/foo", true},
 		{"tests/foo", true},
 		{"testing/foo", true},
+		{"research/opensanctions-pairs", true},
+		{"tools/cmd", true},
+		{"scripts/gen", true},
+		{"benchmarks/http", true},
+		{"benchmark/http", true},
+		{"hack/scratch", true},
+		{"pkg/research/x", true},
 		filepathCase("cmd/api", false),
 	}
 	for _, tc := range cases {
@@ -103,4 +111,304 @@ func TestRelMatch(t *testing.T) {
 	require.False(t, p.relMatch("pkg/server", []string{"e2e"}))
 	require.True(t, p.relMatch("e2e/testserver", []string{"e2e/*"}))
 	require.False(t, p.relMatch(".", []string{"e2e"}))
+}
+
+func TestSkipSecondaryMains_WatchmanLike(t *testing.T) {
+	t.Parallel()
+	mod := "/mod"
+	api := synthPkg("api", "example.com/app/pkg/api", mod, "/mod/pkg/api/api.go")
+	postal := synthPkg("postal", "example.com/app/pkg/postal", mod, "/mod/pkg/postal/postal.go")
+	uiLib := synthPkg("ui", "example.com/app/internal/ui", mod, "/mod/internal/ui/ui.go")
+	astLib := synthPkg("ast", "example.com/app/internal/ast", mod, "/mod/internal/ast/ast.go")
+	orphan := synthPkg("orphan", "example.com/app/pkg/orphan", mod, "/mod/pkg/orphan/orphan.go")
+	server := synthPkg("main", "example.com/app/cmd/server", mod, "/mod/cmd/server/main.go")
+	postalMain := synthPkg("main", "example.com/app/cmd/postal-server", mod, "/mod/cmd/postal-server/main.go")
+	uiMain := synthPkg("main", "example.com/app/cmd/ui", mod, "/mod/cmd/ui/main.go")
+	server.Imports = map[string]*packages.Package{
+		"example.com/app/pkg/api":    api,
+		"example.com/app/pkg/postal": postal,
+	}
+	postalMain.Imports = map[string]*packages.Package{
+		"example.com/app/pkg/postal": postal,
+	}
+	uiMain.Imports = map[string]*packages.Package{
+		"example.com/app/internal/ui":  uiLib,
+		"example.com/app/internal/ast": astLib,
+	}
+
+	p := &Program{
+		pkgs:  []*packages.Package{server, postalMain, uiMain, api, postal, uiLib, astLib, orphan},
+		roots: []string{mod},
+	}
+	skipped := p.computeSkipped()
+	require.False(t, skipped[server], "cmd/server stays")
+	require.True(t, skipped[postalMain], "cmd/postal-server is a subset and is skipped")
+	require.False(t, skipped[uiMain], "cmd/ui has extra imports and stays")
+	require.False(t, skipped[api])
+	require.False(t, skipped[postal], "shared library stays")
+	require.False(t, skipped[uiLib], "UI libraries stay with the UI client")
+	require.False(t, skipped[astLib])
+	require.False(t, skipped[orphan], "library not imported by any main stays")
+}
+
+func TestSkipSecondaryMains_IndependentMains(t *testing.T) {
+	t.Parallel()
+	mod := "/mod"
+	aLib := synthPkg("alib", "example.com/app/pkg/a", mod, "/mod/pkg/a/a.go")
+	bLib := synthPkg("blib", "example.com/app/pkg/b", mod, "/mod/pkg/b/b.go")
+	aMain := synthPkg("main", "example.com/app/cmd/a", mod, "/mod/cmd/a/main.go")
+	bMain := synthPkg("main", "example.com/app/cmd/b", mod, "/mod/cmd/b/main.go")
+	aMain.Imports = map[string]*packages.Package{"example.com/app/pkg/a": aLib}
+	bMain.Imports = map[string]*packages.Package{"example.com/app/pkg/b": bLib}
+
+	p := &Program{
+		pkgs:  []*packages.Package{aMain, bMain, aLib, bLib},
+		roots: []string{mod},
+	}
+	skipped := p.computeSkipped()
+	require.False(t, skipped[aMain])
+	require.False(t, skipped[bMain])
+	require.False(t, skipped[aLib])
+	require.False(t, skipped[bLib])
+}
+
+func TestSkipSecondaryMains_SingleMain(t *testing.T) {
+	t.Parallel()
+	mod := "/mod"
+	lib := synthPkg("lib", "example.com/app/lib", mod, "/mod/lib/lib.go")
+	main := synthPkg("main", "example.com/app", mod, "/mod/main.go")
+	main.Imports = map[string]*packages.Package{"example.com/app/lib": lib}
+
+	p := &Program{
+		pkgs:  []*packages.Package{main, lib},
+		roots: []string{mod},
+	}
+	skipped := p.computeSkipped()
+	require.False(t, skipped[main])
+	require.False(t, skipped[lib])
+}
+
+func TestSkipSecondaryMains_ExplicitSubpackageTarget(t *testing.T) {
+	t.Parallel()
+	mod := "/mod"
+	api := synthPkg("api", "example.com/app/pkg/api", mod, "/mod/pkg/api/api.go")
+	auxlib := synthPkg("auxlib", "example.com/app/pkg/auxlib", mod, "/mod/pkg/auxlib/auxlib.go")
+	server := synthPkg("main", "example.com/app/cmd/server", mod, "/mod/cmd/server/main.go")
+	aux := synthPkg("main", "example.com/app/cmd/aux", mod, "/mod/cmd/aux/main.go")
+	server.Imports = map[string]*packages.Package{
+		"example.com/app/pkg/api":    api,
+		"example.com/app/pkg/auxlib": auxlib,
+	}
+	aux.Imports = map[string]*packages.Package{
+		"example.com/app/pkg/auxlib": auxlib,
+	}
+
+	p := &Program{
+		pkgs:  []*packages.Package{aux, auxlib},
+		roots: []string{"/mod/cmd/aux"},
+	}
+	skipped := p.computeSkipped()
+	require.False(t, skipped[aux], "explicit secondary binary stays")
+	require.False(t, skipped[auxlib])
+}
+
+func TestSkipSecondaryMains_RootMainIsTop(t *testing.T) {
+	t.Parallel()
+	mod := "/mod"
+	srv := synthPkg("server", "example.com/app/server", mod, "/mod/server/server.go")
+	root := synthPkg("main", "example.com/app", mod, "/mod/main.go")
+	cli := synthPkg("main", "example.com/app/cmd/cli", mod, "/mod/cmd/cli/main.go")
+	root.Imports = map[string]*packages.Package{"example.com/app/server": srv}
+
+	p := &Program{
+		pkgs:  []*packages.Package{root, srv, cli},
+		roots: []string{mod},
+	}
+	skipped := p.computeSkipped()
+	require.False(t, skipped[root], "module-root main is the top")
+	require.False(t, skipped[srv])
+	require.True(t, skipped[cli], "other binary skipped")
+}
+
+func TestSkipSecondaryMains_EqualReachLexTieBreak(t *testing.T) {
+	t.Parallel()
+	mod := "/mod"
+	lib := synthPkg("lib", "example.com/app/lib", mod, "/mod/lib/lib.go")
+	a := synthPkg("main", "example.com/app/cmd/a", mod, "/mod/cmd/a/main.go")
+	b := synthPkg("main", "example.com/app/cmd/b", mod, "/mod/cmd/b/main.go")
+	a.Imports = map[string]*packages.Package{"example.com/app/lib": lib}
+	b.Imports = map[string]*packages.Package{"example.com/app/lib": lib}
+
+	p := &Program{
+		pkgs:  []*packages.Package{a, b, lib},
+		roots: []string{mod},
+	}
+	skipped := p.computeSkipped()
+	require.False(t, skipped[a], "lexicographically smaller path stays")
+	require.True(t, skipped[b], "equal-reach peer is skipped")
+	require.False(t, skipped[lib])
+}
+
+func TestSkipSecondaryMains_EqualReachPrefersCmdServer(t *testing.T) {
+	t.Parallel()
+	mod := "/mod"
+	lib := synthPkg("lib", "example.com/app/lib", mod, "/mod/lib/lib.go")
+	server := synthPkg("main", "example.com/app/cmd/server", mod, "/mod/cmd/server/main.go")
+	other := synthPkg("main", "example.com/app/cmd/aaa", mod, "/mod/cmd/aaa/main.go")
+	server.Imports = map[string]*packages.Package{"example.com/app/lib": lib}
+	other.Imports = map[string]*packages.Package{"example.com/app/lib": lib}
+
+	p := &Program{
+		pkgs:  []*packages.Package{other, server, lib},
+		roots: []string{mod},
+	}
+	skipped := p.computeSkipped()
+	require.False(t, skipped[server], "cmd/server wins the equal-reach tie-break")
+	require.True(t, skipped[other], "lex-smaller cmd/aaa is still skipped")
+	require.False(t, skipped[lib])
+}
+
+func TestSkipSecondaryMains_EqualReachPrefersRootMain(t *testing.T) {
+	t.Parallel()
+	mod := "/mod"
+	lib := synthPkg("lib", "example.com/app/lib", mod, "/mod/lib/lib.go")
+	root := synthPkg("main", "example.com/app", mod, "/mod/main.go")
+	cli := synthPkg("main", "example.com/app/cmd/cli", mod, "/mod/cmd/cli/main.go")
+	root.Imports = map[string]*packages.Package{"example.com/app/lib": lib}
+	cli.Imports = map[string]*packages.Package{"example.com/app/lib": lib}
+
+	p := &Program{
+		pkgs:  []*packages.Package{root, cli, lib},
+		roots: []string{mod},
+	}
+	skipped := p.computeSkipped()
+	require.False(t, skipped[root], "module-root main wins the equal-reach tie-break")
+	require.True(t, skipped[cli])
+	require.False(t, skipped[lib])
+}
+
+func TestSkipSecondaryMains_FailedImportIgnored(t *testing.T) {
+	t.Parallel()
+	mod := "/mod"
+	api := synthPkg("api", "example.com/app/pkg/api", mod, "/mod/pkg/api/api.go")
+	server := synthPkg("main", "example.com/app/cmd/server", mod, "/mod/cmd/server/main.go")
+	aux := synthPkg("main", "example.com/app/cmd/aux", mod, "/mod/cmd/aux/main.go")
+	server.Imports = map[string]*packages.Package{
+		"example.com/app/pkg/api": api,
+		"broken":                  nil,
+		"failed":                  &packages.Package{},
+	}
+	aux.Imports = nil
+
+	p := &Program{
+		pkgs:  []*packages.Package{server, aux, api},
+		roots: []string{mod},
+	}
+	skipped := p.computeSkipped()
+	require.False(t, skipped[server])
+	require.True(t, skipped[aux])
+	require.False(t, skipped[api])
+}
+
+func TestSkipSecondaryMains_IncludePathsKeepsAuxMain(t *testing.T) {
+	t.Parallel()
+	mod := "/mod"
+	api := synthPkg("api", "example.com/app/pkg/api", mod, "/mod/pkg/api/api.go")
+	server := synthPkg("main", "example.com/app/cmd/server", mod, "/mod/cmd/server/main.go")
+	aux := synthPkg("main", "example.com/app/cmd/aux", mod, "/mod/cmd/aux/main.go")
+	server.Imports = map[string]*packages.Package{"example.com/app/pkg/api": api}
+
+	p := &Program{
+		pkgs:  []*packages.Package{server, aux, api},
+		roots: []string{mod},
+		opts:  Options{IncludePaths: []string{"cmd/aux"}},
+	}
+	skipped := p.computeSkipped()
+	require.False(t, skipped[server])
+	require.False(t, skipped[aux], "IncludePaths re-includes the auxiliary main")
+}
+
+func TestSkipSecondaryMains_ResearchDirAlreadySkipped(t *testing.T) {
+	t.Parallel()
+	mod := "/mod"
+	api := synthPkg("api", "example.com/app/pkg/api", mod, "/mod/pkg/api/api.go")
+	server := synthPkg("main", "example.com/app/cmd/server", mod, "/mod/cmd/server/main.go")
+	research := synthPkg("main", "example.com/app/research/pairs", mod, "/mod/research/pairs/main.go")
+	server.Imports = map[string]*packages.Package{"example.com/app/pkg/api": api}
+
+	p := &Program{
+		pkgs:  []*packages.Package{server, research, api},
+		roots: []string{mod},
+	}
+	skipped := p.computeSkipped()
+	require.True(t, skipped[research], "research/ skipped by directory name")
+	require.False(t, skipped[server], "lone remaining main is not dropped")
+}
+
+func TestSkipSecondaryMains_AchStyleLibraryRootStays(t *testing.T) {
+	t.Parallel()
+	mod := "/mod"
+	lib := synthPkg("ach", "example.com/ach", mod, "/mod/ach.go")
+	srv := synthPkg("server", "example.com/ach/server", mod, "/mod/server/server.go")
+	cmd := synthPkg("main", "example.com/ach/cmd/server", mod, "/mod/cmd/server/main.go")
+	cli := synthPkg("main", "example.com/ach/cmd/cli", mod, "/mod/cmd/cli/main.go")
+	cmd.Imports = map[string]*packages.Package{
+		"example.com/ach":        lib,
+		"example.com/ach/server": srv,
+	}
+	cli.Imports = map[string]*packages.Package{
+		"example.com/ach": lib,
+	}
+
+	p := &Program{
+		pkgs:  []*packages.Package{lib, srv, cmd, cli},
+		roots: []string{mod},
+	}
+	skipped := p.computeSkipped()
+	require.False(t, skipped[lib], "library root stays")
+	require.False(t, skipped[srv], "server package stays")
+	require.False(t, skipped[cmd], "cmd/server is the top main")
+	require.True(t, skipped[cli], "CLI binary skipped")
+}
+
+func TestAnalyzingModuleRoot(t *testing.T) {
+	t.Parallel()
+	mod := "/mod"
+	pkg := synthPkg("main", "example.com/app", mod, "/mod/main.go")
+	p := &Program{pkgs: []*packages.Package{pkg}, roots: []string{mod}}
+	require.True(t, p.analyzingModuleRoot())
+
+	p.roots = []string{"/mod/cmd/aux"}
+	require.False(t, p.analyzingModuleRoot())
+
+	p.pkgs[0].Module = nil
+	p.roots = []string{mod}
+	require.False(t, p.analyzingModuleRoot())
+}
+
+func TestPreferredMain(t *testing.T) {
+	t.Parallel()
+	mod := "/mod"
+	rootDirs := map[string]bool{mod: true}
+	root := synthPkg("main", "example.com/app", mod, "/mod/main.go")
+	server := synthPkg("main", "example.com/app/cmd/server", mod, "/mod/cmd/server/main.go")
+	cli := synthPkg("main", "example.com/app/cmd/cli", mod, "/mod/cmd/cli/main.go")
+	aaa := synthPkg("main", "example.com/app/cmd/aaa", mod, "/mod/cmd/aaa/main.go")
+
+	require.True(t, preferredMain(root, server, rootDirs))
+	require.False(t, preferredMain(server, root, rootDirs))
+	require.True(t, preferredMain(server, cli, rootDirs))
+	require.False(t, preferredMain(cli, server, rootDirs))
+	require.True(t, preferredMain(server, aaa, rootDirs), "cmd/server beats lex-smaller cmd/aaa")
+	require.True(t, preferredMain(aaa, cli, rootDirs), "lexicographically smaller path")
+	require.False(t, preferredMain(cli, aaa, rootDirs))
+}
+
+func synthPkg(name, pkgPath, modDir, file string) *packages.Package {
+	return &packages.Package{
+		Name:    name,
+		PkgPath: pkgPath,
+		GoFiles: []string{file},
+		Module:  &packages.Module{Dir: modDir, Path: "example.com/app"},
+	}
 }
