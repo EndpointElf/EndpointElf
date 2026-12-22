@@ -280,7 +280,13 @@ func guessContentType(s string) string {
 
 // exampleMatches reports whether ex is valid against schema. Partial objects
 // that omit required properties are not, because OpenAPI example validation
-// rejects them.
+// rejects them. Type-mismatched examples (a string on an object schema, a
+// number on a string schema, and so on) are also rejected.
+//
+// $refs are resolved through schemas, including chains. An unresolved $ref is
+// treated as an object: this extractor only names struct components. A schema
+// with no type, ref, properties, or items is unconstrained and accepts any
+// example.
 func exampleMatches(ex any, schema *Schema, schemas map[string]*Schema) bool {
 	if ex == nil || schema == nil {
 		return true
@@ -292,10 +298,9 @@ func exampleMatchesRec(ex any, schema *Schema, schemas map[string]*Schema, seen 
 	if schema == nil || ex == nil {
 		return true
 	}
-	if schema.Ref != "" && schemas != nil {
-		if resolved, ok := schemas[schema.Ref]; ok && resolved != nil {
-			schema = resolved
-		}
+	schema = resolveSchemaRef(schema, schemas)
+	if schema == nil {
+		return true
 	}
 	if seen[schema] {
 		return true
@@ -303,8 +308,20 @@ func exampleMatchesRec(ex any, schema *Schema, schemas map[string]*Schema, seen 
 	seen[schema] = true
 	defer delete(seen, schema)
 
+	kind := schemaKind(schema)
 	switch v := ex.(type) {
+	case string:
+		return kind == "" || kind == "string"
+	case bool:
+		return kind == "" || kind == "boolean"
+	case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64:
+		return kind == "" || kind == "integer" || kind == "number"
+	case float32, float64:
+		return kind == "" || kind == "number"
 	case map[string]any:
+		if kind != "" && kind != "object" {
+			return false
+		}
 		present := make(map[string]bool, len(v))
 		for k := range v {
 			present[k] = true
@@ -325,6 +342,9 @@ func exampleMatchesRec(ex any, schema *Schema, schemas map[string]*Schema, seen 
 		}
 		return true
 	case []any:
+		if kind != "" && kind != "array" {
+			return false
+		}
 		for _, el := range v {
 			if !exampleMatchesRec(el, schema.Items, schemas, seen) {
 				return false
@@ -332,8 +352,49 @@ func exampleMatchesRec(ex any, schema *Schema, schemas map[string]*Schema, seen 
 		}
 		return true
 	default:
-		return true
+		return kind == ""
 	}
+}
+
+func resolveSchemaRef(schema *Schema, schemas map[string]*Schema) *Schema {
+	seen := map[string]bool{}
+	for schema != nil && schema.Ref != "" {
+		if seen[schema.Ref] {
+			return schema
+		}
+		seen[schema.Ref] = true
+		if schemas == nil {
+			return schema
+		}
+		next, ok := schemas[schema.Ref]
+		if !ok || next == nil {
+			return schema
+		}
+		schema = next
+	}
+	return schema
+}
+
+// schemaKind is the JSON Schema type used for example matching. Unresolved
+// $refs are objects (named structs). Properties imply object; Items imply array.
+// An empty result means the schema does not constrain the example's type.
+func schemaKind(schema *Schema) string {
+	if schema == nil {
+		return ""
+	}
+	if schema.Type != "" {
+		return schema.Type
+	}
+	if schema.Ref != "" {
+		return "object"
+	}
+	if schema.Items != nil {
+		return "array"
+	}
+	if len(schema.Properties) > 0 || len(schema.Required) > 0 || schema.Additional != nil {
+		return "object"
+	}
+	return ""
 }
 
 func normalizeContentType(s string) string {

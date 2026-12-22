@@ -294,13 +294,13 @@ func (p *Program) applyGinHandlersFilter(pkg *packages.Package, handlers []ast.E
 		seenMW[key] = true
 		got := p.inspectHandlerRaw(pkg, h, schemas)
 		mwInfo.params = mergeParams(mwInfo.params, got.params)
-		mwInfo.responses = mergeResponses(mwInfo.responses, got.responses)
+		mwInfo.responses = mergeResponses(mwInfo.responses, got.responses, schemas)
 		if mwInfo.body == nil {
 			mwInfo.body = got.body
 		}
 	}
 	info.params = mergeParams(mwInfo.params, info.params)
-	info.responses = mergeResponses(mwInfo.responses, info.responses)
+	info.responses = mergeResponses(mwInfo.responses, info.responses, schemas)
 	if info.body == nil {
 		info.body = mwInfo.body
 	}
