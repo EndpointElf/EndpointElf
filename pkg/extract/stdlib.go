@@ -812,7 +812,7 @@ func (p *Program) detectPathCheckedHandlers(schemas map[string]*Schema) []Route 
 				if len(paths) == 0 {
 					return true
 				}
-				info := p.inspectResolved(h, schemas, make(map[string]bool), 0, "", nil)
+				info := p.inspectResolved(h, schemas, make(map[string]bool), 0, "")
 				if len(info.responses) == 0 {
 					info.responses = []Response{{Status: http.StatusOK, Description: statusText(http.StatusOK)}}
 				}
