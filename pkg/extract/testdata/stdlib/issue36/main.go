@@ -25,6 +25,18 @@ func main() {
 	mux.HandleFunc("GET /named", namedIntHelper)
 	mux.HandleFunc("GET /limit", limitHelper)
 	mux.HandleFunc("GET /addr", addrHelper)
+	mux.HandleFunc("GET /calladdr", callAddrHelper)
+	mux.HandleFunc("GET /earlyaddr", earlyAddrHelper)
+	mux.HandleFunc("GET /passvalue", passValueHelper)
+	mux.HandleFunc("GET /iife", iifeHelper)
+	mux.HandleFunc("GET /iifeparam", iifeParamHelper)
+	mux.HandleFunc("GET /maybe", maybeThenWrite)
+	mux.HandleFunc("GET /alwayswrite", alwaysThenWrite)
+	mux.HandleFunc("GET /narrow", narrowHelper)
+	mux.HandleFunc("GET /normalize", normalizeHelper)
+	mux.HandleFunc("GET /chainnorm", chainNormalizeHelper)
+	mux.HandleFunc("GET /methodexpr", methodExprHelper)
+	mux.HandleFunc("GET /methodval", methodValueHelper)
 }
 
 func refresh(w http.ResponseWriter, r *http.Request) {
@@ -138,6 +150,120 @@ func writeAddr(w http.ResponseWriter, code int) {
 	p := &code
 	*p = runtimeStatus()
 	w.WriteHeader(code)
+}
+
+func callAddrHelper(w http.ResponseWriter, r *http.Request) {
+	writeCallAddr(w, http.StatusCreated)
+}
+
+func writeCallAddr(w http.ResponseWriter, code int) {
+	overwrite(&code)
+	w.WriteHeader(code)
+}
+
+func overwrite(p *int) {
+	*p = runtimeStatus()
+}
+
+func earlyAddrHelper(w http.ResponseWriter, r *http.Request) {
+	writeEarlyAddr(w, http.StatusCreated)
+}
+
+func writeEarlyAddr(w http.ResponseWriter, code int) {
+	w.Header().Set("X-Dummy", takeAddr(&code))
+	w.WriteHeader(code)
+}
+
+func takeAddr(p *int) string {
+	*p = runtimeStatus()
+	return "x"
+}
+
+func passValueHelper(w http.ResponseWriter, r *http.Request) {
+	writePassValue(w, http.StatusCreated)
+}
+
+func writePassValue(w http.ResponseWriter, code int) {
+	ignore(code)
+	w.WriteHeader(code)
+}
+
+func ignore(int) {}
+
+func iifeHelper(w http.ResponseWriter, r *http.Request) {
+	writeIIFE(w, http.StatusCreated)
+}
+
+func writeIIFE(w http.ResponseWriter, code int) {
+	func() { code = runtimeStatus() }()
+	w.WriteHeader(code)
+}
+
+func iifeParamHelper(w http.ResponseWriter, r *http.Request) {
+	writeIIFEParam(w, http.StatusCreated)
+}
+
+func writeIIFEParam(w http.ResponseWriter, code int) {
+	func(code int) {
+		code = runtimeStatus()
+		_ = code
+	}(http.StatusTeapot)
+	w.WriteHeader(code)
+}
+
+func maybeThenWrite(w http.ResponseWriter, r *http.Request) {
+	maybe(w, r, http.StatusAccepted)
+	_, _ = w.Write([]byte("ok"))
+}
+
+func maybe(w http.ResponseWriter, r *http.Request, code int) {
+	if r.Header.Get("X-Maybe") != "" {
+		w.WriteHeader(code)
+	}
+}
+
+func alwaysThenWrite(w http.ResponseWriter, r *http.Request) {
+	writeHeaderOnly(w, http.StatusAccepted)
+	_, _ = w.Write([]byte("ok"))
+}
+
+func narrowHelper(w http.ResponseWriter, r *http.Request) {
+	writeNarrow(w, 456)
+}
+
+func writeNarrow(w http.ResponseWriter, code int) {
+	w.WriteHeader(int(uint8(code)))
+}
+
+func normalizeHelper(w http.ResponseWriter, r *http.Request) {
+	writeNormalized(w, http.StatusCreated)
+}
+
+func writeNormalized(w http.ResponseWriter, code int) {
+	w.WriteHeader(normalize(code))
+}
+
+func chainNormalizeHelper(w http.ResponseWriter, r *http.Request) {
+	writeHeaderOnly(w, normalize(http.StatusCreated))
+}
+
+func normalize(code int) int {
+	return http.StatusConflict
+}
+
+type sender int
+
+func (s sender) send(code int, w http.ResponseWriter) {
+	w.WriteHeader(code)
+}
+
+func methodExprHelper(w http.ResponseWriter, r *http.Request) {
+	sender.send(http.StatusCreated, http.StatusConflict, w)
+}
+
+func methodValueHelper(w http.ResponseWriter, r *http.Request) {
+	var s sender
+	s.send(http.StatusNoContent, w)
 }
 
 func runtimeStatus() int {

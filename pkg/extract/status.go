@@ -139,10 +139,7 @@ func (p *Program) intValue(pkg *packages.Package, expr ast.Expr) (int, bool) {
 			}
 		}
 	case *ast.CallExpr:
-		// int(http.StatusOK) and similar conversions
-		if len(e.Args) == 1 {
-			return p.intValue(pkg, e.Args[0])
-		}
+		return p.convertedIntValue(pkg, e)
 	}
 	return 0, false
 }
@@ -187,6 +184,96 @@ func (p *Program) assignedMethodString(pkg *packages.Package, expr ast.Expr) (st
 		}
 	}
 	return "", false
+}
+
+func (p *Program) convertedIntValue(pkg *packages.Package, call *ast.CallExpr) (int, bool) {
+	if !isTypeConversion(pkg, call) {
+		return 0, false
+	}
+	n, ok := p.intValue(pkg, call.Args[0])
+	if !ok {
+		return 0, false
+	}
+	return applyIntegerConversion(pkg, call, n)
+}
+
+func isTypeConversion(pkg *packages.Package, call *ast.CallExpr) bool {
+	if call == nil || len(call.Args) != 1 {
+		return false
+	}
+	fun := unparen(call.Fun)
+	if pkg == nil || pkg.TypesInfo == nil {
+		return false
+	}
+	if tv, ok := pkg.TypesInfo.Types[fun]; ok && tv.IsType() {
+		return true
+	}
+	var obj types.Object
+	switch f := fun.(type) {
+	case *ast.Ident:
+		obj = pkg.TypesInfo.ObjectOf(f)
+	case *ast.SelectorExpr:
+		obj = pkg.TypesInfo.ObjectOf(f.Sel)
+	}
+	_, ok := obj.(*types.TypeName)
+	return ok
+}
+
+func applyIntegerConversion(pkg *packages.Package, call *ast.CallExpr, n int) (int, bool) {
+	var dest types.Type
+	if pkg != nil && pkg.TypesInfo != nil {
+		if tv, ok := pkg.TypesInfo.Types[call]; ok && tv.Type != nil {
+			dest = tv.Type
+		} else if tv, ok := pkg.TypesInfo.Types[unparen(call.Fun)]; ok && tv.Type != nil {
+			dest = tv.Type
+		}
+	}
+	if dest == nil {
+		return 0, false
+	}
+	return convertToIntegerType(n, dest)
+}
+
+func convertToIntegerType(n int, dest types.Type) (int, bool) {
+	if dest == nil {
+		return 0, false
+	}
+	b, ok := types.Unalias(dest).Underlying().(*types.Basic)
+	if !ok || b.Info()&types.IsInteger == 0 {
+		return 0, false
+	}
+	bits := integerBitSize(b.Kind())
+	if bits == 0 {
+		return n, true
+	}
+	return truncateInt(n, bits, b.Info()&types.IsUnsigned == 0), true
+}
+
+func integerBitSize(kind types.BasicKind) uint {
+	switch kind { //nolint:exhaustive // only fixed-width integers truncate
+	case types.Int8, types.Uint8:
+		return 8
+	case types.Int16, types.Uint16:
+		return 16
+	case types.Int32, types.Uint32:
+		return 32
+	case types.Int64, types.Uint64:
+		return 64
+	default:
+		return 0
+	}
+}
+
+func truncateInt(n int, bits uint, signed bool) int {
+	if bits == 0 || bits >= uint(strconv.IntSize) {
+		return n
+	}
+	shift := strconv.IntSize - int(bits)
+	if signed {
+		return n << shift >> shift
+	}
+	mask := int(^uint(0) >> shift)
+	return n & mask
 }
 
 func constantToInt(v constant.Value) (int, bool) {

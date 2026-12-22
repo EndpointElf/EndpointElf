@@ -55,12 +55,17 @@ func (in *inspector) bindStatusArgs(h resolvedHandler, call *ast.CallExpr) map[t
 	if len(objs) == 0 {
 		return nil
 	}
+	offset := in.methodExprArgOffset(call)
 	n := len(objs)
 	if sig := funcSignature(h.pkg, h.fn); sig != nil && sig.Variadic() {
 		n--
 	}
-	if n > len(call.Args) {
-		n = len(call.Args)
+	avail := len(call.Args) - offset
+	if avail < 0 {
+		avail = 0
+	}
+	if n > avail {
+		n = avail
 	}
 	var binds map[types.Object]int
 	for i := 0; i < n; i++ {
@@ -68,7 +73,7 @@ func (in *inspector) bindStatusArgs(h resolvedHandler, call *ast.CallExpr) map[t
 		if obj == nil || !isIntLikeType(obj.Type()) {
 			continue
 		}
-		code, ok := in.p.intValue(in.pkg, call.Args[i])
+		code, ok := in.p.intValue(in.pkg, call.Args[i+offset])
 		if !ok {
 			continue
 		}
@@ -201,4 +206,24 @@ func (in *inspector) invalidateStatusExpr(expr ast.Expr) {
 		return
 	}
 	delete(in.statusBinds, obj)
+}
+
+// invalidateAddrTaken drops binds for identifiers whose address is taken in
+// expr. Nested call arguments are scanned without handleCall so Write/Set/etc.
+// early returns still see &code. FuncLit bodies are left to walkExpr.
+func (in *inspector) invalidateAddrTaken(expr ast.Expr) {
+	if expr == nil {
+		return
+	}
+	switch e := unparen(expr).(type) {
+	case *ast.UnaryExpr:
+		if e.Op == token.AND {
+			in.invalidateStatusExpr(e.X)
+		}
+		in.invalidateAddrTaken(e.X)
+	case *ast.CallExpr:
+		for _, a := range e.Args {
+			in.invalidateAddrTaken(a)
+		}
+	}
 }

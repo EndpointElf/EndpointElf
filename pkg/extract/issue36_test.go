@@ -69,6 +69,47 @@ func TestExtract_StdlibIssue36HelperStatusArgs(t *testing.T) {
 
 	addr := got["GET /addr"]
 	require.False(t, hasStatus(addr, http.StatusCreated), "address-taken param must not keep the call-site constant")
+
+	callAddr := got["GET /calladdr"]
+	require.False(t, hasStatus(callAddr, http.StatusCreated), "address-taken call argument must not keep the call-site constant")
+
+	earlyAddr := got["GET /earlyaddr"]
+	require.False(t, hasStatus(earlyAddr, http.StatusCreated), "address-taken args of WriteHeader/Set/etc. must invalidate before early return")
+
+	passValue := got["GET /passvalue"]
+	require.True(t, hasStatus(passValue, http.StatusCreated), "pass-by-value argument must keep the bound status")
+
+	iife := got["GET /iife"]
+	require.False(t, hasStatus(iife, http.StatusCreated), "directly invoked closure assignment must invalidate captured helper params")
+
+	iifeParam := got["GET /iifeparam"]
+	require.True(t, hasStatus(iifeParam, http.StatusCreated), "IIFE parameter reassignment must not invalidate the enclosing helper param")
+	require.False(t, hasStatus(iifeParam, http.StatusTeapot), "IIFE's own parameter must not leak as a status")
+
+	maybe := got["GET /maybe"]
+	require.True(t, hasStatus(maybe, http.StatusAccepted), "conditional helper path should emit 202")
+	require.True(t, hasStatus(maybe, http.StatusOK), "Write after a helper that does not write on every path must keep 200")
+
+	alwaysWrite := got["GET /alwayswrite"]
+	require.True(t, hasStatus(alwaysWrite, http.StatusAccepted), "unconditional helper should emit 202")
+	require.False(t, hasStatus(alwaysWrite, http.StatusOK), "Write after an unconditional response helper must not emit 200")
+
+	narrow := got["GET /narrow"]
+	require.True(t, hasStatus(narrow, http.StatusOK), "int(uint8(456)) is 200 in Go")
+	require.False(t, hasStatus(narrow, 456), "narrowing conversion must not keep the unconverted bound value")
+
+	normalize := got["GET /normalize"]
+	require.False(t, hasStatus(normalize, http.StatusCreated), "normalize(code) is not a conversion; must not unwrap to the bound arg")
+
+	chainNorm := got["GET /chainnorm"]
+	require.False(t, hasStatus(chainNorm, http.StatusCreated), "bindStatusArgs must not treat normalize(code) as a conversion")
+
+	methodExpr := got["GET /methodexpr"]
+	require.True(t, hasStatus(methodExpr, http.StatusConflict), "method-expression call sender.send(201, 409, w) binds code to 409")
+	require.False(t, hasStatus(methodExpr, http.StatusCreated), "method-expression receiver argument must not bind as the status param")
+
+	methodVal := got["GET /methodval"]
+	require.True(t, hasStatus(methodVal, http.StatusNoContent), "method-value call s.send(204, w) is unshifted")
 }
 
 func TestExtract_GinIssue36HelperStatusArgs(t *testing.T) {
