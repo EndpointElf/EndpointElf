@@ -22,6 +22,9 @@ type stdlibLeaf struct {
 	// site (variadic ...string, []string, or http.Method* constants). They
 	// override parsePattern and handler-body method detection.
 	methods []string
+	// fromWrapper is true when the leaf was produced by expanding a
+	// user-defined registration helper rather than a direct mux.Handle.
+	fromWrapper bool
 }
 
 type stdlibMount struct {
@@ -48,7 +51,9 @@ func (p *Program) detectStdlib(schemas map[string]*Schema) []Route {
 	served := p.independentlyServedMuxes()
 
 	var routes []Route
+	hasDirect := false
 	for _, l := range leaves {
+		n := len(routes)
 		seenPublic := map[string]bool{}
 		for _, s := range chiSites[l.mux] {
 			pub, ok := stdlibPublicPath(l, s)
@@ -83,8 +88,13 @@ func (p *Program) detectStdlib(schemas map[string]*Schema) []Route {
 			}
 			routes = append(routes, p.routesFromStdlibLeafPath(l, path, nil, schemas, pub.strip)...)
 		}
+		if len(routes) > n && !l.fromWrapper {
+			hasDirect = true
+		}
 	}
-	if len(routes) == 0 {
+	// Path-checked custom handlers are a fallback for trees with no direct
+	// ServeMux leaves. Wrapper expansion must not suppress that scan.
+	if !hasDirect {
 		routes = append(routes, p.detectPathCheckedHandlers(schemas)...)
 	}
 	return routes
@@ -135,7 +145,9 @@ func (p *Program) collectStdlibLeavesAndMounts() ([]stdlibLeaf, []stdlibMount) {
 			})
 		}
 	}
-	leaves = append(leaves, p.wrapperStdlibLeaves()...)
+	wLeaves, wMounts := p.wrapperStdlibLeavesAndMounts()
+	leaves = append(leaves, wLeaves...)
+	mounts = append(mounts, wMounts...)
 	return leaves, mounts
 }
 

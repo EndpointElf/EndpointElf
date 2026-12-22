@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"strings"
 
 	"github.com/EndpointElf/EndpointElf/pkg/extract/testdata/stdlib/wrappers/paths"
 )
@@ -24,8 +25,22 @@ type WFEHandlerFunc func(ctx context.Context, w http.ResponseWriter, r *http.Req
 
 type srv struct{}
 
+func applyMethods(h http.HandlerFunc, methods []string) http.Handler {
+	allowed := make(map[string]bool, len(methods))
+	for _, m := range methods {
+		allowed[m] = true
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !allowed[r.Method] {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		h(w, r)
+	})
+}
+
 func (s *srv) HandleFunc(mux *http.ServeMux, pattern string, h http.HandlerFunc, methods ...string) {
-	mux.Handle(pattern, h)
+	mux.Handle(pattern, applyMethods(h, methods))
 }
 
 func (s *srv) routes() http.Handler {
@@ -51,8 +66,15 @@ func (w *wfe) HandleFunc(mux *http.ServeMux, pattern string, h WFEHandlerFunc, m
 		methodsMap["HEAD"] = true
 	}
 	var handler http.Handler = http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+		if !methodsMap[req.Method] {
+			rw.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
 		h(req.Context(), rw, req)
 	})
+	if !strings.Contains(pattern, "{") {
+		handler = http.StripPrefix(pattern, handler)
+	}
 	mux.Handle(pattern, handler)
 }
 
@@ -162,14 +184,18 @@ func outer(mux *http.ServeMux, path string, h http.HandlerFunc) {
 }
 
 func multi(mux *http.ServeMux, path string, h http.HandlerFunc, methods ...string) {
-	mux.Handle(path, h)
+	mux.Handle(path, applyMethods(h, methods))
 }
 
 func sliceMethods(mux *http.ServeMux, path string, h http.HandlerFunc, methods []string) {
-	mux.Handle(path, h)
+	mux.Handle(path, applyMethods(h, methods))
 }
 
 func constMethods(mux *http.ServeMux, path string, h http.HandlerFunc, methods ...string) {
+	mux.Handle(path, applyMethods(h, methods))
+}
+
+func unusedMethods(mux *http.ServeMux, path string, h http.HandlerFunc, methods ...string) {
 	mux.Handle(path, h)
 }
 
@@ -209,6 +235,7 @@ func main() {
 	multi(m, "/multi", ok, "GET", "POST")
 	sliceMethods(m, "/slice", ok, []string{"PUT", "PATCH"})
 	constMethods(m, "/http-const", ok, http.MethodGet, http.MethodDelete)
+	unusedMethods(m, "/unused-methods", ok, "POST", "DELETE")
 	notARoute(m, "hello")
 	unusedParam(m, "/should-not-appear", ok)
 	unresolvedWrap(m, os.Getenv("PREFIX"), ok)

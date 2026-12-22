@@ -56,6 +56,10 @@ func TestExtract_StdlibWrappers(t *testing.T) {
 	require.Contains(t, got, "GET /http-const")
 	require.Contains(t, got, "DELETE /http-const")
 	require.Contains(t, got, "GET /default-wrap")
+	require.Contains(t, got, "GET /unused-methods")
+	require.NotContains(t, got, "POST /unused-methods")
+	require.NotContains(t, got, "DELETE /unused-methods")
+	require.True(t, got["GET /unused-methods"].MethodDefaulted)
 
 	// Constant-path helper still found; unused path param is not a route.
 	require.Contains(t, got, "GET /fixed-helper")
