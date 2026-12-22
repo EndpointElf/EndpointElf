@@ -745,8 +745,10 @@ func TestOperations_OptionsAndTraceOmitted(t *testing.T) {
 		Trace:   &openapi3.Operation{OperationID: "traceX", Responses: okResponse()},
 		Head:    &openapi3.Operation{OperationID: "headX", Responses: okResponse()},
 	})
-	got, err := Marshal(doc)
+	got, stats, err := MarshalWithStats(doc)
 	require.NoError(t, err)
+	require.Equal(t, 2, stats.EmittedOperations)
+	require.Equal(t, 2, stats.OmittedOperations)
 	text := string(got)
 	require.Contains(t, text, "@get op getX()")
 	require.Contains(t, text, "@head op headX()")
@@ -756,6 +758,130 @@ func TestOperations_OptionsAndTraceOmitted(t *testing.T) {
 	require.NotContains(t, text, "@trace")
 	require.NotContains(t, text, "op optionsX")
 	require.NotContains(t, text, "op traceX")
+	compileTSP(t, got)
+}
+
+func TestOperations_BoundedApproxComment(t *testing.T) {
+	t.Parallel()
+	doc := boundedOpenAltDoc()
+	doc.Paths = openapi3.NewPaths()
+	doc.Paths.Set("/x", &openapi3.PathItem{
+		Post: &openapi3.Operation{
+			OperationID: "create",
+			RequestBody: &openapi3.RequestBodyRef{Value: &openapi3.RequestBody{
+				Required: true,
+				Content:  openapi3.NewContentWithJSONSchema(boundedOpenAltSchema()),
+			}},
+			Responses: okResponse(),
+		},
+	})
+	got, err := Marshal(doc)
+	require.NoError(t, err)
+	text := string(got)
+	require.Contains(t, text, "// "+approxAllOfComment)
+	require.Contains(t, text, "@post op create(")
+	iface := text[strings.Index(text, "interface"):]
+	require.Contains(t, iface, "// "+approxAllOfComment)
+	require.True(t, strings.Index(iface, "// "+approxAllOfComment) < strings.Index(iface, "@post op create("),
+		"approximation comment must sit next to the operation")
+	compileTSP(t, got)
+}
+
+func TestOperations_CachedApproxComment(t *testing.T) {
+	t.Parallel()
+	body := func() *openapi3.Schema {
+		return &openapi3.Schema{
+			AllOf: openapi3.SchemaRefs{
+				{Ref: "#/components/schemas/A"},
+				{Value: &openapi3.Schema{
+					Type:       &openapi3.Types{openapi3.TypeObject},
+					Properties: openapi3.Schemas{"x": {Value: openapi3.NewIntegerSchema()}},
+				}},
+			},
+		}
+	}
+	doc := &openapi3.T{
+		Info:  &openapi3.Info{Title: "API"},
+		Paths: openapi3.NewPaths(),
+		Components: &openapi3.Components{
+			Schemas: openapi3.Schemas{
+				"A": {Value: boundedOpenAltSchema()},
+			},
+		},
+	}
+	doc.Paths.Set("/b", &openapi3.PathItem{
+		Post: &openapi3.Operation{
+			OperationID: "createB",
+			RequestBody: &openapi3.RequestBodyRef{Value: &openapi3.RequestBody{
+				Required: true,
+				Content:  openapi3.NewContentWithJSONSchema(body()),
+			}},
+			Responses: okResponse(),
+		},
+	})
+	doc.Paths.Set("/c", &openapi3.PathItem{
+		Post: &openapi3.Operation{
+			OperationID: "createC",
+			RequestBody: &openapi3.RequestBodyRef{Value: &openapi3.RequestBody{
+				Required: true,
+				Content:  openapi3.NewContentWithJSONSchema(body()),
+			}},
+			Responses: okResponse(),
+		},
+	})
+	got, err := Marshal(doc)
+	require.NoError(t, err)
+	text := string(got)
+	for _, op := range []string{"createB", "createC"} {
+		idx := strings.Index(text, "@post op "+op+"(")
+		require.GreaterOrEqual(t, idx, 0, "missing operation %s", op)
+		prefix := text[:idx]
+		lastComment := strings.LastIndex(prefix, "// "+approxAllOfComment)
+		require.GreaterOrEqual(t, lastComment, 0, "missing approximation comment on %s", op)
+		between := prefix[lastComment:]
+		require.NotContains(t, between, "@post op ", "approximation comment for %s must sit next to it", op)
+	}
+	compileTSP(t, got)
+}
+
+func TestOperations_CachedApproxDefaultResponse(t *testing.T) {
+	t.Parallel()
+	payload := func() *openapi3.Response {
+		return &openapi3.Response{
+			Content: openapi3.NewContentWithJSONSchema(&openapi3.Schema{
+				AllOf: openapi3.SchemaRefs{
+					{Ref: "#/components/schemas/A"},
+					{Value: &openapi3.Schema{
+						Type:       &openapi3.Types{openapi3.TypeObject},
+						Properties: openapi3.Schemas{"x": {Value: openapi3.NewIntegerSchema()}},
+					}},
+				},
+			}),
+		}
+	}
+	doc := &openapi3.T{
+		Info:  &openapi3.Info{Title: "API"},
+		Paths: openapi3.NewPaths(),
+		Components: &openapi3.Components{
+			Schemas: openapi3.Schemas{
+				"A": {Value: boundedOpenAltSchema()},
+			},
+		},
+	}
+	for _, path := range []string{"/b", "/c"} {
+		resps := openapi3.NewResponses()
+		resps.Set("default", &openapi3.ResponseRef{Value: payload()})
+		doc.Paths.Set(path, &openapi3.PathItem{
+			Get: &openapi3.Operation{
+				OperationID: "get" + strings.ToUpper(path[1:]),
+				Responses:   resps,
+			},
+		})
+	}
+	got, err := Marshal(doc)
+	require.NoError(t, err)
+	text := string(got)
+	require.GreaterOrEqual(t, strings.Count(text, "// "+approxAllOfComment), 3)
 	compileTSP(t, got)
 }
 
