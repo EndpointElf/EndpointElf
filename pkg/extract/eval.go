@@ -539,18 +539,24 @@ func commentBefore(file *ast.File, pos token.Pos, fset *token.FileSet) string {
 	if tf == nil || !fileContainsPos(tf, pos) {
 		return ""
 	}
-	line := tf.Line(pos)
+	stmtPos := enclosingRegistrationStmtPos(file, pos)
+	if !stmtPos.IsValid() || !fileContainsPos(tf, stmtPos) {
+		stmtPos = pos
+	}
+	line := tf.Line(stmtPos)
 	if line < 1 {
 		return ""
 	}
 	var best string
 	var bestLine int
 	for _, cg := range file.Comments {
-		docs := leadingDocComments(file, cg, fset)
-		if docs == nil {
+		if cg == nil || len(cg.List) == 0 {
 			continue
 		}
-		endPos := docs.End()
+		// Same-file and end-line proximity on the raw group, before
+		// leadingDocComments (which may walk the file per comment). Dropping
+		// leading trailing-inline comments never changes a group's end.
+		endPos := cg.End()
 		if !endPos.IsValid() {
 			continue
 		}
@@ -566,7 +572,15 @@ func commentBefore(file *ast.File, pos token.Pos, fset *token.FileSet) string {
 		if line-end > 2 {
 			continue
 		}
-		if hasCodeBetween(file, endPos, pos, fset) {
+		docs := leadingDocComments(file, cg, fset)
+		if docs == nil {
+			continue
+		}
+		docEnd := docs.End()
+		if !docEnd.IsValid() {
+			continue
+		}
+		if hasCodeBetween(file, docEnd, stmtPos, fset) {
 			continue
 		}
 		if end >= bestLine {
@@ -575,6 +589,33 @@ func commentBefore(file *ast.File, pos token.Pos, fset *token.FileSet) string {
 		}
 	}
 	return firstSentence(best)
+}
+
+// enclosingRegistrationStmtPos is the start of the statement that contains
+// pos (AssignStmt, DeclStmt, ReturnStmt, ExprStmt). Callers pass a nested
+// call position; comments sit above the statement, not the inner call.
+func enclosingRegistrationStmtPos(file *ast.File, pos token.Pos) token.Pos {
+	if file == nil || !pos.IsValid() {
+		return pos
+	}
+	var found ast.Node
+	ast.Inspect(file, func(n ast.Node) bool {
+		if n == nil {
+			return false
+		}
+		if n.Pos() > pos || pos > n.End() {
+			return false
+		}
+		switch n.(type) {
+		case *ast.AssignStmt, *ast.ExprStmt, *ast.ReturnStmt, *ast.DeclStmt:
+			found = n
+		}
+		return true
+	})
+	if found != nil {
+		return found.Pos()
+	}
+	return pos
 }
 
 // leadingDocComments returns the comments in cg that can document a following
@@ -641,17 +682,31 @@ func trailingInlineComment(file *ast.File, pos token.Pos, fset *token.FileSet) b
 			return true
 		}
 		end := n.End()
-		if !end.IsValid() || !fileContainsPos(tf, end) {
-			return true
+		if end.IsValid() && fileContainsPos(tf, end) {
+			endOff := tf.Offset(end)
+			if endOff > 0 {
+				lastOff := endOff - 1
+				if lastOff >= lineStartOff && lastOff < commentOff {
+					found = true
+					return false
+				}
+			}
 		}
-		endOff := tf.Offset(end)
-		if endOff <= 0 {
-			return true
+		// default: in switch/select has no node ending on that line; the
+		// keyword and colon are not themselves nodes.
+		var colon token.Pos
+		switch c := n.(type) {
+		case *ast.CaseClause:
+			colon = c.Colon
+		case *ast.CommClause:
+			colon = c.Colon
 		}
-		lastOff := endOff - 1
-		if lastOff >= lineStartOff && lastOff < commentOff {
-			found = true
-			return false
+		if colon.IsValid() && fileContainsPos(tf, colon) {
+			off := tf.Offset(colon)
+			if off >= lineStartOff && off < commentOff {
+				found = true
+				return false
+			}
 		}
 		return true
 	})

@@ -197,6 +197,11 @@ func (p *Program) routesFromGorillaCall(pkg *packages.Package, file *ast.File, c
 	summary := commentBefore(file, call.Pos(), p.fset)
 	src := p.position(call.Pos())
 
+	// When a Path/PathPrefix in this chain mutated the root ident, join the
+	// pre-mutation receiver template so that call's segment is not applied
+	// both from the stored ident and from the chain.
+	recvBefore, hasRecvBefore := p.gorillaRecvBeforeInChainPath(pkg, call)
+
 	var routes []Route
 	for _, ref := range p.routerRefsOf(pkg, p.muxChainRoot(pkg, call)) {
 		// Helper parameters have no Path/PathPrefix in this chain, but
@@ -213,7 +218,11 @@ func (p *Program) routesFromGorillaCall(pkg *packages.Package, file *ast.File, c
 			}
 			continue
 		}
-		full := joinPaths(templateOfState(ref), chain.path)
+		parent := templateOfState(ref)
+		if hasRecvBefore {
+			parent = templateOfState(recvBefore)
+		}
+		full := joinPaths(parent, chain.path)
 		if full == "" {
 			full = "/"
 		}

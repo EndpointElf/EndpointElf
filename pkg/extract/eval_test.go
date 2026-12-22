@@ -202,6 +202,130 @@ and continues */
 	require.Equal(t, "", commentBefore(file, file.Pos(), nil))
 }
 
+func TestCommentBefore_EnclosingStatement(t *testing.T) {
+	src := `package p
+
+import "net/http"
+
+func h(http.ResponseWriter, *http.Request) {}
+
+func f() http.Handler {
+	mux := http.NewServeMux()
+
+	// assign define doc
+	rt := mux.HandleFunc("/assign-def", h)
+	_ = rt
+
+	var rv func(string, http.HandlerFunc)
+	// assign eq doc
+	rv = mux.HandleFunc("/assign-eq", h)
+	_ = rv
+
+	// var init doc
+	var rt3 = mux.HandleFunc("/assign-var", h)
+	_ = rt3
+
+	// return doc
+	return mux.HandleFunc("/ret", h)
+}
+
+func g() {
+	mux := http.NewServeMux()
+	// separated doc
+	mux.HandleFunc("/sep-other", h)
+	mux.HandleFunc("/sep", h)
+}
+`
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "enclosing.go", src, parser.ParseComments)
+	require.NoError(t, err)
+
+	summary := func(path string) string {
+		t.Helper()
+		var pos token.Pos
+		ast.Inspect(file, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok || len(call.Args) < 1 {
+				return true
+			}
+			lit, ok := call.Args[0].(*ast.BasicLit)
+			if !ok || lit.Kind != token.STRING {
+				return true
+			}
+			s, err := strconv.Unquote(lit.Value)
+			if err != nil || s != path {
+				return true
+			}
+			pos = call.Pos()
+			return true
+		})
+		require.True(t, pos.IsValid(), "missing HandleFunc(%q)", path)
+		return commentBefore(file, pos, fset)
+	}
+
+	require.Equal(t, "assign define doc", summary("/assign-def"))
+	require.Equal(t, "assign eq doc", summary("/assign-eq"))
+	require.Equal(t, "var init doc", summary("/assign-var"))
+	require.Equal(t, "return doc", summary("/ret"))
+	require.Equal(t, "separated doc", summary("/sep-other"))
+	require.Equal(t, "", summary("/sep"))
+}
+
+func TestTrailingInlineComment_DefaultClauses(t *testing.T) {
+	src := `package p
+
+import "net/http"
+
+func h(http.ResponseWriter, *http.Request) {}
+
+func f() {
+	mux := http.NewServeMux()
+	switch {
+	default: // switch default trailing
+		mux.HandleFunc("/sw-def", h)
+	}
+	select {
+	default: // select default trailing
+		mux.HandleFunc("/sel-def", h)
+	}
+	switch {
+	case true: // case trailing
+		mux.HandleFunc("/case", h)
+	}
+}
+`
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "defaults.go", src, parser.ParseComments)
+	require.NoError(t, err)
+
+	summary := func(path string) string {
+		t.Helper()
+		var pos token.Pos
+		ast.Inspect(file, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok || len(call.Args) < 1 {
+				return true
+			}
+			lit, ok := call.Args[0].(*ast.BasicLit)
+			if !ok || lit.Kind != token.STRING {
+				return true
+			}
+			s, err := strconv.Unquote(lit.Value)
+			if err != nil || s != path {
+				return true
+			}
+			pos = call.Pos()
+			return true
+		})
+		require.True(t, pos.IsValid(), "missing HandleFunc(%q)", path)
+		return commentBefore(file, pos, fset)
+	}
+
+	require.Equal(t, "", summary("/sw-def"))
+	require.Equal(t, "", summary("/sel-def"))
+	require.Equal(t, "", summary("/case"))
+}
+
 func TestEvalString_Unresolved(t *testing.T) {
 	dir := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/eval\n\ngo 1.22\n"), 0o644))

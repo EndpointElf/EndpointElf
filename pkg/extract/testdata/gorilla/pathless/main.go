@@ -59,6 +59,24 @@ func main() {
 	rv = r.Path("/varassign")
 	rv.HandlerFunc(ok)
 
+	// Path/PathPrefix in the same chain as HandlerFunc must not join twice.
+	chainRt := r.NewRoute()
+	chainRt.Path("/chain").HandlerFunc(ok)
+
+	pfxRt := r.NewRoute()
+	pfxRt.PathPrefix("/pfx").HandlerFunc(ok)
+
+	savedRt := r.NewRoute()
+	saved := savedRt.Path("/saved")
+	saved.HandlerFunc(ok)
+
+	bareRt := r.NewRoute()
+	bareRt.Path("/bare")
+	bareRt.HandlerFunc(ok)
+
+	subRt := sub.NewRoute()
+	subRt.Path("/subchain").HandlerFunc(ok)
+
 	r.Path("/named").Name("named-route").Methods("GET").HandlerFunc(ok)
 	r.HandleFunc("/after", ok).Methods("GET")
 }

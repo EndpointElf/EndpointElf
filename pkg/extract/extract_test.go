@@ -251,6 +251,25 @@ func TestExtract_GorillaPathless(t *testing.T) {
 	require.Contains(t, got, "GET /after")
 	require.Contains(t, got, "GET /q")
 
+	require.Contains(t, got, "GET /chain")
+	require.NotContains(t, got, "GET /chain/chain")
+	require.Contains(t, got, "GET /pfx")
+	require.NotContains(t, got, "GET /pfx/pfx")
+	require.Contains(t, got, "GET /saved")
+	require.NotContains(t, got, "GET /saved/saved")
+	require.Contains(t, got, "GET /bare")
+	require.Contains(t, got, "GET /api/subchain")
+	require.NotContains(t, got, "GET /api/subchain/subchain")
+	require.NotContains(t, got, "GET /api/api/subchain")
+	require.NotContains(t, got, "GET /api/api/subchain/subchain")
+	subchain := 0
+	for _, r := range spec.Routes {
+		if r.Path == "/api/subchain" {
+			subchain++
+		}
+	}
+	require.Equal(t, 1, subchain)
+
 	putRoot := 0
 	getRoot := 0
 	for _, r := range spec.Routes {
