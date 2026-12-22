@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"fmt"
+	"net/url"
 	"reflect"
 	"strings"
 
@@ -153,8 +154,14 @@ func rewriteLocalPathPointer(ref string, remaps map[string]string) (string, bool
 		return ref, false
 	}
 	rest := strings.TrimPrefix(ref, "#/paths/")
+	// Split on "/" first: JSON Pointer separators are never percent-encoded.
+	// RFC 6901 §6 percent-decodes a URI-fragment pointer before ~0/~1.
 	token, suffix, found := strings.Cut(rest, "/")
-	neu, ok := remaps[unescapeJSONPointerToken(token)]
+	decoded, err := url.PathUnescape(token)
+	if err != nil {
+		decoded = token
+	}
+	neu, ok := remaps[unescapeJSONPointerToken(decoded)]
 	if !ok {
 		return ref, false
 	}
@@ -853,6 +860,14 @@ func stripSchemasDocs(schemas openapi3.Schemas, seen map[*openapi3.Schema]*opena
 	return out
 }
 
+// schemaPair is a (operation schema, path-level schema) pointer pair used as
+// a cycle-protection key. Tracking only the operation schema would skip a
+// later visit of the same *Schema with a different path-level counterpart
+// (for example two allOf $refs that resolve to one component).
+type schemaPair struct {
+	a, b *openapi3.Schema
+}
+
 // parameterExamplesDiffer reports whether op carries an example/examples
 // (parameter-level or nested schema Example/Examples that stripSchemaDocs
 // visits) that is not equal to path's. An operation parameter with no
@@ -877,7 +892,7 @@ func parameterExamplesDiffer(op, path *openapi3.Parameter) bool {
 	if exampleMapsDiffer(op.Examples, pathExs) {
 		return true
 	}
-	seen := make(map[*openapi3.Schema]struct{})
+	seen := make(map[schemaPair]struct{})
 	if schemaRefExamplesDiffer(op.Schema, pathSchema, seen) {
 		return true
 	}
@@ -913,7 +928,7 @@ func exampleRefsDiffer(a, b *openapi3.ExampleRef) bool {
 	return !reflect.DeepEqual(a.Value.Value, b.Value.Value)
 }
 
-func contentSchemaExamplesDiffer(op, path openapi3.Content, seen map[*openapi3.Schema]struct{}) bool {
+func contentSchemaExamplesDiffer(op, path openapi3.Content, seen map[schemaPair]struct{}) bool {
 	for k, amt := range op {
 		if amt == nil {
 			continue
@@ -929,7 +944,7 @@ func contentSchemaExamplesDiffer(op, path openapi3.Content, seen map[*openapi3.S
 	return false
 }
 
-func schemaRefExamplesDiffer(op, path *openapi3.SchemaRef, seen map[*openapi3.Schema]struct{}) bool {
+func schemaRefExamplesDiffer(op, path *openapi3.SchemaRef, seen map[schemaPair]struct{}) bool {
 	if op == nil {
 		return false
 	}
@@ -940,14 +955,15 @@ func schemaRefExamplesDiffer(op, path *openapi3.SchemaRef, seen map[*openapi3.Sc
 	return schemaExamplesDiffer(op.Value, pv, seen)
 }
 
-func schemaExamplesDiffer(a, b *openapi3.Schema, seen map[*openapi3.Schema]struct{}) bool {
+func schemaExamplesDiffer(a, b *openapi3.Schema, seen map[schemaPair]struct{}) bool {
 	if a == nil {
 		return false
 	}
-	if _, ok := seen[a]; ok {
+	key := schemaPair{a, b}
+	if _, ok := seen[key]; ok {
 		return false
 	}
-	seen[a] = struct{}{}
+	seen[key] = struct{}{}
 	if a.Example != nil && (b == nil || !reflect.DeepEqual(a.Example, b.Example)) {
 		return true
 	}
@@ -976,7 +992,7 @@ func schemaExamplesDiffer(a, b *openapi3.Schema, seen map[*openapi3.Schema]struc
 		schemaRefExamplesDiffer(a.UnevaluatedProperties.Schema, b.UnevaluatedProperties.Schema, seen)
 }
 
-func schemaRefsExamplesDiffer(a, b openapi3.SchemaRefs, seen map[*openapi3.Schema]struct{}) bool {
+func schemaRefsExamplesDiffer(a, b openapi3.SchemaRefs, seen map[schemaPair]struct{}) bool {
 	for i, ar := range a {
 		var br *openapi3.SchemaRef
 		if i < len(b) {
@@ -989,7 +1005,7 @@ func schemaRefsExamplesDiffer(a, b openapi3.SchemaRefs, seen map[*openapi3.Schem
 	return false
 }
 
-func schemasMapExamplesDiffer(a, b openapi3.Schemas, seen map[*openapi3.Schema]struct{}) bool {
+func schemasMapExamplesDiffer(a, b openapi3.Schemas, seen map[schemaPair]struct{}) bool {
 	for k, ar := range a {
 		if schemaRefExamplesDiffer(ar, b[k], seen) {
 			return true
