@@ -454,6 +454,9 @@ func (p *Program) indexObjects() {
 						if p.indexCallArgs(pkg, call) {
 							changed = true
 						}
+						if p.indexGorillaRouteMutation(pkg, call) {
+							changed = true
+						}
 					}
 					return true
 				})
@@ -904,6 +907,41 @@ func (p *Program) isResolvedFrameworkCall(pkg *packages.Package, sc staticCall) 
 
 func isTrackedRouter(st objectState) bool {
 	return st.kind == kindRouter || st.kind == kindRoute || st.kind == kindGin || st.kind == kindChi || st.kind == kindHttpRouter
+}
+
+// indexGorillaRouteMutation records Path/PathPrefix applied to a path-less
+// *mux.Route variable after it was created, e.g.
+//
+//	rt := r.NewRoute()
+//	rt.Path("/reassign")
+//
+// Router.Path/PathPrefix create a new *Route and must not write the template
+// onto the router. A route that already has st.path is left alone so a later
+// Path does not spawn extraRouters.
+func (p *Program) indexGorillaRouteMutation(pkg *packages.Package, call *ast.CallExpr) bool {
+	sc := p.resolveCall(pkg, call)
+	if sc.Name != "Path" && sc.Name != "PathPrefix" {
+		return false
+	}
+	if sc.PkgPath != "" && sc.PkgPath != pkgGorillaMux {
+		return false
+	}
+	if sc.RecvExpr == nil {
+		return false
+	}
+	obj := p.objectOf(pkg, unparen(sc.RecvExpr))
+	if obj == nil {
+		return false
+	}
+	cur := p.objs[obj]
+	if cur == nil || cur.kind != kindRoute || cur.path != "" {
+		return false
+	}
+	st, ok := p.stateFromCall(pkg, call)
+	if !ok || st.path == "" {
+		return false
+	}
+	return p.bindRouterState(obj, st)
 }
 
 func (p *Program) bindRouterState(obj types.Object, st objectState) bool {

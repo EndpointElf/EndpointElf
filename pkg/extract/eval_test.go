@@ -2,8 +2,11 @@ package extract
 
 import (
 	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -107,6 +110,96 @@ func keys(m map[string]bool) []string {
 		out = append(out, k)
 	}
 	return out
+}
+
+func TestCommentBefore(t *testing.T) {
+	src := `package p
+
+import "net/http"
+
+func h(http.ResponseWriter, *http.Request) {}
+
+func f() {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/prev", h) // trailing inline
+	mux.HandleFunc("/next", h)
+
+	// standalone doc
+	mux.HandleFunc("/docs", h)
+
+	// first line of group
+	// second line
+	mux.HandleFunc("/multiline", h)
+
+	mux.HandleFunc("/bprev", h) /* trailing block */
+	mux.HandleFunc("/bnext", h)
+
+	/* standalone block */
+	mux.HandleFunc("/bdocs", h)
+
+	mux.HandleFunc("/mprev", h) // trailing grouped
+	// own-line documents mixed
+	mux.HandleFunc("/mixed", h)
+
+	// blank line allowed
+
+	mux.HandleFunc("/blank", h)
+
+	// too far
+
+
+	mux.HandleFunc("/toofar", h)
+
+	mux.HandleFunc("/same", h) /* block starts here
+and continues */
+	mux.HandleFunc("/afterblock", h)
+
+	// section header
+	mux.HandleFunc("/mid", h) // trailing of mid
+	mux.HandleFunc("/after-section", h)
+}
+`
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "comments.go", src, parser.ParseComments)
+	require.NoError(t, err)
+
+	summary := func(path string) string {
+		t.Helper()
+		var pos token.Pos
+		ast.Inspect(file, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok || len(call.Args) < 1 {
+				return true
+			}
+			lit, ok := call.Args[0].(*ast.BasicLit)
+			if !ok || lit.Kind != token.STRING {
+				return true
+			}
+			s, err := strconv.Unquote(lit.Value)
+			if err != nil || s != path {
+				return true
+			}
+			pos = call.Pos()
+			return true
+		})
+		require.True(t, pos.IsValid(), "missing HandleFunc(%q)", path)
+		return commentBefore(file, pos, fset)
+	}
+
+	require.Equal(t, "", summary("/next"))
+	require.Equal(t, "standalone doc", summary("/docs"))
+	require.Equal(t, "first line of group", summary("/multiline"))
+	require.Equal(t, "", summary("/bnext"))
+	require.Equal(t, "standalone block", summary("/bdocs"))
+	require.Equal(t, "own-line documents mixed", summary("/mixed"))
+	require.Equal(t, "blank line allowed", summary("/blank"))
+	require.Equal(t, "", summary("/toofar"))
+	require.Equal(t, "", summary("/afterblock"))
+	require.Equal(t, "", summary("/after-section"))
+
+	require.Equal(t, "", commentBefore(nil, token.NoPos, fset))
+	require.Equal(t, "", commentBefore(file, token.NoPos, fset))
+	require.Equal(t, "", commentBefore(file, file.Pos(), nil))
 }
 
 func TestEvalString_Unresolved(t *testing.T) {
