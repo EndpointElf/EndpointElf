@@ -548,7 +548,7 @@ func (p *Program) applyRouterMiddleware(routerID string, info handlerInfo, schem
 
 func (p *Program) applyRouterMiddlewareAt(routerID string, info handlerInfo, schemas map[string]*Schema, routePos token.Pos, filterMethod string) handlerInfo {
 	mwInfo := p.inspectRouterMiddlewareAt(routerID, schemas, routePos, filterMethod, methodKnow{})
-	return overlayHandlerInfo(mwInfo, info)
+	return overlayHandlerInfo(mwInfo, info, schemas)
 }
 
 func (p *Program) routerMiddlewareChain(routerID string) []gorillaMW {
@@ -593,7 +593,7 @@ func (p *Program) applyChiMiddleware(ids []string, info handlerInfo, schemas map
 
 func (p *Program) applyMiddlewareChain(chain []gorillaMW, info handlerInfo, schemas map[string]*Schema, routePos token.Pos, filterMethod string) handlerInfo {
 	mwInfo := p.inspectMiddlewareChain(chain, schemas, routePos, filterMethod, methodKnow{})
-	return overlayHandlerInfo(mwInfo, info)
+	return overlayHandlerInfo(mwInfo, info, schemas)
 }
 
 func (p *Program) inspectMiddlewareChain(chain []gorillaMW, schemas map[string]*Schema, routePos token.Pos, filterMethod string, incoming methodKnow) handlerInfo {
@@ -616,7 +616,7 @@ func (p *Program) inspectMiddlewareChain(chain []gorillaMW, schemas map[string]*
 		seenMW[key] = true
 		got := p.inspectHandlerRawFilterIn(mw.pkg, mw.expr, schemas, filterMethod, method)
 		mwInfo.params = mergeParams(mwInfo.params, got.params)
-		mwInfo.responses = mergeResponses(mwInfo.responses, got.responses)
+		mwInfo.responses = mergeResponses(mwInfo.responses, got.responses, schemas)
 		if mwInfo.body == nil {
 			mwInfo.body = got.body
 		}
@@ -628,9 +628,9 @@ func (p *Program) inspectMiddlewareChain(chain []gorillaMW, schemas map[string]*
 	return mwInfo
 }
 
-func overlayHandlerInfo(mw, info handlerInfo) handlerInfo {
+func overlayHandlerInfo(mw, info handlerInfo, schemas map[string]*Schema) handlerInfo {
 	info.params = mergeParams(mw.params, info.params)
-	info.responses = mergeResponses(mw.responses, info.responses)
+	info.responses = mergeResponses(mw.responses, info.responses, schemas)
 	if info.body == nil {
 		info.body = mw.body
 	}

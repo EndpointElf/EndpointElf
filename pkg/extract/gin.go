@@ -210,7 +210,7 @@ func (p *Program) routesFromGinCall(pkg *packages.Package, file *ast.File, call 
 		for _, method := range methods {
 			mwInfo := p.inspectRouterMiddlewareAt(ref.routerID, schemas, call.Pos(), method, methodKnow{})
 			scoped := p.applyGinHandlersFilter(pkg, handlers, schemas, method, mwInfo.methodOut)
-			refInfo := overlayHandlerInfo(mwInfo, scoped)
+			refInfo := overlayHandlerInfo(mwInfo, scoped, schemas)
 			params := mergeParams(pathParams, refInfo.params)
 			routes = append(routes, Route{
 				Method:      method,
@@ -285,7 +285,7 @@ func (p *Program) applyGinHandlersFilter(pkg *packages.Package, handlers []ast.E
 			seenMW[key] = true
 			got := p.inspectHandlerRawFilterIn(pkg, h, schemas, filterMethod, method)
 			mwInfo.params = mergeParams(mwInfo.params, got.params)
-			mwInfo.responses = mergeResponses(mwInfo.responses, got.responses)
+			mwInfo.responses = mergeResponses(mwInfo.responses, got.responses, schemas)
 			if mwInfo.body == nil {
 				mwInfo.body = got.body
 			}
@@ -296,7 +296,7 @@ func (p *Program) applyGinHandlersFilter(pkg *packages.Package, handlers []ast.E
 	}
 	info := p.inspectHandlerFilterIn(pkg, handlers[len(handlers)-1], schemas, filterMethod, method)
 	info.params = mergeParams(mwInfo.params, info.params)
-	info.responses = mergeResponses(mwInfo.responses, info.responses)
+	info.responses = mergeResponses(mwInfo.responses, info.responses, schemas)
 	if info.body == nil {
 		info.body = mwInfo.body
 	}
