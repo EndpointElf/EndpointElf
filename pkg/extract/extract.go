@@ -36,6 +36,10 @@ func (p *Program) Extract(opts Options) (*Spec, error) {
 	// after a package is excluded. Rebuild from the current package filter.
 	p.routerUses = make(map[string][]gorillaMW)
 	p.chiUsesCollected = false
+	p.wrappers = nil
+	p.wrapperDecl = nil
+	p.wrapperHitsCache = nil
+	p.wrapperHitsDone = false
 
 	schemas := make(map[string]*Schema)
 	var routes []Route
@@ -67,7 +71,7 @@ func (p *Program) Extract(opts Options) (*Spec, error) {
 	spec := &Spec{
 		Title:    p.title(),
 		Version:  "1.0.0",
-		Routes:   dedupRoutes(routes),
+		Routes:   dedupRoutes(routes, schemas),
 		Schemas:  schemas,
 		Warnings: sortedWarnings(p.warnings),
 	}
@@ -98,7 +102,7 @@ func (p *Program) title() string {
 	return "API"
 }
 
-func dedupRoutes(routes []Route) []Route {
+func dedupRoutes(routes []Route, schemas map[string]*Schema) []Route {
 	type key struct{ method, path string }
 	seen := make(map[key]int, len(routes))
 	var out []Route
@@ -109,7 +113,7 @@ func dedupRoutes(routes []Route) []Route {
 		r.Method = strings.ToUpper(r.Method)
 		k := key{r.Method, r.Path}
 		if i, ok := seen[k]; ok {
-			out[i] = mergeRoute(out[i], r)
+			out[i] = mergeRoute(out[i], r, schemas)
 			continue
 		}
 		seen[k] = len(out)
@@ -193,9 +197,9 @@ func sortedHeaders(headers []Header) []Header {
 	return out
 }
 
-func mergeRoute(a, b Route) Route {
+func mergeRoute(a, b Route, schemas map[string]*Schema) Route {
 	a.Params = mergeParams(a.Params, b.Params)
-	a.Responses = mergeResponses(a.Responses, b.Responses)
+	a.Responses = mergeResponses(a.Responses, b.Responses, schemas)
 	if a.RequestBody == nil {
 		a.RequestBody = b.RequestBody
 	}

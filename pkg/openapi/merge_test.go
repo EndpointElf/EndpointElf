@@ -2992,6 +2992,2007 @@ func TestMergePreserving_ComponentMapsKeepBaseWhenGeneratedEmpty(t *testing.T) {
 	require.Contains(t, merged.Components.Callbacks, "Hook")
 }
 
+func TestMergePreserving_UntypedObjectMapDoesNotReplaceBaseRefResponse(t *testing.T) {
+	base := loadOpenAPI(t, `
+openapi: 3.0.3
+info:
+  title: ACH
+  version: 1.0.0
+paths:
+  /files:
+    get:
+      operationId: getFiles
+      responses:
+        '200':
+          description: An object containing a list of File objects
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Files'
+components:
+  schemas:
+    Files:
+      type: object
+      additionalProperties:
+        $ref: '#/components/schemas/File'
+    File:
+      type: object
+      properties:
+        id:
+          type: string
+      required: [id]
+`)
+	generated := FromSpec(&extract.Spec{
+		Title:   "server",
+		Version: "1.0.0",
+		Routes: []extract.Route{{
+			Method: http.MethodGet,
+			Path:   "/files",
+			Responses: []extract.Response{{
+				Status: http.StatusOK,
+				Body: &extract.Body{
+					ContentType: "application/json",
+					Schema:      genericMapExtractSchema(),
+				},
+			}},
+		}},
+	})
+
+	merged := MergePreserving(base, generated)
+	schema := jsonResponseSchema(t, merged, "/files", http.MethodGet, "200")
+	require.Equal(t, "#/components/schemas/Files", schema.Ref)
+	require.Contains(t, merged.Components.Schemas, "Files")
+	require.Contains(t, merged.Components.Schemas, "File")
+	requireRoundTripValidate(t, merged)
+}
+
+func TestMergePreserving_EmptyObjectBodyDoesNotReplaceBaseRefBody(t *testing.T) {
+	base := loadOpenAPI(t, `
+openapi: 3.0.3
+info:
+  title: ACH
+  version: 1.0.0
+paths:
+  /files/{fileID}/balance:
+    post:
+      operationId: balanceFile
+      parameters:
+        - name: fileID
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        description: The offset account to use
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BalanceFileRequest'
+      responses:
+        '200':
+          description: The ID of the new balanced File
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BalanceFileResponse'
+components:
+  schemas:
+    BalanceFileRequest:
+      type: object
+      required: [routingNumber, accountNumber, accountType]
+      properties:
+        routingNumber:
+          type: string
+        accountNumber:
+          type: string
+        accountType:
+          type: string
+          enum: [checking, savings]
+    BalanceFileResponse:
+      type: object
+      properties:
+        id:
+          type: string
+`)
+	generated := FromSpec(&extract.Spec{
+		Title:   "server",
+		Version: "1.0.0",
+		Routes: []extract.Route{{
+			Method: http.MethodPost,
+			Path:   "/files/{fileID}/balance",
+			Params: []extract.Param{{Name: "fileID", In: extract.InPath, Required: true, Schema: &extract.Schema{Type: "string"}}},
+			RequestBody: &extract.Body{
+				ContentType: "application/json",
+				Required:    true,
+				Schema:      &extract.Schema{Type: "object"},
+			},
+			Responses: []extract.Response{{
+				Status: http.StatusOK,
+				Body: &extract.Body{
+					ContentType: "application/json",
+					Schema:      genericMapExtractSchema(),
+				},
+			}},
+		}},
+	})
+
+	merged := MergePreserving(base, generated)
+	body := merged.Paths.Value("/files/{fileID}/balance").Post.RequestBody
+	require.NotNil(t, body)
+	require.NotNil(t, body.Value)
+	require.Equal(t, "The offset account to use", body.Value.Description)
+	require.True(t, body.Value.Required)
+	require.Equal(t, "#/components/schemas/BalanceFileRequest", body.Value.Content["application/json"].Schema.Ref)
+	require.Equal(t, "#/components/schemas/BalanceFileResponse", jsonResponseSchema(t, merged, "/files/{fileID}/balance", http.MethodPost, "200").Ref)
+	requireRoundTripValidate(t, merged)
+}
+
+func TestMergePreserving_GeneratedMissingContentKeepsBaseContent(t *testing.T) {
+	base := loadOpenAPI(t, `
+openapi: 3.0.3
+info:
+  title: API
+  version: 1.0.0
+paths:
+  /items:
+    get:
+      operationId: listItems
+      responses:
+        '200':
+          description: a list of items
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Items'
+              example:
+                items: []
+components:
+  schemas:
+    Items:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            type: string
+`)
+	generated := FromSpec(&extract.Spec{
+		Title:   "API",
+		Version: "1.0.0",
+		Routes: []extract.Route{{
+			Method:    http.MethodGet,
+			Path:      "/items",
+			Responses: []extract.Response{{Status: http.StatusOK, Description: "OK"}},
+		}},
+	})
+
+	merged := MergePreserving(base, generated)
+	mt := merged.Paths.Value("/items").Get.Responses.Value("200").Value.Content["application/json"]
+	require.NotNil(t, mt)
+	require.Equal(t, "#/components/schemas/Items", mt.Schema.Ref)
+	require.Equal(t, map[string]any{"items": []any{}}, mt.Example)
+	requireRoundTripValidate(t, merged)
+}
+
+func TestMergePreserving_WeakGeneratedOnlyMediaTypeNotAdded(t *testing.T) {
+	base := loadOpenAPI(t, `
+openapi: 3.0.3
+info:
+  title: API
+  version: 1.0.0
+paths:
+  /items:
+    post:
+      operationId: createItem
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Item'
+      responses:
+        '200':
+          description: ok
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Item'
+components:
+  schemas:
+    Item:
+      type: object
+      properties:
+        id:
+          type: string
+`)
+	generated := loadOpenAPI(t, `
+openapi: 3.0.3
+info:
+  title: API
+  version: 1.0.0
+paths:
+  /items:
+    post:
+      operationId: createItem
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+          text/html:
+            schema:
+              type: object
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties:
+                  type: object
+            text/html:
+              schema: {}
+`)
+
+	merged := MergePreserving(base, generated)
+	body := merged.Paths.Value("/items").Post.RequestBody.Value.Content
+	require.Contains(t, body, "application/json")
+	require.NotContains(t, body, "text/html")
+	require.Equal(t, "#/components/schemas/Item", body["application/json"].Schema.Ref)
+	resp := merged.Paths.Value("/items").Post.Responses.Value("200").Value.Content
+	require.Contains(t, resp, "application/json")
+	require.NotContains(t, resp, "text/html")
+	require.Equal(t, "#/components/schemas/Item", resp["application/json"].Schema.Ref)
+	requireRoundTripValidate(t, merged)
+}
+
+func TestMergePreserving_WrongGeneratedBodyKeepsBaseMediaTypes(t *testing.T) {
+	base := loadOpenAPI(t, `
+openapi: 3.0.3
+info:
+  title: ACH
+  version: 1.0.0
+paths:
+  /files/{fileID}:
+    post:
+      operationId: createFile
+      parameters:
+        - name: fileID
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        description: Content of the ACH file (in json or raw text)
+        required: true
+        content:
+          text/plain:
+            schema:
+              description: A plaintext ACH file
+              type: string
+              example: "101 231380104"
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateFile'
+      responses:
+        '200':
+          description: A JSON object containing a new File
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CreateFileResponse'
+components:
+  schemas:
+    CreateFile:
+      type: object
+      properties:
+        fileHeader:
+          type: object
+    CreateFileResponse:
+      type: object
+      properties:
+        id:
+          type: string
+        error:
+          type: string
+    advFileControl:
+      type: object
+      properties:
+        batchCount:
+          type: integer
+`)
+	generated := loadOpenAPI(t, `
+openapi: 3.0.3
+info:
+  title: eed-ach
+  version: 1.0.0
+paths:
+  /files/{fileID}:
+    post:
+      operationId: postFilesFileID
+      parameters:
+        - name: fileID
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/advFileControl'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties:
+                  type: object
+components:
+  schemas:
+    advFileControl:
+      type: object
+      properties:
+        batchCount:
+          type: integer
+`)
+
+	merged := MergePreserving(base, generated)
+	body := merged.Paths.Value("/files/{fileID}").Post.RequestBody.Value
+	require.Equal(t, "Content of the ACH file (in json or raw text)", body.Description)
+	require.Contains(t, body.Content, "text/plain")
+	require.Contains(t, body.Content, "application/json")
+	require.Equal(t, "#/components/schemas/CreateFile", body.Content["application/json"].Schema.Ref)
+	require.Equal(t, openapi3.TypeString, schemaSingleType(body.Content["text/plain"].Schema.Value))
+	require.Equal(t, "A plaintext ACH file", body.Content["text/plain"].Schema.Value.Description)
+	require.Equal(t, "#/components/schemas/CreateFileResponse", jsonResponseSchema(t, merged, "/files/{fileID}", http.MethodPost, "200").Ref)
+	require.Contains(t, merged.Components.Schemas, "CreateFile")
+	require.Contains(t, merged.Components.Schemas, "advFileControl")
+	requireRoundTripValidate(t, merged)
+}
+
+func TestMergePreserving_RefVsInlineEmptyObject(t *testing.T) {
+	base := loadOpenAPI(t, `
+openapi: 3.0.3
+info:
+  title: API
+  version: 1.0.0
+paths:
+  /n:
+    get:
+      operationId: getN
+      responses:
+        '200':
+          description: ok
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Named'
+components:
+  schemas:
+    Named:
+      type: object
+      properties:
+        n:
+          type: integer
+`)
+	generated := loadOpenAPI(t, `
+openapi: 3.0.3
+info:
+  title: API
+  version: 1.0.0
+paths:
+  /n:
+    get:
+      operationId: getN
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: {}
+`)
+	merged := MergePreserving(base, generated)
+	require.Equal(t, "#/components/schemas/Named", jsonResponseSchema(t, merged, "/n", http.MethodGet, "200").Ref)
+	requireRoundTripValidate(t, merged)
+}
+
+func TestMergePreserving_EmptyPropertiesRefBeatsGenericObject(t *testing.T) {
+	baseYAML := `
+openapi: 3.0.3
+info:
+  title: ACH
+  version: 1.0.0
+paths:
+  /files/{fileID}/segment:
+    post:
+      operationId: segmentFileID
+      parameters:
+        - name: fileID
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        description: Optional configuration for segmenting files
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SegmentFileConfiguration'
+      responses:
+        '200':
+          description: ok
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SegmentFileConfiguration'
+        '201':
+          description: created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ClosedObject'
+components:
+  schemas:
+    SegmentFileConfiguration:
+      properties: {}
+    ClosedObject:
+      type: object
+      additionalProperties: false
+`
+	base := loadOpenAPI(t, baseYAML)
+
+	t.Run("vs type object", func(t *testing.T) {
+		generated := loadOpenAPI(t, `
+openapi: 3.0.3
+info:
+  title: server
+  version: 1.0.0
+paths:
+  /files/{fileID}/segment:
+    post:
+      operationId: postFilesFileIDSegment
+      parameters:
+        - name: fileID
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+        '201':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+`)
+		merged := MergePreserving(base, generated)
+		body := merged.Paths.Value("/files/{fileID}/segment").Post.RequestBody.Value
+		require.Equal(t, "#/components/schemas/SegmentFileConfiguration", body.Content["application/json"].Schema.Ref)
+		require.Equal(t, "#/components/schemas/SegmentFileConfiguration", jsonResponseSchema(t, merged, "/files/{fileID}/segment", http.MethodPost, "200").Ref)
+		require.Equal(t, "#/components/schemas/ClosedObject", jsonResponseSchema(t, merged, "/files/{fileID}/segment", http.MethodPost, "201").Ref)
+		require.NotNil(t, merged.Components.Schemas["SegmentFileConfiguration"].Value.Properties)
+		require.Empty(t, merged.Components.Schemas["SegmentFileConfiguration"].Value.Properties)
+		requireRoundTripValidate(t, merged)
+	})
+
+	t.Run("vs object map", func(t *testing.T) {
+		generated := FromSpec(&extract.Spec{
+			Title:   "server",
+			Version: "1.0.0",
+			Routes: []extract.Route{{
+				Method: http.MethodPost,
+				Path:   "/files/{fileID}/segment",
+				Params: []extract.Param{{Name: "fileID", In: extract.InPath, Required: true, Schema: &extract.Schema{Type: "string"}}},
+				RequestBody: &extract.Body{
+					ContentType: "application/json",
+					Schema:      genericMapExtractSchema(),
+				},
+				Responses: []extract.Response{{
+					Status: http.StatusOK,
+					Body: &extract.Body{
+						ContentType: "application/json",
+						Schema:      genericMapExtractSchema(),
+					},
+				}, {
+					Status: http.StatusCreated,
+					Body: &extract.Body{
+						ContentType: "application/json",
+						Schema:      genericMapExtractSchema(),
+					},
+				}},
+			}},
+		})
+		merged := MergePreserving(base, generated)
+		body := merged.Paths.Value("/files/{fileID}/segment").Post.RequestBody.Value
+		require.Equal(t, "#/components/schemas/SegmentFileConfiguration", body.Content["application/json"].Schema.Ref)
+		require.Equal(t, "#/components/schemas/SegmentFileConfiguration", jsonResponseSchema(t, merged, "/files/{fileID}/segment", http.MethodPost, "200").Ref)
+		require.Equal(t, "#/components/schemas/ClosedObject", jsonResponseSchema(t, merged, "/files/{fileID}/segment", http.MethodPost, "201").Ref)
+		requireRoundTripValidate(t, merged)
+	})
+}
+
+func TestMergePreserving_RequiredOnlyForNewGeneratedProperties(t *testing.T) {
+	base := loadOpenAPI(t, `
+openapi: 3.0.3
+info:
+  title: API
+  version: 1.0.0
+paths:
+  /files:
+    get:
+      operationId: getFiles
+      responses:
+        '200':
+          description: ok
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/File'
+components:
+  schemas:
+    File:
+      description: an ACH file
+      type: object
+      required: [name]
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+          description: file name
+        batches:
+          type: array
+          items:
+            type: object
+`)
+	generated := loadOpenAPI(t, `
+openapi: 3.0.3
+info:
+  title: API
+  version: 1.0.0
+paths:
+  /files:
+    get:
+      operationId: getFiles
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/File'
+components:
+  schemas:
+    File:
+      type: object
+      required: [id, name, batches, extra]
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        batches:
+          type: array
+          items:
+            type: object
+        extra:
+          type: boolean
+`)
+	baseRequired := append([]string(nil), base.Components.Schemas["File"].Value.Required...)
+	genRequired := append([]string(nil), generated.Components.Schemas["File"].Value.Required...)
+
+	merged := MergePreserving(base, generated)
+	file := merged.Components.Schemas["File"].Value
+	require.Equal(t, "an ACH file", file.Description)
+	require.Contains(t, file.Properties, "id")
+	require.Contains(t, file.Properties, "name")
+	require.Contains(t, file.Properties, "batches")
+	require.Contains(t, file.Properties, "extra")
+	require.Equal(t, []string{"name", "extra"}, file.Required)
+	require.Equal(t, "file name", file.Properties["name"].Value.Description)
+	require.Equal(t, baseRequired, base.Components.Schemas["File"].Value.Required)
+	require.Equal(t, genRequired, generated.Components.Schemas["File"].Value.Required)
+	requireRoundTripValidate(t, merged)
+}
+
+func TestMergePreserving_CrossFamilyGeneratedMediaTypeNotAdded(t *testing.T) {
+	base := loadOpenAPI(t, `
+openapi: 3.0.3
+info:
+  title: ACH
+  version: 1.0.0
+paths:
+  /files/{fileID}/new:
+    post:
+      operationId: createNewFile
+      parameters:
+        - name: fileID
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        description: Content of the ACH file (in json or raw text)
+        required: true
+        content:
+          text/plain:
+            schema:
+              description: A plaintext Nacha formatted file
+              type: string
+      responses:
+        '200':
+          description: created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CreateFileResponse'
+components:
+  schemas:
+    CreateFileResponse:
+      type: object
+      properties:
+        id:
+          type: string
+    advFileControl:
+      type: object
+      properties:
+        batchCount:
+          type: integer
+`)
+	generated := loadOpenAPI(t, `
+openapi: 3.0.3
+info:
+  title: eed-ach
+  version: 1.0.0
+paths:
+  /files/{fileID}/new:
+    post:
+      operationId: postFilesFileIDNew
+      parameters:
+        - name: fileID
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/advFileControl'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties:
+                  type: object
+components:
+  schemas:
+    advFileControl:
+      type: object
+      properties:
+        batchCount:
+          type: integer
+`)
+	merged := MergePreserving(base, generated)
+	body := merged.Paths.Value("/files/{fileID}/new").Post.RequestBody.Value
+	require.Equal(t, "Content of the ACH file (in json or raw text)", body.Description)
+	require.Contains(t, body.Content, "text/plain")
+	require.NotContains(t, body.Content, "application/json")
+	require.Equal(t, openapi3.TypeString, schemaSingleType(body.Content["text/plain"].Schema.Value))
+	require.Equal(t, "#/components/schemas/CreateFileResponse", jsonResponseSchema(t, merged, "/files/{fileID}/new", http.MethodPost, "200").Ref)
+	require.Contains(t, merged.Components.Schemas, "advFileControl")
+	requireRoundTripValidate(t, merged)
+}
+
+func TestMergePreserving_JSONOnlyBaseDropsGeneratedText(t *testing.T) {
+	base := loadOpenAPI(t, `
+openapi: 3.0.3
+info:
+  title: API
+  version: 1.0.0
+paths:
+  /items:
+    post:
+      operationId: createItem
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Item'
+      responses:
+        '200':
+          description: ok
+components:
+  schemas:
+    Item:
+      type: object
+      properties:
+        id:
+          type: string
+`)
+	generated := loadOpenAPI(t, `
+openapi: 3.0.3
+info:
+  title: API
+  version: 1.0.0
+paths:
+  /items:
+    post:
+      operationId: createItem
+      requestBody:
+        content:
+          text/plain:
+            schema:
+              type: string
+      responses:
+        '200':
+          description: OK
+`)
+	merged := MergePreserving(base, generated)
+	body := merged.Paths.Value("/items").Post.RequestBody.Value.Content
+	require.Contains(t, body, "application/json")
+	require.NotContains(t, body, "text/plain")
+	require.Equal(t, "#/components/schemas/Item", body["application/json"].Schema.Ref)
+	requireRoundTripValidate(t, merged)
+}
+
+func TestSchemaRefSpecificity_BooleanTrueRefIsAny(t *testing.T) {
+	anyTrue := true
+	comps := &openapi3.Components{Schemas: openapi3.Schemas{
+		"Any":   {Value: &openapi3.Schema{Always: &anyTrue}},
+		"Empty": {Value: &openapi3.Schema{Properties: openapi3.Schemas{}}},
+	}}
+	anyRef := &openapi3.SchemaRef{Ref: "#/components/schemas/Any", Value: comps.Schemas["Any"].Value}
+	emptyRef := &openapi3.SchemaRef{Ref: "#/components/schemas/Empty", Value: comps.Schemas["Empty"].Value}
+	generic := &openapi3.SchemaRef{Value: &openapi3.Schema{Type: &openapi3.Types{openapi3.TypeObject}}}
+	require.Equal(t, specNone, schemaRefSpecificity(anyRef, comps))
+	require.Equal(t, specConcreteObject, schemaRefSpecificity(emptyRef, comps))
+	require.Greater(t, schemaRefSpecificity(emptyRef, comps), schemaRefSpecificity(generic, comps))
+}
+
+func TestMergePreserving_ArrayItemsNotReplacedByObjectRef(t *testing.T) {
+	base := loadOpenAPI(t, `
+openapi: 3.0.3
+info:
+  title: Watchman
+  version: 1.0.0
+paths:
+  /v2/export/{fileType}:
+    get:
+      operationId: export
+      parameters:
+        - name: fileType
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: a list of entities
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Entity'
+components:
+  schemas:
+    Entity:
+      type: object
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+      required: [id]
+    errorResponse:
+      type: object
+      properties:
+        error:
+          type: string
+`)
+	generated := loadOpenAPI(t, `
+openapi: 3.0.3
+info:
+  title: Watchman
+  version: 1.0.0
+paths:
+  /v2/export/{fileType}:
+    get:
+      operationId: getV2ExportFileType
+      parameters:
+        - name: fileType
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/errorResponse'
+components:
+  schemas:
+    errorResponse:
+      type: object
+      properties:
+        error:
+          type: string
+`)
+	// Extraction emits example: "" on object schemas; kin-openapi Validate
+	// rejects that YAML, so attach it the way FromSpec does after parse.
+	jsonResponseMediaType(t, generated, "/v2/export/{fileType}", http.MethodGet, "200").Example = ""
+	merged := MergePreserving(base, generated)
+	schema := jsonResponseSchema(t, merged, "/v2/export/{fileType}", http.MethodGet, "200")
+	require.Empty(t, schema.Ref)
+	require.NotNil(t, schema.Value)
+	require.Equal(t, openapi3.TypeArray, schemaSingleType(schema.Value))
+	require.NotNil(t, schema.Value.Items)
+	require.Equal(t, "#/components/schemas/Entity", schema.Value.Items.Ref)
+	mt := merged.Paths.Value("/v2/export/{fileType}").Get.Responses.Value("200").Value.Content["application/json"]
+	require.Nil(t, mt.Example)
+	require.Equal(t, "", jsonResponseMediaType(t, generated, "/v2/export/{fileType}", http.MethodGet, "200").Example)
+	require.Contains(t, merged.Components.Schemas, "Entity")
+	require.Contains(t, merged.Components.Schemas, "errorResponse")
+	requireRoundTripValidate(t, merged)
+}
+
+func TestMergePreserving_ArrayOfRefKeepsItemsOverGenericArray(t *testing.T) {
+	base := loadOpenAPI(t, `
+openapi: 3.0.3
+info:
+  title: Watchman
+  version: 1.0.0
+paths:
+  /v2/export/{fileType}:
+    get:
+      operationId: export
+      parameters:
+        - name: fileType
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: a list of entities
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Entity'
+components:
+  schemas:
+    Entity:
+      type: object
+      properties:
+        id:
+          type: string
+`)
+	generated := loadOpenAPI(t, `
+openapi: 3.0.3
+info:
+  title: Watchman
+  version: 1.0.0
+paths:
+  /v2/export/{fileType}:
+    get:
+      operationId: getV2ExportFileType
+      parameters:
+        - name: fileType
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  additionalProperties:
+                    type: object
+`)
+	merged := MergePreserving(base, generated)
+	schema := jsonResponseSchema(t, merged, "/v2/export/{fileType}", http.MethodGet, "200")
+	require.Equal(t, openapi3.TypeArray, schemaSingleType(schema.Value))
+	require.Equal(t, "#/components/schemas/Entity", schema.Value.Items.Ref)
+	requireRoundTripValidate(t, merged)
+}
+
+func TestMergePreserving_PrimitiveNotReplacedByObjectRef(t *testing.T) {
+	base := loadOpenAPI(t, `
+openapi: 3.0.3
+info:
+  title: API
+  version: 1.0.0
+paths:
+  /id:
+    get:
+      operationId: getID
+      responses:
+        '200':
+          description: ok
+          content:
+            application/json:
+              schema:
+                type: string
+                format: uuid
+`)
+	generated := loadOpenAPI(t, `
+openapi: 3.0.3
+info:
+  title: API
+  version: 1.0.0
+paths:
+  /id:
+    get:
+      operationId: getID
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Wrapper'
+components:
+  schemas:
+    Wrapper:
+      type: object
+      properties:
+        id:
+          type: string
+`)
+	merged := MergePreserving(base, generated)
+	s := merged.Paths.Value("/id").Get.Responses.Value("200").Value.Content["application/json"].Schema
+	require.Empty(t, s.Ref)
+	require.Equal(t, openapi3.TypeString, schemaSingleType(s.Value))
+	require.Equal(t, "uuid", s.Value.Format)
+	requireRoundTripValidate(t, merged)
+}
+
+func TestMergePreserving_DifferentKindDropsGeneratedExample(t *testing.T) {
+	base := loadOpenAPI(t, `
+openapi: 3.0.3
+info:
+  title: API
+  version: 1.0.0
+paths:
+  /users/{id}:
+    get:
+      operationId: getUser
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '400':
+          description: bad request
+          content:
+            application/json:
+              schema:
+                type: string
+                nullable: true
+`)
+	generated := loadOpenAPI(t, `
+openapi: 3.0.3
+info:
+  title: API
+  version: 1.0.0
+paths:
+  /users/{id}:
+    get:
+      operationId: getUsersId
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties:
+                  type: string
+              example:
+                error: bad request
+`)
+	merged := MergePreserving(base, generated)
+	mt := jsonResponseMediaType(t, merged, "/users/{id}", http.MethodGet, "400")
+	require.Equal(t, openapi3.TypeString, schemaSingleType(mt.Schema.Value))
+	require.Nil(t, mt.Example)
+	require.Equal(t, map[string]any{"error": "bad request"}, jsonResponseMediaType(t, generated, "/users/{id}", http.MethodGet, "400").Example)
+	requireRoundTripValidate(t, merged)
+}
+
+func TestMergePreserving_GeneratedEmptyStringMediaTypeExampleDropped(t *testing.T) {
+	base := loadOpenAPI(t, `
+openapi: 3.0.3
+info:
+  title: API
+  version: 1.0.0
+paths:
+  /v2/search:
+    get:
+      operationId: search
+      responses:
+        '200':
+          description: results
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Search'
+              examples:
+                sample:
+                  value:
+                    query: alice
+components:
+  schemas:
+    Search:
+      type: object
+      properties:
+        query:
+          type: string
+`)
+	generated := loadOpenAPI(t, `
+openapi: 3.0.3
+info:
+  title: API
+  version: 1.0.0
+paths:
+  /v2/search:
+    get:
+      operationId: getV2Search
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties:
+                  type: object
+`)
+	jsonResponseMediaType(t, generated, "/v2/search", http.MethodGet, "200").Example = ""
+	merged := MergePreserving(base, generated)
+	mt := merged.Paths.Value("/v2/search").Get.Responses.Value("200").Value.Content["application/json"]
+	require.Equal(t, "#/components/schemas/Search", mt.Schema.Ref)
+	require.Nil(t, mt.Example)
+	require.Contains(t, mt.Examples, "sample")
+	require.Equal(t, "", jsonResponseMediaType(t, generated, "/v2/search", http.MethodGet, "200").Example)
+	requireRoundTripValidate(t, merged)
+}
+
+func TestMergePreserving_GeneratedEmptyStringNamedExampleDropped(t *testing.T) {
+	base := loadOpenAPI(t, `
+openapi: 3.0.3
+info:
+  title: API
+  version: 1.0.0
+paths:
+  /v2/search:
+    get:
+      operationId: search
+      responses:
+        '200':
+          description: results
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Search'
+components:
+  schemas:
+    Search:
+      type: object
+      properties:
+        query:
+          type: string
+`)
+	generated := loadOpenAPI(t, `
+openapi: 3.0.3
+info:
+  title: API
+  version: 1.0.0
+paths:
+  /v2/search:
+    get:
+      operationId: getV2Search
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+              examples:
+                keep:
+                  value:
+                    query: bob
+`)
+	genMT := jsonResponseMediaType(t, generated, "/v2/search", http.MethodGet, "200")
+	genMT.Examples["empty"] = &openapi3.ExampleRef{Value: &openapi3.Example{Value: ""}}
+	merged := MergePreserving(base, generated)
+	mt := merged.Paths.Value("/v2/search").Get.Responses.Value("200").Value.Content["application/json"]
+	require.Equal(t, "#/components/schemas/Search", mt.Schema.Ref)
+	require.NotContains(t, mt.Examples, "empty")
+	require.Contains(t, mt.Examples, "keep")
+	require.Contains(t, genMT.Examples, "empty")
+	requireRoundTripValidate(t, merged)
+}
+
+func TestMergePreserving_GeneratedNonEmptyMediaTypeExampleKeptWhenBaseHasNone(t *testing.T) {
+	base := loadOpenAPI(t, `
+openapi: 3.0.3
+info:
+  title: API
+  version: 1.0.0
+paths:
+  /ping:
+    get:
+      operationId: ping
+      responses:
+        '200':
+          description: ok
+          content:
+            application/json:
+              schema:
+                type: object
+`)
+	generated := loadOpenAPI(t, `
+openapi: 3.0.3
+info:
+  title: API
+  version: 1.0.0
+paths:
+  /ping:
+    get:
+      operationId: ping
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+              example:
+                ok: true
+`)
+	merged := MergePreserving(base, generated)
+	mt := merged.Paths.Value("/ping").Get.Responses.Value("200").Value.Content["application/json"]
+	require.Equal(t, map[string]any{"ok": true}, mt.Example)
+	require.Contains(t, mt.Schema.Value.Properties, "ok")
+	requireRoundTripValidate(t, merged)
+}
+
+func TestMergePreserving_CombinatorsPreservedOverGenericObject(t *testing.T) {
+	base := loadOpenAPI(t, `
+openapi: 3.0.3
+info:
+  title: API
+  version: 1.0.0
+paths:
+  /one:
+    post:
+      operationId: postOne
+      requestBody:
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - $ref: '#/components/schemas/A'
+                - $ref: '#/components/schemas/B'
+      responses:
+        '200':
+          description: ok
+          content:
+            application/json:
+              schema:
+                anyOf:
+                  - type: string
+                  - type: integer
+        '201':
+          description: created
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/A'
+                  - type: object
+                    properties:
+                      extra:
+                        type: boolean
+components:
+  schemas:
+    A:
+      type: object
+      properties:
+        a:
+          type: string
+    B:
+      type: object
+      properties:
+        b:
+          type: integer
+`)
+	generated := loadOpenAPI(t, `
+openapi: 3.0.3
+info:
+  title: API
+  version: 1.0.0
+paths:
+  /one:
+    post:
+      operationId: postOne
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties:
+                  type: object
+        '201':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+`)
+	merged := MergePreserving(base, generated)
+	bodySchema := merged.Paths.Value("/one").Post.RequestBody.Value.Content["application/json"].Schema.Value
+	require.Len(t, bodySchema.OneOf, 2)
+	require.Equal(t, "#/components/schemas/A", bodySchema.OneOf[0].Ref)
+	got200 := merged.Paths.Value("/one").Post.Responses.Value("200").Value.Content["application/json"].Schema.Value
+	require.Len(t, got200.AnyOf, 2)
+	got201 := merged.Paths.Value("/one").Post.Responses.Value("201").Value.Content["application/json"].Schema.Value
+	require.Len(t, got201.AllOf, 2)
+	requireRoundTripValidate(t, merged)
+}
+
+func TestMergePreserving_ExamplesAndDescriptionsPreserved(t *testing.T) {
+	base := loadOpenAPI(t, `
+openapi: 3.0.3
+info:
+  title: API
+  version: 1.0.0
+paths:
+  /pets:
+    get:
+      operationId: listPets
+      responses:
+        '200':
+          description: a pet list
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Pet'
+              examples:
+                sample:
+                  summary: a cat
+                  value:
+                    name: Whiskers
+    post:
+      operationId: createPet
+      requestBody:
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                name:
+                  type: string
+            encoding:
+              name:
+                contentType: text/plain
+            example:
+              name: Whiskers
+      responses:
+        '200':
+          description: created
+components:
+  schemas:
+    Pet:
+      description: a pet
+      type: object
+      properties:
+        name:
+          type: string
+          description: pet name
+          example: Whiskers
+      example:
+        name: Whiskers
+`)
+	generated := loadOpenAPI(t, `
+openapi: 3.0.3
+info:
+  title: API
+  version: 1.0.0
+paths:
+  /pets:
+    get:
+      operationId: listPets
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties:
+                  type: object
+    post:
+      operationId: createPet
+      requestBody:
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+      responses:
+        '200':
+          description: OK
+components:
+  schemas:
+    Pet:
+      type: object
+      properties:
+        name:
+          type: string
+`)
+	merged := MergePreserving(base, generated)
+	mt := merged.Paths.Value("/pets").Get.Responses.Value("200").Value.Content["application/json"]
+	require.Equal(t, "#/components/schemas/Pet", mt.Schema.Ref)
+	require.Contains(t, mt.Examples, "sample")
+	require.Equal(t, "a cat", mt.Examples["sample"].Value.Summary)
+	postMT := merged.Paths.Value("/pets").Post.RequestBody.Value.Content["multipart/form-data"]
+	require.Contains(t, postMT.Encoding, "name")
+	require.Equal(t, map[string]any{"name": "Whiskers"}, postMT.Example)
+	pet := merged.Components.Schemas["Pet"].Value
+	require.Equal(t, "a pet", pet.Description)
+	require.Equal(t, map[string]any{"name": "Whiskers"}, pet.Example)
+	require.Equal(t, "pet name", pet.Properties["name"].Value.Description)
+	require.Equal(t, "Whiskers", pet.Properties["name"].Value.Example)
+	requireRoundTripValidate(t, merged)
+}
+
+func TestMergePreserving_NewStatusCodesMediaTypesAndFieldsMerged(t *testing.T) {
+	base := loadOpenAPI(t, `
+openapi: 3.0.3
+info:
+  title: API
+  version: 1.0.0
+paths:
+  /pets:
+    post:
+      operationId: createPet
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Pet'
+      responses:
+        '200':
+          description: existing
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Pet'
+        '400':
+          description: bad request
+components:
+  schemas:
+    Pet:
+      description: a pet
+      type: object
+      required: [name]
+      properties:
+        name:
+          type: string
+          description: pet name
+    Problem:
+      type: object
+      properties:
+        type:
+          type: string
+`)
+	generated := loadOpenAPI(t, `
+openapi: 3.0.3
+info:
+  title: API
+  version: 1.0.0
+paths:
+  /pets:
+    post:
+      operationId: createPet
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Pet'
+          application/problem+json:
+            schema:
+              $ref: '#/components/schemas/Problem'
+          application/xml:
+            schema:
+              $ref: '#/components/schemas/XmlPet'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Pet'
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+            application/xml:
+              schema:
+                $ref: '#/components/schemas/XmlPet'
+        '201':
+          description: created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Pet'
+components:
+  schemas:
+    Pet:
+      type: object
+      properties:
+        name:
+          type: string
+        tag:
+          type: string
+    Problem:
+      type: object
+      properties:
+        type:
+          type: string
+    XmlPet:
+      type: object
+      properties:
+        name:
+          type: string
+`)
+	merged := MergePreserving(base, generated)
+	op := merged.Paths.Value("/pets").Post
+	require.Contains(t, op.RequestBody.Value.Content, "application/json")
+	require.Contains(t, op.RequestBody.Value.Content, "application/problem+json")
+	require.NotContains(t, op.RequestBody.Value.Content, "application/xml")
+	require.Equal(t, "#/components/schemas/Pet", op.RequestBody.Value.Content["application/json"].Schema.Ref)
+	require.Equal(t, "#/components/schemas/Problem", op.RequestBody.Value.Content["application/problem+json"].Schema.Ref)
+	require.NotNil(t, op.Responses.Value("200"))
+	require.NotNil(t, op.Responses.Value("400"), "base-only status must be kept")
+	require.NotNil(t, op.Responses.Value("201"), "generated-only status must be added")
+	require.Equal(t, "existing", *op.Responses.Value("200").Value.Description)
+	require.Contains(t, op.Responses.Value("200").Value.Content, "application/problem+json")
+	require.NotContains(t, op.Responses.Value("200").Value.Content, "application/xml")
+	pet := merged.Components.Schemas["Pet"].Value
+	require.Equal(t, "a pet", pet.Description)
+	require.Contains(t, pet.Properties, "name")
+	require.Contains(t, pet.Properties, "tag")
+	require.Equal(t, "pet name", pet.Properties["name"].Value.Description)
+	require.Contains(t, pet.Required, "name")
+	require.Contains(t, merged.Components.Schemas, "XmlPet")
+	requireRoundTripValidate(t, merged)
+}
+
+func TestMergePreserving_ComponentSchemaWeakerGeneratedKeptBase(t *testing.T) {
+	base := loadOpenAPI(t, `
+openapi: 3.0.3
+info:
+  title: API
+  version: 1.0.0
+paths:
+  /x:
+    get:
+      operationId: getX
+      responses:
+        '200':
+          description: ok
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Thing'
+components:
+  schemas:
+    Thing:
+      description: hand-authored
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+          enum: [a, b]
+      required: [id]
+    OnlyBase:
+      type: string
+      format: email
+`)
+	generated := loadOpenAPI(t, `
+openapi: 3.0.3
+info:
+  title: API
+  version: 1.0.0
+paths:
+  /x:
+    get:
+      operationId: getX
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Thing'
+components:
+  schemas:
+    Thing:
+      type: object
+      additionalProperties:
+        type: object
+    OnlyGen:
+      type: integer
+`)
+	merged := MergePreserving(base, generated)
+	thing := merged.Components.Schemas["Thing"].Value
+	require.Equal(t, "hand-authored", thing.Description)
+	require.Contains(t, thing.Properties, "id")
+	require.Equal(t, "uuid", thing.Properties["id"].Value.Format)
+	require.Equal(t, []any{"a", "b"}, thing.Properties["name"].Value.Enum)
+	require.Contains(t, merged.Components.Schemas, "OnlyBase")
+	require.Contains(t, merged.Components.Schemas, "OnlyGen")
+	require.Equal(t, "#/components/schemas/Thing", jsonResponseSchema(t, merged, "/x", http.MethodGet, "200").Ref)
+	requireRoundTripValidate(t, merged)
+}
+
+func TestMergePreserving_StringConstraintsBeatBareString(t *testing.T) {
+	base := loadOpenAPI(t, `
+openapi: 3.0.3
+info:
+  title: API
+  version: 1.0.0
+paths:
+  /t:
+    get:
+      operationId: getT
+      responses:
+        '200':
+          description: ok
+          content:
+            application/json:
+              schema:
+                type: string
+                format: uuid
+                enum: [aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa]
+                description: id
+`)
+	generated := loadOpenAPI(t, `
+openapi: 3.0.3
+info:
+  title: API
+  version: 1.0.0
+paths:
+  /t:
+    get:
+      operationId: getT
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: string
+`)
+	merged := MergePreserving(base, generated)
+	s := merged.Paths.Value("/t").Get.Responses.Value("200").Value.Content["application/json"].Schema.Value
+	require.Equal(t, "uuid", s.Format)
+	require.Equal(t, []any{"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"}, s.Enum)
+	require.Equal(t, "id", s.Description)
+	requireRoundTripValidate(t, merged)
+}
+
+func TestMergePreserving_RequestBodyAndResponseComponentRefs(t *testing.T) {
+	base := loadOpenAPI(t, `
+openapi: 3.0.3
+info:
+  title: API
+  version: 1.0.0
+paths:
+  /v:
+    post:
+      operationId: validate
+      requestBody:
+        $ref: '#/components/requestBodies/ValidateBody'
+      responses:
+        '200':
+          $ref: '#/components/responses/ValidateOK'
+components:
+  requestBodies:
+    ValidateBody:
+      required: true
+      description: payload
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Payload'
+  responses:
+    ValidateOK:
+      description: validated
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Payload'
+  schemas:
+    Payload:
+      type: object
+      properties:
+        ok:
+          type: boolean
+`)
+	generated := FromSpec(&extract.Spec{
+		Title:   "API",
+		Version: "1.0.0",
+		Routes: []extract.Route{{
+			Method: http.MethodPost,
+			Path:   "/v",
+			RequestBody: &extract.Body{
+				ContentType: "application/json",
+				Schema:      &extract.Schema{Type: "object"},
+			},
+			Responses: []extract.Response{{Status: http.StatusOK, Description: "OK"}},
+		}},
+	})
+
+	merged := MergePreserving(base, generated)
+	require.Equal(t, "#/components/requestBodies/ValidateBody", merged.Paths.Value("/v").Post.RequestBody.Ref)
+	require.Equal(t, "#/components/responses/ValidateOK", merged.Paths.Value("/v").Post.Responses.Value("200").Ref)
+	require.Contains(t, merged.Components.RequestBodies, "ValidateBody")
+	require.Contains(t, merged.Components.Responses, "ValidateOK")
+	requireRoundTripValidate(t, merged)
+}
+
+func TestMergePreserving_CyclicComponentSchemaRefs(t *testing.T) {
+	base := loadOpenAPI(t, `
+openapi: 3.0.3
+info:
+  title: API
+  version: 1.0.0
+paths:
+  /nodes:
+    get:
+      operationId: getNodes
+      responses:
+        '200':
+          description: ok
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Node'
+components:
+  schemas:
+    Node:
+      description: a tree node
+      type: object
+      properties:
+        child:
+          $ref: '#/components/schemas/Node'
+`)
+	generated := loadOpenAPI(t, `
+openapi: 3.0.3
+info:
+  title: API
+  version: 1.0.0
+paths:
+  /nodes:
+    get:
+      operationId: getNodes
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties:
+                  type: object
+components:
+  schemas:
+    Node:
+      type: object
+      additionalProperties:
+        type: object
+`)
+	merged := MergePreserving(base, generated)
+	require.Equal(t, "#/components/schemas/Node", jsonResponseSchema(t, merged, "/nodes", http.MethodGet, "200").Ref)
+	node := merged.Components.Schemas["Node"].Value
+	require.Equal(t, "a tree node", node.Description)
+	require.Equal(t, "#/components/schemas/Node", node.Properties["child"].Ref)
+	requireRoundTripValidate(t, merged)
+}
+
+func TestMergePreserving_SchemaMergeDoesNotMutateInputs(t *testing.T) {
+	base := loadOpenAPI(t, `
+openapi: 3.0.3
+info:
+  title: API
+  version: 1.0.0
+paths:
+  /files:
+    get:
+      operationId: getFiles
+      responses:
+        '200':
+          description: files
+          headers:
+            X-Total-Count:
+              schema:
+                type: integer
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Files'
+              example:
+                a: {}
+    post:
+      operationId: createFiles
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateFile'
+      responses:
+        '200':
+          description: created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Files'
+components:
+  schemas:
+    Files:
+      description: map of files
+      type: object
+      additionalProperties:
+        $ref: '#/components/schemas/File'
+    File:
+      type: object
+      properties:
+        id:
+          type: string
+    CreateFile:
+      type: object
+      properties:
+        name:
+          type: string
+`)
+	generated := loadOpenAPI(t, `
+openapi: 3.0.3
+info:
+  title: API
+  version: 1.0.0
+paths:
+  /files:
+    get:
+      operationId: getFiles
+      responses:
+        '200':
+          description: OK
+          headers:
+            Content-Type:
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties:
+                  type: object
+    post:
+      operationId: createFiles
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+components:
+  schemas:
+    Files:
+      type: object
+      additionalProperties:
+        type: object
+    CreateFile:
+      type: object
+`)
+	genGet := generated.Paths.Value("/files").Get.Responses.Value("200").Value
+	genGetContent := genGet.Content
+	genGetHeaders := genGet.Headers
+	genPostBody := generated.Paths.Value("/files").Post.RequestBody.Value.Content
+	genFiles := generated.Components.Schemas["Files"].Value
+	genFilesDesc := genFiles.Description
+	genFilesAdd := genFiles.AdditionalProperties.Schema
+	baseFilesDesc := base.Components.Schemas["Files"].Value.Description
+	baseGetContent := base.Paths.Value("/files").Get.Responses.Value("200").Value.Content
+
+	merged := MergePreserving(base, generated)
+
+	require.Len(t, genGetContent, 1)
+	require.NotContains(t, genGetContent, "text/plain")
+	require.Empty(t, genGetContent["application/json"].Schema.Ref)
+	require.Len(t, genGetHeaders, 1)
+	_, hasBaseHeader := genGetHeaders["X-Total-Count"]
+	require.False(t, hasBaseHeader)
+	require.Len(t, genPostBody, 1)
+	require.Empty(t, genPostBody["application/json"].Schema.Ref)
+	require.Equal(t, genFilesDesc, generated.Components.Schemas["Files"].Value.Description)
+	require.Equal(t, genFilesAdd, generated.Components.Schemas["Files"].Value.AdditionalProperties.Schema)
+	require.Equal(t, baseFilesDesc, base.Components.Schemas["Files"].Value.Description)
+	require.Equal(t, "#/components/schemas/Files", baseGetContent["application/json"].Schema.Ref)
+
+	require.Equal(t, "#/components/schemas/Files", jsonResponseSchema(t, merged, "/files", http.MethodGet, "200").Ref)
+	require.Equal(t, "#/components/schemas/CreateFile", merged.Paths.Value("/files").Post.RequestBody.Value.Content["application/json"].Schema.Ref)
+	require.Equal(t, "map of files", merged.Components.Schemas["Files"].Value.Description)
+	requireRoundTripValidate(t, merged)
+}
+
+func TestMergePreserving_BareStringDoesNotReplaceRef(t *testing.T) {
+	base := loadOpenAPI(t, `
+openapi: 3.0.3
+info:
+  title: API
+  version: 1.0.0
+paths:
+  /id:
+    get:
+      operationId: getID
+      responses:
+        '200':
+          description: ok
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ID'
+components:
+  schemas:
+    ID:
+      type: string
+      format: uuid
+`)
+	generated := loadOpenAPI(t, `
+openapi: 3.0.3
+info:
+  title: API
+  version: 1.0.0
+paths:
+  /id:
+    get:
+      operationId: getID
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: string
+`)
+	merged := MergePreserving(base, generated)
+	require.Equal(t, "#/components/schemas/ID", jsonResponseSchema(t, merged, "/id", http.MethodGet, "200").Ref)
+	requireRoundTripValidate(t, merged)
+}
+
+func loadOpenAPI(t *testing.T, yaml string) *openapi3.T {
+	t.Helper()
+	doc, err := openapi3.NewLoader().LoadFromData([]byte(strings.TrimSpace(yaml)))
+	require.NoError(t, err)
+	require.NoError(t, doc.Validate(context.Background()))
+	return doc
+}
+
+func mustMarshalJSON(t *testing.T, doc *openapi3.T) []byte {
+	t.Helper()
+	raw, err := doc.MarshalJSON()
+	require.NoError(t, err)
+	return raw
+}
+
+func requireRoundTripValidate(t *testing.T, doc *openapi3.T) *openapi3.T {
+	t.Helper()
+	require.NoError(t, doc.Validate(context.Background()))
+	raw, err := MarshalYAML(doc)
+	require.NoError(t, err)
+	loaded, err := openapi3.NewLoader().LoadFromData(raw)
+	require.NoError(t, err)
+	require.NoError(t, loaded.Validate(context.Background()))
+	return loaded
+}
+
+func requireYAMLAndJSONValidate(t *testing.T, doc *openapi3.T) *openapi3.T {
+	t.Helper()
+	loaded := requireRoundTripValidate(t, doc)
+	raw, err := doc.MarshalJSON()
+	require.NoError(t, err)
+	jloaded, err := openapi3.NewLoader().LoadFromData(raw)
+	require.NoError(t, err)
+	require.NoError(t, jloaded.Validate(context.Background()))
+	return loaded
+}
+
+func jsonResponseSchema(t *testing.T, doc *openapi3.T, path, method, status string) *openapi3.SchemaRef {
+	t.Helper()
+	mt := jsonResponseMediaType(t, doc, path, method, status)
+	require.NotNil(t, mt.Schema)
+	return mt.Schema
+}
+
+func jsonResponseMediaType(t *testing.T, doc *openapi3.T, path, method, status string) *openapi3.MediaType {
+	t.Helper()
+	item := doc.Paths.Value(path)
+	require.NotNil(t, item, path)
+	op := item.GetOperation(method)
+	require.NotNil(t, op, method+" "+path)
+	resp := op.Responses.Value(status)
+	require.NotNil(t, resp, status)
+	require.NotNil(t, resp.Value)
+	mt := resp.Value.Content["application/json"]
+	require.NotNil(t, mt, "application/json content")
+	return mt
+}
+
+func genericMapExtractSchema() *extract.Schema {
+	return &extract.Schema{Type: "object", Additional: &extract.Schema{Type: "object"}}
+}
+
 func validateRoute(method, path string) extract.Route {
 	name := "fileID"
 	if strings.Contains(path, "{id}") && !strings.Contains(path, "{fileID}") {
@@ -3208,7 +5209,16 @@ func TestMergePreserving_RetainedSchemaNameCollision(t *testing.T) {
 		},
 	})
 
+	baseBefore := mustMarshalJSON(t, base)
+	genBefore := mustMarshalJSON(t, generated)
+
 	merged := MergePreserving(base, generated)
+	require.JSONEq(t, string(baseBefore), string(mustMarshalJSON(t, base)), "base input must not be mutated")
+	require.JSONEq(t, string(genBefore), string(mustMarshalJSON(t, generated)), "generated input must not be mutated")
+	require.Equal(t, "#/components/schemas/User", generated.Paths.Find("/item").Get.Responses.Value("200").Value.Content["application/json"].Schema.Ref)
+	require.Contains(t, generated.Components.Schemas, "User")
+	require.NotContains(t, generated.Components.Schemas, "User2")
+
 	require.NotNil(t, merged)
 	require.NotNil(t, merged.Components)
 	require.Contains(t, merged.Components.Schemas, "User")
