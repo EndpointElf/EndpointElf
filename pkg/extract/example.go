@@ -302,7 +302,7 @@ func exampleMatchesRec(ex any, schema *Schema, schemas map[string]*Schema, depth
 		return true
 	}
 	if depth >= maxExampleMatchDepth {
-		return true
+		return false
 	}
 	schema = resolveSchemaRef(schema, schemas)
 	if schema == nil {

@@ -170,6 +170,21 @@ func TestExampleMatchesRecursiveSchema(t *testing.T) {
 		},
 	}
 	require.False(t, exampleMatches(missingNestedRequired, ref, schemas))
+
+	// Each object level increments match depth by one. Nesting past
+	// maxExampleMatchDepth must fail closed: both an incompatible deep
+	// leaf and a fully valid deep tree are rejected rather than accepted
+	// without checking the nested value.
+	deep := func(levels int, leafValue any) map[string]any {
+		n := map[string]any{"value": leafValue}
+		for i := 1; i < levels; i++ {
+			n = map[string]any{"value": 1, "next": n}
+		}
+		return n
+	}
+	overLimit := maxExampleMatchDepth + 1
+	require.False(t, exampleMatches(deep(overLimit, "bad"), ref, schemas))
+	require.False(t, exampleMatches(deep(overLimit, 1), ref, schemas))
 }
 
 func TestMergeBodyRechecksExample(t *testing.T) {
