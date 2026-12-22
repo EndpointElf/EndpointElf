@@ -12,14 +12,7 @@ func rebindLocalComponentRefs(doc *openapi3.T) {
 	if doc == nil || doc.Components == nil {
 		return
 	}
-	w := &componentRebinder{
-		comps:        doc.Components,
-		seenSchema:   map[*openapi3.Schema]*openapi3.Schema{},
-		walking:      map[*openapi3.Schema]struct{}{},
-		seenPathItem: map[*openapi3.PathItem]*openapi3.PathItem{},
-		seenOp:       map[*openapi3.Operation]*openapi3.Operation{},
-		seenCallback: map[*openapi3.Callback]*openapi3.Callback{},
-	}
+	w := newComponentRebinder(doc.Components)
 	comps, compsChanged := w.components(doc.Components)
 	if compsChanged {
 		doc.Components = comps
@@ -56,6 +49,17 @@ type componentRebinder struct {
 	seenPathItem map[*openapi3.PathItem]*openapi3.PathItem
 	seenOp       map[*openapi3.Operation]*openapi3.Operation
 	seenCallback map[*openapi3.Callback]*openapi3.Callback
+}
+
+func newComponentRebinder(comps *openapi3.Components) *componentRebinder {
+	return &componentRebinder{
+		comps:        comps,
+		seenSchema:   map[*openapi3.Schema]*openapi3.Schema{},
+		walking:      map[*openapi3.Schema]struct{}{},
+		seenPathItem: map[*openapi3.PathItem]*openapi3.PathItem{},
+		seenOp:       map[*openapi3.Operation]*openapi3.Operation{},
+		seenCallback: map[*openapi3.Callback]*openapi3.Callback{},
+	}
 }
 
 func (w *componentRebinder) components(in *openapi3.Components) (*openapi3.Components, bool) {

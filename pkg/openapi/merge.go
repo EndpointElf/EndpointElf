@@ -1359,7 +1359,11 @@ func mergeComponents(base, gen *openapi3.Components, ctx *schemaMergeCtx) *opena
 		return gen
 	}
 	out := *gen
-	out.Schemas = mergeSchemas(base.Schemas, gen.Schemas, ctx)
+	if ctx != nil {
+		out.Schemas = ctx.mergedComponentSchemas()
+	} else {
+		out.Schemas = mergeSchemas(base.Schemas, gen.Schemas, ctx)
+	}
 	out.Responses = mergeResponseBodyMap(base.Responses, gen.Responses, ctx)
 	out.Parameters = mergeComponentMap(base.Parameters, gen.Parameters)
 	out.RequestBodies = mergeRequestBodyMap(base.RequestBodies, gen.RequestBodies, ctx)

@@ -8,10 +8,38 @@ import (
 )
 
 // schemaMergeCtx holds the original (unmerged) component sets so $refs can be
-// resolved against the document they came from. Inputs are never written.
+// resolved against the document they came from. mergedSchemas is the result of
+// mergeSchemas(base.Schemas, gen.Schemas), cached so media examples can be
+// checked against the schemas that mergeComponents later publishes. Inputs are
+// never written.
 type schemaMergeCtx struct {
 	base *openapi3.Components
 	gen  *openapi3.Components
+
+	mergedSchemas     openapi3.Schemas
+	mergedSchemasDone bool
+}
+
+// mergedComponentSchemas returns the component schema map mergeComponents
+// publishes. Computed once per merge; later example checks and component
+// merge share the same map.
+func (ctx *schemaMergeCtx) mergedComponentSchemas() openapi3.Schemas {
+	if ctx == nil {
+		return nil
+	}
+	if ctx.mergedSchemasDone {
+		return ctx.mergedSchemas
+	}
+	ctx.mergedSchemasDone = true
+	var base, gen openapi3.Schemas
+	if ctx.base != nil {
+		base = ctx.base.Schemas
+	}
+	if ctx.gen != nil {
+		gen = ctx.gen.Schemas
+	}
+	ctx.mergedSchemas = mergeSchemas(base, gen, ctx)
+	return ctx.mergedSchemas
 }
 
 // Specificity ranks used to decide whether a generated schema is weaker than a
@@ -427,26 +455,49 @@ func schemaForExampleCheck(ref *openapi3.SchemaRef, ctx *schemaMergeCtx) (*opena
 	if ref == nil {
 		return nil, false
 	}
-	var comps *openapi3.Components
+	src := ref
+	var merged openapi3.Schemas
 	if ctx != nil {
+		merged = ctx.mergedComponentSchemas()
 		if name, ok := localComponentName(ref.Ref, "schemas"); ok {
-			if ctx.base != nil && ctx.base.Schemas[name] != nil {
-				comps = ctx.base
-			} else if ctx.gen != nil && ctx.gen.Schemas[name] != nil {
-				comps = ctx.gen
-			}
-		} else {
-			comps = ctx.base
-			if comps == nil {
-				comps = ctx.gen
+			if target := merged[name]; target != nil {
+				src = target
 			}
 		}
 	}
-	s := resolveSchemaRef(ref, comps, map[string]bool{})
+	s := schemaClonedAndRebound(src, merged)
 	if s == nil {
 		return nil, false
 	}
 	return s, true
+}
+
+// schemaClonedAndRebound returns a schema equivalent to ref after local
+// #/components/schemas $refs are pointed at merged. The result is a clone so
+// neither the inputs nor the cached merged schemas are mutated.
+func schemaClonedAndRebound(ref *openapi3.SchemaRef, merged openapi3.Schemas) *openapi3.Schema {
+	if ref == nil {
+		return nil
+	}
+	c := newDocCloner()
+	clonedMerged := c.schemaMap(merged)
+	clonedRef := c.schemaRef(ref)
+	if clonedRef == nil {
+		return nil
+	}
+	if len(clonedMerged) == 0 {
+		return clonedRef.Value
+	}
+	comps := &openapi3.Components{Schemas: clonedMerged}
+	w := newComponentRebinder(comps)
+	if next, changed := w.components(comps); changed {
+		w.comps = next
+	}
+	out, _ := w.schemaRef(clonedRef)
+	if out == nil {
+		return clonedRef.Value
+	}
+	return out.Value
 }
 
 func canJudgeMediaExample(mediaType string, s *openapi3.Schema) bool {

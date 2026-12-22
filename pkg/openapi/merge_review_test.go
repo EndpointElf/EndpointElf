@@ -1553,3 +1553,292 @@ components:
 	require.Equal(t, "#/components/schemas/Payload", generated.Paths.Value("/old").Get.Parameters[0].Value.Schema.Ref)
 	requireRoundTripValidate(t, merged)
 }
+
+func TestMergePreserving_ReferencedMergedSchemaKeepsCompatibleGeneratedExample(t *testing.T) {
+	baseUser := `
+components:
+  schemas:
+    User:
+      type: object
+      additionalProperties: false
+      properties:
+        x:
+          type: string
+`
+	genUser := `
+components:
+  schemas:
+    User:
+      type: object
+      properties:
+        y:
+          type: string
+`
+
+	t.Run("response $ref", func(t *testing.T) {
+		base := loadOpenAPI(t, `
+openapi: 3.0.3
+info:
+  title: API
+  version: 1.0.0
+paths:
+  /users:
+    get:
+      operationId: getUser
+      responses:
+        '200':
+          description: ok
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/User'
+`+baseUser)
+		generated := loadOpenAPI(t, `
+openapi: 3.0.3
+info:
+  title: API
+  version: 1.0.0
+paths:
+  /users:
+    get:
+      operationId: getUser
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/User'
+              example:
+                y: value
+`+genUser)
+		assertInputsUnchanged(t, base, generated, func() *openapi3.T {
+			return MergePreserving(base, generated)
+		})
+		merged := MergePreserving(base, generated)
+		mt := jsonResponseMediaType(t, merged, "/users", http.MethodGet, "200")
+		require.Equal(t, "#/components/schemas/User", mt.Schema.Ref)
+		require.Equal(t, map[string]any{"y": "value"}, mt.Example)
+		require.Contains(t, merged.Components.Schemas["User"].Value.Properties, "y")
+		requireRoundTripValidate(t, merged)
+	})
+
+	t.Run("request body $ref", func(t *testing.T) {
+		base := loadOpenAPI(t, `
+openapi: 3.0.3
+info:
+  title: API
+  version: 1.0.0
+paths:
+  /users:
+    post:
+      operationId: createUser
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/User'
+      responses:
+        '200':
+          description: ok
+`+baseUser)
+		generated := loadOpenAPI(t, `
+openapi: 3.0.3
+info:
+  title: API
+  version: 1.0.0
+paths:
+  /users:
+    post:
+      operationId: createUser
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/User'
+            example:
+              y: value
+      responses:
+        '200':
+          description: OK
+`+genUser)
+		merged := MergePreserving(base, generated)
+		mt := merged.Paths.Value("/users").Post.RequestBody.Value.Content["application/json"]
+		require.Equal(t, "#/components/schemas/User", mt.Schema.Ref)
+		require.Equal(t, map[string]any{"y": "value"}, mt.Example)
+		require.Contains(t, merged.Components.Schemas["User"].Value.Properties, "y")
+		requireRoundTripValidate(t, merged)
+	})
+
+	t.Run("named examples", func(t *testing.T) {
+		base := loadOpenAPI(t, `
+openapi: 3.0.3
+info:
+  title: API
+  version: 1.0.0
+paths:
+  /users:
+    get:
+      operationId: getUser
+      responses:
+        '200':
+          description: ok
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/User'
+`+baseUser)
+		generated := loadOpenAPI(t, `
+openapi: 3.0.3
+info:
+  title: API
+  version: 1.0.0
+paths:
+  /users:
+    get:
+      operationId: getUser
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/User'
+              examples:
+                withY:
+                  value:
+                    y: value
+`+genUser)
+		merged := MergePreserving(base, generated)
+		mt := jsonResponseMediaType(t, merged, "/users", http.MethodGet, "200")
+		require.Equal(t, "#/components/schemas/User", mt.Schema.Ref)
+		require.Nil(t, mt.Example)
+		require.Contains(t, mt.Examples, "withY")
+		require.Equal(t, map[string]any{"y": "value"}, mt.Examples["withY"].Value.Value)
+		requireRoundTripValidate(t, merged)
+	})
+}
+
+func TestMergePreserving_NestedRefExampleCheckedAgainstMergedComponent(t *testing.T) {
+	base := loadOpenAPI(t, `
+openapi: 3.0.3
+info:
+  title: API
+  version: 1.0.0
+paths:
+  /users:
+    get:
+      operationId: listUsers
+      responses:
+        '200':
+          description: ok
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/User'
+components:
+  schemas:
+    User:
+      type: object
+      additionalProperties: false
+      properties:
+        x:
+          type: string
+`)
+	generated := loadOpenAPI(t, `
+openapi: 3.0.3
+info:
+  title: API
+  version: 1.0.0
+paths:
+  /users:
+    get:
+      operationId: listUsers
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/User'
+              example:
+                - y: value
+components:
+  schemas:
+    User:
+      type: object
+      properties:
+        y:
+          type: string
+`)
+	merged := MergePreserving(base, generated)
+	mt := jsonResponseMediaType(t, merged, "/users", http.MethodGet, "200")
+	require.Equal(t, "#/components/schemas/User", mt.Schema.Value.Items.Ref)
+	require.Equal(t, []any{map[string]any{"y": "value"}}, mt.Example)
+	require.Contains(t, merged.Components.Schemas["User"].Value.Properties, "y")
+	requireRoundTripValidate(t, merged)
+}
+
+func TestMergePreserving_ReferencedMergedSchemaDropsIncompatibleGeneratedExample(t *testing.T) {
+	base := loadOpenAPI(t, `
+openapi: 3.0.3
+info:
+  title: API
+  version: 1.0.0
+paths:
+  /users:
+    get:
+      operationId: getUser
+      responses:
+        '200':
+          description: ok
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/User'
+components:
+  schemas:
+    User:
+      type: object
+      additionalProperties: false
+      properties:
+        x:
+          type: string
+`)
+	generated := loadOpenAPI(t, `
+openapi: 3.0.3
+info:
+  title: API
+  version: 1.0.0
+paths:
+  /users:
+    get:
+      operationId: getUser
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/User'
+components:
+  schemas:
+    User:
+      type: object
+      properties:
+        y:
+          type: string
+`)
+	jsonResponseMediaType(t, generated, "/users", http.MethodGet, "200").Example = map[string]any{"y": 1}
+	merged := MergePreserving(base, generated)
+	mt := jsonResponseMediaType(t, merged, "/users", http.MethodGet, "200")
+	require.Equal(t, "#/components/schemas/User", mt.Schema.Ref)
+	require.Nil(t, mt.Example)
+	require.Contains(t, merged.Components.Schemas["User"].Value.Properties, "y")
+	require.NotNil(t, jsonResponseMediaType(t, generated, "/users", http.MethodGet, "200").Example)
+	requireRoundTripValidate(t, merged)
+}
