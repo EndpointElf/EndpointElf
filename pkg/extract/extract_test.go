@@ -1172,6 +1172,15 @@ func TestExtract_GinIssue37Review(t *testing.T) {
 	require.True(t, hasStatus(sw, http.StatusNotFound))
 	require.True(t, hasStatus(sw, http.StatusOK), "switch case that may not run keeps implicit 200")
 
+	tagless := got["GET /tagless-switch-abort"]
+	require.True(t, hasStatus(tagless, http.StatusNotFound))
+	require.True(t, hasStatus(tagless, http.StatusOK), "tagless switch case that may not run keeps implicit 200")
+
+	taglessDef := got["GET /tagless-switch-default"]
+	require.True(t, hasStatus(taglessDef, http.StatusNotFound))
+	require.True(t, hasStatus(taglessDef, http.StatusInternalServerError), "tagless switch default is a reachable write")
+	require.False(t, hasStatus(taglessDef, http.StatusOK), "tagless switch with default always writes")
+
 	rg := got["GET /range-abort"]
 	require.True(t, hasStatus(rg, http.StatusNotFound))
 	require.True(t, hasStatus(rg, http.StatusOK), "range that may be empty keeps implicit 200")
@@ -1204,6 +1213,10 @@ func TestExtract_GinIssue37Review(t *testing.T) {
 	require.True(t, hasStatus(branch, http.StatusBadRequest), "false path keeps a=400")
 	require.True(t, hasStatus(branch, http.StatusInternalServerError), "true path rebinds a=500")
 
+	branchUnk := got["GET /branch-rebind-unknown"]
+	require.True(t, hasStatus(branchUnk, http.StatusBadRequest), "false path keeps a=400 when the true path is unresolved")
+	require.False(t, hasStatus(branchUnk, http.StatusOK), "AbortWithStatus is a write even when one branch is unresolved")
+
 	formRec := got["POST /form-recursive"]
 	require.NotNil(t, formRec.RequestBody)
 	require.Equal(t, "application/x-www-form-urlencoded", formRec.RequestBody.ContentType)
@@ -1233,6 +1246,15 @@ func TestExtract_GinIssue37Review(t *testing.T) {
 	xmlRecSch := bodySchema(spec, xmlRec.RequestBody)
 	require.NotNil(t, xmlRecSch)
 	require.True(t, hasProp(xmlRecSch, "name") || hasProp(xmlRecSch, "Name"))
+
+	xmlJSON := got["POST /xml-json-tag"]
+	require.NotNil(t, xmlJSON.RequestBody)
+	require.Equal(t, "application/xml", xmlJSON.RequestBody.ContentType)
+	xmlJSONSch := bodySchema(spec, xmlJSON.RequestBody)
+	require.NotNil(t, xmlJSONSch)
+	require.True(t, hasProp(xmlJSONSch, "Name"), "XML schema uses the Go field name when the xml tag is absent")
+	require.False(t, hasProp(xmlJSONSch, "json_name"), "XML schema must not fall back to the json tag")
+	require.True(t, hasProp(xmlJSONSch, "xml_title"), "explicit xml tag still names the property")
 
 	reentry := got["GET /method-helper-reentry"]
 	require.True(t, hasStatus(reentry, http.StatusOK), "first helper call sees GET")

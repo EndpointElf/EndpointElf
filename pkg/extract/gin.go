@@ -735,30 +735,21 @@ func (in *inspector) handleGinCall(call *ast.CallExpr, sc staticCall) bool {
 			}
 		}
 		return true
-	case "Status", "AbortWithStatus":
+	case "Status", "AbortWithStatus", "AbortWithError":
 		if len(sc.Args) >= 1 {
+			codes := in.intValues(sc.Args[0])
+			unknown := in.intUnknownOf(sc.Args[0]) || len(codes) == 0
 			wrote := false
-			for _, code := range in.intValues(sc.Args[0]) {
+			for _, code := range codes {
 				if code > 0 {
 					in.addResponse(code, nil)
 					wrote = true
 				}
 			}
-			if wrote {
-				in.definiteWrite()
+			if unknown {
+				in.unknownStatus = true
 			}
-		}
-		return true
-	case "AbortWithError":
-		if len(sc.Args) >= 1 {
-			wrote := false
-			for _, code := range in.intValues(sc.Args[0]) {
-				if code > 0 {
-					in.addResponse(code, nil)
-					wrote = true
-				}
-			}
-			if wrote {
+			if wrote || unknown {
 				in.definiteWrite()
 			}
 		}

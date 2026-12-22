@@ -51,6 +51,13 @@ type XMLNode struct {
 	Name  string   `xml:"name"`
 }
 
+// XMLJSONTag has a json tag and no xml tag. encoding/xml uses the Go field
+// name, not the json tag. Title has an explicit xml name.
+type XMLJSONTag struct {
+	Name  string `json:"json_name"`
+	Title string `xml:"xml_title"`
+}
+
 // JSON is a local binding.XML value whose name matches binding.JSON.
 var JSON = binding.XML
 
@@ -66,6 +73,8 @@ func main() {
 	r.GET("/recurse-embed", recurseEmbed)
 	r.GET("/repeat-helper", repeatHelper)
 	r.GET("/switch-abort", switchAbort)
+	r.GET("/tagless-switch-abort", taglessSwitchAbort)
+	r.GET("/tagless-switch-default", taglessSwitchDefault)
 	r.GET("/range-abort", rangeAbort)
 	r.GET("/for-abort", forAbort)
 	r.GET("/http-error", httpErrorGin)
@@ -74,6 +83,8 @@ func main() {
 	r.GET("/reassign-code", reassignCode)
 	r.GET("/swap-code", swapCode)
 	r.GET("/branch-rebind", branchRebind)
+	r.GET("/branch-rebind-unknown", branchRebindUnknown)
+	r.POST("/xml-json-tag", xmlJSONTag)
 	r.POST("/form-recursive", formRecursive)
 	r.POST("/form-anon-recursive", formAnonRecursive)
 	r.POST("/form-anon-inline", formAnonInline)
@@ -150,6 +161,22 @@ func switchAbort(c *gin.Context) {
 	}
 }
 
+func taglessSwitchAbort(c *gin.Context) {
+	switch {
+	case c.Query("deny") == "yes":
+		c.AbortWithStatus(http.StatusNotFound)
+	}
+}
+
+func taglessSwitchDefault(c *gin.Context) {
+	switch {
+	case c.Query("deny") == "yes":
+		c.AbortWithStatus(http.StatusNotFound)
+	default:
+		c.AbortWithStatus(http.StatusInternalServerError)
+	}
+}
+
 func rangeAbort(c *gin.Context) {
 	for range c.QueryArray("x") {
 		c.AbortWithStatus(http.StatusNotFound)
@@ -220,6 +247,16 @@ func branch(c *gin.Context, a, b int) {
 
 func branchRebind(c *gin.Context) {
 	branch(c, 400, 500)
+}
+
+func branchRebindUnknown(c *gin.Context) {
+	branch(c, 400, c.GetInt("code"))
+}
+
+func xmlJSONTag(c *gin.Context) {
+	var x XMLJSONTag
+	_ = c.ShouldBindWith(&x, binding.XML)
+	c.Status(http.StatusOK)
 }
 
 func formRecursive(c *gin.Context) {

@@ -198,8 +198,10 @@ func (p *Program) schemaStruct(st *types.Struct, name string, schemas map[string
 }
 
 func fieldNameForSchemaTag(tag, fieldName, tagKey string) (string, jsonOpts, bool) {
-	if tagKey == "form" {
-		name, opts, ok := lookupStructTag(tag, "form")
+	// encoding/xml and gin form binding use only their own tag (or the Go
+	// field name). Do not fall back to json, which parseFieldTag would do.
+	if tagKey == "form" || tagKey == "xml" {
+		name, opts, ok := lookupStructTag(tag, tagKey)
 		if ok {
 			if name == "-" {
 				return "", opts, true
