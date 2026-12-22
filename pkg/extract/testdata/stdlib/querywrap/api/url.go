@@ -54,3 +54,8 @@ func ReadSearch(q *QueryParams) {
 	_ = q.Get("name")
 	_ = q.GetAll("altNames")
 }
+
+// NewFixedQueryParams ignores u and returns constant values.
+func NewFixedQueryParams(u *url.URL) *QueryParams {
+	return &QueryParams{Values: url.Values{"importedGhost": {"1"}}}
+}

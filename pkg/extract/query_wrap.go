@@ -96,6 +96,76 @@ func (p *Program) isQueryValueHolderType(t types.Type) bool {
 	return p.isQueryWrapperType(t)
 }
 
+// destKeepsQueryTrack reports whether an assignment destination can still
+// be used to read query values. Concrete holders (url.Values, wrappers)
+// qualify; so does an interface that net/url.Values implements.
+// http.Header and unrelated concrete types do not.
+func (p *Program) destKeepsQueryTrack(t types.Type) bool {
+	if p.isQueryValueHolderType(t) {
+		return true
+	}
+	return p.interfaceImplementedByURLValues(t)
+}
+
+func (p *Program) interfaceImplementedByURLValues(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	t = unaliasType(t)
+	iface, ok := t.Underlying().(*types.Interface)
+	if !ok {
+		return false
+	}
+	uv := p.netURLValuesType()
+	if uv == nil {
+		return false
+	}
+	return types.Implements(uv, iface)
+}
+
+func (p *Program) netURLValuesType() types.Type {
+	if p == nil {
+		return nil
+	}
+	for _, pkg := range p.pkgs {
+		if t := urlValuesTypeIn(pkg); t != nil {
+			return t
+		}
+		if pkg != nil && pkg.Imports != nil {
+			if t := urlValuesTypeIn(pkg.Imports[pkgNetURL]); t != nil {
+				return t
+			}
+		}
+		if pkg != nil && pkg.TypesInfo != nil {
+			for _, tv := range pkg.TypesInfo.Types {
+				t := deref(unaliasType(tv.Type))
+				if isURLValuesType(t) {
+					return t
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func urlValuesTypeIn(pkg *packages.Package) types.Type {
+	if pkg == nil || pkg.Types == nil || pkg.PkgPath != pkgNetURL {
+		return nil
+	}
+	obj := pkg.Types.Scope().Lookup("Values")
+	if obj == nil {
+		return nil
+	}
+	return obj.Type()
+}
+
+func fieldIsEmbeddedURLValues(f *types.Var) bool {
+	if f == nil || !f.Embedded() {
+		return false
+	}
+	return isURLValuesType(deref(unaliasType(f.Type())))
+}
+
 // namedQueryMapType reports whether t is a defined type (other than
 // net/http.Header) whose underlying type is url.Values or map[string][]string.
 func namedQueryMapType(t types.Type) bool {
@@ -245,19 +315,78 @@ func (in *inspector) isQueryWrapperLit(expr ast.Expr) bool {
 	if !in.p.isQueryWrapperType(t) {
 		return false
 	}
-	for _, elt := range lit.Elts {
-		val := elt
+	st, ok := underlyingStruct(t)
+	if !ok {
+		return in.definedQueryMapLitHoldsQuery(lit)
+	}
+	for i, elt := range lit.Elts {
+		var field *types.Var
+		var val ast.Expr
 		if kv, ok := elt.(*ast.KeyValueExpr); ok {
 			val = kv.Value
+			field = in.structFieldForLitKey(st, kv.Key)
+		} else {
+			val = elt
+			if i < st.NumFields() {
+				field = st.Field(i)
+			}
 		}
-		if in.isQuerySourceExpr(val) {
+		if !fieldIsEmbeddedURLValues(field) {
+			continue
+		}
+		if in.isQueryValues(val) {
 			return true
 		}
 	}
 	return false
 }
 
+func (in *inspector) definedQueryMapLitHoldsQuery(lit *ast.CompositeLit) bool {
+	if lit == nil {
+		return false
+	}
+	for _, elt := range lit.Elts {
+		val := elt
+		if kv, ok := elt.(*ast.KeyValueExpr); ok {
+			val = kv.Value
+		}
+		if in.isQueryValues(val) {
+			return true
+		}
+	}
+	return false
+}
+
+func (in *inspector) structFieldForLitKey(st *types.Struct, key ast.Expr) *types.Var {
+	if st == nil || key == nil {
+		return nil
+	}
+	ident, ok := unparen(key).(*ast.Ident)
+	if !ok {
+		return nil
+	}
+	if in.pkg != nil && in.pkg.TypesInfo != nil {
+		if obj := in.pkg.TypesInfo.ObjectOf(ident); obj != nil {
+			if f, ok := obj.(*types.Var); ok {
+				return f
+			}
+		}
+	}
+	for i := 0; i < st.NumFields(); i++ {
+		f := st.Field(i)
+		if f != nil && f.Name() == ident.Name {
+			return f
+		}
+	}
+	return nil
+}
+
+const maxQueryCtorDepth = 4
+
 func (in *inspector) isQueryWrapperCtor(expr ast.Expr) bool {
+	if in.ctorDepth >= maxQueryCtorDepth {
+		return false
+	}
 	call, ok := unparen(expr).(*ast.CallExpr)
 	if !ok || in.isTypeConversion(call) || in.isRequestQuery(call) {
 		return false
@@ -266,14 +395,216 @@ func (in *inspector) isQueryWrapperCtor(expr ast.Expr) bool {
 		return false
 	}
 	sc := in.p.resolveCall(in.pkg, call)
-	return in.callPassesTrackedQuerySource(sc)
+	in.ctorDepth++
+	defer func() { in.ctorDepth-- }()
+	targets := in.queryCtorTargets(call)
+	if len(targets) == 0 {
+		return in.callPassesTrackedQuerySource(sc)
+	}
+	for _, h := range targets {
+		if h.body == nil {
+			continue
+		}
+		child := in.newQueryChild(h)
+		child.ctorDepth = in.ctorDepth
+		in.seedQueryTracking(child, h, call, sc)
+		child.applyCtorLocalTracking(h.body)
+		if child.ctorReturnsRequestQuery(h) {
+			return true
+		}
+	}
+	return false
+}
+
+func (in *inspector) queryCtorTargets(call *ast.CallExpr) []resolvedHandler {
+	if call == nil {
+		return nil
+	}
+	if obj := in.p.objectOf(in.pkg, call.Fun); obj != nil {
+		if fn, ok := obj.(*types.Func); ok {
+			pkg, decl := in.p.findFuncDecl(fn)
+			if decl == nil || decl.Body == nil {
+				pkg, decl = in.p.findQueryCtorDecl(fn)
+			}
+			if decl != nil && decl.Body != nil {
+				return []resolvedHandler{{
+					pkg:  pkg,
+					file: in.p.fileContaining(pkg, decl.Pos()),
+					body: decl.Body,
+					fn:   decl,
+					name: decl.Name.Name,
+				}}
+			}
+		}
+	}
+	var out []resolvedHandler
+	for _, h := range in.p.resolveHandler(in.pkg, call.Fun, in.depth+1) {
+		if h.body != nil {
+			out = append(out, h)
+		}
+	}
+	return out
+}
+
+func (in *inspector) applyCtorLocalTracking(body *ast.BlockStmt) {
+	if body == nil {
+		return
+	}
+	ast.Inspect(body, func(n ast.Node) bool {
+		if n == nil {
+			return false
+		}
+		if _, ok := n.(*ast.FuncLit); ok {
+			return false
+		}
+		switch s := n.(type) {
+		case *ast.AssignStmt:
+			in.recordQueryAssign(s)
+		case *ast.DeclStmt:
+			in.recordCtorDeclTracking(s)
+		}
+		return true
+	})
+}
+
+func (in *inspector) recordCtorDeclTracking(s *ast.DeclStmt) {
+	if s == nil {
+		return
+	}
+	gd, ok := s.Decl.(*ast.GenDecl)
+	if !ok || gd.Tok != token.VAR {
+		return
+	}
+	for _, spec := range gd.Specs {
+		vs, ok := spec.(*ast.ValueSpec)
+		if !ok {
+			continue
+		}
+		in.recordQueryValueSpec(vs)
+	}
+}
+
+func (in *inspector) ctorReturnsRequestQuery(h resolvedHandler) bool {
+	if h.body == nil {
+		return false
+	}
+	sawWrapper := false
+	allQuery := true
+	ast.Inspect(h.body, func(n ast.Node) bool {
+		if _, ok := n.(*ast.FuncLit); ok {
+			return false
+		}
+		ret, ok := n.(*ast.ReturnStmt)
+		if !ok {
+			return true
+		}
+		if len(ret.Results) == 0 {
+			if tracked, present := in.namedWrapperResultTracked(h); present {
+				sawWrapper = true
+				if !tracked {
+					allQuery = false
+				}
+			}
+			return true
+		}
+		expr := in.ctorWrapperReturn(ret)
+		if expr == nil || isNilIdent(expr) {
+			return true
+		}
+		sawWrapper = true
+		if !in.isQueryValues(expr) {
+			allQuery = false
+		}
+		return true
+	})
+	return sawWrapper && allQuery
+}
+
+func (in *inspector) ctorWrapperReturn(ret *ast.ReturnStmt) ast.Expr {
+	if ret == nil {
+		return nil
+	}
+	for _, r := range ret.Results {
+		if in.p.isQueryWrapperType(in.p.typeOf(in.pkg, r)) {
+			return r
+		}
+	}
+	return nil
+}
+
+func (in *inspector) namedWrapperResultTracked(h resolvedHandler) (tracked, present bool) {
+	sig := funcSignature(h.pkg, h.fn)
+	if sig == nil {
+		return false, false
+	}
+	results := sig.Results()
+	for i := 0; i < results.Len(); i++ {
+		v := results.At(i)
+		if v == nil || v.Name() == "" || v.Name() == "_" {
+			continue
+		}
+		if !in.p.isQueryWrapperType(v.Type()) {
+			continue
+		}
+		present = true
+		if in.queryVars != nil && in.queryVars[v] {
+			tracked = true
+		}
+	}
+	return tracked, present
+}
+
+func isNilIdent(expr ast.Expr) bool {
+	ident, ok := unparen(expr).(*ast.Ident)
+	return ok && ident.Name == "nil"
+}
+
+func funcSignature(pkg *packages.Package, fn ast.Node) *types.Signature {
+	if pkg == nil || pkg.TypesInfo == nil || fn == nil {
+		return nil
+	}
+	if fd, ok := fn.(*ast.FuncDecl); ok && fd.Name != nil {
+		if obj := pkg.TypesInfo.Defs[fd.Name]; obj != nil {
+			if f, ok := obj.(*types.Func); ok {
+				sig, _ := f.Type().(*types.Signature)
+				return sig
+			}
+		}
+	}
+	if lit, ok := fn.(*ast.FuncLit); ok {
+		if tv, ok := pkg.TypesInfo.Types[lit]; ok {
+			sig, _ := tv.Type.(*types.Signature)
+			return sig
+		}
+	}
+	return nil
 }
 
 func (in *inspector) isEmbeddedValuesField(sel *ast.SelectorExpr) bool {
-	if sel == nil || sel.Sel == nil || sel.Sel.Name != "Values" {
+	if sel == nil || sel.Sel == nil {
 		return false
 	}
-	return in.p.isQueryWrapperType(in.p.typeOf(in.pkg, sel.X))
+	if !in.p.isQueryWrapperType(in.p.typeOf(in.pkg, sel.X)) {
+		return false
+	}
+	return fieldIsEmbeddedURLValues(in.selectedStructField(sel))
+}
+
+func (in *inspector) selectedStructField(sel *ast.SelectorExpr) *types.Var {
+	if sel == nil || sel.Sel == nil || in.pkg == nil || in.pkg.TypesInfo == nil {
+		return nil
+	}
+	if seln, ok := in.pkg.TypesInfo.Selections[sel]; ok && seln.Kind() == types.FieldVal {
+		if f, ok := seln.Obj().(*types.Var); ok {
+			return f
+		}
+	}
+	if obj := in.pkg.TypesInfo.ObjectOf(sel.Sel); obj != nil {
+		if f, ok := obj.(*types.Var); ok {
+			return f
+		}
+	}
+	return nil
 }
 
 func (in *inspector) queryArgString(expr ast.Expr) (string, bool) {
@@ -337,7 +668,7 @@ func (in *inspector) seedQueryStringArgs(child *inspector, h resolvedHandler, ca
 		if objs[i] == nil || mapped[i] == nil {
 			continue
 		}
-		s, ok := in.p.stringValue(in.pkg, mapped[i])
+		s, ok := in.queryArgString(mapped[i])
 		if !ok {
 			continue
 		}

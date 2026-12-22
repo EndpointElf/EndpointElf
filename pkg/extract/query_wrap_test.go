@@ -108,6 +108,61 @@ func TestIsMapStringStringSlice(t *testing.T) {
 	}
 }
 
+func TestFieldIsEmbeddedURLValues(t *testing.T) {
+	v := urlValuesNamed()
+	pkg := types.NewPackage("example.com/api", "api")
+	embedded := types.NewField(0, pkg, "Values", v, true)
+	if !fieldIsEmbeddedURLValues(embedded) {
+		t.Fatal("embedded url.Values")
+	}
+	ptrEmbed := types.NewField(0, pkg, "Values", types.NewPointer(v), true)
+	if !fieldIsEmbeddedURLValues(ptrEmbed) {
+		t.Fatal("embedded *url.Values")
+	}
+	named := types.NewField(0, pkg, "Values", v, false)
+	if fieldIsEmbeddedURLValues(named) {
+		t.Fatal("non-embedded Values field")
+	}
+	alias := types.NewAlias(types.NewTypeName(0, pkg, "V", nil), v)
+	aliasEmbed := types.NewField(0, pkg, "V", alias, true)
+	if !fieldIsEmbeddedURLValues(aliasEmbed) {
+		t.Fatal("embedded alias of url.Values")
+	}
+	aliasNamed := types.NewField(0, pkg, "V", alias, false)
+	if fieldIsEmbeddedURLValues(aliasNamed) {
+		t.Fatal("non-embedded alias field")
+	}
+}
+
+func TestDestKeepsQueryTrack(t *testing.T) {
+	p := &Program{}
+	v := urlValuesNamed()
+	if !p.destKeepsQueryTrack(v) {
+		t.Fatal("url.Values")
+	}
+	if !p.destKeepsQueryTrack(types.NewPointer(v)) {
+		t.Fatal("*url.Values")
+	}
+	httpPkg := types.NewPackage("net/http", "http")
+	m := types.NewMap(types.Typ[types.String], types.NewSlice(types.Typ[types.String]))
+	header := types.NewNamed(types.NewTypeName(0, httpPkg, "Header", nil), m, nil)
+	if p.destKeepsQueryTrack(header) {
+		t.Fatal("http.Header")
+	}
+	if p.destKeepsQueryTrack(types.Typ[types.String]) {
+		t.Fatal("string")
+	}
+	sig := types.NewSignatureType(nil, nil, nil,
+		types.NewTuple(types.NewVar(0, nil, "", types.Typ[types.String])),
+		types.NewTuple(types.NewVar(0, nil, "", types.Typ[types.String])),
+		false)
+	iface := types.NewInterfaceType([]*types.Func{types.NewFunc(0, nil, "Get", sig)}, nil)
+	iface.Complete()
+	if p.destKeepsQueryTrack(iface) {
+		t.Fatal("interface without loaded net/url.Values")
+	}
+}
+
 func TestCallReturnsQueryWrapper_Tuple(t *testing.T) {
 	v := urlValuesNamed()
 	pkg := types.NewPackage("example.com/api", "api")
