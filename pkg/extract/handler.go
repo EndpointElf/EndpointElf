@@ -47,7 +47,7 @@ func (p *Program) inspectHandlerRawFilter(pkg *packages.Package, expr ast.Expr, 
 	var info handlerInfo
 	visited := make(map[string]bool)
 	for _, h := range p.resolveHandler(pkg, expr, 0) {
-		got := p.inspectResolved(h, schemas, visited, 0, filterMethod)
+		got := p.inspectResolved(h, schemas, visited, 0, filterMethod, nil)
 		info.params = mergeParams(info.params, got.params)
 		if info.body == nil {
 			info.body = got.body
@@ -82,18 +82,28 @@ func finalizeHandlerInfo(info handlerInfo) handlerInfo {
 	return info
 }
 
-func (p *Program) inspectResolved(h resolvedHandler, schemas map[string]*Schema, visited map[string]bool, depth int, filterMethod string) handlerInfo {
+func (p *Program) inspectResolved(h resolvedHandler, schemas map[string]*Schema, visited map[string]bool, depth int, filterMethod string, binds map[types.Object]int) handlerInfo {
 	var info handlerInfo
 	if h.body == nil || depth > maxHandlerDepth {
 		return info
 	}
 	key := h.pkg.PkgPath + ":" + h.name + ":" + strconv.Itoa(int(h.body.Pos()))
+	if fp := statusBindFingerprint(binds); fp != "" {
+		key += ":" + fp
+	}
 	if visited[key] {
 		return info
 	}
 	visited[key] = true
 
+	if binds == nil {
+		binds = map[types.Object]int{}
+	}
+	p.pushStatusBinds(binds)
+	defer p.popStatusBinds()
+
 	in := p.newInspector(h, schemas, visited, depth, filterMethod)
+	in.statusBinds = binds
 	in.seedIncomingRequest(h.fn)
 	in.walkBlock(h.body)
 	info.params = in.params
@@ -279,6 +289,10 @@ type inspector struct {
 	pathVars     map[types.Object]bool
 	queryVisited map[string]bool
 	queryDepth   int
+
+	// statusBinds maps helper parameter objects to call-site integer constants.
+	// Mutated in place so Program.intValue (via the bind stack) stays in sync.
+	statusBinds map[types.Object]int
 }
 
 func (in *inspector) walkBlock(block *ast.BlockStmt) {
@@ -311,6 +325,8 @@ func (in *inspector) walkStmt(stmt ast.Stmt) {
 			in.walkExpr(rhs)
 		}
 		in.recordAssign(s)
+	case *ast.IncDecStmt:
+		in.invalidateStatusExpr(s.X)
 	case *ast.DeclStmt:
 		in.walkDeclStmt(s)
 	case *ast.ReturnStmt:
@@ -889,6 +905,10 @@ func (in *inspector) walkRangeStmt(s *ast.RangeStmt) {
 		return
 	}
 	in.walkExpr(s.X)
+	if s.Tok == token.ASSIGN {
+		in.invalidateStatusExpr(s.Key)
+		in.invalidateStatusExpr(s.Value)
+	}
 	unreachBefore := in.unreachable
 	snap := in.snapshotTrack()
 	methodBefore := in.snapshotMethodKnow()
@@ -950,11 +970,14 @@ func (in *inspector) walkExpr(expr ast.Expr) {
 			body: e.Body,
 			fn:   e,
 			name: "funcLit",
-		}, in.schemas, in.visited, in.depth+1, in.filterMethod)
+		}, in.schemas, in.visited, in.depth+1, in.filterMethod, in.statusBinds)
 		in.mergeChild(child)
 	case *ast.ParenExpr:
 		in.walkExpr(e.X)
 	case *ast.UnaryExpr:
+		if e.Op == token.AND {
+			in.invalidateStatusExpr(e.X)
+		}
 		in.walkExpr(e.X)
 	case *ast.BinaryExpr:
 		in.observeMethodCompare(e)
@@ -1210,7 +1233,8 @@ func (in *inspector) inspectCallee(call *ast.CallExpr, sc staticCall) {
 			continue
 		}
 		seen[h.body.Pos()] = true
-		child := in.p.inspectResolved(h, in.schemas, in.visited, in.depth+1, in.filterMethod)
+		binds := in.bindStatusArgs(h, call)
+		child := in.p.inspectResolved(h, in.schemas, in.visited, in.depth+1, in.filterMethod, binds)
 		in.mergeChild(child)
 	}
 }
@@ -1255,6 +1279,9 @@ func (in *inspector) recordAssign(stmt *ast.AssignStmt) {
 	if len(stmt.Lhs) == 0 || len(stmt.Rhs) == 0 {
 		return
 	}
+	for _, lhs := range stmt.Lhs {
+		in.invalidateStatusExpr(lhs)
+	}
 	ident, ok := stmt.Lhs[0].(*ast.Ident)
 	if ok && ident.Name != "_" {
 		in.valueVars[ident.Name] = stmt.Rhs[0]
@@ -1288,12 +1315,13 @@ const (
 )
 
 type objTrack struct {
-	query      map[types.Object]bool
-	url        map[types.Object]bool
-	req        map[types.Object]bool
-	method     map[types.Object]bool
-	path       map[types.Object]bool
-	methodSnap map[types.Object]methodKnow
+	query       map[types.Object]bool
+	url         map[types.Object]bool
+	req         map[types.Object]bool
+	method      map[types.Object]bool
+	path        map[types.Object]bool
+	methodSnap  map[types.Object]methodKnow
+	statusBinds map[types.Object]int
 }
 
 func emptyTrack() objTrack {
@@ -1332,12 +1360,13 @@ func unionObjBoolMap(a, b map[types.Object]bool) map[types.Object]bool {
 
 func (in *inspector) snapshotTrack() objTrack {
 	return objTrack{
-		query:      cloneObjBoolMap(in.queryVars),
-		url:        cloneObjBoolMap(in.urlVars),
-		req:        cloneObjBoolMap(in.reqVars),
-		method:     cloneObjBoolMap(in.methodVars),
-		path:       cloneObjBoolMap(in.pathVars),
-		methodSnap: cloneMethodKnowMap(in.methodSnapshots),
+		query:       cloneObjBoolMap(in.queryVars),
+		url:         cloneObjBoolMap(in.urlVars),
+		req:         cloneObjBoolMap(in.reqVars),
+		method:      cloneObjBoolMap(in.methodVars),
+		path:        cloneObjBoolMap(in.pathVars),
+		methodSnap:  cloneMethodKnowMap(in.methodSnapshots),
+		statusBinds: cloneStatusBinds(in.statusBinds),
 	}
 }
 
@@ -1348,27 +1377,30 @@ func (in *inspector) restoreTrack(t objTrack) {
 	in.methodVars = cloneObjBoolMap(t.method)
 	in.pathVars = cloneObjBoolMap(t.path)
 	in.methodSnapshots = cloneMethodKnowMap(t.methodSnap)
+	in.restoreStatusBinds(t.statusBinds)
 }
 
 func unionTrack(a, b objTrack) objTrack {
 	return objTrack{
-		query:      unionObjBoolMap(a.query, b.query),
-		url:        unionObjBoolMap(a.url, b.url),
-		req:        unionObjBoolMap(a.req, b.req),
-		method:     unionObjBoolMap(a.method, b.method),
-		path:       unionObjBoolMap(a.path, b.path),
-		methodSnap: joinMethodKnowMap(a.methodSnap, b.methodSnap),
+		query:       unionObjBoolMap(a.query, b.query),
+		url:         unionObjBoolMap(a.url, b.url),
+		req:         unionObjBoolMap(a.req, b.req),
+		method:      unionObjBoolMap(a.method, b.method),
+		path:        unionObjBoolMap(a.path, b.path),
+		methodSnap:  joinMethodKnowMap(a.methodSnap, b.methodSnap),
+		statusBinds: joinStatusBinds(a.statusBinds, b.statusBinds),
 	}
 }
 
 func joinTrack(a, b objTrack) objTrack {
 	return objTrack{
-		query:      unionObjBoolMap(a.query, b.query),
-		url:        unionObjBoolMap(a.url, b.url),
-		req:        unionObjBoolMap(a.req, b.req),
-		method:     intersectObjBoolMap(a.method, b.method),
-		path:       intersectObjBoolMap(a.path, b.path),
-		methodSnap: joinMethodKnowMap(a.methodSnap, b.methodSnap),
+		query:       unionObjBoolMap(a.query, b.query),
+		url:         unionObjBoolMap(a.url, b.url),
+		req:         unionObjBoolMap(a.req, b.req),
+		method:      intersectObjBoolMap(a.method, b.method),
+		path:        intersectObjBoolMap(a.path, b.path),
+		methodSnap:  joinMethodKnowMap(a.methodSnap, b.methodSnap),
+		statusBinds: joinStatusBinds(a.statusBinds, b.statusBinds),
 	}
 }
 

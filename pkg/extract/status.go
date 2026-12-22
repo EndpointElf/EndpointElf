@@ -94,10 +94,15 @@ func (p *Program) intValue(pkg *packages.Package, expr ast.Expr) (int, bool) {
 	if expr == nil {
 		return 0, false
 	}
-	if tv, ok := pkg.TypesInfo.Types[expr]; ok && tv.Value != nil {
-		if n, ok := constantToInt(tv.Value); ok {
-			return n, true
+	if pkg != nil && pkg.TypesInfo != nil {
+		if tv, ok := pkg.TypesInfo.Types[expr]; ok && tv.Value != nil {
+			if n, ok := constantToInt(tv.Value); ok {
+				return n, true
+			}
 		}
+	}
+	if n, ok := p.boundIntValue(pkg, expr); ok {
+		return n, true
 	}
 	switch e := expr.(type) {
 	case *ast.BasicLit:
