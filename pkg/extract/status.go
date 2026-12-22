@@ -230,6 +230,7 @@ var statusTextByCode = map[int]string{
 	409: "Conflict",
 	410: "Gone",
 	412: "Precondition Failed",
+	413: "Request Entity Too Large",
 	415: "Unsupported Media Type",
 	422: "Unprocessable Entity",
 	429: "Too Many Requests",

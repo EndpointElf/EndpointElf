@@ -20,6 +20,8 @@ type goKitServer struct {
 	pkg      *packages.Package
 	endpoint ast.Expr
 	encoder  ast.Expr
+	options  []ast.Expr
+	spread   bool
 	bind     map[types.Object]exprBinding
 }
 
@@ -74,14 +76,14 @@ func (p *Program) applyGoKitEndpointResponses(pkg *packages.Package, expr ast.Ex
 		}
 		overlays = append(overlays, ov)
 	}
-	if len(overlays) == 0 {
-		return
+	if combined, ok := combineGoKitOverlays(overlays, schemas); ok {
+		applyGoKitSuccessSchema(info, combined.sch, combined.ct)
 	}
-	combined, ok := combineGoKitOverlays(overlays, schemas)
-	if !ok {
-		return
+	var errResps []Response
+	for _, srv := range srvs {
+		errResps = mergeResponses(errResps, p.collectGoKitErrorResponses(srv, schemas))
 	}
-	applyGoKitSuccessSchema(info, combined.sch, combined.ct)
+	attachGoKitErrorResponses(info, errResps)
 }
 
 func (p *Program) goKitOverlayFor(srv goKitServer, info handlerInfo, schemas map[string]*Schema) (goKitOverlay, bool) {
@@ -281,6 +283,8 @@ func (p *Program) findGoKitNewServers(pkg *packages.Package, expr ast.Expr, dept
 				pkg:      pkg,
 				endpoint: e.Args[0],
 				encoder:  e.Args[2],
+				options:  append([]ast.Expr(nil), e.Args[3:]...),
+				spread:   e.Ellipsis != token.NoPos && len(e.Args) > 3,
 				bind:     bind,
 			}}
 		}
@@ -1623,10 +1627,23 @@ func (p *Program) statusArgIsNon200(pkg *packages.Package, status ast.Expr, errG
 	if ok {
 		return code != http.StatusOK
 	}
-	// Non-constant status (e.g. codeFrom(err)) is non-200 only inside a
-	// branch guarded by an error condition. Outside that, treat it as a
-	// possible 200 so a later Encode(response) can still overlay.
-	return errGuard
+	// Dynamic status (e.g. WriteHeader(codeFrom(err))) is proven non-200
+	// only inside an error-guarded branch when every resolved return of
+	// the callee is a concrete status other than 200. Otherwise treat it
+	// as a possible 200 so a later Encode(response) can still overlay.
+	if !errGuard {
+		return false
+	}
+	res := p.resolveStatusExpr(pkg, status, nil, 0, nil)
+	if !res.complete || len(res.codes) == 0 {
+		return false
+	}
+	for _, c := range res.codes {
+		if c == http.StatusOK {
+			return false
+		}
+	}
+	return true
 }
 
 func (p *Program) responseArgParam(pkg *packages.Package, call *ast.CallExpr, fn *types.Func, response types.Object) types.Object {

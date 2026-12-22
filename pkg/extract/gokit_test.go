@@ -303,6 +303,7 @@ func TestExtract_GoKitEndpointResponseTypes(t *testing.T) {
 
 	require.Contains(t, got, "GET /achlike")
 	assertItemSchema(t, spec, got["GET /achlike"])
+	assertJSONErrorStatus(t, spec, got["GET /achlike"], http.StatusInternalServerError)
 
 	assertItemSchema(t, spec, got["GET /re-a"])
 	assertPtrSchema(t, spec, got["GET /re-b"])
@@ -310,6 +311,114 @@ func TestExtract_GoKitEndpointResponseTypes(t *testing.T) {
 	assertPtrSchema(t, spec, got["GET /hold-b"])
 	assertItemSchema(t, spec, got["GET /pkg-a"])
 	assertPtrSchema(t, spec, got["GET /pkg-b"])
+}
+
+func TestExtract_GoKitErrorStatuses(t *testing.T) {
+	spec := mustExtract(t, "gokit/basic", extract.Options{Engine: "auto"})
+	got := indexRoutes(spec)
+
+	require.Contains(t, got, "GET /enc-direct")
+	direct := got["GET /enc-direct"]
+	assertItemSchema(t, spec, direct)
+	assertJSONErrorStatus(t, spec, direct, http.StatusBadRequest)
+	require.False(t, hasStatus(direct, http.StatusNotFound))
+
+	require.Contains(t, got, "GET /enc-spread")
+	spread := got["GET /enc-spread"]
+	assertItemSchema(t, spec, spread)
+	assertJSONErrorStatuses(t, spec, spread, http.StatusBadRequest, http.StatusNotFound, http.StatusRequestEntityTooLarge, http.StatusInternalServerError)
+
+	require.Contains(t, got, "GET /enc-param")
+	param := got["GET /enc-param"]
+	assertItemSchema(t, spec, param)
+	assertJSONErrorStatuses(t, spec, param, http.StatusBadRequest, http.StatusNotFound, http.StatusRequestEntityTooLarge, http.StatusInternalServerError)
+
+	require.Contains(t, got, "GET /errorer")
+	errorer := got["GET /errorer"]
+	assertItemSchema(t, spec, errorer)
+	assertJSONErrorStatuses(t, spec, errorer, http.StatusBadRequest, http.StatusNotFound, http.StatusRequestEntityTooLarge, http.StatusInternalServerError)
+
+	require.Contains(t, got, "GET /maybeok")
+	maybe := got["GET /maybeok"]
+	ok := responseByStatus(maybe, http.StatusOK)
+	require.NotNil(t, ok)
+	require.NotNil(t, ok.Body)
+	require.NotNil(t, ok.Body.Schema)
+	okSch := resolveSchema(spec, ok.Body.Schema)
+	require.NotNil(t, okSch)
+	require.False(t, hasProp(okSch, "item"), "status helper that can return 200 must not overlay the endpoint struct")
+	require.False(t, hasProp(okSch, "error"), "status helper that can return 200 must not overlay the endpoint struct")
+	alt := responseByStatus(maybe, http.StatusInternalServerError)
+	require.NotNil(t, alt)
+	require.NotNil(t, alt.Body)
+	altSch := resolveSchema(spec, alt.Body.Schema)
+	require.NotNil(t, altSch)
+	require.True(t, hasProp(altSch, "alt"))
+
+	require.Contains(t, got, "GET /created-only")
+	created := got["GET /created-only"]
+	require.True(t, hasStatus(created, http.StatusCreated))
+	require.False(t, hasStatus(created, http.StatusOK), "must not synthesize 200 when the encoder already recorded only 201")
+	assertJSONErrorStatus(t, spec, created, http.StatusBadRequest)
+
+	require.Contains(t, got, "GET /localcode")
+	local := got["GET /localcode"]
+	assertItemSchema(t, spec, local)
+	assertJSONErrorStatus(t, spec, local, http.StatusInternalServerError)
+
+	require.Contains(t, got, "GET /localmaybe")
+	localMaybe := got["GET /localmaybe"]
+	lmOK := responseByStatus(localMaybe, http.StatusOK)
+	require.NotNil(t, lmOK)
+	require.NotNil(t, lmOK.Body)
+	lmSch := resolveSchema(spec, lmOK.Body.Schema)
+	require.NotNil(t, lmSch)
+	require.False(t, hasProp(lmSch, "item"), "ident aliasing a helper that can return 200 must not overlay")
+	require.False(t, hasProp(lmSch, "error"), "ident aliasing a helper that can return 200 must not overlay")
+
+	require.Contains(t, got, "GET /condassign")
+	cond := got["GET /condassign"]
+	condOK := responseByStatus(cond, http.StatusOK)
+	require.NotNil(t, condOK)
+	require.NotNil(t, condOK.Body)
+	condSch := resolveSchema(spec, condOK.Body.Schema)
+	require.NotNil(t, condSch)
+	require.False(t, hasProp(condSch, "item"), "conditional non-dominating assign must not prove non-nil")
+	require.False(t, hasProp(condSch, "error"), "conditional non-dominating assign must not prove non-nil")
+
+	require.Contains(t, got, "GET /metrics-helper")
+	metrics := got["GET /metrics-helper"]
+	assertItemSchema(t, spec, metrics)
+	require.False(t, hasStatus(metrics, http.StatusBadRequest), "success-path metrics helper must not add mapper statuses")
+	require.False(t, hasStatus(metrics, http.StatusNotFound), "success-path metrics helper must not add mapper statuses")
+	require.False(t, hasStatus(metrics, http.StatusRequestEntityTooLarge), "success-path metrics helper must not add mapper statuses")
+}
+
+func assertJSONErrorStatuses(t *testing.T, spec *extract.Spec, route extract.Route, codes ...int) {
+	t.Helper()
+	for _, code := range codes {
+		assertJSONErrorStatus(t, spec, route, code)
+	}
+}
+
+func assertJSONErrorStatus(t *testing.T, spec *extract.Spec, route extract.Route, code int) {
+	t.Helper()
+	resp := responseByStatus(route, code)
+	require.NotNil(t, resp, "missing status %d on %s %s", code, route.Method, route.Path)
+	require.Equal(t, extractStatusText(code), resp.Description)
+	require.NotNil(t, resp.Body)
+	require.Equal(t, "application/json", resp.Body.ContentType)
+	sch := resolveSchema(spec, resp.Body.Schema)
+	require.NotNil(t, sch)
+	require.Equal(t, "object", sch.Type)
+	require.True(t, hasProp(sch, "error"), "status %d body should have error property", code)
+}
+
+func extractStatusText(code int) string {
+	if s := http.StatusText(code); s != "" {
+		return s
+	}
+	return "Response"
 }
 
 func assertAnyOfAlphaBeta(t *testing.T, spec *extract.Spec, route extract.Route) {
