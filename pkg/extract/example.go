@@ -5,6 +5,7 @@ import (
 	"go/constant"
 	"go/token"
 	"go/types"
+	"math"
 	"strconv"
 	"strings"
 
@@ -278,6 +279,8 @@ func guessContentType(s string) string {
 	return "text/plain"
 }
 
+const maxExampleMatchDepth = 64
+
 // exampleMatches reports whether ex is valid against schema. Partial objects
 // that omit required properties are not, because OpenAPI example validation
 // rejects them. Type-mismatched examples (a string on an object schema, a
@@ -291,22 +294,20 @@ func exampleMatches(ex any, schema *Schema, schemas map[string]*Schema) bool {
 	if ex == nil || schema == nil {
 		return true
 	}
-	return exampleMatchesRec(ex, schema, schemas, map[*Schema]bool{})
+	return exampleMatchesRec(ex, schema, schemas, 0)
 }
 
-func exampleMatchesRec(ex any, schema *Schema, schemas map[string]*Schema, seen map[*Schema]bool) bool {
+func exampleMatchesRec(ex any, schema *Schema, schemas map[string]*Schema, depth int) bool {
 	if schema == nil || ex == nil {
+		return true
+	}
+	if depth >= maxExampleMatchDepth {
 		return true
 	}
 	schema = resolveSchemaRef(schema, schemas)
 	if schema == nil {
 		return true
 	}
-	if seen[schema] {
-		return true
-	}
-	seen[schema] = true
-	defer delete(seen, schema)
 
 	kind := schemaKind(schema)
 	switch v := ex.(type) {
@@ -316,8 +317,10 @@ func exampleMatchesRec(ex any, schema *Schema, schemas map[string]*Schema, seen 
 		return kind == "" || kind == "boolean"
 	case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64:
 		return kind == "" || kind == "integer" || kind == "number"
-	case float32, float64:
-		return kind == "" || kind == "number"
+	case float32:
+		return floatExampleMatches(float64(v), kind)
+	case float64:
+		return floatExampleMatches(v, kind)
 	case map[string]any:
 		if kind != "" && kind != "object" {
 			return false
@@ -336,7 +339,7 @@ func exampleMatchesRec(ex any, schema *Schema, schemas map[string]*Schema, seen 
 			props[p.Name] = p.Schema
 		}
 		for k, child := range v {
-			if !exampleMatchesRec(child, props[k], schemas, seen) {
+			if !exampleMatchesRec(child, props[k], schemas, depth+1) {
 				return false
 			}
 		}
@@ -346,13 +349,33 @@ func exampleMatchesRec(ex any, schema *Schema, schemas map[string]*Schema, seen 
 			return false
 		}
 		for _, el := range v {
-			if !exampleMatchesRec(el, schema.Items, schemas, seen) {
+			if !exampleMatchesRec(el, schema.Items, schemas, depth+1) {
 				return false
 			}
 		}
 		return true
 	default:
 		return kind == ""
+	}
+}
+
+// floatExampleMatches reports whether a finite float is valid for kind.
+// Integer schemas accept whole-valued floats (3.0) and reject fractions.
+// NaN and ±Inf are never valid for integer or number schemas.
+func floatExampleMatches(f float64, kind string) bool {
+	if kind == "" {
+		return true
+	}
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return false
+	}
+	switch kind {
+	case "integer":
+		return math.Trunc(f) == f
+	case "number":
+		return true
+	default:
+		return false
 	}
 }
 

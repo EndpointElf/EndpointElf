@@ -35,9 +35,7 @@ func TestExtract_StdlibSchemaExampleMatch(t *testing.T) {
 	require.NotNil(t, bad.Body)
 	require.Equal(t, "ValidationResponse", bad.Body.Schema.Ref)
 	require.False(t, isStringExample(bad.Body.Example), "http.Error string must not attach to object $ref")
-	if bad.Body.Example != nil {
-		require.Equal(t, map[string]any{"valid": false, "field": "name"}, bad.Body.Example)
-	}
+	require.Equal(t, map[string]any{"valid": false, "field": "name"}, bad.Body.Example)
 
 	raw := got["GET /raw-json"]
 	rawOK := responseByStatus(raw, http.StatusOK)

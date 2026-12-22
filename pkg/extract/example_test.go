@@ -1,6 +1,7 @@
 package extract
 
 import (
+	"math"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -107,6 +108,20 @@ func TestExampleMatchesTypes(t *testing.T) {
 		{name: "items imply array", ex: "x", schema: &Schema{Items: &Schema{Type: "string"}}, want: false},
 		{name: "cyclic $ref string", ex: "x", schema: &Schema{Ref: "Loop"}, schemas: map[string]*Schema{"Loop": {Ref: "Loop"}}, want: false},
 		{name: "property type mismatch", ex: map[string]any{"isbn": 1, "title": "Go"}, schema: book, schemas: schemas, want: false},
+		{name: "float64 whole on integer", ex: float64(3), schema: &Schema{Type: "integer"}, want: true},
+		{name: "float32 whole on integer", ex: float32(3), schema: &Schema{Type: "integer"}, want: true},
+		{name: "NaN on integer", ex: math.NaN(), schema: &Schema{Type: "integer"}, want: false},
+		{name: "+Inf on integer", ex: math.Inf(1), schema: &Schema{Type: "integer"}, want: false},
+		{name: "-Inf on integer", ex: math.Inf(-1), schema: &Schema{Type: "integer"}, want: false},
+		{name: "NaN on number", ex: math.NaN(), schema: &Schema{Type: "number"}, want: false},
+		{name: "+Inf on number", ex: math.Inf(1), schema: &Schema{Type: "number"}, want: false},
+		{name: "-Inf on number", ex: math.Inf(-1), schema: &Schema{Type: "number"}, want: false},
+		{name: "float64 whole on integer property", ex: map[string]any{"isbn": "1", "title": "Go", "pages": float64(3)}, schema: book, schemas: schemas, want: true},
+		{name: "float32 whole on integer property", ex: map[string]any{"isbn": "1", "title": "Go", "pages": float32(3)}, schema: book, schemas: schemas, want: true},
+		{name: "fraction on integer property", ex: map[string]any{"isbn": "1", "title": "Go", "pages": 1.5}, schema: book, schemas: schemas, want: false},
+		{name: "NaN on integer property", ex: map[string]any{"isbn": "1", "title": "Go", "pages": math.NaN()}, schema: book, schemas: schemas, want: false},
+		{name: "+Inf on integer property", ex: map[string]any{"isbn": "1", "title": "Go", "pages": math.Inf(1)}, schema: book, schemas: schemas, want: false},
+		{name: "-Inf on integer property", ex: map[string]any{"isbn": "1", "title": "Go", "pages": math.Inf(-1)}, schema: book, schemas: schemas, want: false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -114,6 +129,47 @@ func TestExampleMatchesTypes(t *testing.T) {
 			require.Equal(t, tt.want, exampleMatches(tt.ex, tt.schema, tt.schemas))
 		})
 	}
+}
+
+func TestExampleMatchesRecursiveSchema(t *testing.T) {
+	t.Parallel()
+	node := &Schema{
+		Type: "object",
+		Properties: []Prop{
+			{Name: "value", Schema: &Schema{Type: "integer"}},
+			{Name: "next", Schema: &Schema{Ref: "Node"}},
+		},
+		Required: []string{"value"},
+	}
+	schemas := map[string]*Schema{"Node": node}
+	ref := &Schema{Ref: "Node"}
+
+	valid := map[string]any{
+		"value": 1,
+		"next": map[string]any{
+			"value": 2,
+			"next": map[string]any{
+				"value": 3,
+			},
+		},
+	}
+	require.True(t, exampleMatches(valid, ref, schemas))
+
+	invalidNestedType := map[string]any{
+		"value": 1,
+		"next": map[string]any{
+			"value": "bad",
+		},
+	}
+	require.False(t, exampleMatches(invalidNestedType, ref, schemas))
+
+	missingNestedRequired := map[string]any{
+		"value": 1,
+		"next": map[string]any{
+			"next": map[string]any{"value": 3},
+		},
+	}
+	require.False(t, exampleMatches(missingNestedRequired, ref, schemas))
 }
 
 func TestMergeBodyRechecksExample(t *testing.T) {
