@@ -72,7 +72,7 @@ func (p *Program) inspectHandlerRawFilterIn(pkg *packages.Package, expr ast.Expr
 		if info.body == nil {
 			info.body = got.body
 		}
-		info.responses = mergeResponses(info.responses, got.responses)
+		info.responses = mergeResponses(info.responses, got.responses, schemas)
 		info.methods = sortMethods(append(info.methods, got.methods...))
 		if got.unknownStatus {
 			info.unknownStatus = true
@@ -125,7 +125,7 @@ func finalizeHandlerInfo(info handlerInfo) handlerInfo {
 		info.responses = mergeResponses(info.responses, []Response{{
 			Status:      http.StatusOK,
 			Description: statusText(http.StatusOK),
-		}})
+		}}, nil)
 	}
 	return info
 }
@@ -1500,7 +1500,7 @@ func (in *inspector) mergeChildKeep(child handlerInfo, applyWrite bool) {
 	} else if in.reqBody == nil {
 		in.reqBody = child.body
 	}
-	in.responses = mergeResponses(in.responses, child.responses)
+	in.responses = mergeResponses(in.responses, child.responses, in.schemas)
 	in.methods = sortMethods(append(in.methods, child.methods...))
 	if child.unknownStatus {
 		in.unknownStatus = true
@@ -1572,11 +1572,11 @@ func (in *inspector) handleCall(call *ast.CallExpr) {
 		codes := in.intValues(sc.Args[2])
 		if len(codes) > 0 {
 			msg, _ := in.stringValue(sc.Args[1])
-			body := &Body{
+			body := in.finishBody(&Body{
 				ContentType: "text/plain",
 				Schema:      &Schema{Type: "string"},
 				Example:     nonempty(msg),
-			}
+			})
 			for _, code := range codes {
 				if code > 0 {
 					in.addResponse(code, body)
@@ -1730,7 +1730,7 @@ func (in *inspector) handleCall(call *ast.CallExpr) {
 			if len(sc.Args) > 1 {
 				ex = in.p.exampleFromExpr(in.pkg, sc.Args[1])
 			}
-			body := &Body{ContentType: in.preferredContentType("text/plain"), Schema: &Schema{Type: "string"}, Example: ex}
+			body := in.finishBody(&Body{ContentType: in.preferredContentType("text/plain"), Schema: &Schema{Type: "string"}, Example: ex})
 			if !in.sawWrite {
 				in.addResponse(http.StatusOK, body)
 			} else {
@@ -2821,7 +2821,7 @@ func (in *inspector) addResponse(code int, body *Body) {
 		Headers:     headers,
 		Body:        body,
 	}
-	in.responses = mergeResponses(in.responses, []Response{resp})
+	in.responses = mergeResponses(in.responses, []Response{resp}, in.schemas)
 }
 
 func (in *inspector) attachBody(body *Body) {
@@ -2839,16 +2839,16 @@ func (in *inspector) attachBody(body *Body) {
 			break
 		}
 	}
-	in.responses[idx].Body = mergeBody(in.responses[idx].Body, body)
+	in.responses[idx].Body = mergeBody(in.responses[idx].Body, body, in.schemas)
 }
 
-func mergeBody(dst, src *Body) *Body {
+func mergeBody(dst, src *Body, schemas map[string]*Schema) *Body {
 	if src == nil {
-		return dst
+		return finishMergedBody(dst, schemas)
 	}
 	if dst == nil {
 		cp := *src
-		return &cp
+		return finishMergedBody(&cp, schemas)
 	}
 	if dst.ContentType == "" {
 		dst.ContentType = src.ContentType
@@ -2856,13 +2856,28 @@ func mergeBody(dst, src *Body) *Body {
 	if dst.Schema == nil || (dst.Schema.Type == "string" && src.Schema != nil && src.Schema.Type != "string") {
 		dst.Schema = src.Schema
 	}
-	if dst.Example == nil {
-		dst.Example = src.Example
+	ex := dst.Example
+	if ex != nil && !exampleMatches(ex, dst.Schema, schemas) {
+		ex = nil
 	}
+	if ex == nil && src.Example != nil && exampleMatches(src.Example, dst.Schema, schemas) {
+		ex = src.Example
+	}
+	dst.Example = ex
 	if src.Required {
 		dst.Required = true
 	}
 	return dst
+}
+
+func finishMergedBody(body *Body, schemas map[string]*Schema) *Body {
+	if body == nil {
+		return nil
+	}
+	if !exampleMatches(body.Example, body.Schema, schemas) {
+		body.Example = nil
+	}
+	return body
 }
 
 func (in *inspector) isWriterRecv(expr ast.Expr) bool {
@@ -4134,7 +4149,7 @@ func identName(expr ast.Expr) string {
 	return ""
 }
 
-func mergeResponses(dst, src []Response) []Response {
+func mergeResponses(dst, src []Response, schemas map[string]*Schema) []Response {
 	if len(src) == 0 {
 		return dst
 	}
@@ -4144,7 +4159,7 @@ func mergeResponses(dst, src []Response) []Response {
 	}
 	for _, r := range src {
 		if i, ok := byStatus[r.Status]; ok {
-			dst[i] = mergeResponse(dst[i], r)
+			dst[i] = mergeResponse(dst[i], r, schemas)
 			continue
 		}
 		byStatus[r.Status] = len(dst)
@@ -4153,11 +4168,11 @@ func mergeResponses(dst, src []Response) []Response {
 	return dst
 }
 
-func mergeResponse(a, b Response) Response {
+func mergeResponse(a, b Response, schemas map[string]*Schema) Response {
 	if a.Description == "" {
 		a.Description = b.Description
 	}
-	a.Body = mergeBody(a.Body, b.Body)
+	a.Body = mergeBody(a.Body, b.Body, schemas)
 	seen := make(map[string]bool)
 	for _, h := range a.Headers {
 		seen[strings.ToLower(h.Name)] = true
