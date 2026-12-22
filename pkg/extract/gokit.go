@@ -1410,78 +1410,83 @@ func (p *Program) analyzeEncoderWrite(pkg *packages.Package, encoder ast.Expr, b
 		if response == nil {
 			continue
 		}
-		writes = append(writes, p.analyzeEncoderBody(h.pkg, h.body, h.fn, response, 0, false)...)
+		writes = append(writes, p.analyzeEncoderBody(h.pkg, h.body, h.fn, response, 0, false, false)...)
 	}
 	return mergeEncoderWrites(writes)
 }
 
-func (p *Program) analyzeEncoderBody(pkg *packages.Package, body *ast.BlockStmt, fn ast.Node, response types.Object, depth int, inErr bool) []encoderWrite {
+func (p *Program) analyzeEncoderBody(pkg *packages.Package, body *ast.BlockStmt, fn ast.Node, response types.Object, depth int, inErr, errGuard bool) []encoderWrite {
 	if body == nil || response == nil || depth > maxHandlerDepth {
 		return nil
 	}
-	return p.walkEncoderStmts(pkg, body.List, body, fn, response, depth, inErr)
+	return p.walkEncoderStmts(pkg, body.List, body, fn, response, depth, inErr, errGuard)
 }
 
-func (p *Program) walkEncoderStmts(pkg *packages.Package, stmts []ast.Stmt, body *ast.BlockStmt, fn ast.Node, response types.Object, depth int, inErr bool) []encoderWrite {
-	if !inErr && p.stmtsHaveNon200WriteHeader(pkg, stmts) {
-		inErr = true
-	}
+func (p *Program) walkEncoderStmts(pkg *packages.Package, stmts []ast.Stmt, body *ast.BlockStmt, fn ast.Node, response types.Object, depth int, inErr, errGuard bool) []encoderWrite {
 	var writes []encoderWrite
 	for _, stmt := range stmts {
 		switch s := stmt.(type) {
 		case *ast.IfStmt:
-			writes = append(writes, p.walkEncoderIf(pkg, s, body, fn, response, depth, inErr)...)
+			writes = append(writes, p.walkEncoderIf(pkg, s, body, fn, response, depth, inErr, errGuard)...)
 		case *ast.BlockStmt:
-			writes = append(writes, p.walkEncoderStmts(pkg, s.List, body, fn, response, depth, inErr)...)
+			writes = append(writes, p.walkEncoderStmts(pkg, s.List, body, fn, response, depth, inErr, errGuard)...)
 		case *ast.ForStmt:
 			if s.Body != nil {
-				writes = append(writes, p.walkEncoderStmts(pkg, s.Body.List, body, fn, response, depth, inErr)...)
+				writes = append(writes, p.walkEncoderStmts(pkg, s.Body.List, body, fn, response, depth, inErr, errGuard)...)
 			}
 		case *ast.RangeStmt:
 			if s.Body != nil {
-				writes = append(writes, p.walkEncoderStmts(pkg, s.Body.List, body, fn, response, depth, inErr)...)
+				writes = append(writes, p.walkEncoderStmts(pkg, s.Body.List, body, fn, response, depth, inErr, errGuard)...)
 			}
 		case *ast.SwitchStmt:
-			writes = append(writes, p.walkEncoderSwitch(pkg, s.Body, body, fn, response, depth, inErr)...)
+			writes = append(writes, p.walkEncoderSwitch(pkg, s.Body, body, fn, response, depth, inErr, errGuard)...)
 		case *ast.TypeSwitchStmt:
-			writes = append(writes, p.walkEncoderSwitch(pkg, s.Body, body, fn, response, depth, inErr)...)
+			writes = append(writes, p.walkEncoderSwitch(pkg, s.Body, body, fn, response, depth, inErr, errGuard)...)
 		default:
-			writes = append(writes, p.encoderWritesIn(pkg, s, body, fn, response, depth, inErr)...)
+			writes = append(writes, p.encoderWritesIn(pkg, s, body, fn, response, depth, inErr, errGuard)...)
+			if !inErr && p.stmtSetsNon200Status(pkg, stmt, errGuard) {
+				inErr = true
+			}
 		}
 	}
 	return writes
 }
 
-func (p *Program) walkEncoderIf(pkg *packages.Package, s *ast.IfStmt, body *ast.BlockStmt, fn ast.Node, response types.Object, depth int, inErr bool) []encoderWrite {
+func (p *Program) walkEncoderIf(pkg *packages.Package, s *ast.IfStmt, body *ast.BlockStmt, fn ast.Node, response types.Object, depth int, inErr, errGuard bool) []encoderWrite {
 	if s == nil {
 		return nil
 	}
 	var writes []encoderWrite
 	if s.Init != nil {
-		writes = append(writes, p.encoderWritesIn(pkg, s.Init, body, fn, response, depth, inErr)...)
-	}
-	bodyErr, elseErr := inErr, inErr
-	if !inErr {
-		kind := p.encoderIfErrorKind(pkg, s)
-		if kind > 0 {
-			bodyErr = true
-		} else if kind < 0 {
-			elseErr = true
+		writes = append(writes, p.encoderWritesIn(pkg, s.Init, body, fn, response, depth, inErr, errGuard)...)
+		if !inErr && p.stmtSetsNon200Status(pkg, s.Init, errGuard) {
+			inErr = true
 		}
 	}
+	// Error conditions (err != nil, errorer assertion, !ok) do not themselves
+	// make the branch a non-200 path. They only classify a later non-constant
+	// WriteHeader as non-200. A body write is non-200 only after a non-200
+	// status is actually written.
+	bodyGuard, elseGuard := errGuard, errGuard
+	kind := p.encoderIfErrorKind(pkg, s)
+	if kind > 0 {
+		bodyGuard = true
+	} else if kind < 0 {
+		elseGuard = true
+	}
 	if s.Body != nil {
-		writes = append(writes, p.walkEncoderStmts(pkg, s.Body.List, body, fn, response, depth, bodyErr)...)
+		writes = append(writes, p.walkEncoderStmts(pkg, s.Body.List, body, fn, response, depth, inErr, bodyGuard)...)
 	}
 	switch el := s.Else.(type) {
 	case *ast.BlockStmt:
-		writes = append(writes, p.walkEncoderStmts(pkg, el.List, body, fn, response, depth, elseErr)...)
+		writes = append(writes, p.walkEncoderStmts(pkg, el.List, body, fn, response, depth, inErr, elseGuard)...)
 	case *ast.IfStmt:
-		writes = append(writes, p.walkEncoderIf(pkg, el, body, fn, response, depth, elseErr)...)
+		writes = append(writes, p.walkEncoderIf(pkg, el, body, fn, response, depth, inErr, elseGuard)...)
 	}
 	return writes
 }
 
-func (p *Program) walkEncoderSwitch(pkg *packages.Package, swBody *ast.BlockStmt, body *ast.BlockStmt, fn ast.Node, response types.Object, depth int, inErr bool) []encoderWrite {
+func (p *Program) walkEncoderSwitch(pkg *packages.Package, swBody *ast.BlockStmt, body *ast.BlockStmt, fn ast.Node, response types.Object, depth int, inErr, errGuard bool) []encoderWrite {
 	if swBody == nil {
 		return nil
 	}
@@ -1491,12 +1496,12 @@ func (p *Program) walkEncoderSwitch(pkg *packages.Package, swBody *ast.BlockStmt
 		if !ok {
 			continue
 		}
-		writes = append(writes, p.walkEncoderStmts(pkg, cc.Body, body, fn, response, depth, inErr)...)
+		writes = append(writes, p.walkEncoderStmts(pkg, cc.Body, body, fn, response, depth, inErr, errGuard)...)
 	}
 	return writes
 }
 
-func (p *Program) encoderWritesIn(pkg *packages.Package, n ast.Node, body *ast.BlockStmt, fn ast.Node, response types.Object, depth int, inErr bool) []encoderWrite {
+func (p *Program) encoderWritesIn(pkg *packages.Package, n ast.Node, body *ast.BlockStmt, fn ast.Node, response types.Object, depth int, inErr, errGuard bool) []encoderWrite {
 	if n == nil {
 		return nil
 	}
@@ -1521,7 +1526,7 @@ func (p *Program) encoderWritesIn(pkg *packages.Package, n ast.Node, body *ast.B
 			if callee, ok := fnObj.(*types.Func); ok {
 				if pkg2, decl := p.findFuncDecl(callee); decl != nil && decl.Body != nil && decl != fn {
 					if next := p.responseArgParam(pkg, call, callee, response); next != nil {
-						writes = append(writes, p.analyzeEncoderBody(pkg2, decl.Body, decl, next, depth+1, inErr)...)
+						writes = append(writes, p.analyzeEncoderBody(pkg2, decl.Body, decl, next, depth+1, inErr, errGuard)...)
 					}
 				}
 			}
@@ -1570,25 +1575,15 @@ func (p *Program) encoderCondKind(pkg *packages.Package, expr ast.Expr, okVars m
 	return 0
 }
 
-func (p *Program) stmtsHaveNon200WriteHeader(pkg *packages.Package, stmts []ast.Stmt) bool {
-	for _, stmt := range stmts {
-		switch stmt.(type) {
-		case *ast.IfStmt, *ast.SwitchStmt, *ast.TypeSwitchStmt, *ast.ForStmt, *ast.RangeStmt, *ast.BlockStmt:
-			continue
-		}
-		if p.stmtHasNon200WriteHeader(pkg, stmt) {
-			return true
-		}
-	}
-	return false
-}
-
-func (p *Program) stmtHasNon200WriteHeader(pkg *packages.Package, stmt ast.Stmt) bool {
+func (p *Program) stmtSetsNon200Status(pkg *packages.Package, stmt ast.Stmt, errGuard bool) bool {
 	if stmt == nil {
 		return false
 	}
 	found := false
 	ast.Inspect(stmt, func(n ast.Node) bool {
+		if n == nil {
+			return false
+		}
 		if _, isLit := n.(*ast.FuncLit); isLit {
 			return false
 		}
@@ -1596,18 +1591,42 @@ func (p *Program) stmtHasNon200WriteHeader(pkg *packages.Package, stmt ast.Stmt)
 		if !ok {
 			return true
 		}
-		sc := p.resolveCall(pkg, call)
-		if sc.Name != "WriteHeader" || len(call.Args) != 1 {
+		status, ok := p.encoderStatusArg(pkg, call)
+		if !ok {
 			return true
 		}
-		code, ok := p.intValue(pkg, call.Args[0])
-		if ok && code != http.StatusOK {
+		if p.statusArgIsNon200(pkg, status, errGuard) {
 			found = true
 			return false
 		}
 		return true
 	})
 	return found
+}
+
+func (p *Program) encoderStatusArg(pkg *packages.Package, call *ast.CallExpr) (ast.Expr, bool) {
+	if call == nil {
+		return nil, false
+	}
+	sc := p.resolveCall(pkg, call)
+	if sc.Name == "WriteHeader" && len(call.Args) == 1 {
+		return call.Args[0], true
+	}
+	if sc.Name == "Error" && (sc.PkgPath == pkgNetHTTP || sc.PkgPath == "") && len(call.Args) >= 3 {
+		return call.Args[2], true
+	}
+	return nil, false
+}
+
+func (p *Program) statusArgIsNon200(pkg *packages.Package, status ast.Expr, errGuard bool) bool {
+	code, ok := p.intValue(pkg, status)
+	if ok {
+		return code != http.StatusOK
+	}
+	// Non-constant status (e.g. codeFrom(err)) is non-200 only inside a
+	// branch guarded by an error condition. Outside that, treat it as a
+	// possible 200 so a later Encode(response) can still overlay.
+	return errGuard
 }
 
 func (p *Program) responseArgParam(pkg *packages.Package, call *ast.CallExpr, fn *types.Func, response types.Object) types.Object {
@@ -1639,7 +1658,10 @@ func (p *Program) jsonEncodeWrite(pkg *packages.Package, body *ast.BlockStmt, ca
 	}
 	mapObj := p.identObject(pkg, arg)
 	if mapObj == nil {
-		return encoderWrite{}, false
+		// Composite literals, calls, and other non-identifiers are unknown
+		// writes (e.g. Encode(map[string]any{"alt": true})). Ignoring them
+		// would let a direct Encode(response) on another path overlay.
+		return encoderWrite{kind: encodeUnknown}, true
 	}
 	keys := p.mapWrapKeys(pkg, body, mapObj, response)
 	fieldCopy := p.mapIsReflectFieldCopy(pkg, body, response)
@@ -1801,11 +1823,11 @@ func (p *Program) mapIsReflectFieldCopy(pkg *packages.Package, body *ast.BlockSt
 
 func mergeEncoderWrites(writes []encoderWrite) encoderWrite {
 	// Unknown writes on a possible 200 path keep the conservative
-	// encoder-derived schema. Unknown writes that are only reachable on an
-	// encoder error path (errorer assertion / err != nil, or a non-200
-	// WriteHeader in the same branch) must not discard Encode(response) on
-	// success — moov-io/ach json-encodes the response on 200 and only
-	// field-copies inside its error branch.
+	// encoder-derived schema. Unknown writes that are only reachable after a
+	// non-200 WriteHeader (or http.Error) — including a non-constant status
+	// such as codeFrom(err) inside an error-guarded branch — must not discard
+	// Encode(response) on success. moov-io/ach json-encodes the response on
+	// 200 and only field-copies after WriteHeader(codeFrom(err)).
 	var known []encoderWrite
 	unknown200 := false
 	for _, w := range writes {

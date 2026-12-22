@@ -62,6 +62,10 @@ func main() {
 	mux.Handle("GET /reflectlog", httptransport.NewServer(itemEndpoint, decodeNop, encodeReflectLog))
 	mux.Handle("GET /rawjsontag", httptransport.NewServer(rawTagEndpoint, decodeNop, encodeRawJSONTag))
 	mux.Handle("GET /dualwrite", httptransport.NewServer(itemEndpoint, decodeNop, encodeDirectOrUnknown))
+	mux.Handle("GET /errnilunknown", httptransport.NewServer(itemEndpoint, decodeNop, encodeErrNilUnknown))
+	mux.Handle("GET /lateheader", httptransport.NewServer(itemEndpoint, decodeNop, encodeBodyThenErrorHeader))
+	mux.Handle("GET /inlinemap", httptransport.NewServer(itemEndpoint, decodeNop, encodeInlineMapOrDirect))
+	mux.Handle("GET /achlike", httptransport.NewServer(itemEndpoint, decodeNop, encodeACHLike))
 	registerReassign(mux)
 	registerHolders(mux)
 	registerPkg(mux)
@@ -433,6 +437,79 @@ func encodeDirectOrUnknown(_ context.Context, w http.ResponseWriter, response in
 	}
 	out := map[string]interface{}{"alt": true}
 	return json.NewEncoder(w).Encode(out)
+}
+
+func encodeErrNilUnknown(_ context.Context, w http.ResponseWriter, response interface{}) error {
+	w.Header().Set("Content-Type", "application/json")
+	var err error
+	if e, ok := response.(error); ok {
+		err = e
+	}
+	if err != nil {
+		out := map[string]interface{}{"oops": true}
+		return json.NewEncoder(w).Encode(out)
+	}
+	return json.NewEncoder(w).Encode(response)
+}
+
+func encodeBodyThenErrorHeader(_ context.Context, w http.ResponseWriter, response interface{}) error {
+	w.Header().Set("Content-Type", "application/json")
+	flag, _ := response.(bool)
+	if flag {
+		out := map[string]interface{}{"alt": true}
+		_ = json.NewEncoder(w).Encode(out)
+		w.WriteHeader(http.StatusInternalServerError)
+		return nil
+	}
+	return json.NewEncoder(w).Encode(response)
+}
+
+func encodeInlineMapOrDirect(_ context.Context, w http.ResponseWriter, response interface{}) error {
+	w.Header().Set("Content-Type", "application/json")
+	flag, _ := response.(bool)
+	if flag {
+		return json.NewEncoder(w).Encode(map[string]any{"alt": true})
+	}
+	return json.NewEncoder(w).Encode(response)
+}
+
+type errorer interface {
+	error() error
+}
+
+func codeFrom(err error) int {
+	if err == nil {
+		return http.StatusOK
+	}
+	return http.StatusInternalServerError
+}
+
+func marshalStructWithError(in interface{}, w http.ResponseWriter) error {
+	v := reflect.ValueOf(in)
+	out := make(map[string]interface{}, v.NumField())
+	for i := 0; i < v.NumField(); i++ {
+		name := v.Type().Field(i).Name
+		value := v.Field(i).Interface()
+		if value == nil {
+			continue
+		}
+		if err, ok := value.(error); ok {
+			out["error"] = err.Error()
+		} else {
+			out[name] = value
+		}
+	}
+	return json.NewEncoder(w).Encode(out)
+}
+
+func encodeACHLike(_ context.Context, w http.ResponseWriter, response interface{}) error {
+	if e, ok := response.(errorer); ok && e.error() != nil {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(codeFrom(e.error()))
+		return marshalStructWithError(response, w)
+	}
+	w.Header().Set("Content-Type", "application/json")
+	return json.NewEncoder(w).Encode(response)
 }
 
 func plainHandler(w http.ResponseWriter, r *http.Request) {

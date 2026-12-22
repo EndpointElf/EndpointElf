@@ -232,44 +232,77 @@ func TestExtract_GoKitEndpointResponseTypes(t *testing.T) {
 	encodedKeys := fieldCopyEncodedPropertyNames(t)
 	require.Contains(t, encodedKeys, "Item")
 	require.NotContains(t, encodedKeys, "item")
-	if fieldcopy.Body != nil && fieldcopy.Body.Schema != nil {
-		fieldSch := resolveSchema(spec, fieldcopy.Body.Schema)
-		require.NotNil(t, fieldSch)
-		for _, name := range schemaPropNames(fieldSch) {
-			require.Contains(t, encodedKeys, name, "documented property %q is not written by encodeFieldCopy", name)
-		}
-		require.False(t, hasProp(fieldSch, "item"), "encodeFieldCopy writes Go field name Item, not json tag item")
+	require.NotNil(t, fieldcopy.Body)
+	require.NotNil(t, fieldcopy.Body.Schema)
+	fieldSch := resolveSchema(spec, fieldcopy.Body.Schema)
+	require.NotNil(t, fieldSch)
+	for _, name := range schemaPropNames(fieldSch) {
+		require.Contains(t, encodedKeys, name, "documented property %q is not written by encodeFieldCopy", name)
 	}
+	require.False(t, hasProp(fieldSch, "item"), "encodeFieldCopy writes Go field name Item, not json tag item")
 
 	require.Contains(t, got, "GET /reflectlog")
 	rlog := responseByStatus(got["GET /reflectlog"], http.StatusOK)
 	require.NotNil(t, rlog)
-	if rlog.Body != nil && rlog.Body.Schema != nil {
-		rsch := resolveSchema(spec, rlog.Body.Schema)
-		require.NotNil(t, rsch)
-		require.False(t, hasProp(rsch, "item"), "TypeOf without a field copy must not overlay the endpoint struct")
-		require.False(t, hasProp(rsch, "error"), "TypeOf without a field copy must not overlay the endpoint struct")
-	}
+	require.NotNil(t, rlog.Body)
+	require.NotNil(t, rlog.Body.Schema)
+	rsch := resolveSchema(spec, rlog.Body.Schema)
+	require.NotNil(t, rsch)
+	require.False(t, hasProp(rsch, "item"), "TypeOf without a field copy must not overlay the endpoint struct")
+	require.False(t, hasProp(rsch, "error"), "TypeOf without a field copy must not overlay the endpoint struct")
 
 	require.Contains(t, got, "GET /rawjsontag")
 	rawTag := responseByStatus(got["GET /rawjsontag"], http.StatusOK)
 	require.NotNil(t, rawTag)
-	if rawTag.Body != nil && rawTag.Body.Schema != nil {
-		rawSch := resolveSchema(spec, rawTag.Body.Schema)
-		require.NotNil(t, rawSch)
-		require.False(t, hasProp(rawSch, "item"), "raw Tag.Get(\"json\") of json:\"item,omitempty\" must not overlay endpoint schema")
-		require.False(t, hasProp(rawSch, "error"), "raw Tag.Get(\"json\") of json:\"error,omitempty\" must not overlay endpoint schema")
-	}
+	require.NotNil(t, rawTag.Body)
+	require.NotNil(t, rawTag.Body.Schema)
+	rawSch := resolveSchema(spec, rawTag.Body.Schema)
+	require.NotNil(t, rawSch)
+	require.False(t, hasProp(rawSch, "item"), "raw Tag.Get(\"json\") of json:\"item,omitempty\" must not overlay endpoint schema")
+	require.False(t, hasProp(rawSch, "error"), "raw Tag.Get(\"json\") of json:\"error,omitempty\" must not overlay endpoint schema")
 
 	require.Contains(t, got, "GET /dualwrite")
 	dualWrite := responseByStatus(got["GET /dualwrite"], http.StatusOK)
 	require.NotNil(t, dualWrite)
-	if dualWrite.Body != nil && dualWrite.Body.Schema != nil {
-		dwSch := resolveSchema(spec, dualWrite.Body.Schema)
-		require.NotNil(t, dwSch)
-		require.False(t, hasProp(dwSch, "item"), "unknown map write on a 200 path must not overlay the endpoint schema")
-		require.False(t, hasProp(dwSch, "error"), "unknown map write on a 200 path must not overlay the endpoint schema")
-	}
+	require.NotNil(t, dualWrite.Body)
+	require.NotNil(t, dualWrite.Body.Schema)
+	dwSch := resolveSchema(spec, dualWrite.Body.Schema)
+	require.NotNil(t, dwSch)
+	require.False(t, hasProp(dwSch, "item"), "unknown map write on a 200 path must not overlay the endpoint schema")
+	require.False(t, hasProp(dwSch, "error"), "unknown map write on a 200 path must not overlay the endpoint schema")
+
+	require.Contains(t, got, "GET /errnilunknown")
+	errNilUnknown := responseByStatus(got["GET /errnilunknown"], http.StatusOK)
+	require.NotNil(t, errNilUnknown)
+	require.NotNil(t, errNilUnknown.Body)
+	require.NotNil(t, errNilUnknown.Body.Schema)
+	enuSch := resolveSchema(spec, errNilUnknown.Body.Schema)
+	require.NotNil(t, enuSch)
+	require.False(t, hasProp(enuSch, "item"), "unknown map write on if err != nil without WriteHeader must not overlay")
+	require.False(t, hasProp(enuSch, "error"), "unknown map write on if err != nil without WriteHeader must not overlay")
+
+	require.Contains(t, got, "GET /lateheader")
+	lateHeader := responseByStatus(got["GET /lateheader"], http.StatusOK)
+	require.NotNil(t, lateHeader)
+	require.NotNil(t, lateHeader.Body)
+	require.NotNil(t, lateHeader.Body.Schema)
+	lhSch := resolveSchema(spec, lateHeader.Body.Schema)
+	require.NotNil(t, lhSch)
+	require.False(t, hasProp(lhSch, "item"), "body write before WriteHeader is HTTP 200 and must not overlay")
+	require.False(t, hasProp(lhSch, "error"), "body write before WriteHeader is HTTP 200 and must not overlay")
+
+	require.Contains(t, got, "GET /inlinemap")
+	inlineMap := responseByStatus(got["GET /inlinemap"], http.StatusOK)
+	require.NotNil(t, inlineMap)
+	require.NotNil(t, inlineMap.Body)
+	require.NotNil(t, inlineMap.Body.Schema)
+	imSch := resolveSchema(spec, inlineMap.Body.Schema)
+	require.NotNil(t, imSch)
+	require.False(t, hasProp(imSch, "item"), "inline map Encode on a 200 path must not overlay the endpoint schema")
+	require.False(t, hasProp(imSch, "error"), "inline map Encode on a 200 path must not overlay the endpoint schema")
+
+	require.Contains(t, got, "GET /achlike")
+	assertItemSchema(t, spec, got["GET /achlike"])
 
 	assertItemSchema(t, spec, got["GET /re-a"])
 	assertPtrSchema(t, spec, got["GET /re-b"])
