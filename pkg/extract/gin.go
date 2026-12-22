@@ -659,8 +659,8 @@ func (in *inspector) handleGinCall(call *ast.CallExpr, sc staticCall) bool {
 		return true
 	case "JSON", "IndentedJSON", "PureJSON", "AbortWithStatusJSON", "AbortWithStatusPureJSON":
 		if len(sc.Args) >= 1 {
-			code, ok := in.intValue(sc.Args[0])
-			if !ok || code <= 0 {
+			codes := in.intValues(sc.Args[0])
+			if len(codes) == 0 {
 				return true
 			}
 			var body *Body
@@ -672,32 +672,49 @@ func (in *inspector) handleGinCall(call *ast.CallExpr, sc staticCall) bool {
 					Example:     in.p.exampleFromExprTag(in.pkg, arg, "json"),
 				})
 			}
-			in.addResponse(code, body)
-			in.definiteWrite()
+			wrote := false
+			for _, code := range codes {
+				if code > 0 {
+					in.addResponse(code, body)
+					wrote = true
+				}
+			}
+			if wrote {
+				in.definiteWrite()
+			}
 		}
 		return true
 	case "String":
 		if len(sc.Args) >= 1 {
-			code, ok := in.intValue(sc.Args[0])
-			if !ok || code <= 0 {
+			codes := in.intValues(sc.Args[0])
+			if len(codes) == 0 {
 				return true
 			}
 			var ex any
 			if len(sc.Args) == 2 {
 				ex = in.p.exampleFromExpr(in.pkg, sc.Args[1])
 			}
-			in.addResponse(code, in.finishBody(&Body{
+			body := in.finishBody(&Body{
 				ContentType: "text/plain",
 				Schema:      &Schema{Type: "string"},
 				Example:     ex,
-			}))
-			in.definiteWrite()
+			})
+			wrote := false
+			for _, code := range codes {
+				if code > 0 {
+					in.addResponse(code, body)
+					wrote = true
+				}
+			}
+			if wrote {
+				in.definiteWrite()
+			}
 		}
 		return true
 	case "Data":
 		if len(sc.Args) >= 1 {
-			code, ok := in.intValue(sc.Args[0])
-			if !ok || code <= 0 {
+			codes := in.intValues(sc.Args[0])
+			if len(codes) == 0 {
 				return true
 			}
 			ct := "application/octet-stream"
@@ -706,22 +723,42 @@ func (in *inspector) handleGinCall(call *ast.CallExpr, sc staticCall) bool {
 					ct = normalizeContentType(s)
 				}
 			}
-			in.addResponse(code, &Body{ContentType: ct, Schema: &Schema{Type: "string"}})
-			in.definiteWrite()
+			wrote := false
+			for _, code := range codes {
+				if code > 0 {
+					in.addResponse(code, &Body{ContentType: ct, Schema: &Schema{Type: "string"}})
+					wrote = true
+				}
+			}
+			if wrote {
+				in.definiteWrite()
+			}
 		}
 		return true
 	case "Status", "AbortWithStatus":
 		if len(sc.Args) >= 1 {
-			if code, ok := in.intValue(sc.Args[0]); ok && code > 0 {
-				in.addResponse(code, nil)
+			wrote := false
+			for _, code := range in.intValues(sc.Args[0]) {
+				if code > 0 {
+					in.addResponse(code, nil)
+					wrote = true
+				}
+			}
+			if wrote {
 				in.definiteWrite()
 			}
 		}
 		return true
 	case "AbortWithError":
 		if len(sc.Args) >= 1 {
-			if code, ok := in.intValue(sc.Args[0]); ok && code > 0 {
-				in.addResponse(code, nil)
+			wrote := false
+			for _, code := range in.intValues(sc.Args[0]) {
+				if code > 0 {
+					in.addResponse(code, nil)
+					wrote = true
+				}
+			}
+			if wrote {
 				in.definiteWrite()
 			}
 		}
@@ -912,7 +949,7 @@ func (in *inspector) applyGinBind(sc staticCall, kind string) {
 	}
 	switch kind {
 	case "Query":
-		in.addGinBindParams(t, InQuery, []string{"form", "query", "json"})
+		in.addGinBindParams(t, InQuery, []string{"form"})
 	case "Header":
 		in.addGinBindParams(t, InHeader, []string{"header"})
 	case "Uri":
@@ -926,32 +963,75 @@ func (in *inspector) applyGinBind(sc staticCall, kind string) {
 		}
 		in.setGinRequestBody(&Body{
 			ContentType: ct,
-			Schema:      in.p.schemaOf(t, in.schemas),
+			Schema:      in.p.schemaOfTag(t, in.schemas, ginSchemaTag(kind)),
 			Required:    true,
 		})
 	}
 }
 
+func ginSchemaTag(kind string) string {
+	switch kind {
+	case "Form", "FormPost", "FormMultipart":
+		return "form"
+	case "XML":
+		return "xml"
+	default:
+		return "json"
+	}
+}
+
 func (in *inspector) ginBindingKind(expr ast.Expr) string {
+	return in.ginBindingKindSeen(expr, nil, nil)
+}
+
+func (in *inspector) ginBindingKindSeen(expr ast.Expr, seenObjs map[types.Object]bool, seenNames map[string]bool) string {
 	if expr == nil {
 		return ""
 	}
 	expr = unparen(expr)
 	if ident, ok := expr.(*ast.Ident); ok {
-		if in.argBindKinds != nil && in.pkg != nil && in.pkg.TypesInfo != nil {
-			if obj := in.pkg.TypesInfo.ObjectOf(ident); obj != nil {
-				if k, ok := in.argBindKinds[obj]; ok {
-					return k
-				}
+		var obj types.Object
+		if in.pkg != nil && in.pkg.TypesInfo != nil {
+			obj = in.pkg.TypesInfo.ObjectOf(ident)
+		}
+		if obj != nil {
+			if seenObjs[obj] {
+				return ""
+			}
+		} else if seenNames[ident.Name] {
+			return ""
+		}
+		if in.argBindKinds != nil && obj != nil {
+			if k, ok := in.argBindKinds[obj]; ok {
+				return k
 			}
 		}
-		if name := in.ginBindingNameFromObj(in.p.objectOf(in.pkg, ident)); name != "" {
+		if name := in.ginBindingNameFromObj(obj); name != "" {
 			return name
+		}
+		if obj != nil {
+			if seenObjs == nil {
+				seenObjs = map[types.Object]bool{}
+			}
+			seenObjs[obj] = true
+		} else {
+			if seenNames == nil {
+				seenNames = map[string]bool{}
+			}
+			seenNames[ident.Name] = true
 		}
 		if in.valueVars != nil {
 			if rhs, ok := in.valueVars[ident.Name]; ok && rhs != ident {
-				return in.ginBindingKind(rhs)
+				return in.ginBindingKindSeen(rhs, seenObjs, seenNames)
 			}
+		}
+		if obj != nil && in.p != nil {
+			if init, ok := in.p.varInitAt(obj, ident.Pos()); ok {
+				return in.ginBindingKindSeen(init, seenObjs, seenNames)
+			}
+		}
+		if obj != nil {
+			return ""
 		}
 		if isGinBindingName(ident.Name) {
 			return ident.Name
@@ -959,8 +1039,12 @@ func (in *inspector) ginBindingKind(expr ast.Expr) string {
 		return ""
 	}
 	if sel, ok := expr.(*ast.SelectorExpr); ok {
-		if name := in.ginBindingNameFromObj(in.p.objectOf(in.pkg, sel)); name != "" {
+		obj := in.p.objectOf(in.pkg, sel)
+		if name := in.ginBindingNameFromObj(obj); name != "" {
 			return name
+		}
+		if obj != nil {
+			return ""
 		}
 		if isGinBindingName(sel.Sel.Name) {
 			return sel.Sel.Name
@@ -989,6 +1073,10 @@ func (in *inspector) ginBindingNameFromObj(obj types.Object) string {
 }
 
 func (in *inspector) addGinBindParams(t types.Type, loc string, tagKeys []string) {
+	in.addGinBindParamsSeen(t, loc, tagKeys, nil)
+}
+
+func (in *inspector) addGinBindParamsSeen(t types.Type, loc string, tagKeys []string, seen map[*types.Struct]bool) {
 	if t == nil {
 		return
 	}
@@ -997,14 +1085,24 @@ func (in *inspector) addGinBindParams(t types.Type, loc string, tagKeys []string
 	if !ok {
 		return
 	}
+	if seen[st] {
+		return
+	}
+	if seen == nil {
+		seen = map[*types.Struct]bool{}
+	}
+	seen[st] = true
 	var params []Param
 	for i := 0; i < st.NumFields(); i++ {
 		field := st.Field(i)
 		tag := st.Tag(i)
 		if field.Embedded() && isStructLike(field.Type()) {
-			name, _ := ginParamName(tag, field.Name(), tagKeys)
+			name, skip := ginParamName(tag, field.Name(), tagKeys)
+			if skip {
+				continue
+			}
 			if name == field.Name() || name == "" {
-				in.addGinBindParams(field.Type(), loc, tagKeys)
+				in.addGinBindParamsSeen(field.Type(), loc, tagKeys, seen)
 				continue
 			}
 		}

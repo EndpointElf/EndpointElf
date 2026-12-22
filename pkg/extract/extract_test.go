@@ -1112,6 +1112,135 @@ func TestExtract_GinIssue37(t *testing.T) {
 	assertRouteOrder(t, spec)
 }
 
+func TestExtract_GinIssue37Review(t *testing.T) {
+	start := time.Now()
+	spec := mustExtract(t, "gin/issue37review", extract.Options{Engine: "gin"})
+	require.Less(t, time.Since(start), 10*time.Second, "alias cycles and recursive embeds must terminate")
+	got := indexRoutes(spec)
+
+	query := got["GET /query-json-tag"]
+	require.True(t, hasExactParam(query, extract.InQuery, "Name"), "query binding uses the Go field name when form tag is absent")
+	require.False(t, hasExactParam(query, extract.InQuery, "name"), "query binding must not fall back to the json tag")
+
+	form := got["POST /must-form-title"]
+	require.NotNil(t, form.RequestBody)
+	require.Equal(t, "application/x-www-form-urlencoded", form.RequestBody.ContentType)
+	formSch := bodySchema(spec, form.RequestBody)
+	require.NotNil(t, formSch)
+	require.True(t, hasProp(formSch, "title"), "form-encoded body uses the form tag")
+	require.False(t, hasProp(formSch, "Title"))
+
+	dualJSON := got["POST /dual-json"]
+	require.NotNil(t, dualJSON.RequestBody)
+	require.Equal(t, "application/json", dualJSON.RequestBody.ContentType)
+	jsonSch := bodySchema(spec, dualJSON.RequestBody)
+	require.NotNil(t, jsonSch)
+	require.True(t, hasProp(jsonSch, "json_name"))
+	require.False(t, hasProp(jsonSch, "form_name"))
+
+	dualForm := got["POST /dual-form"]
+	require.NotNil(t, dualForm.RequestBody)
+	require.Equal(t, "application/x-www-form-urlencoded", dualForm.RequestBody.ContentType)
+	dualFormSch := bodySchema(spec, dualForm.RequestBody)
+	require.NotNil(t, dualFormSch)
+	require.True(t, hasProp(dualFormSch, "form_name"))
+	require.False(t, hasProp(dualFormSch, "json_name"))
+	if dualJSON.RequestBody.Schema != nil && dualForm.RequestBody.Schema != nil {
+		require.NotEqual(t, dualJSON.RequestBody.Schema.Ref, dualForm.RequestBody.Schema.Ref,
+			"JSON and form representations of the same Go type must stay distinct")
+	}
+
+	require.Contains(t, got, "POST /bind-cycle")
+
+	local := got["POST /local-json-name"]
+	if local.RequestBody != nil {
+		require.NotEqual(t, "application/json", local.RequestBody.ContentType,
+			"a local object named JSON must not be treated as binding.JSON")
+		require.Equal(t, "application/xml", local.RequestBody.ContentType)
+	}
+
+	ignored := got["GET /ignored-embed"]
+	require.True(t, hasParam(ignored, extract.InQuery, "limit"))
+	require.Contains(t, got, "GET /recurse-embed")
+	require.True(t, hasParam(got["GET /recurse-embed"], extract.InQuery, "limit"))
+
+	repeat := got["GET /repeat-helper"]
+	require.True(t, hasStatus(repeat, http.StatusNotFound))
+	require.False(t, hasStatus(repeat, http.StatusOK), "repeated helper abort must keep the write and not gain implicit 200")
+
+	sw := got["GET /switch-abort"]
+	require.True(t, hasStatus(sw, http.StatusNotFound))
+	require.True(t, hasStatus(sw, http.StatusOK), "switch case that may not run keeps implicit 200")
+
+	rg := got["GET /range-abort"]
+	require.True(t, hasStatus(rg, http.StatusNotFound))
+	require.True(t, hasStatus(rg, http.StatusOK), "range that may be empty keeps implicit 200")
+
+	loop := got["GET /for-abort"]
+	require.True(t, hasStatus(loop, http.StatusNotFound))
+	require.True(t, hasStatus(loop, http.StatusOK), "conditional for that may not run keeps implicit 200")
+
+	httpErr := got["GET /http-error"]
+	require.True(t, hasStatus(httpErr, http.StatusInternalServerError))
+	require.False(t, hasStatus(httpErr, http.StatusOK), "http.Error in a Gin handler is a write")
+
+	cb := got["GET /maybe-callback"]
+	require.True(t, hasStatus(cb, http.StatusNotFound))
+	require.True(t, hasStatus(cb, http.StatusOK), "conditional callback argument is not an unconditional write")
+
+	helperBody := got["POST /helper-body-order"]
+	require.NotNil(t, helperBody.RequestBody)
+	require.Equal(t, "application/json", helperBody.RequestBody.ContentType, "JSON preference applies across helper merges")
+
+	reassign := got["GET /reassign-code"]
+	require.True(t, hasStatus(reassign, http.StatusInternalServerError), "helper reassignment of a bound code is 500")
+	require.False(t, hasStatus(reassign, http.StatusNotFound), "stale call-site 404 must not survive reassignment")
+
+	swap := got["GET /swap-code"]
+	require.True(t, hasStatus(swap, http.StatusInternalServerError), "simultaneous assignment a, b = b, a updates the binding")
+	require.False(t, hasStatus(swap, http.StatusNotFound))
+
+	branch := got["GET /branch-rebind"]
+	require.True(t, hasStatus(branch, http.StatusBadRequest), "false path keeps a=400")
+	require.True(t, hasStatus(branch, http.StatusInternalServerError), "true path rebinds a=500")
+
+	formRec := got["POST /form-recursive"]
+	require.NotNil(t, formRec.RequestBody)
+	require.Equal(t, "application/x-www-form-urlencoded", formRec.RequestBody.ContentType)
+	formRecSch := bodySchema(spec, formRec.RequestBody)
+	require.NotNil(t, formRecSch)
+	require.True(t, hasProp(formRecSch, "name"))
+	require.True(t, hasProp(formRecSch, "child"))
+	require.True(t, hasProp(formRecSch, "kids"))
+
+	formAnon := got["POST /form-anon-recursive"]
+	require.NotNil(t, formAnon.RequestBody)
+	formAnonSch := bodySchema(spec, formAnon.RequestBody)
+	require.NotNil(t, formAnonSch)
+	require.True(t, hasProp(formAnonSch, "title"))
+	require.True(t, hasProp(formAnonSch, "Nested") || hasProp(formAnonSch, "nested"))
+
+	formInline := got["POST /form-anon-inline"]
+	require.NotNil(t, formInline.RequestBody)
+	formInlineSch := bodySchema(spec, formInline.RequestBody)
+	require.NotNil(t, formInlineSch)
+	require.True(t, hasProp(formInlineSch, "title"))
+	require.True(t, hasProp(formInlineSch, "child"))
+
+	xmlRec := got["POST /xml-recursive"]
+	require.NotNil(t, xmlRec.RequestBody)
+	require.Equal(t, "application/xml", xmlRec.RequestBody.ContentType)
+	xmlRecSch := bodySchema(spec, xmlRec.RequestBody)
+	require.NotNil(t, xmlRecSch)
+	require.True(t, hasProp(xmlRecSch, "name") || hasProp(xmlRecSch, "Name"))
+
+	reentry := got["GET /method-helper-reentry"]
+	require.True(t, hasStatus(reentry, http.StatusOK), "first helper call sees GET")
+	require.True(t, hasStatus(reentry, http.StatusTeapot), "second helper call after method rewrite must not reuse the GET cache entry")
+
+	assertRouteOrder(t, spec)
+}
+
 func TestExtract_GinMiddleware(t *testing.T) {
 	spec := mustExtract(t, "gin/middleware", extract.Options{Engine: "gin"})
 	got := indexRoutes(spec)
@@ -1465,6 +1594,27 @@ func hasProp(s *extract.Schema, name string) bool {
 	}
 	for _, p := range s.Properties {
 		if p.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+func bodySchema(spec *extract.Spec, body *extract.Body) *extract.Schema {
+	if body == nil || body.Schema == nil {
+		return nil
+	}
+	if body.Schema.Ref != "" && spec != nil {
+		if s, ok := spec.Schemas[body.Schema.Ref]; ok {
+			return s
+		}
+	}
+	return body.Schema
+}
+
+func hasExactParam(r extract.Route, in, name string) bool {
+	for _, p := range r.Params {
+		if p.In == in && p.Name == name {
 			return true
 		}
 	}
