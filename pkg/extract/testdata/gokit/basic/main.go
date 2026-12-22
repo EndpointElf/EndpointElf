@@ -104,6 +104,7 @@ func main() {
 	mux.Handle("GET /enc-else-return", httptransport.NewServer(itemEndpoint, decodeNop, encodeJSON, httptransport.ServerErrorEncoder(encodeElseReturn)))
 	mux.Handle("GET /enc-cond-clear", httptransport.NewServer(itemEndpoint, decodeNop, encodeJSON, httptransport.ServerErrorEncoder(encodeCondClear)))
 	mux.Handle("GET /enc-repair-unpaired", httptransport.NewServer(itemEndpoint, decodeNop, encodeJSON, httptransport.ServerErrorEncoder(encodeRepairUnpaired)))
+	registerSwitchGaps(mux)
 	registerReassign(mux)
 	registerHolders(mux)
 	registerPkg(mux)
@@ -933,4 +934,116 @@ func shouldReady() bool {
 
 func plainHandler(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(map[string]interface{}{"k": "v"})
+}
+
+func registerSwitchGaps(mux *http.ServeMux) {
+	mux.Handle("GET /enc-switch-gap-return", httptransport.NewServer(itemEndpoint, decodeNop, encodeJSON, httptransport.ServerErrorEncoder(encodeSwitchGapReturn)))
+	mux.Handle("GET /enc-nested-switch-gap", httptransport.NewServer(itemEndpoint, decodeNop, encodeJSON, httptransport.ServerErrorEncoder(encodeNestedSwitchGap)))
+	mux.Handle("GET /enc-switch-break", httptransport.NewServer(itemEndpoint, decodeNop, encodeJSON, httptransport.ServerErrorEncoder(encodeSwitchBreak)))
+	mux.Handle("GET /enc-switch-labeled-break", httptransport.NewServer(itemEndpoint, decodeNop, encodeJSON, httptransport.ServerErrorEncoder(encodeSwitchLabeledBreak)))
+	mux.Handle("GET /enc-switch-inner-break", httptransport.NewServer(itemEndpoint, decodeNop, encodeJSON, httptransport.ServerErrorEncoder(encodeSwitchInnerBreak)))
+}
+
+func encodeSwitchGapReturn(_ context.Context, err error, w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	switch {
+	case errors.Is(err, errNotFound):
+		w.WriteHeader(dyn404(err))
+	case errors.Is(err, errBug):
+		w.WriteHeader(dyn500(err))
+		json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+		return
+	default:
+		w.WriteHeader(dyn502(err))
+	}
+	json.NewEncoder(w).Encode(map[string]string{"message": err.Error()})
+}
+
+func encodeNestedSwitchGap(_ context.Context, err error, w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	if errors.Is(err, errNotFound) {
+		w.WriteHeader(dyn404(err))
+	} else {
+		switch {
+		case errors.Is(err, errBug):
+			w.WriteHeader(dyn500(err))
+			json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+			return
+		default:
+			w.WriteHeader(dyn502(err))
+		}
+	}
+	json.NewEncoder(w).Encode(map[string]string{"message": err.Error()})
+}
+
+func encodeSwitchBreak(_ context.Context, err error, w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(mapperSwitchBreak(errBug, shouldReady(), shouldReady()))
+	json.NewEncoder(w).Encode(map[string]interface{}{"error": err.Error()})
+}
+
+func mapperSwitchBreak(err error, clear, stop bool) int {
+	switch {
+	case clear:
+		err = nil
+		if stop {
+			break
+		}
+		return http.StatusInternalServerError
+	}
+	if err == nil {
+		return http.StatusBadRequest
+	}
+	return http.StatusInternalServerError
+}
+
+func encodeSwitchLabeledBreak(_ context.Context, err error, w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(mapperSwitchLabeledBreak(errBug, shouldReady(), shouldReady()))
+	json.NewEncoder(w).Encode(map[string]interface{}{"error": err.Error()})
+}
+
+func mapperSwitchLabeledBreak(err error, clear, stop bool) int {
+outer:
+	switch {
+	case clear:
+		err = nil
+		for i := 0; i < 1; i++ {
+			if stop {
+				break outer
+			}
+		}
+		return http.StatusInternalServerError
+	}
+	if err == nil {
+		return http.StatusBadRequest
+	}
+	return http.StatusInternalServerError
+}
+
+func encodeSwitchInnerBreak(_ context.Context, err error, w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(mapperSwitchInnerBreak(errBug, shouldReady()))
+	json.NewEncoder(w).Encode(map[string]interface{}{"error": err.Error()})
+}
+
+// The unlabeled break leaves the inner loop, not the switch, so this case
+// always returns and the err == nil branch below stays unreachable.
+func mapperSwitchInnerBreak(err error, clear bool) int {
+	switch {
+	case clear:
+		err = nil
+		for i := 0; i < 1; i++ {
+			break
+		}
+		switch {
+		case true:
+			break
+		}
+		return http.StatusInternalServerError
+	}
+	if err == nil {
+		return http.StatusBadRequest
+	}
+	return http.StatusInternalServerError
 }

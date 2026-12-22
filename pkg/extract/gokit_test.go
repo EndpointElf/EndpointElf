@@ -516,6 +516,61 @@ func TestExtract_GoKitErrorReviewFixes(t *testing.T) {
 	assertJSONErrorStatuses(t, spec, got["GET /enc-repair-unpaired"], http.StatusBadRequest, http.StatusInternalServerError)
 }
 
+func TestExtract_GoKitSwitchCaseFollowups(t *testing.T) {
+	spec := mustExtract(t, "gokit/basic", extract.Options{Engine: "auto"})
+	got := indexRoutes(spec)
+
+	t.Run("switch-gap-return", func(t *testing.T) {
+		require.Contains(t, got, "GET /enc-switch-gap-return")
+		assertGapBodies(t, spec, got["GET /enc-switch-gap-return"])
+	})
+
+	t.Run("nested-switch-gap", func(t *testing.T) {
+		require.Contains(t, got, "GET /enc-nested-switch-gap")
+		assertGapBodies(t, spec, got["GET /enc-nested-switch-gap"])
+	})
+
+	t.Run("switch-break", func(t *testing.T) {
+		require.Contains(t, got, "GET /enc-switch-break")
+		switchBreak := got["GET /enc-switch-break"]
+		assertItemSchema(t, spec, switchBreak)
+		assertJSONErrorStatuses(t, spec, switchBreak, http.StatusBadRequest, http.StatusInternalServerError)
+	})
+
+	t.Run("switch-labeled-break", func(t *testing.T) {
+		require.Contains(t, got, "GET /enc-switch-labeled-break")
+		labeledBreak := got["GET /enc-switch-labeled-break"]
+		assertItemSchema(t, spec, labeledBreak)
+		assertJSONErrorStatuses(t, spec, labeledBreak, http.StatusBadRequest, http.StatusInternalServerError)
+	})
+
+	t.Run("switch-inner-break", func(t *testing.T) {
+		require.Contains(t, got, "GET /enc-switch-inner-break")
+		innerBreak := got["GET /enc-switch-inner-break"]
+		assertJSONErrorStatuses(t, spec, innerBreak, http.StatusInternalServerError)
+		require.False(t, hasStatus(innerBreak, http.StatusBadRequest), "unlabeled break inside inner loop/switch does not leave the outer switch")
+	})
+}
+
+func assertGapBodies(t *testing.T, spec *extract.Spec, route extract.Route) {
+	t.Helper()
+	for _, tc := range []struct {
+		code       int
+		want, deny string
+	}{
+		{http.StatusNotFound, "message", "error"},
+		{http.StatusInternalServerError, "error", "message"},
+		{http.StatusBadGateway, "message", "error"},
+	} {
+		resp := responseByStatus(route, tc.code)
+		require.NotNil(t, resp, "missing status %d", tc.code)
+		require.NotNil(t, resp.Body, "status %d has no body", tc.code)
+		sch := resolveSchema(spec, resp.Body.Schema)
+		require.True(t, hasProp(sch, tc.want), "status %d should have %s", tc.code, tc.want)
+		require.False(t, hasProp(sch, tc.deny), "status %d must not have %s", tc.code, tc.deny)
+	}
+}
+
 func assertAltBody502(t *testing.T, route extract.Route) {
 	t.Helper()
 	alt := responseByStatus(route, http.StatusBadGateway)
