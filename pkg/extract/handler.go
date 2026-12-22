@@ -13,6 +13,7 @@ import (
 
 const maxHandlerDepth = 8
 const maxQueryHelperDepth = 4
+const maxBodyHelperDepth = 4
 
 type handlerInfo struct {
 	params        []Param
@@ -49,9 +50,7 @@ func (p *Program) inspectHandlerRawFilter(pkg *packages.Package, expr ast.Expr, 
 	for _, h := range p.resolveHandler(pkg, expr, 0) {
 		got := p.inspectResolved(h, schemas, visited, 0, filterMethod)
 		info.params = mergeParams(info.params, got.params)
-		if info.body == nil {
-			info.body = got.body
-		}
+		info.body = mergeRequestBody(info.body, got.body)
 		info.responses = mergeResponses(info.responses, got.responses)
 		info.methods = sortMethods(append(info.methods, got.methods...))
 		if got.unknownStatus {
@@ -96,6 +95,7 @@ func (p *Program) inspectResolved(h resolvedHandler, schemas map[string]*Schema,
 	in := p.newInspector(h, schemas, visited, depth, filterMethod)
 	in.seedIncomingRequest(h.fn)
 	in.walkBlock(h.body)
+	in.finalizeRawBody()
 	info.params = in.params
 	info.body = in.reqBody
 	info.responses = in.responses
@@ -129,6 +129,11 @@ func (p *Program) newInspector(h resolvedHandler, schemas map[string]*Schema, vi
 		pathVars:        map[types.Object]bool{},
 		methodSnapshots: map[types.Object]methodKnow{},
 		queryVisited:    map[string]bool{},
+		bodyReaderVars:  map[types.Object]bool{},
+		bodyBytesVars:   map[types.Object]bool{},
+		paramTypes:      map[types.Object]types.Type{},
+		bodyInProgress:  map[string]bool{},
+		bodyHelperCache: map[string]bodyHelperResult{},
 	}
 }
 
@@ -279,6 +284,20 @@ type inspector struct {
 	pathVars     map[types.Object]bool
 	queryVisited map[string]bool
 	queryDepth   int
+
+	bodyReaderVars    map[types.Object]bool
+	bodyBytesVars     map[types.Object]bool
+	paramTypes        map[types.Object]types.Type
+	bodyInProgress    map[string]bool
+	bodyHelperCache   map[string]bodyHelperResult
+	bodyDepth         int
+	helperReturnKinds map[token.Pos][]bodyKind
+
+	bodyJSONValid  bool
+	bodyJSONParser bool
+	bodyRawReader  bool
+	bodyRawParser  bool
+	bodyDecoded    bool
 }
 
 func (in *inspector) walkBlock(block *ast.BlockStmt) {
@@ -358,6 +377,7 @@ func (in *inspector) walkDeclStmt(s *ast.DeclStmt) {
 			in.walkExpr(v)
 		}
 		in.recordQueryValueSpec(vs)
+		in.recordBodyValueSpec(vs)
 	}
 }
 
@@ -971,9 +991,7 @@ func (in *inspector) walkExpr(expr ast.Expr) {
 
 func (in *inspector) mergeChild(child handlerInfo) {
 	in.params = mergeParams(in.params, child.params)
-	if in.reqBody == nil {
-		in.reqBody = child.body
-	}
+	in.reqBody = mergeRequestBody(in.reqBody, child.body)
 	in.responses = mergeResponses(in.responses, child.responses)
 	in.methods = sortMethods(append(in.methods, child.methods...))
 	if child.unknownStatus {
@@ -1086,10 +1104,19 @@ func (in *inspector) handleCall(call *ast.CallExpr) {
 		}
 	}
 
+	// json.Unmarshal / xml.Unmarshal of body-derived bytes.
+	if sc.Name == "Unmarshal" {
+		if body := in.bodyFromUnmarshal(call, sc); body != nil {
+			in.reqBody = mergeRequestBody(in.reqBody, body)
+			in.bodyDecoded = true
+		}
+	}
+
 	// json.NewDecoder(r.Body).Decode(&x)
 	if sc.Name == "Decode" && len(sc.Args) >= 1 {
 		if ct, sch := in.decodeSchema(call); ct != "" {
-			in.reqBody = &Body{ContentType: ct, Schema: sch, Required: true}
+			in.reqBody = mergeRequestBody(in.reqBody, &Body{ContentType: ct, Schema: sch, Required: true})
+			in.bodyDecoded = true
 		}
 		in.walkExpr(sc.Args[0])
 		return
@@ -1192,6 +1219,8 @@ func (in *inspector) handleCall(call *ast.CallExpr) {
 	// Recurse into callees that take a ResponseWriter.
 	in.inspectCallee(call, sc)
 	in.followQueryHelper(call, sc)
+	in.observeBodyUse(call, sc)
+	in.followBodyHelper(call, sc)
 }
 
 func (in *inspector) inspectCallee(call *ast.CallExpr, sc staticCall) {
@@ -1276,6 +1305,7 @@ func (in *inspector) recordAssign(stmt *ast.AssignStmt) {
 	in.recordGinContextAssign(stmt)
 	in.recordQueryAssign(stmt)
 	in.recordMethodMutation(stmt)
+	in.recordBodyAssign(stmt)
 }
 
 type queryTrackKind int
@@ -1294,6 +1324,8 @@ type objTrack struct {
 	method     map[types.Object]bool
 	path       map[types.Object]bool
 	methodSnap map[types.Object]methodKnow
+	bodyReader map[types.Object]bool
+	bodyBytes  map[types.Object]bool
 }
 
 func emptyTrack() objTrack {
@@ -1338,6 +1370,8 @@ func (in *inspector) snapshotTrack() objTrack {
 		method:     cloneObjBoolMap(in.methodVars),
 		path:       cloneObjBoolMap(in.pathVars),
 		methodSnap: cloneMethodKnowMap(in.methodSnapshots),
+		bodyReader: cloneObjBoolMap(in.bodyReaderVars),
+		bodyBytes:  cloneObjBoolMap(in.bodyBytesVars),
 	}
 }
 
@@ -1348,6 +1382,8 @@ func (in *inspector) restoreTrack(t objTrack) {
 	in.methodVars = cloneObjBoolMap(t.method)
 	in.pathVars = cloneObjBoolMap(t.path)
 	in.methodSnapshots = cloneMethodKnowMap(t.methodSnap)
+	in.bodyReaderVars = cloneObjBoolMap(t.bodyReader)
+	in.bodyBytesVars = cloneObjBoolMap(t.bodyBytes)
 }
 
 func unionTrack(a, b objTrack) objTrack {
@@ -1358,6 +1394,8 @@ func unionTrack(a, b objTrack) objTrack {
 		method:     unionObjBoolMap(a.method, b.method),
 		path:       unionObjBoolMap(a.path, b.path),
 		methodSnap: joinMethodKnowMap(a.methodSnap, b.methodSnap),
+		bodyReader: unionObjBoolMap(a.bodyReader, b.bodyReader),
+		bodyBytes:  unionObjBoolMap(a.bodyBytes, b.bodyBytes),
 	}
 }
 
@@ -1369,6 +1407,8 @@ func joinTrack(a, b objTrack) objTrack {
 		method:     intersectObjBoolMap(a.method, b.method),
 		path:       intersectObjBoolMap(a.path, b.path),
 		methodSnap: joinMethodKnowMap(a.methodSnap, b.methodSnap),
+		bodyReader: unionObjBoolMap(a.bodyReader, b.bodyReader),
+		bodyBytes:  unionObjBoolMap(a.bodyBytes, b.bodyBytes),
 	}
 }
 
@@ -1625,11 +1665,10 @@ func (in *inspector) decodeSchema(call *ast.CallExpr) (contentType string, schem
 	if contentType == "" || len(call.Args) == 0 {
 		return contentType, nil
 	}
-	t := in.p.typeOf(in.pkg, call.Args[0])
-	if ptr, ok := t.(*types.Pointer); ok {
-		t = ptr.Elem()
+	if len(inner.Args) < 1 || !in.isBodyReaderExpr(inner.Args[0]) {
+		return "", nil
 	}
-	return contentType, in.p.schemaOf(t, in.schemas)
+	return contentType, in.schemaOfBodyTarget(call.Args[0])
 }
 
 func (in *inspector) bodyFromWriteArg(arg ast.Expr) *Body {
@@ -2444,6 +2483,11 @@ func (in *inspector) newQueryChild(h resolvedHandler) *inspector {
 		pathVars:        map[types.Object]bool{},
 		methodSnapshots: map[types.Object]methodKnow{},
 		queryVisited:    in.queryVisited,
+		bodyReaderVars:  map[types.Object]bool{},
+		bodyBytesVars:   map[types.Object]bool{},
+		paramTypes:      map[types.Object]types.Type{},
+		bodyInProgress:  map[string]bool{},
+		bodyHelperCache: map[string]bodyHelperResult{},
 	}
 }
 
