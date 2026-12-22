@@ -48,12 +48,16 @@ func main() {
 	mux.Handle("GET /cycle", httptransport.NewServer(cycleEndpoint, decodeNop, encodeJSON))
 	mux.Handle("GET /helperarg", mk(factoryEndpoint()))
 	mux.Handle("GET /factorybranch", factoryBranch("a"))
+	mux.Handle("GET /factoryhelper", factoryHelperBranch("a"))
 	mux.Handle("GET /noterr", httptransport.NewServer(notErrEndpoint, decodeNop, encodeJSON))
 	mux.Handle("GET /nilreq", httptransport.NewServer(nilReqEndpoint, decodeNop, encodeJSON))
 	mux.Handle("GET /errvar", httptransport.NewServer(errVarEndpoint, decodeNop, encodeJSON))
+	mux.Handle("GET /okreassign", httptransport.NewServer(okReassignEndpoint, decodeNop, encodeJSON))
 	mux.Handle("GET /sameshape", httptransport.NewServer(sameShapeEndpoint, decodeNop, encodeJSON))
+	mux.Handle("GET /diffshape", httptransport.NewServer(diffShapeEndpoint, decodeNop, encodeJSON))
 	mux.Handle("GET /discard", httptransport.NewServer(jsonReaderEndpoint, decodeNop, encodeDiscard))
 	mux.Handle("GET /fieldcopy", httptransport.NewServer(itemEndpoint, decodeNop, encodeFieldCopy))
+	mux.Handle("GET /reflectlog", httptransport.NewServer(itemEndpoint, decodeNop, encodeReflectLog))
 	registerReassign(mux)
 	registerHolders(mux)
 	registerPkg(mux)
@@ -103,6 +107,13 @@ func factoryBranch(which string) http.Handler {
 		return httptransport.NewServer(alphaOnly, decodeNop, encodeJSON)
 	}
 	return httptransport.NewServer(betaOnly, decodeNop, encodeJSON)
+}
+
+func factoryHelperBranch(which string) http.Handler {
+	if which == "a" {
+		return mk(alphaOnly)
+	}
+	return mk(betaOnly)
 }
 
 func alphaOnly(_ context.Context, _ interface{}) (interface{}, error) {
@@ -204,6 +215,15 @@ func errVarEndpoint(_ context.Context, request interface{}) (interface{}, error)
 	return betaResponse{B: true}, nil
 }
 
+func okReassignEndpoint(_ context.Context, request interface{}) (interface{}, error) {
+	_, ok := request.(string)
+	ok = request != nil
+	if !ok {
+		return alphaResponse{A: 1}, nil
+	}
+	return betaResponse{B: true}, nil
+}
+
 type sameA struct {
 	Value string `json:"value"`
 }
@@ -218,6 +238,32 @@ func sameShapeEndpoint(_ context.Context, request interface{}) (interface{}, err
 		return sameA{Value: "a"}, nil
 	}
 	return sameB{Value: "b"}, nil
+}
+
+type coalesceInner struct {
+	Value string `json:"value"`
+}
+
+type coalesceA struct {
+	X coalesceInner `json:"x"`
+	Y coalesceInner `json:"y"`
+}
+
+type coalesceB struct {
+	X struct {
+		Value string `json:"value"`
+	} `json:"x"`
+	Y struct {
+		Value int `json:"value"`
+	} `json:"y"`
+}
+
+func diffShapeEndpoint(_ context.Context, request interface{}) (interface{}, error) {
+	flag, _ := request.(bool)
+	if flag {
+		return coalesceA{}, nil
+	}
+	return coalesceB{}, nil
 }
 
 func cycleEndpoint(_ context.Context, _ interface{}) (interface{}, error) {
@@ -319,6 +365,13 @@ func encodeFieldCopy(_ context.Context, w http.ResponseWriter, response interfac
 		}
 	}
 	w.Header().Set("Content-Type", "application/json")
+	return json.NewEncoder(w).Encode(out)
+}
+
+func encodeReflectLog(_ context.Context, w http.ResponseWriter, response interface{}) error {
+	_ = reflect.TypeOf(response).String()
+	w.Header().Set("Content-Type", "application/json")
+	out := map[string]interface{}{"kind": "log"}
 	return json.NewEncoder(w).Encode(out)
 }
 

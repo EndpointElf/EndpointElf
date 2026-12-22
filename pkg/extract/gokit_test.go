@@ -1,7 +1,10 @@
 package extract_test
 
 import (
+	"encoding/json"
+	"errors"
 	"net/http"
+	"reflect"
 	"testing"
 
 	"github.com/EndpointElf/EndpointElf/pkg/extract"
@@ -180,9 +183,13 @@ func TestExtract_GoKitEndpointResponseTypes(t *testing.T) {
 	require.Contains(t, branchNames, "alphaResponse")
 	require.Contains(t, branchNames, "betaResponse")
 
+	require.Contains(t, got, "GET /factoryhelper")
+	assertAnyOfAlphaBeta(t, spec, got["GET /factoryhelper"])
+
 	assertAnyOfAlphaBeta(t, spec, got["GET /noterr"])
 	assertAnyOfAlphaBeta(t, spec, got["GET /nilreq"])
 	assertAnyOfAlphaBeta(t, spec, got["GET /errvar"])
+	assertAnyOfAlphaBeta(t, spec, got["GET /okreassign"])
 
 	require.Contains(t, got, "GET /sameshape")
 	same := responseByStatus(got["GET /sameshape"], http.StatusOK)
@@ -194,6 +201,18 @@ func TestExtract_GoKitEndpointResponseTypes(t *testing.T) {
 	sameSch := resolveSchema(spec, same.Body.Schema)
 	require.NotNil(t, sameSch)
 	require.True(t, hasProp(sameSch, "value"))
+
+	require.Contains(t, got, "GET /diffshape")
+	diff := responseByStatus(got["GET /diffshape"], http.StatusOK)
+	require.NotNil(t, diff)
+	require.NotNil(t, diff.Body)
+	require.NotNil(t, diff.Body.Schema)
+	require.Len(t, diff.Body.Schema.AnyOf, 2)
+	diffNames := anyOfRefNames(diff.Body.Schema)
+	require.Contains(t, diffNames, "coalesceA")
+	require.Contains(t, diffNames, "coalesceB")
+	require.Contains(t, spec.Schemas, "coalesceA")
+	require.Contains(t, spec.Schemas, "coalesceB")
 
 	require.Contains(t, got, "GET /discard")
 	discard := responseByStatus(got["GET /discard"], http.StatusOK)
@@ -208,11 +227,27 @@ func TestExtract_GoKitEndpointResponseTypes(t *testing.T) {
 	require.Contains(t, got, "GET /fieldcopy")
 	fieldcopy := responseByStatus(got["GET /fieldcopy"], http.StatusOK)
 	require.NotNil(t, fieldcopy)
-	require.NotNil(t, fieldcopy.Body)
-	fieldSch := resolveSchema(spec, fieldcopy.Body.Schema)
-	require.NotNil(t, fieldSch)
-	require.True(t, hasProp(fieldSch, "item"))
-	require.True(t, hasProp(fieldSch, "error"))
+	encodedKeys := fieldCopyEncodedPropertyNames(t)
+	require.Contains(t, encodedKeys, "Item")
+	require.NotContains(t, encodedKeys, "item")
+	if fieldcopy.Body != nil && fieldcopy.Body.Schema != nil {
+		fieldSch := resolveSchema(spec, fieldcopy.Body.Schema)
+		require.NotNil(t, fieldSch)
+		for _, name := range schemaPropNames(fieldSch) {
+			require.Contains(t, encodedKeys, name, "documented property %q is not written by encodeFieldCopy", name)
+		}
+		require.False(t, hasProp(fieldSch, "item"), "encodeFieldCopy writes Go field name Item, not json tag item")
+	}
+
+	require.Contains(t, got, "GET /reflectlog")
+	rlog := responseByStatus(got["GET /reflectlog"], http.StatusOK)
+	require.NotNil(t, rlog)
+	if rlog.Body != nil && rlog.Body.Schema != nil {
+		rsch := resolveSchema(spec, rlog.Body.Schema)
+		require.NotNil(t, rsch)
+		require.False(t, hasProp(rsch, "item"), "TypeOf without a field copy must not overlay the endpoint struct")
+		require.False(t, hasProp(rsch, "error"), "TypeOf without a field copy must not overlay the endpoint struct")
+	}
 
 	assertItemSchema(t, spec, got["GET /re-a"])
 	assertPtrSchema(t, spec, got["GET /re-b"])
@@ -281,6 +316,67 @@ func anyOfRefNames(s *extract.Schema) []string {
 		}
 	}
 	return names
+}
+
+func schemaPropNames(s *extract.Schema) []string {
+	if s == nil {
+		return nil
+	}
+	names := make([]string, 0, len(s.Properties))
+	for _, p := range s.Properties {
+		names = append(names, p.Name)
+	}
+	return names
+}
+
+// fieldCopyEncodedPropertyNames mirrors testdata/gokit/basic encodeFieldCopy
+// for itemResponse-shaped values (Go field names, plus "error" for non-nil errors).
+func fieldCopyEncodedPropertyNames(t *testing.T) map[string]bool {
+	t.Helper()
+	type item struct {
+		Name string `json:"name"`
+	}
+	type itemResponse struct {
+		Item item  `json:"item"`
+		Err  error `json:"error"`
+	}
+	keys := map[string]bool{}
+	for _, response := range []interface{}{
+		itemResponse{Item: item{Name: "x"}},
+		itemResponse{Item: item{Name: "x"}, Err: errors.New("bad")},
+	} {
+		for k := range encodeFieldCopyKeys(t, response) {
+			keys[k] = true
+		}
+	}
+	return keys
+}
+
+func encodeFieldCopyKeys(t *testing.T, response interface{}) map[string]bool {
+	t.Helper()
+	v := reflect.ValueOf(response)
+	if v.Kind() == reflect.Ptr {
+		v = v.Elem()
+	}
+	out := make(map[string]interface{}, v.NumField())
+	for i := 0; i < v.NumField(); i++ {
+		name := v.Type().Field(i).Name
+		value := v.Field(i).Interface()
+		if err, ok := value.(error); ok {
+			out["error"] = err.Error()
+		} else {
+			out[name] = value
+		}
+	}
+	raw, err := json.Marshal(out)
+	require.NoError(t, err)
+	var got map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(raw, &got))
+	keys := make(map[string]bool, len(got))
+	for k := range got {
+		keys[k] = true
+	}
+	return keys
 }
 
 func propSchema(s *extract.Schema, name string) *extract.Schema {

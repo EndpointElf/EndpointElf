@@ -5,6 +5,8 @@ import (
 	"go/token"
 	"go/types"
 	"net/http"
+	"sort"
+	"strconv"
 	"strings"
 
 	"golang.org/x/tools/go/packages"
@@ -24,6 +26,14 @@ type goKitServer struct {
 type exprBinding struct {
 	pkg  *packages.Package
 	expr ast.Expr
+}
+
+// newServerSeenKey identifies a NewServer call together with the helper
+// parameter bindings that reach it. Call position alone is not enough: two
+// factory branches may invoke the same helper with different endpoints.
+type newServerSeenKey struct {
+	pos    token.Pos
+	bindID string
 }
 
 type encoderWriteKind int
@@ -248,22 +258,23 @@ func (p *Program) shouldApplyGoKitOverlay(pkg *packages.Package, encoder ast.Exp
 	return goKitSuccessSchemaUntyped(info)
 }
 
-func (p *Program) findGoKitNewServers(pkg *packages.Package, expr ast.Expr, depth int, bind map[types.Object]exprBinding, seen map[token.Pos]bool) []goKitServer {
+func (p *Program) findGoKitNewServers(pkg *packages.Package, expr ast.Expr, depth int, bind map[types.Object]exprBinding, seen map[newServerSeenKey]bool) []goKitServer {
 	if expr == nil || pkg == nil || depth > maxHandlerDepth {
 		return nil
 	}
 	if seen == nil {
-		seen = map[token.Pos]bool{}
+		seen = map[newServerSeenKey]bool{}
 	}
 	expr = unparen(expr)
 	switch e := expr.(type) {
 	case *ast.CallExpr:
 		if p.isGoKitNewServer(pkg, e) && len(e.Args) >= 3 {
-			if e.Pos().IsValid() && seen[e.Pos()] {
+			key := newServerSeenKey{pos: e.Pos(), bindID: bindFingerprint(bind)}
+			if e.Pos().IsValid() && seen[key] {
 				return nil
 			}
 			if e.Pos().IsValid() {
-				seen[e.Pos()] = true
+				seen[key] = true
 			}
 			return []goKitServer{{
 				pkg:      pkg,
@@ -296,7 +307,7 @@ func (p *Program) findGoKitNewServers(pkg *packages.Package, expr ast.Expr, dept
 	return nil
 }
 
-func (p *Program) findGoKitNewServersFromCallReturns(pkg *packages.Package, call *ast.CallExpr, depth int, bind map[types.Object]exprBinding, seen map[token.Pos]bool) []goKitServer {
+func (p *Program) findGoKitNewServersFromCallReturns(pkg *packages.Package, call *ast.CallExpr, depth int, bind map[types.Object]exprBinding, seen map[newServerSeenKey]bool) []goKitServer {
 	nextBind := bind
 	if obj := p.objectOf(pkg, call.Fun); obj != nil {
 		if fn, ok := obj.(*types.Func); ok {
@@ -331,7 +342,7 @@ func (p *Program) findGoKitNewServersFromCallReturns(pkg *packages.Package, call
 	return nil
 }
 
-func (p *Program) findGoKitNewServersFromReturns(pkg *packages.Package, body *ast.BlockStmt, depth int, bind map[types.Object]exprBinding, seen map[token.Pos]bool) []goKitServer {
+func (p *Program) findGoKitNewServersFromReturns(pkg *packages.Package, body *ast.BlockStmt, depth int, bind map[types.Object]exprBinding, seen map[newServerSeenKey]bool) []goKitServer {
 	if body == nil {
 		return nil
 	}
@@ -350,6 +361,25 @@ func (p *Program) findGoKitNewServersFromReturns(pkg *packages.Package, body *as
 		return true
 	})
 	return found
+}
+
+func bindFingerprint(bind map[types.Object]exprBinding) string {
+	if len(bind) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(bind))
+	for obj, b := range bind {
+		op, ep := token.NoPos, token.NoPos
+		if obj != nil {
+			op = obj.Pos()
+		}
+		if b.expr != nil {
+			ep = b.expr.Pos()
+		}
+		parts = append(parts, strconv.Itoa(int(op))+"."+strconv.Itoa(int(ep)))
+	}
+	sort.Strings(parts)
+	return strings.Join(parts, ",")
 }
 
 func withExprBind(bind map[types.Object]exprBinding, pkg *packages.Package, params *types.Tuple, args []ast.Expr) map[types.Object]exprBinding {
@@ -690,10 +720,17 @@ func (p *Program) walkEndpointStmts(pkg *packages.Package, stmts []ast.Stmt, inE
 		case *ast.BlockStmt:
 			p.walkEndpointStmts(pkg, s.List, inErr, success, errorPath, okVars)
 		case *ast.ForStmt:
+			if s.Init != nil {
+				p.walkEndpointStmts(pkg, []ast.Stmt{s.Init}, inErr, success, errorPath, okVars)
+			}
+			if s.Post != nil {
+				p.walkEndpointStmts(pkg, []ast.Stmt{s.Post}, inErr, success, errorPath, okVars)
+			}
 			if s.Body != nil {
 				p.walkEndpointStmts(pkg, s.Body.List, inErr, success, errorPath, okVars)
 			}
 		case *ast.RangeStmt:
+			p.recordRangeAssign(pkg, s, okVars)
 			if s.Body != nil {
 				p.walkEndpointStmts(pkg, s.Body.List, inErr, success, errorPath, okVars)
 			}
@@ -727,19 +764,16 @@ func copyOkVars(m map[types.Object]bool) map[types.Object]bool {
 }
 
 func (p *Program) recordCommaOk(pkg *packages.Package, s *ast.AssignStmt, okVars map[types.Object]bool) {
-	if s == nil || pkg == nil || pkg.TypesInfo == nil || len(s.Lhs) != 2 || len(s.Rhs) != 1 {
+	if s == nil || pkg == nil || pkg.TypesInfo == nil {
 		return
 	}
-	if !isCommaOkRHS(s.Rhs[0]) {
+	if len(s.Lhs) == 2 && len(s.Rhs) == 1 && isCommaOkRHS(s.Rhs[0]) {
+		p.clearOkIdent(pkg, s.Lhs[0], okVars)
+		p.setOkIdent(pkg, s.Lhs[1], okVars)
 		return
 	}
-	id, ok := unparen(s.Lhs[1]).(*ast.Ident)
-	if !ok || id.Name == "_" {
-		return
-	}
-	obj := pkg.TypesInfo.ObjectOf(id)
-	if obj != nil {
-		okVars[obj] = true
+	for _, lhs := range s.Lhs {
+		p.clearOkIdent(pkg, lhs, okVars)
 	}
 }
 
@@ -753,20 +787,57 @@ func (p *Program) recordCommaOkDecl(pkg *packages.Package, s *ast.DeclStmt, okVa
 	}
 	for _, spec := range gd.Specs {
 		vs, ok := spec.(*ast.ValueSpec)
-		if !ok || len(vs.Names) != 2 || len(vs.Values) != 1 {
+		if !ok {
 			continue
 		}
-		if !isCommaOkRHS(vs.Values[0]) {
+		if len(vs.Names) == 2 && len(vs.Values) == 1 && isCommaOkRHS(vs.Values[0]) {
+			p.clearOkIdent(pkg, vs.Names[0], okVars)
+			p.setOkIdent(pkg, vs.Names[1], okVars)
 			continue
 		}
-		id := vs.Names[1]
-		if id == nil || id.Name == "_" || pkg == nil || pkg.TypesInfo == nil {
-			continue
+		for _, name := range vs.Names {
+			p.clearOkIdent(pkg, name, okVars)
 		}
-		obj := pkg.TypesInfo.ObjectOf(id)
-		if obj != nil {
-			okVars[obj] = true
-		}
+	}
+}
+
+func (p *Program) recordRangeAssign(pkg *packages.Package, s *ast.RangeStmt, okVars map[types.Object]bool) {
+	if s == nil {
+		return
+	}
+	if s.Key != nil {
+		p.clearOkIdent(pkg, s.Key, okVars)
+	}
+	if s.Value != nil {
+		p.clearOkIdent(pkg, s.Value, okVars)
+	}
+}
+
+func (p *Program) setOkIdent(pkg *packages.Package, expr ast.Expr, okVars map[types.Object]bool) {
+	if pkg == nil || pkg.TypesInfo == nil || expr == nil || okVars == nil {
+		return
+	}
+	id, ok := unparen(expr).(*ast.Ident)
+	if !ok || id.Name == "_" {
+		return
+	}
+	obj := pkg.TypesInfo.ObjectOf(id)
+	if obj != nil {
+		okVars[obj] = true
+	}
+}
+
+func (p *Program) clearOkIdent(pkg *packages.Package, expr ast.Expr, okVars map[types.Object]bool) {
+	if pkg == nil || pkg.TypesInfo == nil || expr == nil || okVars == nil {
+		return
+	}
+	id, ok := unparen(expr).(*ast.Ident)
+	if !ok || id.Name == "_" {
+		return
+	}
+	obj := pkg.TypesInfo.ObjectOf(id)
+	if obj != nil {
+		delete(okVars, obj)
 	}
 }
 
@@ -985,7 +1056,31 @@ func coalesceEquivalentSchemas(parts []*Schema, schemas map[string]*Schema) []*S
 	return out
 }
 
-func schemasStructurallyEqual(a, b *Schema, components map[string]*Schema, seen map[string]bool) bool {
+// schemaVisitKey identifies a pair of schemas for cycle detection.
+// Named refs are keyed by name; inline schemas by pointer so two inlines
+// compared with the same ref are not treated as the same pair.
+type schemaVisitKey struct {
+	aRef, bRef string
+	aPtr, bPtr *Schema
+}
+
+func schemaVisitIdent(s *Schema) (ref string, ptr *Schema) {
+	if s == nil {
+		return "", nil
+	}
+	if s.Ref != "" {
+		return s.Ref, nil
+	}
+	return "", s
+}
+
+func schemaPairKey(a, b *Schema) schemaVisitKey {
+	ar, ap := schemaVisitIdent(a)
+	br, bp := schemaVisitIdent(b)
+	return schemaVisitKey{aRef: ar, bRef: br, aPtr: ap, bPtr: bp}
+}
+
+func schemasStructurallyEqual(a, b *Schema, components map[string]*Schema, seen map[schemaVisitKey]bool) bool {
 	if a == nil && b == nil {
 		return true
 	}
@@ -993,14 +1088,14 @@ func schemasStructurallyEqual(a, b *Schema, components map[string]*Schema, seen 
 		return false
 	}
 	if seen == nil {
-		seen = map[string]bool{}
+		seen = map[schemaVisitKey]bool{}
 	}
+	key := schemaPairKey(a, b)
+	if seen[key] {
+		return true
+	}
+	seen[key] = true
 	if a.Ref != "" || b.Ref != "" {
-		key := a.Ref + "\x00" + b.Ref
-		if seen[key] {
-			return true
-		}
-		seen[key] = true
 		ar, br := a, b
 		if a.Ref != "" {
 			if resolved := components[a.Ref]; resolved != nil {
@@ -1059,7 +1154,7 @@ func schemasStructurallyEqual(a, b *Schema, components map[string]*Schema, seen 
 	return true
 }
 
-func schemaListEqual(a, b []*Schema, components map[string]*Schema, seen map[string]bool) bool {
+func schemaListEqual(a, b []*Schema, components map[string]*Schema, seen map[schemaVisitKey]bool) bool {
 	if len(a) != len(b) {
 		return false
 	}
@@ -1340,10 +1435,11 @@ func (p *Program) jsonEncodeWrite(pkg *packages.Package, body *ast.BlockStmt, ca
 	}
 	keys := p.mapWrapKeys(pkg, body, mapObj, response)
 	fieldCopy := p.mapIsReflectFieldCopy(pkg, body, response)
+	preserving := fieldCopy && p.reflectFieldCopyPreservesJSONNames(pkg, body)
 	switch {
 	case len(keys) > 0 && !fieldCopy:
 		return encoderWrite{kind: encodeWrapped, keys: keys}, true
-	case fieldCopy && len(keys) == 0:
+	case preserving && len(keys) == 0:
 		return encoderWrite{kind: encodeDirect}, true
 	case len(keys) > 0 && fieldCopy:
 		return encoderWrite{kind: encodeUnknown}, true
@@ -1479,49 +1575,146 @@ func (p *Program) mapIsReflectFieldCopy(pkg *packages.Package, body *ast.BlockSt
 	if body == nil || response == nil {
 		return false
 	}
-	found := false
+	hasValueOf := false
+	hasNumField := false
 	ast.Inspect(body, func(n ast.Node) bool {
-		call, ok := n.(*ast.CallExpr)
-		if !ok {
-			return true
-		}
-		sc := p.resolveCall(pkg, call)
-		if (sc.Name != "ValueOf" && sc.Name != "TypeOf") || sc.PkgPath != pkgReflect {
-			return true
-		}
-		if len(call.Args) == 0 {
-			return true
-		}
-		if p.exprRefersTo(pkg, call.Args[0], response, nil) {
-			found = true
-			return false
+		switch x := n.(type) {
+		case *ast.CallExpr:
+			sc := p.resolveCall(pkg, x)
+			if sc.Name == "ValueOf" && sc.PkgPath == pkgReflect && len(x.Args) > 0 {
+				if p.exprRefersTo(pkg, x.Args[0], response, nil) {
+					hasValueOf = true
+				}
+			}
+		case *ast.SelectorExpr:
+			if x.Sel != nil && x.Sel.Name == "NumField" {
+				hasNumField = true
+			}
 		}
 		return true
 	})
-	return found
+	return hasValueOf && hasNumField
+}
+
+// reflectFieldCopyPreservesJSONNames reports whether a reflect field-copy
+// writes JSON object keys that match encoding/json field names. Copies that
+// use StructField.Name (Go names) do not, unless every exported field's JSON
+// name equals its Go name — which we do not assume.
+func (p *Program) reflectFieldCopyPreservesJSONNames(pkg *packages.Package, body *ast.BlockStmt) bool {
+	if body == nil || pkg == nil {
+		return false
+	}
+	usesGoNameKey := false
+	usesJSONTagKey := false
+	ast.Inspect(body, func(n ast.Node) bool {
+		assign, ok := n.(*ast.AssignStmt)
+		if !ok {
+			return true
+		}
+		for _, lhs := range assign.Lhs {
+			idx, ok := unparen(lhs).(*ast.IndexExpr)
+			if !ok {
+				continue
+			}
+			if p.exprFromReflectStructFieldName(pkg, idx.Index) {
+				usesGoNameKey = true
+			}
+			if p.exprFromJSONTagLookup(pkg, idx.Index) {
+				usesJSONTagKey = true
+			}
+		}
+		return true
+	})
+	return usesJSONTagKey && !usesGoNameKey
+}
+
+func (p *Program) exprFromReflectStructFieldName(pkg *packages.Package, expr ast.Expr) bool {
+	expr = unparen(expr)
+	if p.isReflectStructFieldName(pkg, expr) {
+		return true
+	}
+	return p.assignedFrom(pkg, expr, p.isReflectStructFieldName)
+}
+
+func (p *Program) isReflectStructFieldName(pkg *packages.Package, expr ast.Expr) bool {
+	sel, ok := unparen(expr).(*ast.SelectorExpr)
+	if !ok || sel.Sel == nil || sel.Sel.Name != "Name" {
+		return false
+	}
+	t := p.typeOf(pkg, sel.X)
+	return typePkgPath(t) == pkgReflect && typeName(t) == "StructField"
+}
+
+func (p *Program) exprFromJSONTagLookup(pkg *packages.Package, expr ast.Expr) bool {
+	expr = unparen(expr)
+	if p.isJSONTagLookup(pkg, expr) {
+		return true
+	}
+	return p.assignedFrom(pkg, expr, p.isJSONTagLookup)
+}
+
+func (p *Program) isJSONTagLookup(pkg *packages.Package, expr ast.Expr) bool {
+	expr = unparen(expr)
+	call, ok := expr.(*ast.CallExpr)
+	if !ok {
+		return false
+	}
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok || sel.Sel == nil || sel.Sel.Name != "Get" {
+		return false
+	}
+	tagSel, ok := unparen(sel.X).(*ast.SelectorExpr)
+	if !ok || tagSel.Sel == nil || tagSel.Sel.Name != "Tag" {
+		return false
+	}
+	if len(call.Args) == 0 {
+		return false
+	}
+	s, ok := p.stringValue(pkg, call.Args[0])
+	return ok && s == "json"
+}
+
+func (p *Program) assignedFrom(pkg *packages.Package, expr ast.Expr, pred func(*packages.Package, ast.Expr) bool) bool {
+	if pkg == nil || pkg.TypesInfo == nil || expr == nil || pred == nil {
+		return false
+	}
+	id, ok := unparen(expr).(*ast.Ident)
+	if !ok {
+		return false
+	}
+	obj := pkg.TypesInfo.ObjectOf(id)
+	if obj == nil {
+		return false
+	}
+	init := p.findObjAssign(pkg, obj, id)
+	if init == nil {
+		return false
+	}
+	return pred(pkg, init)
 }
 
 func mergeEncoderWrites(writes []encoderWrite) encoderWrite {
-	var out encoderWrite
-	started := false
+	// encodeUnknown writes (unproven map encodes, error-path field copies)
+	// must not discard a proven Encode(response) success path. moov-io/ach
+	// json-encodes the response on success and only field-copies on errors.
+	var known []encoderWrite
 	for _, w := range writes {
 		if w.kind == encodeUnknown {
-			return encoderWrite{kind: encodeUnknown}
-		}
-		if !started {
-			out = w
-			started = true
 			continue
 		}
+		known = append(known, w)
+	}
+	if len(known) == 0 {
+		return encoderWrite{kind: encodeUnknown}
+	}
+	out := known[0]
+	for _, w := range known[1:] {
 		if w.kind != out.kind {
 			return encoderWrite{kind: encodeUnknown}
 		}
 		if w.kind == encodeWrapped && !stringSliceEqual(w.keys, out.keys) {
 			return encoderWrite{kind: encodeUnknown}
 		}
-	}
-	if !started {
-		return encoderWrite{kind: encodeUnknown}
 	}
 	return out
 }
