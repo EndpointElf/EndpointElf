@@ -94,8 +94,9 @@ func Run(sourceDirs []string, options Options) error {
 	if err != nil {
 		return err
 	}
+	var tspStats typespec.Stats
 	if format == endpointelf.FormatTypeSpec {
-		err = typespec.WriteDocument(res.Document, outputFilename)
+		tspStats, err = typespec.WriteDocumentWithStats(res.Document, outputFilename)
 	} else {
 		err = openapi.WriteDocument(res.Document, outputFilename)
 	}
@@ -133,11 +134,18 @@ func Run(sourceDirs []string, options Options) error {
 	}
 
 	if options.Logger != nil {
-		wrote := res.DocumentOperations
-		if wrote == 0 {
-			wrote = countOpenAPIRoutes(res.Document)
+		if format == endpointelf.FormatTypeSpec {
+			options.Logger.Info("wrote %d operation(s) to %s", tspStats.EmittedOperations, outputFilename)
+			if tspStats.OmittedOperations > 0 {
+				options.Logger.Info("omitted %d operation(s) that cannot be represented in TypeSpec", tspStats.OmittedOperations)
+			}
+		} else {
+			wrote := res.DocumentOperations
+			if wrote == 0 {
+				wrote = countOpenAPIRoutes(res.Document)
+			}
+			options.Logger.Info("wrote %d operation(s) to %s", wrote, outputFilename)
 		}
-		options.Logger.Info("wrote %d operation(s) to %s", wrote, outputFilename)
 	}
 	return nil
 }

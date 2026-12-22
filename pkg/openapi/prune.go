@@ -245,6 +245,14 @@ func unescapeJSONPointerToken(s string) string {
 	return s
 }
 
+// escapeJSONPointerToken encodes a JSON Pointer token per RFC 6901:
+// "~" -> "~0" first, then "/" -> "~1".
+func escapeJSONPointerToken(s string) string {
+	s = strings.ReplaceAll(s, "~", "~0")
+	s = strings.ReplaceAll(s, "/", "~1")
+	return s
+}
+
 func resolveNestedSchema(root *openapi3.Schema, pointer string) *openapi3.Schema {
 	if root == nil {
 		return nil

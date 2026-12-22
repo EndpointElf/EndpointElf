@@ -13,8 +13,9 @@ func convertDocument(doc *openapi3.T, targetVersion string) *openapi3.T {
 		return nil
 	}
 	c := &converter{
-		to31: targetVersion == Version311,
-		seen: make(map[*openapi3.Schema]*openapi3.Schema),
+		to31:   targetVersion == Version311,
+		seen:   make(map[*openapi3.Schema]*openapi3.Schema),
+		seenCB: make(map[*openapi3.Callback]*openapi3.Callback),
 	}
 	out := *doc
 	out.OpenAPI = targetVersion
@@ -30,8 +31,9 @@ func convertDocument(doc *openapi3.T, targetVersion string) *openapi3.T {
 }
 
 type converter struct {
-	to31 bool
-	seen map[*openapi3.Schema]*openapi3.Schema
+	to31   bool
+	seen   map[*openapi3.Schema]*openapi3.Schema
+	seenCB map[*openapi3.Callback]*openapi3.Callback
 }
 
 func (c *converter) paths(paths *openapi3.Paths) *openapi3.Paths {
@@ -70,7 +72,19 @@ func (c *converter) operation(op *openapi3.Operation) *openapi3.Operation {
 	out.Parameters = c.parameters(op.Parameters)
 	out.RequestBody = c.requestBody(op.RequestBody)
 	out.Responses = c.responses(op.Responses)
+	out.Callbacks = c.callbacks(op.Callbacks)
 	return &out
+}
+
+func (c *converter) callbacks(cbs openapi3.Callbacks) openapi3.Callbacks {
+	if len(cbs) == 0 {
+		return cbs
+	}
+	out := make(openapi3.Callbacks, len(cbs))
+	for k, v := range cbs {
+		out[k] = c.callback(v)
+	}
+	return out
 }
 
 func (c *converter) parameters(params openapi3.Parameters) openapi3.Parameters {
@@ -205,6 +219,64 @@ func (c *converter) components(comp *openapi3.Components) *openapi3.Components {
 			out.Headers[k] = c.header(v)
 		}
 	}
+	if comp.Examples != nil {
+		out.Examples = make(openapi3.Examples, len(comp.Examples))
+		for k, v := range comp.Examples {
+			out.Examples[k] = c.example(v)
+		}
+	}
+	if comp.Links != nil {
+		out.Links = make(openapi3.Links, len(comp.Links))
+		for k, v := range comp.Links {
+			out.Links[k] = c.link(v)
+		}
+	}
+	out.Callbacks = c.callbacks(comp.Callbacks)
+	return &out
+}
+
+func (c *converter) example(ref *openapi3.ExampleRef) *openapi3.ExampleRef {
+	if ref == nil {
+		return nil
+	}
+	out := *ref
+	if ref.Value != nil {
+		val := *ref.Value
+		out.Value = &val
+	}
+	return &out
+}
+
+func (c *converter) link(ref *openapi3.LinkRef) *openapi3.LinkRef {
+	if ref == nil {
+		return nil
+	}
+	out := *ref
+	if ref.Value != nil {
+		val := *ref.Value
+		out.Value = &val
+	}
+	return &out
+}
+
+func (c *converter) callback(ref *openapi3.CallbackRef) *openapi3.CallbackRef {
+	if ref == nil {
+		return nil
+	}
+	out := *ref
+	if ref.Value == nil {
+		return &out
+	}
+	if prev, ok := c.seenCB[ref.Value]; ok {
+		out.Value = prev
+		return &out
+	}
+	cb := openapi3.NewCallbackWithCapacity(ref.Value.Len())
+	c.seenCB[ref.Value] = cb
+	for k, item := range ref.Value.Map() {
+		cb.Set(k, c.pathItem(item))
+	}
+	out.Value = cb
 	return &out
 }
 

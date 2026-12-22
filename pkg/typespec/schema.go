@@ -3,6 +3,7 @@ package typespec
 import (
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"math"
 	"reflect"
 	"sort"
@@ -14,6 +15,10 @@ import (
 	"github.com/getkin/kin-openapi/openapi3"
 )
 
+// approxAllOfComment is emitted as a TypeSpec // line comment next to a
+// declaration whose type was produced by renderBoundedIntersect.
+const approxAllOfComment = "approximated: allOf intersection exceeded 64 combinations; exclusive alternatives were merged and some required properties may be optional"
+
 func (g *generator) writeSchemaDecl(b *strings.Builder, name string, ref *openapi3.SchemaRef) {
 	id := ident(name)
 	if ref == nil || (ref.Ref == "" && ref.Value == nil) {
@@ -21,7 +26,11 @@ func (g *generator) writeSchemaDecl(b *strings.Builder, name string, ref *openap
 		return
 	}
 	if ref.Ref != "" {
-		fmt.Fprintf(b, "alias %s = %s;\n", id, g.typeExpr(ref))
+		typ, approx := g.typeExprApprox(ref)
+		if approx {
+			g.writeApproxComment(b, "", id)
+		}
+		fmt.Fprintf(b, "alias %s = %s;\n", id, typ)
 		return
 	}
 	s := ref.Value
@@ -29,7 +38,11 @@ func (g *generator) writeSchemaDecl(b *strings.Builder, name string, ref *openap
 		g.writeModel(b, id, s)
 		return
 	}
-	fmt.Fprintf(b, "alias %s = %s;\n", id, g.renderSchema(s))
+	typ := g.renderSchema(s)
+	if g.isApproxExpr(typ) {
+		g.writeApproxComment(b, "", id)
+	}
+	fmt.Fprintf(b, "alias %s = %s;\n", id, typ)
 }
 
 func isPlainObjectModel(s *openapi3.Schema) bool {
@@ -63,11 +76,11 @@ func (g *generator) writeModel(b *strings.Builder, name string, s *openapi3.Sche
 	g.visiting[s]++
 	defer func() { g.visiting[s]-- }()
 	fmt.Fprintf(b, "model %s {\n", name)
-	g.writeModelBody(b, "  ", s)
+	g.writeModelBody(b, "  ", name, s)
 	b.WriteString("}\n")
 }
 
-func (g *generator) writeModelBody(b *strings.Builder, indent string, s *openapi3.Schema) {
+func (g *generator) writeModelBody(b *strings.Builder, indent, modelName string, s *openapi3.Schema) {
 	required := requiredSet(s.Required)
 	keys := sortedSchemaKeys(s.Properties)
 	for _, k := range keys {
@@ -75,18 +88,35 @@ func (g *generator) writeModelBody(b *strings.Builder, indent string, s *openapi
 		if prop == nil {
 			continue
 		}
-		if desc := propertyDoc(prop); desc != "" {
-			fmt.Fprintf(b, "%s@doc(%s)\n", indent, quote(desc))
-		}
 		opt := "?"
 		if required[k] {
 			opt = ""
 		}
-		fmt.Fprintf(b, "%s%s%s: %s;\n", indent, ident(k), opt, g.typeExpr(prop))
+		typ, approx := g.typeExprApprox(prop)
+		if approx {
+			g.writeApproxComment(b, indent, modelName+"."+k)
+		}
+		if desc := propertyDoc(prop); desc != "" {
+			fmt.Fprintf(b, "%s@doc(%s)\n", indent, quote(desc))
+		}
+		fmt.Fprintf(b, "%s%s%s: %s;\n", indent, ident(k), opt, typ)
 	}
 	if t, ok := g.additionalRecordType(s); ok {
+		if g.isApproxExpr(t) {
+			g.writeApproxComment(b, indent, modelName+"...Record")
+		}
 		fmt.Fprintf(b, "%s...Record<%s>;\n", indent, t)
 	}
+}
+
+func (g *generator) typeExprApprox(ref *openapi3.SchemaRef) (string, bool) {
+	typ := g.typeExpr(ref)
+	return typ, g.isApproxExpr(typ)
+}
+
+func (g *generator) writeApproxComment(b *strings.Builder, indent, decl string) {
+	fmt.Fprintf(b, "%s// %s\n", indent, approxAllOfComment)
+	slog.Warn("typespec: approximating allOf that exceeded 64 intersection combinations", "declaration", decl)
 }
 
 func propertyDoc(ref *openapi3.SchemaRef) string {
@@ -111,6 +141,14 @@ func (g *generator) additionalRecordType(s *openapi3.Schema) (string, bool) {
 }
 
 func (g *generator) typeExpr(ref *openapi3.SchemaRef) string {
+	typ := g.typeExprCore(ref)
+	if g.approxSink != nil && g.isApproxExpr(typ) {
+		*g.approxSink = true
+	}
+	return typ
+}
+
+func (g *generator) typeExprCore(ref *openapi3.SchemaRef) string {
 	if ref == nil {
 		return unknownType
 	}
@@ -264,17 +302,28 @@ func (g *generator) renderSingleType(s *openapi3.Schema, typ string) string {
 
 func (g *generator) objectExpr(s *openapi3.Schema) string {
 	if s == nil {
-		return "{}"
+		expr := "{}"
+		g.recordExprOpen(expr, true)
+		return expr
 	}
+	open := schemaIsOpen(s)
 	if len(s.Properties) == 0 {
 		if t, ok := g.additionalRecordType(s); ok {
-			return "Record<" + t + ">"
+			expr := "Record<" + t + ">"
+			g.recordExprOpen(expr, true)
+			if g.isApproxExpr(t) {
+				g.recordExprApprox(expr)
+			}
+			return expr
 		}
-		return "{}"
+		expr := "{}"
+		g.recordExprOpen(expr, open)
+		return expr
 	}
 	required := requiredSet(s.Required)
 	keys := sortedSchemaKeys(s.Properties)
 	var fields []string
+	approx := false
 	for _, k := range keys {
 		prop := s.Properties[k]
 		if prop == nil {
@@ -284,15 +333,45 @@ func (g *generator) objectExpr(s *openapi3.Schema) string {
 		if required[k] {
 			opt = ""
 		}
-		fields = append(fields, ident(k)+opt+": "+g.typeExpr(prop))
+		typ := g.typeExpr(prop)
+		if g.isApproxExpr(typ) {
+			approx = true
+		}
+		fields = append(fields, ident(k)+opt+": "+typ)
 	}
 	if t, ok := g.additionalRecordType(s); ok {
+		if g.isApproxExpr(t) {
+			approx = true
+		}
 		fields = append(fields, "...Record<"+t+">")
 	}
 	if len(fields) == 0 {
-		return "{}"
+		expr := "{}"
+		g.recordExprOpen(expr, open)
+		return expr
 	}
-	return "{ " + strings.Join(fields, "; ") + " }"
+	expr := "{ " + strings.Join(fields, "; ") + " }"
+	g.recordExprOpen(expr, open)
+	if approx {
+		g.recordExprApprox(expr)
+	}
+	return expr
+}
+
+// schemaIsOpen reports whether s allows additional properties. Closed only
+// when additionalProperties is explicitly false.
+func schemaIsOpen(s *openapi3.Schema) bool {
+	if s == nil {
+		return true
+	}
+	ap := s.AdditionalProperties
+	if ap.Schema != nil {
+		return true
+	}
+	if ap.Has != nil && !*ap.Has {
+		return false
+	}
+	return true
 }
 
 func stringType(format string) string {
@@ -671,17 +750,22 @@ func (g *generator) renderBoundedIntersect(groups [][]string) string {
 		shapes = append(shapes, unionMergeShapes(alts))
 	}
 	merged := g.mergeShapes(shapes)
+	merged.approx = true
+	g.boundedApprox++
 	if !merged.ok {
 		return unknownType
 	}
-	return renderModelShape(merged)
+	result := renderModelShape(merged)
+	g.recordExprApprox(result)
+	g.recordExprOpen(result, merged.open)
+	return result
 }
 
 // unionMergeShapes over-approximates a union of model shapes. A property is
 // required only if it is present and required in every alternative; otherwise
 // it is optional. Differing property types become a union (or unknown).
 func unionMergeShapes(shapes []modelShape) modelShape {
-	out := modelShape{ok: true}
+	out := modelShape{ok: true, open: false}
 	n := len(shapes)
 	if n == 0 {
 		return out
@@ -696,10 +780,13 @@ func unionMergeShapes(shapes []modelShape) modelShape {
 	var accs []acc
 	anyUnknown := false
 	for _, sh := range shapes {
+		out.approx = out.approx || sh.approx
 		if !sh.ok {
 			anyUnknown = true
+			out.open = true
 			continue
 		}
+		out.open = out.open || sh.open
 		seen := map[string]struct{}{}
 		for _, p := range sh.props {
 			id := ident(p.name)
@@ -773,10 +860,16 @@ func missingPropFallback(sh modelShape) string {
 		return unknownType
 	}
 	recs := compactParts(sh.records)
-	if len(sh.props) == 0 && len(recs) == 0 {
-		return unknownType
-	}
 	if len(recs) == 0 {
+		if sh.open {
+			// OpenAPI objects that omit additionalProperties (or set
+			// them true) are open. An alternative that does not
+			// declare this property may still accept it as an
+			// additional property of unknown type.
+			return unknownType
+		}
+		// Explicitly closed (additionalProperties: false): the
+		// alternative does not allow this property at all.
 		return ""
 	}
 	rec := recs[0]
@@ -831,13 +924,31 @@ func (g *generator) renderIntersectCombo(operands []string) string {
 		}
 	}
 	if allOK && namedPropsPairwiseDisjoint(shapes) && !anyRecordSpread(shapes) {
-		return joinInter(operands)
+		result := joinInter(operands)
+		if anyShapeApprox(shapes) {
+			g.recordExprApprox(result)
+		}
+		return result
 	}
 	merged := g.mergeShapes(shapes)
 	if !merged.ok {
 		return unknownType
 	}
-	return renderModelShape(merged)
+	result := renderModelShape(merged)
+	if merged.approx {
+		g.recordExprApprox(result)
+	}
+	g.recordExprOpen(result, merged.open)
+	return result
+}
+
+func anyShapeApprox(shapes []modelShape) bool {
+	for _, sh := range shapes {
+		if sh.approx {
+			return true
+		}
+	}
+	return false
 }
 
 type propDecl struct {
@@ -850,6 +961,8 @@ type modelShape struct {
 	props   []propDecl
 	records []string
 	ok      bool
+	approx  bool
+	open    bool
 }
 
 func namedPropsPairwiseDisjoint(shapes []modelShape) bool {
@@ -876,13 +989,21 @@ func anyRecordSpread(shapes []modelShape) bool {
 }
 
 func (g *generator) mergeShapes(shapes []modelShape) modelShape {
-	out := modelShape{ok: true}
+	out := modelShape{ok: true, open: true}
 	byName := map[string]int{}
 	anyUnknown := false
+	sawOK := false
 	for _, sh := range shapes {
+		out.approx = out.approx || sh.approx
 		if !sh.ok {
 			anyUnknown = true
 			continue
+		}
+		if !sawOK {
+			out.open = sh.open
+			sawOK = true
+		} else {
+			out.open = out.open && sh.open
 		}
 		for _, p := range sh.props {
 			id := ident(p.name)
@@ -971,7 +1092,9 @@ func (g *generator) exprShape(s string) modelShape {
 		return modelShape{}
 	}
 	if cached, ok := g.exprShapeCache[s]; ok {
-		return cloneModelShape(cached)
+		sh := cloneModelShape(cached)
+		g.applyExprMeta(&sh, s)
+		return sh
 	}
 	if g.shapeVisiting[s] {
 		g.cycleCuts++
@@ -1005,14 +1128,21 @@ func (g *generator) exprShape(s string) modelShape {
 		parsed, ok := parseInlineModel(s)
 		if ok {
 			sh = parsed
+			if _, recorded := g.exprOpen[s]; !recorded {
+				sh.open = true
+			}
 		}
 	default:
 		if elem, ok := recordElemType(s); ok {
-			sh = modelShape{records: []string{elem}, ok: true}
+			sh = modelShape{records: []string{elem}, ok: true, open: true}
+			if g.isApproxExpr(elem) {
+				sh.approx = true
+			}
 		} else if ref, ok := g.identSchema[s]; ok {
 			sh = g.schemaRefShape(ref)
 		}
 	}
+	g.applyExprMeta(&sh, s)
 	if g.cycleCuts == cuts {
 		g.exprShapeCache[s] = cloneModelShape(sh)
 	}
@@ -1020,7 +1150,7 @@ func (g *generator) exprShape(s string) modelShape {
 }
 
 func cloneModelShape(sh modelShape) modelShape {
-	out := modelShape{ok: sh.ok}
+	out := modelShape{ok: sh.ok, approx: sh.approx, open: sh.open}
 	if sh.props != nil {
 		out.props = append([]propDecl(nil), sh.props...)
 	}
@@ -1028,6 +1158,129 @@ func cloneModelShape(sh modelShape) modelShape {
 		out.records = append([]string(nil), sh.records...)
 	}
 	return out
+}
+
+func (g *generator) applyExprMeta(sh *modelShape, expr string) {
+	if sh == nil {
+		return
+	}
+	if g.exprApprox[expr] {
+		sh.approx = true
+	}
+	if open, ok := g.exprOpen[expr]; ok {
+		sh.open = open
+	}
+}
+
+func (g *generator) recordExprOpen(expr string, open bool) {
+	if expr == "" {
+		return
+	}
+	if g.exprOpen == nil {
+		g.exprOpen = map[string]bool{}
+	}
+	if prev, ok := g.exprOpen[expr]; ok {
+		g.exprOpen[expr] = prev || open
+		return
+	}
+	g.exprOpen[expr] = open
+}
+
+func (g *generator) recordExprApprox(expr string) {
+	if expr == "" || expr == unknownType {
+		return
+	}
+	if g.exprApprox == nil {
+		g.exprApprox = map[string]bool{}
+	}
+	g.exprApprox[expr] = true
+}
+
+func (g *generator) isApproxExpr(s string) bool {
+	return g.isApproxExprAt(s, map[string]struct{}{})
+}
+
+func (g *generator) isApproxExprAt(s string, visiting map[string]struct{}) bool {
+	s = unwrapParens(strings.TrimSpace(s))
+	if s == "" || s == unknownType || s == "never" || s == "null" {
+		return false
+	}
+	if g.exprApprox[s] {
+		return true
+	}
+	if _, seen := visiting[s]; seen {
+		return false
+	}
+	visiting[s] = struct{}{}
+	defer delete(visiting, s)
+
+	if isTopLevelUnion(s) {
+		for _, p := range splitTopLevel(s, '|') {
+			if g.isApproxExprAt(p, visiting) {
+				return true
+			}
+		}
+		return false
+	}
+	if isTopLevelIntersect(s) {
+		for _, p := range splitTopLevel(s, '&') {
+			if g.isApproxExprAt(p, visiting) {
+				return true
+			}
+		}
+		return false
+	}
+	if strings.HasSuffix(s, "[]") {
+		return g.isApproxExprAt(strings.TrimSpace(s[:len(s)-2]), visiting)
+	}
+	if elem, ok := recordElemType(s); ok {
+		return g.isApproxExprAt(elem, visiting)
+	}
+	if strings.HasPrefix(s, "{") {
+		sh, ok := parseInlineModel(s)
+		if !ok {
+			return false
+		}
+		if sh.approx {
+			return true
+		}
+		for _, p := range sh.props {
+			if g.isApproxExprAt(p.typ, visiting) {
+				return true
+			}
+		}
+		for _, r := range sh.records {
+			if g.isApproxExprAt(r, visiting) {
+				return true
+			}
+		}
+		return false
+	}
+	if ref, ok := g.identSchema[s]; ok {
+		if g.schemaRefComputing(ref) {
+			return false
+		}
+		sh := g.schemaRefShape(ref)
+		if sh.approx {
+			return true
+		}
+		for _, p := range sh.props {
+			if g.isApproxExprAt(p.typ, visiting) {
+				return true
+			}
+		}
+		for _, r := range sh.records {
+			if g.isApproxExprAt(r, visiting) {
+				return true
+			}
+		}
+		return false
+	}
+	return false
+}
+
+func (g *generator) schemaRefComputing(ref *openapi3.SchemaRef) bool {
+	return ref != nil && ref.Value != nil && g.shapeComputing[ref.Value]
 }
 
 func (g *generator) schemaRefShape(ref *openapi3.SchemaRef) modelShape {
@@ -1047,13 +1300,18 @@ func (g *generator) schemaShape(s *openapi3.Schema) modelShape {
 	if cached, ok := g.schemaShapeCache[s]; ok {
 		return cloneModelShape(cached)
 	}
-	if g.visiting[s] > 0 {
+	if g.visiting[s] > 0 || g.shapeComputing[s] {
 		g.cycleCuts++
 		return modelShape{}
 	}
 	if g.schemaShapeCache == nil {
 		g.schemaShapeCache = map[*openapi3.Schema]modelShape{}
 	}
+	if g.shapeComputing == nil {
+		g.shapeComputing = map[*openapi3.Schema]bool{}
+	}
+	g.shapeComputing[s] = true
+	defer delete(g.shapeComputing, s)
 	cuts := g.cycleCuts
 	var sh modelShape
 	switch {
@@ -1071,20 +1329,27 @@ func (g *generator) schemaShape(s *openapi3.Schema) modelShape {
 }
 
 func (g *generator) objectSchemaShape(s *openapi3.Schema) modelShape {
-	sh := modelShape{ok: true}
+	sh := modelShape{ok: true, open: schemaIsOpen(s)}
 	req := requiredSet(s.Required)
 	for _, k := range sortedSchemaKeys(s.Properties) {
 		prop := s.Properties[k]
 		if prop == nil {
 			continue
 		}
+		typ := g.typeExpr(prop)
+		if g.isApproxExpr(typ) {
+			sh.approx = true
+		}
 		sh.props = append(sh.props, propDecl{
 			name:     k,
 			required: req[k],
-			typ:      g.typeExpr(prop),
+			typ:      typ,
 		})
 	}
 	if t, ok := g.additionalRecordType(s); ok {
+		if g.isApproxExpr(t) {
+			sh.approx = true
+		}
 		sh.records = append(sh.records, t)
 	}
 	return sh

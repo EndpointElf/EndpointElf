@@ -65,6 +65,13 @@ type Program struct {
 	warnings     []string
 	flagDefaults map[types.Object]string
 	varInits     map[types.Object][]varInit
+
+	// Route-registration wrappers (user helpers that call mux.Handle on a
+	// path parameter). Rebuilt each Extract because package filters change.
+	wrappers         map[types.Object]*routeWrapper
+	wrapperDecl      map[*ast.FuncDecl]*routeWrapper
+	wrapperHitsCache []wrapperHit
+	wrapperHitsDone  bool
 }
 
 type varInit struct {
