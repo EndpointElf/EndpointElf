@@ -7,6 +7,7 @@ import (
 	"go/types"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"sync"
@@ -150,11 +151,24 @@ func LoadWithOptions(paths []string, opts Options) (*Program, error) {
 	// not Config.Env. Pin the process environment for the duration of the load
 	// so a newer `go` on PATH, or a module toolchain line, cannot make
 	// go/packages log.Fatalf ("package without types was imported").
+	_, userSetToolchain := os.LookupEnv("GOTOOLCHAIN")
 	restoreGo := pinGoCommand()
 	defer restoreGo()
 
 	// When loading multiple roots, pass absolute patterns so Dir is only a default.
 	pkgs, err := packages.Load(cfg, patterns...)
+	var origErr error
+	var origPkgs []*packages.Package
+	if !userSetToolchain && shouldRetryToolchain(err, pkgs) {
+		origErr, origPkgs = err, pkgs
+		_ = os.Setenv("GOTOOLCHAIN", "auto")
+		retryPkgs, retryErr := packages.Load(cfg, patterns...)
+		if isGoToolchainError(retryErr, retryPkgs) && (retryErr != nil || !hasTypeCheckable(retryPkgs)) {
+			return nil, toolchainLoadError(origErr, origPkgs, retryErr, retryPkgs)
+		}
+		// Successful retry (or a non-toolchain failure) replaces the pinned load.
+		pkgs, err = retryPkgs, retryErr
+	}
 	if err != nil {
 		return nil, fmt.Errorf("loading packages: %w", err)
 	}
@@ -190,6 +204,9 @@ func LoadWithOptions(paths []string, opts Options) (*Program, error) {
 		p.pkgs = append(p.pkgs, pkg)
 	}
 	if len(p.pkgs) == 0 {
+		if !userSetToolchain && isGoToolchainError(nil, pkgs) {
+			return nil, toolchainLoadError(origErr, origPkgs, nil, pkgs)
+		}
 		var b strings.Builder
 		for _, e := range p.loadErrors {
 			fmt.Fprintf(&b, "\n  %s", e)
@@ -205,45 +222,46 @@ func LoadWithOptions(paths []string, opts Options) (*Program, error) {
 	return p, nil
 }
 
-// pinGoCommand points this process at the Go toolchain that compiled it and
-// sets GOTOOLCHAIN=local. The returned function restores the previous
-// environment and must be called.
+// pinGoCommand points this process at the Go toolchain that compiled it so
+// go/packages cannot be crashed by a newer `go` on PATH. It sets
+// GOTOOLCHAIN=local unless the user already set GOTOOLCHAIN, in which case
+// that value is left unchanged.
+//
+// The returned function restores the previous environment (including after a
+// GOTOOLCHAIN=auto retry) and must be called. It also releases the pin mutex.
 //
 // go/packages runs `exec.Command("go")`, which resolves the binary with
 // LookPath against the process PATH. Config.Env is applied only after that
 // lookup, so PATH has to change on the process itself.
 func pinGoCommand() func() {
 	goPinMu.Lock()
-	goroot := compiledGOROOT()
-	goBin := filepath.Join(goroot, "bin", "go")
-	if goroot == "" {
-		goPinMu.Unlock()
-		return func() {}
-	}
-	if st, err := os.Stat(goBin); err != nil || st.IsDir() {
-		goPinMu.Unlock()
-		return func() {}
-	}
-
-	bin := filepath.Join(goroot, "bin")
 	oldPath, hadPath := os.LookupEnv("PATH")
 	oldRoot, hadRoot := os.LookupEnv("GOROOT")
 	oldTC, hadTC := os.LookupEnv("GOTOOLCHAIN")
 
+	restore := func() {
+		restoreEnv("PATH", oldPath, hadPath)
+		restoreEnv("GOROOT", oldRoot, hadRoot)
+		restoreEnv("GOTOOLCHAIN", oldTC, hadTC)
+		goPinMu.Unlock()
+	}
+
+	goBin := compiledGoBinary()
+	if goBin == "" {
+		return restore
+	}
+	goroot := compiledGOROOT()
+	bin := filepath.Dir(goBin)
 	path := bin
 	if hadPath && oldPath != "" {
 		path = bin + string(os.PathListSeparator) + oldPath
 	}
 	_ = os.Setenv("PATH", path)
 	_ = os.Setenv("GOROOT", goroot)
-	_ = os.Setenv("GOTOOLCHAIN", "local")
-
-	return func() {
-		restoreEnv("PATH", oldPath, hadPath)
-		restoreEnv("GOROOT", oldRoot, hadRoot)
-		restoreEnv("GOTOOLCHAIN", oldTC, hadTC)
-		goPinMu.Unlock()
+	if !hadTC {
+		_ = os.Setenv("GOTOOLCHAIN", "local")
 	}
+	return restore
 }
 
 func restoreEnv(key, val string, had bool) {
@@ -255,6 +273,109 @@ func restoreEnv(key, val string, had bool) {
 }
 
 var goPinMu sync.Mutex
+
+func hasTypeCheckable(pkgs []*packages.Package) bool {
+	for _, pkg := range pkgs {
+		if pkg != nil && pkg.TypesInfo != nil && pkg.Syntax != nil {
+			return true
+		}
+	}
+	return false
+}
+
+func shouldRetryToolchain(err error, pkgs []*packages.Package) bool {
+	if !isGoToolchainError(err, pkgs) {
+		return false
+	}
+	return err != nil || !hasTypeCheckable(pkgs)
+}
+
+func toolchainErrorText(err error, pkgs []*packages.Package) string {
+	var b strings.Builder
+	if err != nil {
+		b.WriteString(err.Error())
+		b.WriteByte('\n')
+	}
+	for _, pkg := range pkgs {
+		if pkg == nil {
+			continue
+		}
+		for _, e := range pkg.Errors {
+			b.WriteString(e.Msg)
+			b.WriteByte('\n')
+		}
+	}
+	return b.String()
+}
+
+func isGoToolchainError(err error, pkgs []*packages.Package) bool {
+	return isGoToolchainErrorText(toolchainErrorText(err, pkgs))
+}
+
+func isGoToolchainErrorText(text string) bool {
+	if text == "" {
+		return false
+	}
+	lower := strings.ToLower(text)
+	switch {
+	case strings.Contains(lower, "gotoolchain=local"),
+		strings.Contains(lower, "gotoolchain=off"),
+		strings.Contains(lower, "requires go >="),
+		strings.Contains(lower, "requires go 1."),
+		strings.Contains(lower, "requires go1."),
+		strings.Contains(lower, "requires toolchain"),
+		strings.Contains(lower, "downloading go1."),
+		strings.Contains(lower, "download go1."),
+		strings.Contains(lower, "toolchain not available"),
+		strings.Contains(lower, "golang.org/toolchain"):
+		return true
+	default:
+		return false
+	}
+}
+
+var requiredGoRe = regexp.MustCompile(`(?i)requires go(?:\s*>=\s*|\s+)(1\.\d+(?:\.\d+)?)|requires go(1\.\d+(?:\.\d+)?)|download(?:ing)? go(1\.\d+(?:\.\d+)?)`)
+
+func parseRequiredGoVersion(text string) string {
+	m := requiredGoRe.FindStringSubmatch(text)
+	if m == nil {
+		return ""
+	}
+	for _, g := range m[1:] {
+		if g != "" {
+			return g
+		}
+	}
+	return ""
+}
+
+func toolchainLoadError(firstErr error, firstPkgs []*packages.Package, retryErr error, retryPkgs []*packages.Package) error {
+	firstText := toolchainErrorText(firstErr, firstPkgs)
+	retryText := toolchainErrorText(retryErr, retryPkgs)
+	required := parseRequiredGoVersion(firstText + "\n" + retryText)
+	built := runtime.Version()
+
+	underlying := strings.TrimSpace(retryText)
+	if underlying == "" {
+		underlying = strings.TrimSpace(firstText)
+	}
+
+	reqLabel := required
+	if reqLabel == "" {
+		reqLabel = "a newer version than " + built
+	}
+
+	specific := " or a specific version"
+	if required != "" {
+		specific = " or GOTOOLCHAIN=go" + required
+	}
+
+	msg := fmt.Sprintf("loading packages: this module requires Go %s, but EndpointElf was built with %s. A newer Go toolchain is not available. Install or allow a newer Go toolchain, set GOTOOLCHAIN=auto%s, or upgrade/rebuild EndpointElf with a newer Go.", reqLabel, built, specific)
+	if underlying != "" {
+		msg += "\n" + underlying
+	}
+	return fmt.Errorf("%s", msg)
+}
 
 // compiledGOROOT is the GOROOT baked into this binary. runtime.GOROOT honors
 // the GOROOT environment variable, which may name a different toolchain than
@@ -269,6 +390,24 @@ func compiledGOROOT() string {
 		}
 	})
 	return compiledGOROOTValue
+}
+
+// compiledGoBinary is the go command in the compiled GOROOT (go.exe on Windows).
+func compiledGoBinary() string {
+	goroot := compiledGOROOT()
+	if goroot == "" {
+		return ""
+	}
+	name := "go"
+	if runtime.GOOS == "windows" {
+		name = "go.exe"
+	}
+	p := filepath.Join(goroot, "bin", name)
+	st, err := os.Stat(p)
+	if err != nil || st.IsDir() {
+		return ""
+	}
+	return p
 }
 
 var (
