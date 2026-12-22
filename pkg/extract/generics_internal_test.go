@@ -69,6 +69,25 @@ func TestSubstType_TypeParamAndContainers(t *testing.T) {
 	require.Equal(t, status, gotMap.Elem())
 }
 
+func TestNamedTypeArgs_PointerReceiver(t *testing.T) {
+	pkg := types.NewPackage("example.com/p", "p")
+	tparam := types.NewTypeName(token.NoPos, pkg, "T", nil)
+	tp := types.NewTypeParam(tparam, types.Universe.Lookup("any").Type())
+	origin := types.NewNamed(types.NewTypeName(token.NoPos, pkg, "helper", nil), types.NewStruct(nil, nil), nil)
+	origin.SetTypeParams([]*types.TypeParam{tp})
+	status := types.NewNamed(types.NewTypeName(token.NoPos, pkg, "Status", nil), types.NewStruct(nil, nil), nil)
+	inst, err := types.Instantiate(nil, origin, []types.Type{status}, false)
+	require.NoError(t, err)
+
+	args := namedTypeArgs(inst)
+	require.Len(t, args, 1)
+	require.Equal(t, status, args[0])
+
+	ptrArgs := namedTypeArgs(types.NewPointer(inst))
+	require.Len(t, ptrArgs, 1)
+	require.Equal(t, status, ptrArgs[0])
+}
+
 func TestTypeArgComponentSuffix(t *testing.T) {
 	pkg := types.NewPackage("example.com/p", "p")
 	item := types.NewNamed(types.NewTypeName(token.NoPos, pkg, "Item", nil), types.NewStruct(nil, nil), nil)

@@ -178,23 +178,55 @@ func explicitTypeArgs(pkg *packages.Package, call *ast.CallExpr) []types.Type {
 }
 
 func calleeSignature(pkg *packages.Package, fun ast.Expr) *types.Signature {
+	if fn := calleeFunc(pkg, fun); fn != nil {
+		if sig, ok := fn.Type().(*types.Signature); ok {
+			return sig
+		}
+	}
 	if pkg == nil || pkg.TypesInfo == nil || fun == nil {
 		return nil
 	}
 	fun = unwrapInstantiation(fun)
-	if obj := pkg.TypesInfo.ObjectOf(identOf(fun)); obj != nil {
-		if fn, ok := obj.(*types.Func); ok {
-			if sig, ok := fn.Type().(*types.Signature); ok {
-				return sig
-			}
-		}
-	}
 	if tv, ok := pkg.TypesInfo.Types[fun]; ok {
 		if sig, ok := tv.Type.(*types.Signature); ok {
 			return sig
 		}
 	}
 	return nil
+}
+
+func calleeFunc(pkg *packages.Package, fun ast.Expr) *types.Func {
+	if pkg == nil || pkg.TypesInfo == nil || fun == nil {
+		return nil
+	}
+	fun = unwrapInstantiation(fun)
+	if obj := pkg.TypesInfo.ObjectOf(identOf(fun)); obj != nil {
+		if fn, ok := obj.(*types.Func); ok {
+			return fn
+		}
+	}
+	if sel, ok := fun.(*ast.SelectorExpr); ok {
+		if fn := lookupMethod(typeOfPkg(pkg, sel.X), sel.Sel.Name); fn != nil {
+			return fn
+		}
+	}
+	return nil
+}
+
+// originSignature returns the declared (uninstantiated) signature of fn.
+// Go 1.27's expandMethod nils RecvTypeParams on methods selected on an
+// instantiated receiver; the origin still has the declared receiver type
+// params referenced in the method body.
+func originSignature(fn *types.Func) *types.Signature {
+	if fn == nil {
+		return nil
+	}
+	orig := fn.Origin()
+	if orig == nil {
+		orig = fn
+	}
+	sig, _ := orig.Type().(*types.Signature)
+	return sig
 }
 
 func identOf(expr ast.Expr) *ast.Ident {
@@ -215,20 +247,32 @@ func (p *Program) substForCall(pkg *packages.Package, call *ast.CallExpr, parent
 		return nil
 	}
 	fun := unwrapInstantiation(call.Fun)
-	sig := calleeSignature(pkg, fun)
-	if sig == nil {
+	fn := calleeFunc(pkg, fun)
+	instSig := calleeSignature(pkg, fun)
+	bindSig := originSignature(fn)
+	if bindSig == nil {
+		bindSig = instSig
+	}
+	if bindSig == nil {
 		return nil
 	}
 
 	subst := &typeSubst{m: map[*types.TypeParam]types.Type{}}
 
-	if tparams := sig.TypeParams(); tparams != nil && tparams.Len() > 0 {
+	if tparams := bindSig.TypeParams(); tparams != nil && tparams.Len() > 0 {
 		args := instanceTypeArgs(pkg, fun)
 		if len(args) == 0 {
 			args = explicitTypeArgs(pkg, call)
 		}
 		if len(args) == 0 {
-			args = inferTypeArgsFromCall(pkg, sig, call)
+			// Infer from the selected signature so receiver type params
+			// already substituted into params are not mistaken for the
+			// method's own type params (they share Index() spaces).
+			inferSig := instSig
+			if inferSig == nil {
+				inferSig = bindSig
+			}
+			args = inferTypeArgsFromCall(pkg, inferSig, call)
 		}
 		args = substTypes(args, parent)
 		for i := 0; i < tparams.Len() && i < len(args); i++ {
@@ -238,14 +282,8 @@ func (p *Program) substForCall(pkg *packages.Package, call *ast.CallExpr, parent
 		}
 	}
 
-	if rparams := sig.RecvTypeParams(); rparams != nil && rparams.Len() > 0 {
-		var recvArgs []types.Type
-		if sel, ok := fun.(*ast.SelectorExpr); ok {
-			recvArgs = namedTypeArgs(substType(p.typeOf(pkg, sel.X), parent))
-		}
-		if len(recvArgs) == 0 {
-			recvArgs = substTypes(instanceTypeArgs(pkg, fun), parent)
-		}
+	if rparams := bindSig.RecvTypeParams(); rparams != nil && rparams.Len() > 0 {
+		recvArgs := p.recvTypeArgs(pkg, fun, instSig, parent)
 		for i := 0; i < rparams.Len() && i < len(recvArgs); i++ {
 			if recvArgs[i] != nil {
 				subst.m[rparams.At(i)] = recvArgs[i]
@@ -257,6 +295,27 @@ func (p *Program) substForCall(pkg *packages.Package, call *ast.CallExpr, parent
 		return nil
 	}
 	return subst
+}
+
+// recvTypeArgs collects the receiver's type arguments at a method call.
+// Prefer the receiver expression (h in h.JSON) so parent substitutions apply
+// to helper[T] inside a generic method; fall back to the selected method's
+// Recv().Type() (helper[Status] on 1.26 and 1.27, including embedded
+// receivers). Do not use TypesInfo.Instances: that holds a generic
+// function's type args, not the receiver's.
+func (p *Program) recvTypeArgs(pkg *packages.Package, fun ast.Expr, instSig *types.Signature, parent *typeSubst) []types.Type {
+	fun = unwrapInstantiation(fun)
+	if sel, ok := fun.(*ast.SelectorExpr); ok {
+		if args := namedTypeArgs(substType(p.typeOf(pkg, sel.X), parent)); len(args) > 0 {
+			return args
+		}
+	}
+	if instSig != nil && instSig.Recv() != nil {
+		if args := namedTypeArgs(substType(instSig.Recv().Type(), parent)); len(args) > 0 {
+			return args
+		}
+	}
+	return nil
 }
 
 func inferTypeArgsFromCall(pkg *packages.Package, sig *types.Signature, call *ast.CallExpr) []types.Type {

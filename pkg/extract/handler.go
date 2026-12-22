@@ -3488,7 +3488,8 @@ func (p *Program) findFuncDecl(fn *types.Func) (*packages.Package, *ast.FuncDecl
 				if !ok {
 					continue
 				}
-				if obj := pkg.TypesInfo.Defs[fd.Name]; obj == fn {
+				origin := fn.Origin()
+				if obj := pkg.TypesInfo.Defs[fd.Name]; obj == fn || (origin != nil && obj == origin) {
 					return pkg, fd
 				}
 				if fn.Pos().IsValid() && fd.Name.Pos() == fn.Pos() {

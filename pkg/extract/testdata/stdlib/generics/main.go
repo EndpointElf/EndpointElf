@@ -75,6 +75,27 @@ func (h helper[T]) JSON(w http.ResponseWriter, obj T) error {
 	return jsonResponse(w, obj)
 }
 
+func (h *helper[T]) JSONPtr(w http.ResponseWriter, obj T) error {
+	return jsonResponse(w, obj)
+}
+
+func (h helper[T]) Nested(w http.ResponseWriter, obj T) error {
+	inner := helper[T]{}
+	return inner.JSON(w, obj)
+}
+
+// pairHelper has two receiver type params; JSON writes U so a bug that
+// bound only T (or swapped T/U) would emit Status instead of Item.
+type pairHelper[T, U any] struct{}
+
+func (h pairHelper[T, U]) JSON(w http.ResponseWriter, obj U) error {
+	return jsonResponse(w, obj)
+}
+
+type boxed struct {
+	helper[Status]
+}
+
 func writeFail(w http.ResponseWriter, msg string) {
 	w.WriteHeader(http.StatusInternalServerError)
 	_ = json.NewEncoder(w).Encode(errorResponse{Error: msg})
@@ -95,6 +116,10 @@ func main() {
 	mux.HandleFunc("GET /explicit", explicit)
 	mux.HandleFunc("GET /cross", cross)
 	mux.HandleFunc("GET /method", methodRecv)
+	mux.HandleFunc("GET /method-ptr", methodPtr)
+	mux.HandleFunc("GET /method-map", methodMap)
+	mux.HandleFunc("GET /method-nested", methodNested)
+	mux.HandleFunc("GET /method-embed", methodEmbed)
 	mux.HandleFunc("GET /encode", encodeOnly)
 	mux.HandleFunc("GET /inherit", inheritStatus)
 	mux.HandleFunc("GET /healthz", healthz)
@@ -163,6 +188,26 @@ func cross(w http.ResponseWriter, r *http.Request) {
 func methodRecv(w http.ResponseWriter, r *http.Request) {
 	h := helper[Status]{}
 	_ = h.JSON(w, Status{State: "method"})
+}
+
+func methodPtr(w http.ResponseWriter, r *http.Request) {
+	h := helper[Item]{}
+	_ = h.JSONPtr(w, Item{Name: "ptr"})
+}
+
+func methodMap(w http.ResponseWriter, r *http.Request) {
+	h := pairHelper[Status, Item]{}
+	_ = h.JSON(w, Item{Name: "mapped"})
+}
+
+func methodNested(w http.ResponseWriter, r *http.Request) {
+	h := helper[Status]{}
+	_ = h.Nested(w, Status{State: "nested"})
+}
+
+func methodEmbed(w http.ResponseWriter, r *http.Request) {
+	b := boxed{}
+	_ = b.JSON(w, Status{State: "embed"})
 }
 
 func encodeOnly(w http.ResponseWriter, r *http.Request) {

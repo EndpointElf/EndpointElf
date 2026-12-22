@@ -154,12 +154,55 @@ func TestExtract_GenericResponseHelpers_ExplicitAndCrossPackage(t *testing.T) {
 	method := responseByStatus(got["GET /method"], http.StatusOK)
 	require.NotNil(t, method)
 	require.NotNil(t, method.Body)
+	require.NotNil(t, method.Body.Schema)
 	require.Equal(t, "Status", method.Body.Schema.Ref)
+	require.True(t, hasProp(spec.Schemas["Status"], "state"))
+	methodBad := responseByStatus(got["GET /method"], http.StatusBadRequest)
+	require.NotNil(t, methodBad)
+	require.NotNil(t, methodBad.Body)
+	require.NotNil(t, methodBad.Body.Schema)
+	require.Equal(t, "errorResponse", methodBad.Body.Schema.Ref)
 
 	enc := responseByStatus(got["GET /encode"], http.StatusOK)
 	require.NotNil(t, enc)
 	require.NotNil(t, enc.Body)
 	require.Equal(t, "Item", enc.Body.Schema.Ref)
+}
+
+func TestExtract_GenericResponseHelpers_MethodReceivers(t *testing.T) {
+	spec := mustExtract(t, "stdlib/generics", extract.Options{Engine: "stdlib"})
+	got := indexRoutes(spec)
+
+	ptr := responseByStatus(got["GET /method-ptr"], http.StatusOK)
+	require.NotNil(t, ptr)
+	require.NotNil(t, ptr.Body)
+	require.NotNil(t, ptr.Body.Schema)
+	require.Equal(t, "Item", ptr.Body.Schema.Ref)
+	require.True(t, hasProp(spec.Schemas["Item"], "name"))
+	ptrBad := responseByStatus(got["GET /method-ptr"], http.StatusBadRequest)
+	require.NotNil(t, ptrBad)
+	require.NotNil(t, ptrBad.Body)
+	require.NotNil(t, ptrBad.Body.Schema)
+	require.Equal(t, "errorResponse", ptrBad.Body.Schema.Ref)
+
+	// pairHelper[Status, Item].JSON writes U; a T-only bind would emit Status.
+	mapped := responseByStatus(got["GET /method-map"], http.StatusOK)
+	require.NotNil(t, mapped)
+	require.NotNil(t, mapped.Body)
+	require.NotNil(t, mapped.Body.Schema)
+	require.Equal(t, "Item", mapped.Body.Schema.Ref)
+
+	nested := responseByStatus(got["GET /method-nested"], http.StatusOK)
+	require.NotNil(t, nested)
+	require.NotNil(t, nested.Body)
+	require.NotNil(t, nested.Body.Schema)
+	require.Equal(t, "Status", nested.Body.Schema.Ref)
+
+	embed := responseByStatus(got["GET /method-embed"], http.StatusOK)
+	require.NotNil(t, embed)
+	require.NotNil(t, embed.Body)
+	require.NotNil(t, embed.Body.Schema)
+	require.Equal(t, "Status", embed.Body.Schema.Ref)
 }
 
 func TestExtract_GenericResponseHelpers_ActiveStatusPropagation(t *testing.T) {
