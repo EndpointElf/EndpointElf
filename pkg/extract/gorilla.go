@@ -543,12 +543,17 @@ func (p *Program) routerIDsOf(pkg *packages.Package, expr ast.Expr) []string {
 }
 
 func (p *Program) applyRouterMiddleware(routerID string, info handlerInfo, schemas map[string]*Schema) handlerInfo {
-	return p.applyRouterMiddlewareAt(routerID, info, schemas, token.NoPos)
+	return p.applyRouterMiddlewareAt(routerID, info, schemas, token.NoPos, "")
 }
 
-func (p *Program) applyRouterMiddlewareAt(routerID string, info handlerInfo, schemas map[string]*Schema, routePos token.Pos) handlerInfo {
+func (p *Program) applyRouterMiddlewareAt(routerID string, info handlerInfo, schemas map[string]*Schema, routePos token.Pos, filterMethod string) handlerInfo {
+	mwInfo := p.inspectRouterMiddlewareAt(routerID, schemas, routePos, filterMethod, methodKnow{})
+	return overlayHandlerInfo(mwInfo, info, schemas)
+}
+
+func (p *Program) routerMiddlewareChain(routerID string) []gorillaMW {
 	if routerID == "" || p.routerUses == nil {
-		return info
+		return nil
 	}
 	var ids []string
 	seenRouter := map[string]bool{}
@@ -560,7 +565,11 @@ func (p *Program) applyRouterMiddlewareAt(routerID string, info handlerInfo, sch
 	for i := len(ids) - 1; i >= 0; i-- {
 		chain = append(chain, p.routerUses[ids[i]]...)
 	}
-	return p.applyMiddlewareChain(chain, info, schemas, routePos)
+	return chain
+}
+
+func (p *Program) inspectRouterMiddlewareAt(routerID string, schemas map[string]*Schema, routePos token.Pos, filterMethod string, incoming methodKnow) handlerInfo {
+	return p.inspectMiddlewareChain(p.routerMiddlewareChain(routerID), schemas, routePos, filterMethod, incoming)
 }
 
 // applyChiMiddleware applies chi mux Use/With middleware. Chi builds
@@ -579,16 +588,23 @@ func (p *Program) applyChiMiddleware(ids []string, info handlerInfo, schemas map
 		seenRouter[id] = true
 		chain = append(chain, p.routerUses[id]...)
 	}
-	return p.applyMiddlewareChain(chain, info, schemas, token.NoPos)
+	return p.applyMiddlewareChain(chain, info, schemas, token.NoPos, "")
 }
 
-func (p *Program) applyMiddlewareChain(chain []gorillaMW, info handlerInfo, schemas map[string]*Schema, routePos token.Pos) handlerInfo {
+func (p *Program) applyMiddlewareChain(chain []gorillaMW, info handlerInfo, schemas map[string]*Schema, routePos token.Pos, filterMethod string) handlerInfo {
+	mwInfo := p.inspectMiddlewareChain(chain, schemas, routePos, filterMethod, methodKnow{})
+	return overlayHandlerInfo(mwInfo, info, schemas)
+}
+
+func (p *Program) inspectMiddlewareChain(chain []gorillaMW, schemas map[string]*Schema, routePos token.Pos, filterMethod string, incoming methodKnow) handlerInfo {
+	var mwInfo handlerInfo
+	mwInfo.methodOut = incoming
 	if len(chain) == 0 {
-		return info
+		return mwInfo
 	}
 
 	seenMW := map[string]bool{}
-	var mwInfo handlerInfo
+	method := incoming
 	for _, mw := range chain {
 		if !p.middlewareAppliesAt(mw, routePos) {
 			continue
@@ -598,18 +614,25 @@ func (p *Program) applyMiddlewareChain(chain []gorillaMW, info handlerInfo, sche
 			continue
 		}
 		seenMW[key] = true
-		got := p.inspectHandlerRaw(mw.pkg, mw.expr, schemas)
+		got := p.inspectHandlerRawFilterIn(mw.pkg, mw.expr, schemas, filterMethod, method)
 		mwInfo.params = mergeParams(mwInfo.params, got.params)
 		mwInfo.responses = mergeResponses(mwInfo.responses, got.responses, schemas)
 		if mwInfo.body == nil {
 			mwInfo.body = got.body
 		}
+		if filterMethod != "" {
+			method = got.methodOut
+			mwInfo.methodOut = method
+		}
 	}
+	return mwInfo
+}
 
-	info.params = mergeParams(mwInfo.params, info.params)
-	info.responses = mergeResponses(mwInfo.responses, info.responses, schemas)
+func overlayHandlerInfo(mw, info handlerInfo, schemas map[string]*Schema) handlerInfo {
+	info.params = mergeParams(mw.params, info.params)
+	info.responses = mergeResponses(mw.responses, info.responses, schemas)
 	if info.body == nil {
-		info.body = mwInfo.body
+		info.body = mw.body
 	}
 	return info
 }

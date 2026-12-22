@@ -252,5 +252,6 @@ func TestGuessContentType(t *testing.T) {
 func TestNormalizeContentType(t *testing.T) {
 	t.Parallel()
 	require.Equal(t, "application/json", normalizeContentType("application/json; charset=utf-8"))
+	require.Equal(t, "text/plain", normalizeContentType("text/plain; charset=utf-8"))
 	require.Equal(t, "text/plain", normalizeContentType("Text/Plain"))
 }
