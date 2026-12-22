@@ -7,6 +7,15 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestEscapeJSONPointerToken(t *testing.T) {
+	require.Equal(t, "~1files~1{id}", escapeJSONPointerToken("/files/{id}"))
+	require.Equal(t, "~1files~1{id}~1contents", escapeJSONPointerToken("/files/{id}/contents"))
+	require.Equal(t, "tilde~0name", escapeJSONPointerToken("tilde~name"))
+	require.Equal(t, "~0~1slash", escapeJSONPointerToken("~/slash"))
+	round := unescapeJSONPointerToken(escapeJSONPointerToken("/files/{id}/a~b"))
+	require.Equal(t, "/files/{id}/a~b", round)
+}
+
 func TestSchemaNameFromRef(t *testing.T) {
 	require.Equal(t, "Envelope", schemaNameFromRef("#/components/schemas/Envelope"))
 	require.Equal(t, "Envelope", schemaNameFromRef("#/components/schemas/Envelope/properties/item"))

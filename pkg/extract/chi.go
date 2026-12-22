@@ -49,6 +49,7 @@ func (p *Program) detectChi(schemas map[string]*Schema) []Route {
 			})
 		}
 	}
+	routes = append(routes, p.wrapperChiRoutes(schemas, byChild)...)
 	engine := strings.ToLower(strings.TrimSpace(p.opts.Engine))
 	if engine == "chi" {
 		routes = append(routes, p.stdlibRoutesOnChiMounts(schemas, byChild)...)
@@ -173,7 +174,9 @@ func (p *Program) routesFromChiCall(pkg *packages.Package, file *ast.File, call 
 	case "Get", "Post", "Put", "Patch", "Delete", "Head", "Options", "Connect", "Trace":
 		relPath, ok = strArg(0)
 		if !ok {
-			p.warnUnresolvedPath(call.Pos(), pathArg(0))
+			if !p.skipUnresolvedWrapperPath(pkg, call.Pos(), pathArg(0)) {
+				p.warnUnresolvedPath(call.Pos(), pathArg(0))
+			}
 			return nil
 		}
 		methods = []string{chiMethodFromName(sc.Name)}
@@ -187,7 +190,9 @@ func (p *Program) routesFromChiCall(pkg *packages.Package, file *ast.File, call 
 		method, mok := p.methodValue(pkg, sc.Args[0])
 		relPath, ok = strArg(1)
 		if !ok {
-			p.warnUnresolvedPath(call.Pos(), pathArg(1))
+			if !p.skipUnresolvedWrapperPath(pkg, call.Pos(), pathArg(1)) {
+				p.warnUnresolvedPath(call.Pos(), pathArg(1))
+			}
 			return nil
 		}
 		if !mok || method == "" {
@@ -201,7 +206,9 @@ func (p *Program) routesFromChiCall(pkg *packages.Package, file *ast.File, call 
 		}
 		relPath, ok = strArg(0)
 		if !ok {
-			p.warnUnresolvedPath(call.Pos(), pathArg(0))
+			if !p.skipUnresolvedWrapperPath(pkg, call.Pos(), pathArg(0)) {
+				p.warnUnresolvedPath(call.Pos(), pathArg(0))
+			}
 			return nil
 		}
 		if method, path, cut := splitChiHandlePattern(relPath); cut {
