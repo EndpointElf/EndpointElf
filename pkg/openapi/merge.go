@@ -150,18 +150,21 @@ func retargetLocalPathRefs(doc *openapi3.T, remaps map[string]string) {
 }
 
 func rewriteLocalPathPointer(ref string, remaps map[string]string) (string, bool) {
-	if ref == "" || !strings.HasPrefix(ref, "#/paths/") {
+	if !strings.HasPrefix(ref, "#") {
 		return ref, false
 	}
-	rest := strings.TrimPrefix(ref, "#/paths/")
-	// Split on "/" first: JSON Pointer separators are never percent-encoded.
-	// RFC 6901 §6 percent-decodes a URI-fragment pointer before ~0/~1.
-	token, suffix, found := strings.Cut(rest, "/")
-	decoded, err := url.PathUnescape(token)
+	// RFC 6901 §6: percent-decode the entire URI fragment before splitting
+	// JSON Pointer tokens. "%2F" is a separator; "~1" is a literal '/' in a token.
+	decoded, err := url.PathUnescape(ref[1:])
 	if err != nil {
-		decoded = token
+		return ref, false
 	}
-	neu, ok := remaps[unescapeJSONPointerToken(decoded)]
+	if !strings.HasPrefix(decoded, "/paths/") {
+		return ref, false
+	}
+	rest := decoded[len("/paths/"):]
+	token, suffix, found := strings.Cut(rest, "/")
+	neu, ok := remaps[unescapeJSONPointerToken(token)]
 	if !ok {
 		return ref, false
 	}
