@@ -18,6 +18,10 @@ type stdlibLeaf struct {
 	mux     string
 	pattern string
 	handler ast.Expr
+	// methods, when non-empty, are HTTP methods taken from a wrapper call
+	// site (variadic ...string, []string, or http.Method* constants). They
+	// override parsePattern and handler-body method detection.
+	methods []string
 }
 
 type stdlibMount struct {
@@ -87,6 +91,7 @@ func (p *Program) detectStdlib(schemas map[string]*Schema) []Route {
 }
 
 func (p *Program) collectStdlibLeavesAndMounts() ([]stdlibLeaf, []stdlibMount) {
+	p.ensureWrappers()
 	var leaves []stdlibLeaf
 	var mounts []stdlibMount
 	for _, pkg := range p.userPackages() {
@@ -102,7 +107,9 @@ func (p *Program) collectStdlibLeavesAndMounts() ([]stdlibLeaf, []stdlibMount) {
 				}
 				pattern, ok := p.resolveRoutePath(pkg, file, sc.Args[0], call.Pos())
 				if !ok {
-					p.warnUnresolvedPath(call.Pos(), sc.Args[0])
+					if !p.skipUnresolvedWrapperPath(pkg, call.Pos(), sc.Args[0]) {
+						p.warnUnresolvedPath(call.Pos(), sc.Args[0])
+					}
 					return true
 				}
 				mux := p.stdlibMuxKey(pkg, call)
@@ -128,6 +135,7 @@ func (p *Program) collectStdlibLeavesAndMounts() ([]stdlibLeaf, []stdlibMount) {
 			})
 		}
 	}
+	leaves = append(leaves, p.wrapperStdlibLeaves()...)
 	return leaves, mounts
 }
 
@@ -191,13 +199,17 @@ func (p *Program) routesFromStdlibLeafPath(l stdlibLeaf, path string, mwIDs []st
 	summary := commentBefore(l.file, l.call.Pos(), p.fset)
 	src := p.position(l.call.Pos())
 
+	allowed := methodList(method)
+	if len(l.methods) > 0 {
+		allowed = append([]string(nil), l.methods...)
+	}
 	if isCatchAllOrPrefix(path) {
 		if expanded := p.expandDispatchRoutes(l.pkg, l.handler, schemas, expandOpts{
 			framework:      FrameworkStdlib,
 			summary:        summary,
 			regSrc:         src,
 			registeredPath: path,
-			allowedMethods: methodList(method),
+			allowedMethods: allowed,
 			stripPrefix:    stripPrefix,
 			applyMW:        applyMW,
 		}); expanded != nil {
@@ -206,7 +218,9 @@ func (p *Program) routesFromStdlibLeafPath(l stdlibLeaf, path string, mwIDs []st
 	}
 
 	methods := []string(nil)
-	if method != "" {
+	if len(l.methods) > 0 {
+		methods = append([]string(nil), l.methods...)
+	} else if method != "" {
 		methods = []string{method}
 	} else if len(info.methods) > 0 {
 		methods = info.methods
