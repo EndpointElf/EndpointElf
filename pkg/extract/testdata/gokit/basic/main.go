@@ -53,11 +53,15 @@ func main() {
 	mux.Handle("GET /nilreq", httptransport.NewServer(nilReqEndpoint, decodeNop, encodeJSON))
 	mux.Handle("GET /errvar", httptransport.NewServer(errVarEndpoint, decodeNop, encodeJSON))
 	mux.Handle("GET /okreassign", httptransport.NewServer(okReassignEndpoint, decodeNop, encodeJSON))
+	mux.Handle("GET /okifreassign", httptransport.NewServer(okIfReassignEndpoint, decodeNop, encodeJSON))
+	mux.Handle("GET /okswitchreassign", httptransport.NewServer(okSwitchReassignEndpoint, decodeNop, encodeJSON))
 	mux.Handle("GET /sameshape", httptransport.NewServer(sameShapeEndpoint, decodeNop, encodeJSON))
 	mux.Handle("GET /diffshape", httptransport.NewServer(diffShapeEndpoint, decodeNop, encodeJSON))
 	mux.Handle("GET /discard", httptransport.NewServer(jsonReaderEndpoint, decodeNop, encodeDiscard))
 	mux.Handle("GET /fieldcopy", httptransport.NewServer(itemEndpoint, decodeNop, encodeFieldCopy))
 	mux.Handle("GET /reflectlog", httptransport.NewServer(itemEndpoint, decodeNop, encodeReflectLog))
+	mux.Handle("GET /rawjsontag", httptransport.NewServer(rawTagEndpoint, decodeNop, encodeRawJSONTag))
+	mux.Handle("GET /dualwrite", httptransport.NewServer(itemEndpoint, decodeNop, encodeDirectOrUnknown))
 	registerReassign(mux)
 	registerHolders(mux)
 	registerPkg(mux)
@@ -224,6 +228,29 @@ func okReassignEndpoint(_ context.Context, request interface{}) (interface{}, er
 	return betaResponse{B: true}, nil
 }
 
+func okIfReassignEndpoint(_ context.Context, request interface{}) (interface{}, error) {
+	s, ok := request.(string)
+	if s == "reset" {
+		ok = false
+	}
+	if !ok {
+		return alphaResponse{A: 1}, nil
+	}
+	return betaResponse{B: true}, nil
+}
+
+func okSwitchReassignEndpoint(_ context.Context, request interface{}) (interface{}, error) {
+	s, ok := request.(string)
+	switch s {
+	case "reset":
+		ok = false
+	}
+	if !ok {
+		return alphaResponse{A: 1}, nil
+	}
+	return betaResponse{B: true}, nil
+}
+
 type sameA struct {
 	Value string `json:"value"`
 }
@@ -372,6 +399,39 @@ func encodeReflectLog(_ context.Context, w http.ResponseWriter, response interfa
 	_ = reflect.TypeOf(response).String()
 	w.Header().Set("Content-Type", "application/json")
 	out := map[string]interface{}{"kind": "log"}
+	return json.NewEncoder(w).Encode(out)
+}
+
+type rawTagResponse struct {
+	Item Item  `json:"item,omitempty"`
+	Err  error `json:"error,omitempty"`
+}
+
+func rawTagEndpoint(_ context.Context, _ interface{}) (interface{}, error) {
+	return rawTagResponse{Item: Item{Name: "x"}}, nil
+}
+
+func encodeRawJSONTag(_ context.Context, w http.ResponseWriter, response interface{}) error {
+	v := reflect.ValueOf(response)
+	if v.Kind() == reflect.Ptr {
+		v = v.Elem()
+	}
+	out := make(map[string]interface{}, v.NumField())
+	for i := 0; i < v.NumField(); i++ {
+		field := v.Type().Field(i)
+		out[field.Tag.Get("json")] = v.Field(i).Interface()
+	}
+	w.Header().Set("Content-Type", "application/json")
+	return json.NewEncoder(w).Encode(out)
+}
+
+func encodeDirectOrUnknown(_ context.Context, w http.ResponseWriter, response interface{}) error {
+	w.Header().Set("Content-Type", "application/json")
+	flag, _ := response.(bool)
+	if flag {
+		return json.NewEncoder(w).Encode(response)
+	}
+	out := map[string]interface{}{"alt": true}
 	return json.NewEncoder(w).Encode(out)
 }
 

@@ -190,6 +190,8 @@ func TestExtract_GoKitEndpointResponseTypes(t *testing.T) {
 	assertAnyOfAlphaBeta(t, spec, got["GET /nilreq"])
 	assertAnyOfAlphaBeta(t, spec, got["GET /errvar"])
 	assertAnyOfAlphaBeta(t, spec, got["GET /okreassign"])
+	assertAnyOfAlphaBeta(t, spec, got["GET /okifreassign"])
+	assertAnyOfAlphaBeta(t, spec, got["GET /okswitchreassign"])
 
 	require.Contains(t, got, "GET /sameshape")
 	same := responseByStatus(got["GET /sameshape"], http.StatusOK)
@@ -247,6 +249,26 @@ func TestExtract_GoKitEndpointResponseTypes(t *testing.T) {
 		require.NotNil(t, rsch)
 		require.False(t, hasProp(rsch, "item"), "TypeOf without a field copy must not overlay the endpoint struct")
 		require.False(t, hasProp(rsch, "error"), "TypeOf without a field copy must not overlay the endpoint struct")
+	}
+
+	require.Contains(t, got, "GET /rawjsontag")
+	rawTag := responseByStatus(got["GET /rawjsontag"], http.StatusOK)
+	require.NotNil(t, rawTag)
+	if rawTag.Body != nil && rawTag.Body.Schema != nil {
+		rawSch := resolveSchema(spec, rawTag.Body.Schema)
+		require.NotNil(t, rawSch)
+		require.False(t, hasProp(rawSch, "item"), "raw Tag.Get(\"json\") of json:\"item,omitempty\" must not overlay endpoint schema")
+		require.False(t, hasProp(rawSch, "error"), "raw Tag.Get(\"json\") of json:\"error,omitempty\" must not overlay endpoint schema")
+	}
+
+	require.Contains(t, got, "GET /dualwrite")
+	dualWrite := responseByStatus(got["GET /dualwrite"], http.StatusOK)
+	require.NotNil(t, dualWrite)
+	if dualWrite.Body != nil && dualWrite.Body.Schema != nil {
+		dwSch := resolveSchema(spec, dualWrite.Body.Schema)
+		require.NotNil(t, dwSch)
+		require.False(t, hasProp(dwSch, "item"), "unknown map write on a 200 path must not overlay the endpoint schema")
+		require.False(t, hasProp(dwSch, "error"), "unknown map write on a 200 path must not overlay the endpoint schema")
 	}
 
 	assertItemSchema(t, spec, got["GET /re-a"])

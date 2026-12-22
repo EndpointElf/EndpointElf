@@ -45,8 +45,9 @@ const (
 )
 
 type encoderWrite struct {
-	kind encoderWriteKind
-	keys []string
+	kind      encoderWriteKind
+	keys      []string
+	errorPath bool
 }
 
 type goKitOverlay struct {
@@ -695,11 +696,11 @@ func (p *Program) walkEndpointStmts(pkg *packages.Package, stmts []ast.Stmt, inE
 				*success = append(*success, t)
 			}
 		case *ast.IfStmt:
-			branchOk := copyOkVars(okVars)
+			postInit := copyOkVars(okVars)
 			if s.Init != nil {
-				p.walkEndpointStmts(pkg, []ast.Stmt{s.Init}, inErr, success, errorPath, branchOk)
+				p.walkEndpointStmts(pkg, []ast.Stmt{s.Init}, inErr, success, errorPath, postInit)
 			}
-			kind := p.condErrorKind(pkg, s.Cond, branchOk)
+			kind := p.condErrorKind(pkg, s.Cond, postInit)
 			bodyErr, elseErr := inErr, inErr
 			if !inErr {
 				if kind > 0 {
@@ -708,14 +709,21 @@ func (p *Program) walkEndpointStmts(pkg *packages.Package, stmts []ast.Stmt, inE
 					elseErr = true
 				}
 			}
+			mergeOkClears(okVars, postInit)
 			if s.Body != nil {
-				p.walkEndpointStmts(pkg, s.Body.List, bodyErr, success, errorPath, copyOkVars(branchOk))
+				bodyOk := copyOkVars(postInit)
+				p.walkEndpointStmts(pkg, s.Body.List, bodyErr, success, errorPath, bodyOk)
+				mergeOkClears(okVars, bodyOk)
 			}
 			switch el := s.Else.(type) {
 			case *ast.BlockStmt:
-				p.walkEndpointStmts(pkg, el.List, elseErr, success, errorPath, copyOkVars(branchOk))
+				elseOk := copyOkVars(postInit)
+				p.walkEndpointStmts(pkg, el.List, elseErr, success, errorPath, elseOk)
+				mergeOkClears(okVars, elseOk)
 			case *ast.IfStmt:
-				p.walkEndpointStmts(pkg, []ast.Stmt{el}, elseErr, success, errorPath, copyOkVars(branchOk))
+				elseOk := copyOkVars(postInit)
+				p.walkEndpointStmts(pkg, []ast.Stmt{el}, elseErr, success, errorPath, elseOk)
+				mergeOkClears(okVars, elseOk)
 			}
 		case *ast.BlockStmt:
 			p.walkEndpointStmts(pkg, s.List, inErr, success, errorPath, okVars)
@@ -735,14 +743,27 @@ func (p *Program) walkEndpointStmts(pkg *packages.Package, stmts []ast.Stmt, inE
 				p.walkEndpointStmts(pkg, s.Body.List, inErr, success, errorPath, okVars)
 			}
 		case *ast.SwitchStmt:
-			p.walkEndpointSwitch(pkg, s.Body, inErr, success, errorPath, okVars)
+			postInit := copyOkVars(okVars)
+			if s.Init != nil {
+				p.walkEndpointStmts(pkg, []ast.Stmt{s.Init}, inErr, success, errorPath, postInit)
+			}
+			mergeOkClears(okVars, postInit)
+			p.walkEndpointSwitch(pkg, s.Body, inErr, success, errorPath, postInit, okVars)
 		case *ast.TypeSwitchStmt:
-			p.walkEndpointSwitch(pkg, s.Body, inErr, success, errorPath, okVars)
+			postInit := copyOkVars(okVars)
+			if s.Init != nil {
+				p.walkEndpointStmts(pkg, []ast.Stmt{s.Init}, inErr, success, errorPath, postInit)
+			}
+			if s.Assign != nil {
+				p.walkEndpointStmts(pkg, []ast.Stmt{s.Assign}, inErr, success, errorPath, postInit)
+			}
+			mergeOkClears(okVars, postInit)
+			p.walkEndpointSwitch(pkg, s.Body, inErr, success, errorPath, postInit, okVars)
 		}
 	}
 }
 
-func (p *Program) walkEndpointSwitch(pkg *packages.Package, body *ast.BlockStmt, inErr bool, success, errorPath *[]types.Type, okVars map[types.Object]bool) {
+func (p *Program) walkEndpointSwitch(pkg *packages.Package, body *ast.BlockStmt, inErr bool, success, errorPath *[]types.Type, caseBase, dst map[types.Object]bool) {
 	if body == nil {
 		return
 	}
@@ -751,7 +772,30 @@ func (p *Program) walkEndpointSwitch(pkg *packages.Package, body *ast.BlockStmt,
 		if !ok {
 			continue
 		}
-		p.walkEndpointStmts(pkg, cc.Body, inErr, success, errorPath, copyOkVars(okVars))
+		ccOk := copyOkVars(caseBase)
+		p.walkEndpointStmts(pkg, cc.Body, inErr, success, errorPath, ccOk)
+		mergeOkClears(dst, ccOk)
+	}
+}
+
+// mergeOkClears drops ok provenance from dst for any variable that src no
+// longer tracks. Branch copies are merged this way so a non-comma-ok
+// reassignment in any if/switch branch (including a taken-or-not if body)
+// is visible after the statement.
+func mergeOkClears(dst, src map[types.Object]bool) {
+	if dst == nil {
+		return
+	}
+	if src == nil {
+		for obj := range dst {
+			delete(dst, obj)
+		}
+		return
+	}
+	for obj := range dst {
+		if !src[obj] {
+			delete(dst, obj)
+		}
 	}
 }
 
@@ -1366,25 +1410,110 @@ func (p *Program) analyzeEncoderWrite(pkg *packages.Package, encoder ast.Expr, b
 		if response == nil {
 			continue
 		}
-		writes = append(writes, p.analyzeEncoderBody(h.pkg, h.body, h.fn, response, 0)...)
+		writes = append(writes, p.analyzeEncoderBody(h.pkg, h.body, h.fn, response, 0, false)...)
 	}
 	return mergeEncoderWrites(writes)
 }
 
-func (p *Program) analyzeEncoderBody(pkg *packages.Package, body *ast.BlockStmt, fn ast.Node, response types.Object, depth int) []encoderWrite {
+func (p *Program) analyzeEncoderBody(pkg *packages.Package, body *ast.BlockStmt, fn ast.Node, response types.Object, depth int, inErr bool) []encoderWrite {
 	if body == nil || response == nil || depth > maxHandlerDepth {
 		return nil
 	}
+	return p.walkEncoderStmts(pkg, body.List, body, fn, response, depth, inErr)
+}
+
+func (p *Program) walkEncoderStmts(pkg *packages.Package, stmts []ast.Stmt, body *ast.BlockStmt, fn ast.Node, response types.Object, depth int, inErr bool) []encoderWrite {
+	if !inErr && p.stmtsHaveNon200WriteHeader(pkg, stmts) {
+		inErr = true
+	}
 	var writes []encoderWrite
-	ast.Inspect(body, func(n ast.Node) bool {
-		if _, isLit := n.(*ast.FuncLit); isLit && n != fn {
+	for _, stmt := range stmts {
+		switch s := stmt.(type) {
+		case *ast.IfStmt:
+			writes = append(writes, p.walkEncoderIf(pkg, s, body, fn, response, depth, inErr)...)
+		case *ast.BlockStmt:
+			writes = append(writes, p.walkEncoderStmts(pkg, s.List, body, fn, response, depth, inErr)...)
+		case *ast.ForStmt:
+			if s.Body != nil {
+				writes = append(writes, p.walkEncoderStmts(pkg, s.Body.List, body, fn, response, depth, inErr)...)
+			}
+		case *ast.RangeStmt:
+			if s.Body != nil {
+				writes = append(writes, p.walkEncoderStmts(pkg, s.Body.List, body, fn, response, depth, inErr)...)
+			}
+		case *ast.SwitchStmt:
+			writes = append(writes, p.walkEncoderSwitch(pkg, s.Body, body, fn, response, depth, inErr)...)
+		case *ast.TypeSwitchStmt:
+			writes = append(writes, p.walkEncoderSwitch(pkg, s.Body, body, fn, response, depth, inErr)...)
+		default:
+			writes = append(writes, p.encoderWritesIn(pkg, s, body, fn, response, depth, inErr)...)
+		}
+	}
+	return writes
+}
+
+func (p *Program) walkEncoderIf(pkg *packages.Package, s *ast.IfStmt, body *ast.BlockStmt, fn ast.Node, response types.Object, depth int, inErr bool) []encoderWrite {
+	if s == nil {
+		return nil
+	}
+	var writes []encoderWrite
+	if s.Init != nil {
+		writes = append(writes, p.encoderWritesIn(pkg, s.Init, body, fn, response, depth, inErr)...)
+	}
+	bodyErr, elseErr := inErr, inErr
+	if !inErr {
+		kind := p.encoderIfErrorKind(pkg, s)
+		if kind > 0 {
+			bodyErr = true
+		} else if kind < 0 {
+			elseErr = true
+		}
+	}
+	if s.Body != nil {
+		writes = append(writes, p.walkEncoderStmts(pkg, s.Body.List, body, fn, response, depth, bodyErr)...)
+	}
+	switch el := s.Else.(type) {
+	case *ast.BlockStmt:
+		writes = append(writes, p.walkEncoderStmts(pkg, el.List, body, fn, response, depth, elseErr)...)
+	case *ast.IfStmt:
+		writes = append(writes, p.walkEncoderIf(pkg, el, body, fn, response, depth, elseErr)...)
+	}
+	return writes
+}
+
+func (p *Program) walkEncoderSwitch(pkg *packages.Package, swBody *ast.BlockStmt, body *ast.BlockStmt, fn ast.Node, response types.Object, depth int, inErr bool) []encoderWrite {
+	if swBody == nil {
+		return nil
+	}
+	var writes []encoderWrite
+	for _, stmt := range swBody.List {
+		cc, ok := stmt.(*ast.CaseClause)
+		if !ok {
+			continue
+		}
+		writes = append(writes, p.walkEncoderStmts(pkg, cc.Body, body, fn, response, depth, inErr)...)
+	}
+	return writes
+}
+
+func (p *Program) encoderWritesIn(pkg *packages.Package, n ast.Node, body *ast.BlockStmt, fn ast.Node, response types.Object, depth int, inErr bool) []encoderWrite {
+	if n == nil {
+		return nil
+	}
+	var writes []encoderWrite
+	ast.Inspect(n, func(node ast.Node) bool {
+		if node == nil {
 			return false
 		}
-		call, ok := n.(*ast.CallExpr)
+		if _, isLit := node.(*ast.FuncLit); isLit && node != fn {
+			return false
+		}
+		call, ok := node.(*ast.CallExpr)
 		if !ok {
 			return true
 		}
 		if w, hit := p.jsonEncodeWrite(pkg, body, call, response); hit {
+			w.errorPath = inErr
 			writes = append(writes, w)
 			return true
 		}
@@ -1392,7 +1521,7 @@ func (p *Program) analyzeEncoderBody(pkg *packages.Package, body *ast.BlockStmt,
 			if callee, ok := fnObj.(*types.Func); ok {
 				if pkg2, decl := p.findFuncDecl(callee); decl != nil && decl.Body != nil && decl != fn {
 					if next := p.responseArgParam(pkg, call, callee, response); next != nil {
-						writes = append(writes, p.analyzeEncoderBody(pkg2, decl.Body, decl, next, depth+1)...)
+						writes = append(writes, p.analyzeEncoderBody(pkg2, decl.Body, decl, next, depth+1, inErr)...)
 					}
 				}
 			}
@@ -1400,6 +1529,85 @@ func (p *Program) analyzeEncoderBody(pkg *packages.Package, body *ast.BlockStmt,
 		return true
 	})
 	return writes
+}
+
+func (p *Program) encoderIfErrorKind(pkg *packages.Package, s *ast.IfStmt) int {
+	if s == nil {
+		return 0
+	}
+	okVars := map[types.Object]bool{}
+	if s.Init != nil {
+		switch init := s.Init.(type) {
+		case *ast.AssignStmt:
+			p.recordCommaOk(pkg, init, okVars)
+		case *ast.DeclStmt:
+			p.recordCommaOkDecl(pkg, init, okVars)
+		}
+	}
+	return p.encoderCondKind(pkg, s.Cond, okVars)
+}
+
+func (p *Program) encoderCondKind(pkg *packages.Package, expr ast.Expr, okVars map[types.Object]bool) int {
+	expr = unparen(expr)
+	if k := p.condErrorKind(pkg, expr, okVars); k != 0 {
+		return k
+	}
+	bin, ok := expr.(*ast.BinaryExpr)
+	if !ok {
+		return 0
+	}
+	if bin.Op != token.LAND {
+		return 0
+	}
+	l := p.encoderCondKind(pkg, bin.X, okVars)
+	r := p.encoderCondKind(pkg, bin.Y, okVars)
+	if l > 0 || r > 0 {
+		return 1
+	}
+	if l < 0 && r < 0 {
+		return -1
+	}
+	return 0
+}
+
+func (p *Program) stmtsHaveNon200WriteHeader(pkg *packages.Package, stmts []ast.Stmt) bool {
+	for _, stmt := range stmts {
+		switch stmt.(type) {
+		case *ast.IfStmt, *ast.SwitchStmt, *ast.TypeSwitchStmt, *ast.ForStmt, *ast.RangeStmt, *ast.BlockStmt:
+			continue
+		}
+		if p.stmtHasNon200WriteHeader(pkg, stmt) {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *Program) stmtHasNon200WriteHeader(pkg *packages.Package, stmt ast.Stmt) bool {
+	if stmt == nil {
+		return false
+	}
+	found := false
+	ast.Inspect(stmt, func(n ast.Node) bool {
+		if _, isLit := n.(*ast.FuncLit); isLit {
+			return false
+		}
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		sc := p.resolveCall(pkg, call)
+		if sc.Name != "WriteHeader" || len(call.Args) != 1 {
+			return true
+		}
+		code, ok := p.intValue(pkg, call.Args[0])
+		if ok && code != http.StatusOK {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
 }
 
 func (p *Program) responseArgParam(pkg *packages.Package, call *ast.CallExpr, fn *types.Func, response types.Object) types.Object {
@@ -1435,14 +1643,9 @@ func (p *Program) jsonEncodeWrite(pkg *packages.Package, body *ast.BlockStmt, ca
 	}
 	keys := p.mapWrapKeys(pkg, body, mapObj, response)
 	fieldCopy := p.mapIsReflectFieldCopy(pkg, body, response)
-	preserving := fieldCopy && p.reflectFieldCopyPreservesJSONNames(pkg, body)
 	switch {
 	case len(keys) > 0 && !fieldCopy:
 		return encoderWrite{kind: encodeWrapped, keys: keys}, true
-	case preserving && len(keys) == 0:
-		return encoderWrite{kind: encodeDirect}, true
-	case len(keys) > 0 && fieldCopy:
-		return encoderWrite{kind: encodeUnknown}, true
 	default:
 		return encoderWrite{kind: encodeUnknown}, true
 	}
@@ -1596,113 +1799,26 @@ func (p *Program) mapIsReflectFieldCopy(pkg *packages.Package, body *ast.BlockSt
 	return hasValueOf && hasNumField
 }
 
-// reflectFieldCopyPreservesJSONNames reports whether a reflect field-copy
-// writes JSON object keys that match encoding/json field names. Copies that
-// use StructField.Name (Go names) do not, unless every exported field's JSON
-// name equals its Go name — which we do not assume.
-func (p *Program) reflectFieldCopyPreservesJSONNames(pkg *packages.Package, body *ast.BlockStmt) bool {
-	if body == nil || pkg == nil {
-		return false
-	}
-	usesGoNameKey := false
-	usesJSONTagKey := false
-	ast.Inspect(body, func(n ast.Node) bool {
-		assign, ok := n.(*ast.AssignStmt)
-		if !ok {
-			return true
-		}
-		for _, lhs := range assign.Lhs {
-			idx, ok := unparen(lhs).(*ast.IndexExpr)
-			if !ok {
-				continue
-			}
-			if p.exprFromReflectStructFieldName(pkg, idx.Index) {
-				usesGoNameKey = true
-			}
-			if p.exprFromJSONTagLookup(pkg, idx.Index) {
-				usesJSONTagKey = true
-			}
-		}
-		return true
-	})
-	return usesJSONTagKey && !usesGoNameKey
-}
-
-func (p *Program) exprFromReflectStructFieldName(pkg *packages.Package, expr ast.Expr) bool {
-	expr = unparen(expr)
-	if p.isReflectStructFieldName(pkg, expr) {
-		return true
-	}
-	return p.assignedFrom(pkg, expr, p.isReflectStructFieldName)
-}
-
-func (p *Program) isReflectStructFieldName(pkg *packages.Package, expr ast.Expr) bool {
-	sel, ok := unparen(expr).(*ast.SelectorExpr)
-	if !ok || sel.Sel == nil || sel.Sel.Name != "Name" {
-		return false
-	}
-	t := p.typeOf(pkg, sel.X)
-	return typePkgPath(t) == pkgReflect && typeName(t) == "StructField"
-}
-
-func (p *Program) exprFromJSONTagLookup(pkg *packages.Package, expr ast.Expr) bool {
-	expr = unparen(expr)
-	if p.isJSONTagLookup(pkg, expr) {
-		return true
-	}
-	return p.assignedFrom(pkg, expr, p.isJSONTagLookup)
-}
-
-func (p *Program) isJSONTagLookup(pkg *packages.Package, expr ast.Expr) bool {
-	expr = unparen(expr)
-	call, ok := expr.(*ast.CallExpr)
-	if !ok {
-		return false
-	}
-	sel, ok := call.Fun.(*ast.SelectorExpr)
-	if !ok || sel.Sel == nil || sel.Sel.Name != "Get" {
-		return false
-	}
-	tagSel, ok := unparen(sel.X).(*ast.SelectorExpr)
-	if !ok || tagSel.Sel == nil || tagSel.Sel.Name != "Tag" {
-		return false
-	}
-	if len(call.Args) == 0 {
-		return false
-	}
-	s, ok := p.stringValue(pkg, call.Args[0])
-	return ok && s == "json"
-}
-
-func (p *Program) assignedFrom(pkg *packages.Package, expr ast.Expr, pred func(*packages.Package, ast.Expr) bool) bool {
-	if pkg == nil || pkg.TypesInfo == nil || expr == nil || pred == nil {
-		return false
-	}
-	id, ok := unparen(expr).(*ast.Ident)
-	if !ok {
-		return false
-	}
-	obj := pkg.TypesInfo.ObjectOf(id)
-	if obj == nil {
-		return false
-	}
-	init := p.findObjAssign(pkg, obj, id)
-	if init == nil {
-		return false
-	}
-	return pred(pkg, init)
-}
-
 func mergeEncoderWrites(writes []encoderWrite) encoderWrite {
-	// encodeUnknown writes (unproven map encodes, error-path field copies)
-	// must not discard a proven Encode(response) success path. moov-io/ach
-	// json-encodes the response on success and only field-copies on errors.
+	// Unknown writes on a possible 200 path keep the conservative
+	// encoder-derived schema. Unknown writes that are only reachable on an
+	// encoder error path (errorer assertion / err != nil, or a non-200
+	// WriteHeader in the same branch) must not discard Encode(response) on
+	// success — moov-io/ach json-encodes the response on 200 and only
+	// field-copies inside its error branch.
 	var known []encoderWrite
+	unknown200 := false
 	for _, w := range writes {
 		if w.kind == encodeUnknown {
+			if !w.errorPath {
+				unknown200 = true
+			}
 			continue
 		}
 		known = append(known, w)
+	}
+	if unknown200 {
+		return encoderWrite{kind: encodeUnknown}
 	}
 	if len(known) == 0 {
 		return encoderWrite{kind: encodeUnknown}
