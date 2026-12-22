@@ -534,6 +534,18 @@ func toOpenAPISchema(s *extract.Schema) *openapi3.Schema {
 			Schema: schemaRef(s.Additional),
 		}
 	}
+	if len(s.OneOf) > 0 {
+		out.OneOf = make(openapi3.SchemaRefs, 0, len(s.OneOf))
+		for _, o := range s.OneOf {
+			out.OneOf = append(out.OneOf, schemaRef(o))
+		}
+	}
+	if len(s.AnyOf) > 0 {
+		out.AnyOf = make(openapi3.SchemaRefs, 0, len(s.AnyOf))
+		for _, o := range s.AnyOf {
+			out.AnyOf = append(out.AnyOf, schemaRef(o))
+		}
+	}
 	return out
 }
 

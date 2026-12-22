@@ -47,6 +47,7 @@ func (p *Program) detectGorilla(schemas map[string]*Schema) []Route {
 		}
 		routes = append(routes, p.routesFromGorillaCall(c.pkg, c.file, c.call, schemas)...)
 	}
+	routes = append(routes, p.wrapperGorillaRoutes(schemas)...)
 	return routes
 }
 
@@ -178,7 +179,9 @@ func (p *Program) routesFromGorillaCall(pkg *packages.Package, file *ast.File, c
 		return nil
 	}
 	if !chain.pathOK {
-		p.warnUnresolvedPath(call.Pos(), chain.pathExpr)
+		if !p.skipUnresolvedWrapperPath(pkg, call.Pos(), chain.pathExpr) {
+			p.warnUnresolvedPath(call.Pos(), chain.pathExpr)
+		}
 		return nil
 	}
 

@@ -1772,6 +1772,329 @@ func TestWrite_UnrepresentableIntegerEnumErrors(t *testing.T) {
 		require.Error(t, statErr)
 		require.True(t, os.IsNotExist(statErr))
 	})
+
+	hugeParam := &openapi3.Parameter{
+		Name: "n",
+		In:   openapi3.ParameterInQuery,
+		Schema: &openapi3.SchemaRef{
+			Value: &openapi3.Schema{
+				Type: &openapi3.Types{"number"},
+				Enum: []any{huge},
+			},
+		},
+	}
+	okOp := func(id string) *openapi3.Operation {
+		desc := "OK"
+		return &openapi3.Operation{
+			OperationID: id,
+			Responses: openapi3.NewResponses(openapi3.WithStatus(200, &openapi3.ResponseRef{
+				Value: &openapi3.Response{Description: &desc},
+			})),
+		}
+	}
+	callbackWithHugeParam := func() *openapi3.Callback {
+		return openapi3.NewCallback(openapi3.WithCallback("{$url}", &openapi3.PathItem{
+			Post: &openapi3.Operation{
+				OperationID: "cb",
+				Parameters:  openapi3.Parameters{{Value: hugeParam}},
+				Responses: openapi3.NewResponses(openapi3.WithStatus(200, &openapi3.ResponseRef{
+					Value: &openapi3.Response{Description: strPtr("ok")},
+				})),
+			},
+		}))
+	}
+
+	t.Run("component callback parameter schema", func(t *testing.T) {
+		doc := emptyDocument()
+		doc.Paths.Set("/x", &openapi3.PathItem{Get: okOp("getX")})
+		doc.Components.Callbacks = openapi3.Callbacks{
+			"OnEvent": {Value: callbackWithHugeParam()},
+		}
+		_, err := MarshalYAML(doc)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), string(huge))
+		require.Contains(t, err.Error(), "YAML")
+	})
+
+	t.Run("inline operation callback parameter schema", func(t *testing.T) {
+		doc := emptyDocument()
+		op := okOp("getX")
+		op.Callbacks = openapi3.Callbacks{
+			"OnEvent": {Value: callbackWithHugeParam()},
+		}
+		doc.Paths.Set("/x", &openapi3.PathItem{Get: op})
+		_, err := MarshalYAML(doc)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), string(huge))
+		require.Contains(t, err.Error(), "YAML")
+	})
+
+	t.Run("callback path item ref ignores cached unrepresentable enum", func(t *testing.T) {
+		item := &openapi3.PathItem{
+			Ref: "#/paths/~1x",
+			Get: &openapi3.Operation{
+				OperationID: "cached",
+				Parameters:  openapi3.Parameters{{Value: hugeParam}},
+				Responses: openapi3.NewResponses(openapi3.WithStatus(200, &openapi3.ResponseRef{
+					Value: &openapi3.Response{Description: strPtr("ok")},
+				})),
+			},
+		}
+		doc := emptyDocument()
+		op := okOp("getX")
+		op.Callbacks = openapi3.Callbacks{
+			"OnEvent": {Value: openapi3.NewCallback(openapi3.WithCallback("{$url}", item))},
+		}
+		doc.Paths.Set("/x", &openapi3.PathItem{Get: op})
+		raw, err := MarshalYAML(doc)
+		require.NoError(t, err)
+		text := string(raw)
+		require.Contains(t, text, "$ref:")
+		require.NotContains(t, text, string(huge))
+	})
+}
+
+func TestConvert_OperationAndNestedCallbacks(t *testing.T) {
+	callbackSchema := func(t *testing.T, op *openapi3.Operation, expr string) *openapi3.Schema {
+		t.Helper()
+		require.NotNil(t, op)
+		item := op.Callbacks["onEvent"].Value.Value(expr)
+		require.NotNil(t, item)
+		require.NotNil(t, item.Post)
+		require.NotNil(t, item.Post.RequestBody)
+		mt := item.Post.RequestBody.Value.Content["application/json"]
+		require.NotNil(t, mt)
+		require.NotNil(t, mt.Schema)
+		require.NotNil(t, mt.Schema.Value)
+		return mt.Schema.Value
+	}
+	nestedSchema := func(t *testing.T, op *openapi3.Operation, expr, nestedExpr string) *openapi3.Schema {
+		t.Helper()
+		item := op.Callbacks["onEvent"].Value.Value(expr)
+		return callbackSchema(t, item.Post, nestedExpr)
+	}
+
+	t.Run("3.0 nullable to 3.1.1", func(t *testing.T) {
+		const src = `
+openapi: 3.0.3
+info:
+  title: Hooks
+  version: 1.0.0
+paths:
+  /hook:
+    post:
+      operationId: hook
+      callbacks:
+        onEvent:
+          '{$request.body#/url}':
+            post:
+              operationId: onEventCb
+              requestBody:
+                content:
+                  application/json:
+                    schema:
+                      type: string
+                      nullable: true
+              callbacks:
+                onEvent:
+                  '{$request.body#/nested}':
+                    post:
+                      operationId: nestedCb
+                      requestBody:
+                        content:
+                          application/json:
+                            schema:
+                              type: integer
+                              nullable: true
+                      responses:
+                        '200':
+                          description: ok
+              responses:
+                '200':
+                  description: ok
+      responses:
+        '200':
+          description: ok
+components:
+  callbacks:
+    OnEvent:
+      '{$request.body#/url}':
+        post:
+          operationId: componentCb
+          requestBody:
+            content:
+              application/json:
+                schema:
+                  type: boolean
+                  nullable: true
+          callbacks:
+            onEvent:
+              '{$request.body#/nested}':
+                post:
+                  operationId: componentNestedCb
+                  requestBody:
+                    content:
+                      application/json:
+                        schema:
+                          type: number
+                          nullable: true
+                  responses:
+                    '200':
+                      description: ok
+          responses:
+            '200':
+              description: ok
+`
+		doc, err := openapi3.NewLoader().LoadFromData([]byte(src))
+		require.NoError(t, err)
+		require.NoError(t, doc.Validate(context.Background()))
+
+		got := convertDocument(doc, Version311)
+		require.Equal(t, Version311, got.OpenAPI)
+		inline := callbackSchema(t, got.Paths.Value("/hook").Post, "{$request.body#/url}")
+		require.False(t, inline.Nullable)
+		require.Equal(t, []string{"string", openapi3.TypeNull}, inline.Type.Slice())
+		nested := nestedSchema(t, got.Paths.Value("/hook").Post, "{$request.body#/url}", "{$request.body#/nested}")
+		require.False(t, nested.Nullable)
+		require.Equal(t, []string{"integer", openapi3.TypeNull}, nested.Type.Slice())
+
+		compCB := &openapi3.Operation{Callbacks: openapi3.Callbacks{"onEvent": got.Components.Callbacks["OnEvent"]}}
+		comp := callbackSchema(t, compCB, "{$request.body#/url}")
+		require.False(t, comp.Nullable)
+		require.Equal(t, []string{"boolean", openapi3.TypeNull}, comp.Type.Slice())
+		compNested := nestedSchema(t, compCB, "{$request.body#/url}", "{$request.body#/nested}")
+		require.False(t, compNested.Nullable)
+		require.Equal(t, []string{"number", openapi3.TypeNull}, compNested.Type.Slice())
+
+		raw, err := MarshalYAML(got)
+		require.NoError(t, err)
+		text := string(raw)
+		require.Contains(t, text, "openapi: 3.1.1")
+		require.NotContains(t, text, "nullable:")
+		loaded, err := openapi3.NewLoader().LoadFromData(raw)
+		require.NoError(t, err)
+		require.NoError(t, loaded.Validate(context.Background()))
+		loadedInline := callbackSchema(t, loaded.Paths.Value("/hook").Post, "{$request.body#/url}")
+		require.Equal(t, []string{"string", openapi3.TypeNull}, loadedInline.Type.Slice())
+		loadedNested := nestedSchema(t, loaded.Paths.Value("/hook").Post, "{$request.body#/url}", "{$request.body#/nested}")
+		require.Equal(t, []string{"integer", openapi3.TypeNull}, loadedNested.Type.Slice())
+	})
+
+	t.Run("3.1 type array to 3.0.3", func(t *testing.T) {
+		const src = `
+openapi: 3.1.1
+info:
+  title: Hooks
+  version: 1.0.0
+paths:
+  /hook:
+    post:
+      operationId: hook
+      callbacks:
+        onEvent:
+          '{$request.body#/url}':
+            post:
+              operationId: onEventCb
+              requestBody:
+                content:
+                  application/json:
+                    schema:
+                      type:
+                        - string
+                        - "null"
+              callbacks:
+                onEvent:
+                  '{$request.body#/nested}':
+                    post:
+                      operationId: nestedCb
+                      requestBody:
+                        content:
+                          application/json:
+                            schema:
+                              type:
+                                - integer
+                                - "null"
+                      responses:
+                        '200':
+                          description: ok
+              responses:
+                '200':
+                  description: ok
+      responses:
+        '200':
+          description: ok
+components:
+  callbacks:
+    OnEvent:
+      '{$request.body#/url}':
+        post:
+          operationId: componentCb
+          requestBody:
+            content:
+              application/json:
+                schema:
+                  type:
+                    - boolean
+                    - "null"
+          callbacks:
+            onEvent:
+              '{$request.body#/nested}':
+                post:
+                  operationId: componentNestedCb
+                  requestBody:
+                    content:
+                      application/json:
+                        schema:
+                          type:
+                            - number
+                            - "null"
+                  responses:
+                    '200':
+                      description: ok
+          responses:
+            '200':
+              description: ok
+`
+		doc, err := openapi3.NewLoader().LoadFromData([]byte(src))
+		require.NoError(t, err)
+		require.NoError(t, doc.Validate(context.Background()))
+
+		got := convertDocument(doc, Version303)
+		require.Equal(t, Version303, got.OpenAPI)
+		inline := callbackSchema(t, got.Paths.Value("/hook").Post, "{$request.body#/url}")
+		requireValidOpenAPI30Types(t, inline)
+		require.True(t, inline.Type.Is("string"))
+		require.True(t, inline.Nullable)
+		nested := nestedSchema(t, got.Paths.Value("/hook").Post, "{$request.body#/url}", "{$request.body#/nested}")
+		requireValidOpenAPI30Types(t, nested)
+		require.True(t, nested.Type.Is("integer"))
+		require.True(t, nested.Nullable)
+
+		compCB := &openapi3.Operation{Callbacks: openapi3.Callbacks{"onEvent": got.Components.Callbacks["OnEvent"]}}
+		comp := callbackSchema(t, compCB, "{$request.body#/url}")
+		requireValidOpenAPI30Types(t, comp)
+		require.True(t, comp.Type.Is("boolean"))
+		require.True(t, comp.Nullable)
+		compNested := nestedSchema(t, compCB, "{$request.body#/url}", "{$request.body#/nested}")
+		requireValidOpenAPI30Types(t, compNested)
+		require.True(t, compNested.Type.Is("number"))
+		require.True(t, compNested.Nullable)
+
+		raw, err := MarshalYAML(got)
+		require.NoError(t, err)
+		text := string(raw)
+		require.Contains(t, text, "openapi: 3.0.3")
+		require.Contains(t, text, "nullable: true")
+		loaded, err := openapi3.NewLoader().LoadFromData(raw)
+		require.NoError(t, err)
+		require.NoError(t, loaded.Validate(context.Background()))
+		loadedInline := callbackSchema(t, loaded.Paths.Value("/hook").Post, "{$request.body#/url}")
+		require.True(t, loadedInline.Type.Is("string"))
+		require.True(t, loadedInline.Nullable)
+		loadedNested := nestedSchema(t, loaded.Paths.Value("/hook").Post, "{$request.body#/url}", "{$request.body#/nested}")
+		require.True(t, loadedNested.Type.Is("integer"))
+		require.True(t, loadedNested.Nullable)
+	})
 }
 
 func TestConvert_TypedNullableNotKeepsBindingOnNull31(t *testing.T) {

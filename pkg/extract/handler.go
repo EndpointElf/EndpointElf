@@ -58,6 +58,7 @@ func (p *Program) inspectHandlerRawFilter(pkg *packages.Package, expr ast.Expr, 
 			info.unknownStatus = true
 		}
 	}
+	p.applyGoKitEndpointResponses(pkg, expr, &info, schemas)
 	return info
 }
 
