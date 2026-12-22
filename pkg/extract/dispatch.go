@@ -206,7 +206,7 @@ func (p *Program) expandDispatchRoutes(pkg *packages.Package, handler ast.Expr, 
 		for _, r := range rs {
 			key := r.Method + "\x00" + r.Path
 			if i, ok := seen[key]; ok {
-				routes[i] = mergeRoute(routes[i], r)
+				routes[i] = mergeRoute(routes[i], r, schemas)
 				continue
 			}
 			seen[key] = len(routes)
