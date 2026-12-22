@@ -491,6 +491,29 @@ func TestExtract_GoKitErrorReviewFixes(t *testing.T) {
 
 	require.Contains(t, got, "GET /enc-if-init")
 	assertAltBody502(t, got["GET /enc-if-init"])
+
+	require.Contains(t, got, "GET /enc-else-return")
+	elseRet := got["GET /enc-else-return"]
+	else404 := responseByStatus(elseRet, http.StatusNotFound)
+	require.NotNil(t, else404)
+	require.NotNil(t, else404.Body)
+	else404Sch := resolveSchema(spec, else404.Body.Schema)
+	require.True(t, hasProp(else404Sch, "message"), "404 body should keep the fall-through message schema")
+	require.False(t, hasProp(else404Sch, "error"), "404 must not inherit the returning else error schema")
+	else500 := responseByStatus(elseRet, http.StatusInternalServerError)
+	require.NotNil(t, else500)
+	require.NotNil(t, else500.Body)
+	else500Sch := resolveSchema(spec, else500.Body.Schema)
+	require.True(t, hasProp(else500Sch, "error"), "500 body should keep the else error schema")
+	require.False(t, hasProp(else500Sch, "message"), "500 must not inherit the fall-through message schema")
+
+	require.Contains(t, got, "GET /enc-cond-clear")
+	condClear := got["GET /enc-cond-clear"]
+	assertItemSchema(t, spec, condClear)
+	assertJSONErrorStatuses(t, spec, condClear, http.StatusBadRequest, http.StatusInternalServerError)
+
+	require.Contains(t, got, "GET /enc-repair-unpaired")
+	assertJSONErrorStatuses(t, spec, got["GET /enc-repair-unpaired"], http.StatusBadRequest, http.StatusInternalServerError)
 }
 
 func assertAltBody502(t *testing.T, route extract.Route) {

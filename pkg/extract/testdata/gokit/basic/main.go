@@ -101,6 +101,9 @@ func main() {
 	mux.Handle("GET /enc-status-then-body", httptransport.NewServer(itemEndpoint, decodeNop, encodeJSON, httptransport.ServerErrorEncoder(encodeStatusThenBody)))
 	mux.Handle("GET /enc-status-alts-then-body", httptransport.NewServer(itemEndpoint, decodeNop, encodeJSON, httptransport.ServerErrorEncoder(encodeStatusAltsThenBody)))
 	mux.Handle("GET /enc-if-init", httptransport.NewServer(itemEndpoint, decodeNop, encodeJSON, httptransport.ServerErrorEncoder(encodeIfInit)))
+	mux.Handle("GET /enc-else-return", httptransport.NewServer(itemEndpoint, decodeNop, encodeJSON, httptransport.ServerErrorEncoder(encodeElseReturn)))
+	mux.Handle("GET /enc-cond-clear", httptransport.NewServer(itemEndpoint, decodeNop, encodeJSON, httptransport.ServerErrorEncoder(encodeCondClear)))
+	mux.Handle("GET /enc-repair-unpaired", httptransport.NewServer(itemEndpoint, decodeNop, encodeJSON, httptransport.ServerErrorEncoder(encodeRepairUnpaired)))
 	registerReassign(mux)
 	registerHolders(mux)
 	registerPkg(mux)
@@ -761,6 +764,46 @@ func encodeIfInit(_ context.Context, err error, w http.ResponseWriter) {
 	} else {
 		json.NewEncoder(w).Encode(map[string]bool{"beta": true})
 	}
+}
+
+func encodeElseReturn(_ context.Context, err error, w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	if errors.Is(err, errNotFound) {
+		w.WriteHeader(dyn404(err))
+	} else {
+		w.WriteHeader(dyn500(err))
+		json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+		return
+	}
+	json.NewEncoder(w).Encode(map[string]string{"message": err.Error()})
+}
+
+func encodeCondClear(_ context.Context, err error, w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	flag := shouldReady()
+	w.WriteHeader(mapperCondClear(errBug, flag))
+	json.NewEncoder(w).Encode(map[string]interface{}{"error": err.Error()})
+}
+
+func mapperCondClear(err error, clear bool) int {
+	if clear {
+		err = nil
+	}
+	if err == nil {
+		return http.StatusBadRequest
+	}
+	return http.StatusInternalServerError
+}
+
+func encodeRepairUnpaired(_ context.Context, err error, w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	var err2 error
+	if err2 == nil {
+		err2 = errors.New("seed")
+		_, err2 = maybeNilPair()
+	}
+	w.WriteHeader(codeNil400(err2))
+	json.NewEncoder(w).Encode(map[string]interface{}{"error": err.Error()})
 }
 
 func dyn502(err error) int {

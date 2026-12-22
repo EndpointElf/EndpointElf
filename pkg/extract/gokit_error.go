@@ -24,16 +24,32 @@ type statusResolve struct {
 }
 
 type goKitStatusBody struct {
-	codes  []int
-	bodies []*Body
+	codes   []int
+	bodies  []*Body
+	returns bool // path ends before later sequential stmts (return / all-paths return)
 }
 
 type goKitErrorScan struct {
-	items []goKitStatusBody
+	items   []goKitStatusBody
+	returns bool // every path through this scan returns
 }
 
 func (s *goKitErrorScan) union(o goKitErrorScan) {
 	s.items = append(s.items, o.items...)
+}
+
+func (s *goKitErrorScan) markReturns() {
+	s.returns = true
+	for i := range s.items {
+		s.items[i].returns = true
+	}
+}
+
+func (s *goKitErrorScan) clearReturns() {
+	s.returns = false
+	for i := range s.items {
+		s.items[i].returns = false
+	}
 }
 
 type goKitItemKind int
@@ -67,44 +83,67 @@ func (it goKitStatusBody) kind() goKitItemKind {
 // branch) stay closed across later status-only items so sibling-branch bodies
 // are not mixed. Extra sequential bodies after an associated item still join
 // that item (WriteHeader; Encode(a); Encode(b) → oneOf).
+//
+// A later sequential body attaches only to items whose path can reach it.
+// Items from branches that return are skipped so a fall-through Encode after
+// `if { WriteHeader(404) } else { WriteHeader(500); Encode(err); return }`
+// pairs with 404, not 500. When every branch falls through, the later body
+// still attaches to all of them.
 func (s *goKitErrorScan) merge(o goKitErrorScan) {
 	if len(o.items) == 0 {
+		if s.returns || o.returns {
+			s.markReturns()
+		}
 		return
 	}
 	if len(s.items) == 0 {
 		s.items = append(s.items, o.items...)
+		if s.returns || o.returns {
+			s.markReturns()
+		}
 		return
 	}
-	tStart, tKind := trailingOpenRun(s.items)
+	tStart, tEnd, tKind := trailingContinuingOpenRun(s.items)
 	lEnd, lKind := leadingOpenRun(o.items)
 	switch {
-	case tKind == goKitItemBodyOnly && (lKind == goKitItemStatusOnly || lKind == goKitItemAssociated):
-		bodies := collectItemBodies(s.items[tStart:])
+	case tEnd > tStart && tKind == goKitItemBodyOnly && (lKind == goKitItemStatusOnly || lKind == goKitItemAssociated):
+		bodies := collectItemBodies(s.items[tStart:tEnd])
 		rest := append([]goKitStatusBody(nil), o.items...)
 		attachBodies(rest[:lEnd], bodies)
+		tail := append([]goKitStatusBody(nil), s.items[tEnd:]...)
 		s.items = append(s.items[:tStart], rest...)
-	case (tKind == goKitItemStatusOnly || tKind == goKitItemAssociated) && lKind == goKitItemBodyOnly:
-		attachBodies(s.items[tStart:], collectItemBodies(o.items[:lEnd]))
+		s.items = append(s.items, tail...)
+	case tEnd > tStart && (tKind == goKitItemStatusOnly || tKind == goKitItemAssociated) && lKind == goKitItemBodyOnly:
+		attachBodies(s.items[tStart:tEnd], collectItemBodies(o.items[:lEnd]))
 		s.items = append(s.items, o.items[lEnd:]...)
 	default:
 		s.items = append(s.items, o.items...)
 	}
+	if s.returns || o.returns {
+		s.markReturns()
+	}
 }
 
-func trailingOpenRun(items []goKitStatusBody) (int, goKitItemKind) {
-	n := len(items)
-	if n == 0 {
-		return 0, goKitItemEmpty
+// trailingContinuingOpenRun is the trailing open run among items that can
+// still fall through to a later sequential statement. Returning items at the
+// end are skipped; a returning item of the same kind earlier stops the run.
+func trailingContinuingOpenRun(items []goKitStatusBody) (int, int, goKitItemKind) {
+	end := len(items)
+	for end > 0 && items[end-1].returns {
+		end--
 	}
-	kind := items[n-1].kind()
+	if end == 0 {
+		return 0, 0, goKitItemEmpty
+	}
+	kind := items[end-1].kind()
 	if kind == goKitItemAssociated || kind == goKitItemEmpty {
-		return n - 1, kind
+		return end - 1, end, kind
 	}
-	start := n - 1
-	for start > 0 && items[start-1].kind() == kind {
+	start := end - 1
+	for start > 0 && !items[start-1].returns && items[start-1].kind() == kind {
 		start--
 	}
-	return start, kind
+	return start, end, kind
 }
 
 func leadingOpenRun(items []goKitStatusBody) (int, goKitItemKind) {
@@ -426,7 +465,11 @@ func (p *Program) scanErrorWriter(pkg *packages.Package, body *ast.BlockStmt, fn
 	if facts == nil {
 		facts = map[types.Object]nilFact{}
 	}
-	return p.scanErrorStmts(pkg, body.List, fn, onlyGuarded, inErr, errGuard, depth, seen, facts, schemas)
+	out := p.scanErrorStmts(pkg, body.List, fn, onlyGuarded, inErr, errGuard, depth, seen, facts, schemas)
+	// A return inside this function does not stop the caller; helper and
+	// encoder scans are merged into the caller's sequential stream.
+	out.clearReturns()
+	return out
 }
 
 func (p *Program) scanErrorStmts(pkg *packages.Package, stmts []ast.Stmt, fn ast.Node, onlyGuarded, inErr, errGuard bool, depth int, seen map[token.Pos]bool, facts map[types.Object]nilFact, schemas map[string]*Schema) goKitErrorScan {
@@ -439,11 +482,15 @@ func (p *Program) scanErrorStmts(pkg *packages.Package, stmts []ast.Stmt, fn ast
 			out.merge(p.scanErrorStmts(pkg, s.List, fn, onlyGuarded, inErr, errGuard, depth, seen, facts, schemas))
 		case *ast.ForStmt:
 			if s.Body != nil {
-				out.merge(p.scanErrorStmts(pkg, s.Body.List, fn, onlyGuarded, inErr, errGuard, depth, seen, facts, schemas))
+				br := p.scanErrorStmts(pkg, s.Body.List, fn, onlyGuarded, inErr, errGuard, depth, seen, facts, schemas)
+				br.returns = false
+				out.merge(br)
 			}
 		case *ast.RangeStmt:
 			if s.Body != nil {
-				out.merge(p.scanErrorStmts(pkg, s.Body.List, fn, onlyGuarded, inErr, errGuard, depth, seen, facts, schemas))
+				br := p.scanErrorStmts(pkg, s.Body.List, fn, onlyGuarded, inErr, errGuard, depth, seen, facts, schemas)
+				br.returns = false
+				out.merge(br)
 			}
 		case *ast.SwitchStmt:
 			out.merge(p.scanErrorSwitch(pkg, s.Body, fn, onlyGuarded, inErr, errGuard, depth, seen, facts, schemas))
@@ -454,6 +501,9 @@ func (p *Program) scanErrorStmts(pkg *packages.Package, stmts []ast.Stmt, fn ast
 			if !inErr && p.stmtSetsNon200Status(pkg, stmt, errGuard) {
 				inErr = true
 			}
+		}
+		if stmtAlwaysReturn(stmt) {
+			out.markReturns()
 		}
 	}
 	return out
@@ -479,13 +529,22 @@ func (p *Program) scanErrorIf(pkg *packages.Package, s *ast.IfStmt, fn ast.Node,
 	}
 	var branches goKitErrorScan
 	if s.Body != nil {
-		branches.union(p.scanErrorStmts(pkg, s.Body.List, fn, onlyGuarded, inErr, bodyGuard, depth, seen, facts, schemas))
+		body := p.scanErrorStmts(pkg, s.Body.List, fn, onlyGuarded, inErr, bodyGuard, depth, seen, facts, schemas)
+		branches.union(body)
+		branches.returns = body.returns
 	}
 	switch el := s.Else.(type) {
 	case *ast.BlockStmt:
-		branches.union(p.scanErrorStmts(pkg, el.List, fn, onlyGuarded, inErr, elseGuard, depth, seen, facts, schemas))
+		els := p.scanErrorStmts(pkg, el.List, fn, onlyGuarded, inErr, elseGuard, depth, seen, facts, schemas)
+		branches.union(els)
+		branches.returns = branches.returns && els.returns
 	case *ast.IfStmt:
-		branches.union(p.scanErrorIf(pkg, el, fn, onlyGuarded, inErr, elseGuard, depth, seen, facts, schemas))
+		els := p.scanErrorIf(pkg, el, fn, onlyGuarded, inErr, elseGuard, depth, seen, facts, schemas)
+		branches.union(els)
+		branches.returns = branches.returns && els.returns
+	default:
+		// No else: the false path continues even if the body returns.
+		branches.returns = false
 	}
 	// Init is sequential with the union of branches so
 	// `if w.WriteHeader(x); cond { encode ... }` pairs the init status
@@ -505,6 +564,9 @@ func (p *Program) scanErrorSwitch(pkg *packages.Package, swBody *ast.BlockStmt, 
 			continue
 		}
 		out.union(p.scanErrorStmts(pkg, cc.Body, fn, onlyGuarded, inErr, errGuard, depth, seen, facts, schemas))
+	}
+	if switchAlwaysReturn(swBody) {
+		out.markReturns()
 	}
 	return out
 }
@@ -946,14 +1008,23 @@ func (p *Program) walkStatusIf(pkg *packages.Package, s *ast.IfStmt, facts map[t
 	if !skipBody && s.Body != nil {
 		p.walkStatusStmts(pkg, s.Body.List, copyNilFacts(facts), depth, seen, col)
 	}
-	if skipElse {
-		return
+	if !skipElse {
+		switch el := s.Else.(type) {
+		case *ast.BlockStmt:
+			p.walkStatusStmts(pkg, el.List, copyNilFacts(facts), depth, seen, col)
+		case *ast.IfStmt:
+			p.walkStatusIf(pkg, el, copyNilFacts(facts), depth, seen, col)
+		}
 	}
-	switch el := s.Else.(type) {
-	case *ast.BlockStmt:
-		p.walkStatusStmts(pkg, el.List, copyNilFacts(facts), depth, seen, col)
-	case *ast.IfStmt:
-		p.walkStatusIf(pkg, el, copyNilFacts(facts), depth, seen, col)
+	// After a continuing branch, assignments on that path (and nested
+	// statements that can fall through) make prior nil facts stale.
+	// Returning branches do not affect the fall-through; unchanged facts
+	// still prune later conditions.
+	if !skipBody && s.Body != nil && !stmtAlwaysReturn(s.Body) {
+		p.invalidateContinuingAssigns(pkg, s.Body.List, facts)
+	}
+	if !skipElse && s.Else != nil && !stmtAlwaysReturn(s.Else) {
+		p.invalidateContinuingAssignsNode(pkg, s.Else, facts)
 	}
 }
 
@@ -967,6 +1038,9 @@ func (p *Program) walkStatusSwitch(pkg *packages.Package, body *ast.BlockStmt, f
 			continue
 		}
 		p.walkStatusStmts(pkg, cc.Body, copyNilFacts(facts), depth, seen, col)
+		if !stmtsAlwaysReturn(cc.Body) {
+			p.invalidateContinuingAssigns(pkg, cc.Body, facts)
+		}
 	}
 }
 
@@ -1211,6 +1285,9 @@ func (p *Program) blockAlwaysAssignsNonNil(pkg *packages.Package, body *ast.Bloc
 		case *ast.AssignStmt:
 			if rhs, ok := p.assignRHSForObj(pkg, s, obj); ok {
 				assigned = p.exprIsNonNilErrorValue(pkg, rhs, 0)
+			} else if p.assignStmtWritesObj(pkg, s, obj) {
+				// Unpaired write (`_, err = f()`) may assign nil.
+				assigned = false
 			}
 		case *ast.IfStmt, *ast.ForStmt, *ast.RangeStmt, *ast.SwitchStmt, *ast.TypeSwitchStmt:
 			if p.stmtMayAssignObj(pkg, stmt, obj) {
@@ -1455,6 +1532,141 @@ func copyNilFacts(m map[types.Object]nilFact) map[types.Object]nilFact {
 		out[k] = v
 	}
 	return out
+}
+
+func stmtsAlwaysReturn(stmts []ast.Stmt) bool {
+	for _, stmt := range stmts {
+		if stmtAlwaysReturn(stmt) {
+			return true
+		}
+	}
+	return false
+}
+
+func stmtAlwaysReturn(stmt ast.Stmt) bool {
+	if stmt == nil {
+		return false
+	}
+	switch s := stmt.(type) {
+	case *ast.ReturnStmt:
+		return true
+	case *ast.BlockStmt:
+		return stmtsAlwaysReturn(s.List)
+	case *ast.IfStmt:
+		if s.Else == nil {
+			return false
+		}
+		return stmtAlwaysReturn(s.Body) && stmtAlwaysReturn(s.Else)
+	case *ast.SwitchStmt:
+		return switchAlwaysReturn(s.Body)
+	case *ast.TypeSwitchStmt:
+		return switchAlwaysReturn(s.Body)
+	}
+	return false
+}
+
+func switchAlwaysReturn(body *ast.BlockStmt) bool {
+	if body == nil || len(body.List) == 0 {
+		return false
+	}
+	hasDefault := false
+	sawCase := false
+	for _, stmt := range body.List {
+		cc, ok := stmt.(*ast.CaseClause)
+		if !ok {
+			continue
+		}
+		sawCase = true
+		if len(cc.List) == 0 {
+			hasDefault = true
+		}
+		if !stmtsAlwaysReturn(cc.Body) {
+			return false
+		}
+	}
+	return sawCase && hasDefault
+}
+
+func (p *Program) invalidateContinuingAssignsNode(pkg *packages.Package, n ast.Node, facts map[types.Object]nilFact) {
+	if n == nil {
+		return
+	}
+	switch s := n.(type) {
+	case *ast.BlockStmt:
+		p.invalidateContinuingAssigns(pkg, s.List, facts)
+	case *ast.IfStmt:
+		p.invalidateContinuingAssignsIf(pkg, s, facts)
+	case ast.Stmt:
+		p.invalidateContinuingAssigns(pkg, []ast.Stmt{s}, facts)
+	}
+}
+
+func (p *Program) invalidateContinuingAssignsIf(pkg *packages.Package, s *ast.IfStmt, facts map[types.Object]nilFact) {
+	if s == nil {
+		return
+	}
+	if s.Init != nil {
+		p.invalidateContinuingAssigns(pkg, []ast.Stmt{s.Init}, facts)
+	}
+	if s.Body != nil && !stmtAlwaysReturn(s.Body) {
+		p.invalidateContinuingAssigns(pkg, s.Body.List, facts)
+	}
+	if s.Else != nil && !stmtAlwaysReturn(s.Else) {
+		p.invalidateContinuingAssignsNode(pkg, s.Else, facts)
+	}
+}
+
+func (p *Program) invalidateContinuingAssigns(pkg *packages.Package, stmts []ast.Stmt, facts map[types.Object]nilFact) {
+	for _, stmt := range stmts {
+		if stmt == nil {
+			continue
+		}
+		if stmtAlwaysReturn(stmt) {
+			return
+		}
+		switch s := stmt.(type) {
+		case *ast.AssignStmt:
+			p.clearAssignedNilFacts(pkg, s, facts)
+		case *ast.BlockStmt:
+			p.invalidateContinuingAssigns(pkg, s.List, facts)
+		case *ast.IfStmt:
+			p.invalidateContinuingAssignsIf(pkg, s, facts)
+		case *ast.SwitchStmt:
+			if s.Init != nil {
+				p.invalidateContinuingAssigns(pkg, []ast.Stmt{s.Init}, facts)
+			}
+			p.invalidateContinuingAssignsSwitch(pkg, s.Body, facts)
+		case *ast.TypeSwitchStmt:
+			if s.Init != nil {
+				p.invalidateContinuingAssigns(pkg, []ast.Stmt{s.Init}, facts)
+			}
+			p.invalidateContinuingAssignsSwitch(pkg, s.Body, facts)
+		case *ast.ForStmt:
+			if s.Body != nil {
+				p.invalidateContinuingAssigns(pkg, s.Body.List, facts)
+			}
+		case *ast.RangeStmt:
+			if s.Body != nil {
+				p.invalidateContinuingAssigns(pkg, s.Body.List, facts)
+			}
+		}
+	}
+}
+
+func (p *Program) invalidateContinuingAssignsSwitch(pkg *packages.Package, body *ast.BlockStmt, facts map[types.Object]nilFact) {
+	if body == nil {
+		return
+	}
+	for _, stmt := range body.List {
+		cc, ok := stmt.(*ast.CaseClause)
+		if !ok {
+			continue
+		}
+		if stmtsAlwaysReturn(cc.Body) {
+			continue
+		}
+		p.invalidateContinuingAssigns(pkg, cc.Body, facts)
+	}
 }
 
 func copyPosSet(m map[token.Pos]bool) map[token.Pos]bool {
