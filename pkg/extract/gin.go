@@ -208,8 +208,9 @@ func (p *Program) routesFromGinCall(pkg *packages.Package, file *ast.File, call 
 		path, pathParams := ginOpenAPIPath(full)
 
 		for _, method := range methods {
-			scoped := p.applyGinHandlersFilter(pkg, handlers, schemas, method)
-			refInfo := p.applyRouterMiddlewareAt(ref.routerID, scoped, schemas, call.Pos(), method)
+			mwInfo := p.inspectRouterMiddlewareAt(ref.routerID, schemas, call.Pos(), method, methodKnow{})
+			scoped := p.applyGinHandlersFilter(pkg, handlers, schemas, method, mwInfo.methodOut)
+			refInfo := overlayHandlerInfo(mwInfo, scoped)
 			params := mergeParams(pathParams, refInfo.params)
 			routes = append(routes, Route{
 				Method:      method,
@@ -266,31 +267,34 @@ func (p *Program) ginStaticRoutes(pkg *packages.Package, file *ast.File, call *a
 	return routes
 }
 
-func (p *Program) applyGinHandlersFilter(pkg *packages.Package, handlers []ast.Expr, schemas map[string]*Schema, filterMethod string) handlerInfo {
+func (p *Program) applyGinHandlersFilter(pkg *packages.Package, handlers []ast.Expr, schemas map[string]*Schema, filterMethod string, incoming methodKnow) handlerInfo {
 	handlers = p.expandGinHandlers(pkg, handlers)
 	if len(handlers) == 0 {
-		return handlerInfo{}
-	}
-	info := p.inspectHandlerFilter(pkg, handlers[len(handlers)-1], schemas, filterMethod)
-	if len(handlers) == 1 {
-		return info
+		return handlerInfo{methodOut: incoming}
 	}
 
-	seenMW := map[string]bool{}
+	method := incoming
 	var mwInfo handlerInfo
-	for _, h := range handlers[:len(handlers)-1] {
-		key := p.middlewareKey(pkg, h)
-		if seenMW[key] {
-			continue
-		}
-		seenMW[key] = true
-		got := p.inspectHandlerRawFilter(pkg, h, schemas, filterMethod)
-		mwInfo.params = mergeParams(mwInfo.params, got.params)
-		mwInfo.responses = mergeResponses(mwInfo.responses, got.responses)
-		if mwInfo.body == nil {
-			mwInfo.body = got.body
+	if len(handlers) > 1 {
+		seenMW := map[string]bool{}
+		for _, h := range handlers[:len(handlers)-1] {
+			key := p.middlewareKey(pkg, h)
+			if seenMW[key] {
+				continue
+			}
+			seenMW[key] = true
+			got := p.inspectHandlerRawFilterIn(pkg, h, schemas, filterMethod, method)
+			mwInfo.params = mergeParams(mwInfo.params, got.params)
+			mwInfo.responses = mergeResponses(mwInfo.responses, got.responses)
+			if mwInfo.body == nil {
+				mwInfo.body = got.body
+			}
+			if filterMethod != "" {
+				method = got.methodOut
+			}
 		}
 	}
+	info := p.inspectHandlerFilterIn(pkg, handlers[len(handlers)-1], schemas, filterMethod, method)
 	info.params = mergeParams(mwInfo.params, info.params)
 	info.responses = mergeResponses(mwInfo.responses, info.responses)
 	if info.body == nil {
