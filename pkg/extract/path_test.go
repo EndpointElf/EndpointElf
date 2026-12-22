@@ -178,19 +178,22 @@ func TestStdlibMountPrefix(t *testing.T) {
 }
 
 func TestPinGoCommandUsesCompiledToolchain(t *testing.T) {
-	goBin := filepath.Join(compiledGOROOT(), "bin", "go")
-	if _, err := os.Stat(goBin); err != nil {
+	goBin := compiledGoBinary()
+	if goBin == "" {
 		t.Skip("compiled GOROOT has no go binary")
 	}
+
+	unsetGoToolchain(t)
 
 	oldPath := os.Getenv("PATH")
 	_, hadRoot := os.LookupEnv("GOROOT")
 	_, hadTC := os.LookupEnv("GOTOOLCHAIN")
 
-	restore := pinGoCommand()
+	restore, userSet := pinGoCommand()
+	require.False(t, userSet)
 	require.Equal(t, "local", os.Getenv("GOTOOLCHAIN"))
 	require.Equal(t, compiledGOROOT(), os.Getenv("GOROOT"))
-	bin := filepath.Join(compiledGOROOT(), "bin")
+	bin := filepath.Dir(goBin)
 	require.True(t, strings.HasPrefix(os.Getenv("PATH"), bin+string(os.PathListSeparator)) || os.Getenv("PATH") == bin)
 	found, err := exec.LookPath("go")
 	require.NoError(t, err)
