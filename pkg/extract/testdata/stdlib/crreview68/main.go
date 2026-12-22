@@ -19,6 +19,9 @@ func main() {
 	mux.HandleFunc("GET /f8", f8)
 	mux.HandleFunc("GET /f9", f9)
 	mux.HandleFunc("GET /imported", importedFixed)
+	mux.HandleFunc("GET /field-swap", fieldSwap)
+	mux.HandleFunc("GET /name-swap", nameSwap)
+	mux.HandleFunc("GET /ident-swap", identSwap)
 	http.ListenAndServe(":8080", mux)
 }
 
@@ -124,4 +127,30 @@ func importedFixed(w http.ResponseWriter, r *http.Request) {
 	_ = qp.Get("importedGhost")
 	qp2 := api.NewQueryParams(r.URL)
 	_ = qp2.Get("importedReal")
+}
+
+func fieldSwap(w http.ResponseWriter, r *http.Request) {
+	a := QP{Values: url.Values{}}
+	b := QP{Values: r.URL.Query()}
+	a.Values, b.Values = b.Values, a.Values
+	_ = b.Get("fixed")
+	_ = a.Get("swapped")
+}
+
+func readNameSwap(q url.Values, name, other string) {
+	other, name = name, other
+	_ = q.Get(name)
+}
+
+func nameSwap(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	readNameSwap(q, "old", "new")
+}
+
+func identSwap(w http.ResponseWriter, r *http.Request) {
+	a := QP{Values: url.Values{}}
+	b := QP{Values: r.URL.Query()}
+	a, b = b, a
+	_ = b.Get("identFixed")
+	_ = a.Get("identSwapped")
 }

@@ -57,4 +57,33 @@ func TestExtract_StdlibCRReview68(t *testing.T) {
 	imported := got["GET /imported"]
 	require.False(t, hasParam(imported, extract.InQuery, "importedGhost"))
 	require.True(t, hasParam(imported, extract.InQuery, "importedReal"))
+
+	require.Contains(t, got, "GET /field-swap")
+	field := got["GET /field-swap"]
+	require.False(t, hasParam(field, extract.InQuery, "fixed"))
+	require.True(t, hasParam(field, extract.InQuery, "swapped"))
+
+	require.Contains(t, got, "GET /name-swap")
+	names := got["GET /name-swap"]
+	require.True(t, hasParam(names, extract.InQuery, "new"))
+	require.False(t, hasParam(names, extract.InQuery, "old"))
+
+	require.Contains(t, got, "GET /ident-swap")
+	idents := got["GET /ident-swap"]
+	require.False(t, hasParam(idents, extract.InQuery, "identFixed"))
+	require.True(t, hasParam(idents, extract.InQuery, "identSwapped"))
+}
+
+func TestExtract_StdlibQueryWrapExt(t *testing.T) {
+	spec := mustExtract(t, "stdlib/querywrapext", extract.Options{Engine: "stdlib"})
+	got := indexRoutes(spec)
+
+	require.Contains(t, got, "GET /ext")
+	ext := got["GET /ext"]
+	// wrapstub is a different module, so constructor bodies are unavailable.
+	// Argument-only evidence (r.URL) must not record extGhost.
+	require.False(t, hasParam(ext, extract.InQuery, "extGhost"))
+	// extReal comes from NewX(u) { return u.Query() }, but without a body
+	// provenance cannot be proven, so it is dropped too.
+	require.False(t, hasParam(ext, extract.InQuery, "extReal"))
 }

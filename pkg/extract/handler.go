@@ -2254,7 +2254,16 @@ func (in *inspector) recordQueryTracking(lhs, rhs []ast.Expr, op token.Token) {
 		hasSnap   bool
 		snap      methodKnow
 	}
+	type pendingField struct {
+		obj  types.Object
+		kind queryTrackKind
+	}
+	// Classify every RHS against the pre-assignment maps, then apply. Parallel
+	// assignment evaluates all operands before any write (a.Values, b.Values =
+	// b.Values, a.Values and other, name = name, other).
 	updates := make([]pending, 0, len(lhs))
+	fieldUpdates := make([]pendingField, 0)
+	stringUpdates := make([]queryStringArgUpdate, 0)
 	for i, lhsExpr := range lhs {
 		if len(rhs) != 1 && i >= len(rhs) {
 			continue
@@ -2262,10 +2271,14 @@ func (in *inspector) recordQueryTracking(lhs, rhs []ast.Expr, op token.Token) {
 		rhsExpr := queryAssignRHS(rhs, i)
 		lhsExpr = unparen(lhsExpr)
 		if ident, ok := lhsExpr.(*ast.Ident); ok {
-			in.updateQueryStringArg(ident, rhsExpr, op)
+			if u, take := in.classifyQueryStringArg(ident, rhsExpr, op); take {
+				stringUpdates = append(stringUpdates, u)
+			}
 		}
 		if sel, ok := lhsExpr.(*ast.SelectorExpr); ok {
-			in.recordEmbeddedQueryFieldAssign(sel, rhsExpr)
+			if obj, kind, ok := in.classifyEmbeddedQueryFieldAssign(sel, rhsExpr); ok {
+				fieldUpdates = append(fieldUpdates, pendingField{obj: obj, kind: kind})
+			}
 			continue
 		}
 		ident, ok := lhsExpr.(*ast.Ident)
@@ -2294,6 +2307,12 @@ func (in *inspector) recordQueryTracking(lhs, rhs []ast.Expr, op token.Token) {
 		}
 		updates = append(updates, u)
 	}
+	for _, u := range stringUpdates {
+		in.applyQueryStringArg(u.obj, u.ok, u.s)
+	}
+	for _, u := range fieldUpdates {
+		in.applyQueryTrack(u.obj, u.kind)
+	}
 	for _, u := range updates {
 		in.applyQueryTrack(u.obj, u.kind)
 		in.applyMethodSnapshotUpdate(u.obj, op, u.hasSnap, u.snap)
@@ -2311,19 +2330,18 @@ func queryAssignRHS(rhs []ast.Expr, i int) ast.Expr {
 	return nil
 }
 
-func (in *inspector) recordEmbeddedQueryFieldAssign(sel *ast.SelectorExpr, rhs ast.Expr) {
+func (in *inspector) classifyEmbeddedQueryFieldAssign(sel *ast.SelectorExpr, rhs ast.Expr) (types.Object, queryTrackKind, bool) {
 	if !in.isEmbeddedValuesField(sel) {
-		return
+		return nil, trackNone, false
 	}
 	obj := in.wrapperBaseObject(sel.X)
 	if obj == nil {
-		return
+		return nil, trackNone, false
 	}
 	if in.isQueryValues(rhs) {
-		in.applyQueryTrack(obj, trackQuery)
-		return
+		return obj, trackQuery, true
 	}
-	in.applyQueryTrack(obj, trackNone)
+	return obj, trackNone, true
 }
 
 func (in *inspector) wrapperBaseObject(expr ast.Expr) types.Object {
@@ -2352,26 +2370,41 @@ func (in *inspector) wrapperBaseObject(expr ast.Expr) types.Object {
 	return nil
 }
 
-func (in *inspector) updateQueryStringArg(ident *ast.Ident, rhs ast.Expr, op token.Token) {
+type queryStringArgUpdate struct {
+	obj types.Object
+	ok  bool
+	s   string
+}
+
+func (in *inspector) classifyQueryStringArg(ident *ast.Ident, rhs ast.Expr, op token.Token) (queryStringArgUpdate, bool) {
 	if ident == nil || ident.Name == "_" || in.queryStringArgs == nil || in.pkg == nil || in.pkg.TypesInfo == nil {
-		return
+		return queryStringArgUpdate{}, false
 	}
 	obj := in.pkg.TypesInfo.ObjectOf(ident)
 	if obj == nil {
-		return
+		return queryStringArgUpdate{}, false
 	}
 	if _, bound := in.queryStringArgs[obj]; !bound {
-		return
+		return queryStringArgUpdate{}, false
 	}
 	if op != token.ASSIGN && op != token.DEFINE {
+		return queryStringArgUpdate{obj: obj}, true
+	}
+	if s, ok := in.queryArgString(rhs); ok {
+		return queryStringArgUpdate{obj: obj, ok: true, s: s}, true
+	}
+	return queryStringArgUpdate{obj: obj}, true
+}
+
+func (in *inspector) applyQueryStringArg(obj types.Object, ok bool, s string) {
+	if obj == nil || in.queryStringArgs == nil {
+		return
+	}
+	if !ok {
 		delete(in.queryStringArgs, obj)
 		return
 	}
-	if s, ok := in.queryArgString(rhs); ok {
-		in.queryStringArgs[obj] = s
-		return
-	}
-	delete(in.queryStringArgs, obj)
+	in.queryStringArgs[obj] = s
 }
 
 func (in *inspector) invalidateQueryStringArg(expr ast.Expr) {

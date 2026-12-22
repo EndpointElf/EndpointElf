@@ -399,7 +399,13 @@ func (in *inspector) isQueryWrapperCtor(expr ast.Expr) bool {
 	defer func() { in.ctorDepth-- }()
 	targets := in.queryCtorTargets(call)
 	if len(targets) == 0 {
-		return in.callPassesTrackedQuerySource(sc)
+		// Constructor syntax is unavailable (other-module export data, or a
+		// missing body). queryCtorTargets already includes function-literal
+		// targets from resolveHandler, so inspectable constructors such as
+		// api.NewQueryParams never reach this branch. A tracked argument
+		// (r.URL) is not proof the result is request-derived: NewFixedX(r.URL)
+		// can ignore u and return constant values.
+		return false
 	}
 	for _, h := range targets {
 		if h.body == nil {
@@ -437,6 +443,8 @@ func (in *inspector) queryCtorTargets(call *ast.CallExpr) []resolvedHandler {
 			}
 		}
 	}
+	// Function-literal constructors (and vars holding them) are resolved here
+	// even when a named *types.Func has no inspectable body.
 	var out []resolvedHandler
 	for _, h := range in.p.resolveHandler(in.pkg, call.Fun, in.depth+1) {
 		if h.body != nil {
