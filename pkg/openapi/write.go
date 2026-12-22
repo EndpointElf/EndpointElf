@@ -267,6 +267,9 @@ func operationNode(op *openapi3.Operation) *yaml.Node {
 	if op.Description != "" {
 		put(n, "description", scalar(op.Description))
 	}
+	if op.ExternalDocs != nil {
+		put(n, "externalDocs", externalDocsNode(op.ExternalDocs))
+	}
 	if op.OperationID != "" {
 		put(n, "operationId", scalar(op.OperationID))
 	}
@@ -289,6 +292,9 @@ func operationNode(op *openapi3.Operation) *yaml.Node {
 	}
 	if op.Security != nil {
 		put(n, "security", securityNode(*op.Security))
+	}
+	if op.Servers != nil && len(*op.Servers) > 0 {
+		put(n, "servers", serversNode(*op.Servers))
 	}
 	return n
 }
@@ -326,11 +332,17 @@ func parameterNode(ref *openapi3.ParameterRef) *yaml.Node {
 	if p.Deprecated {
 		put(n, "deprecated", boolNode(true))
 	}
+	if p.AllowEmptyValue {
+		put(n, "allowEmptyValue", boolNode(true))
+	}
 	if p.Style != "" {
 		put(n, "style", scalar(p.Style))
 	}
 	if p.Explode != nil {
 		put(n, "explode", boolNode(*p.Explode))
+	}
+	if p.AllowReserved {
+		put(n, "allowReserved", boolNode(true))
 	}
 	if p.Schema != nil {
 		put(n, "schema", schemaRefNode(p.Schema))
@@ -898,6 +910,9 @@ func walkCallbackEnums(cb *openapi3.Callback, seen map[*openapi3.Schema]struct{}
 	}
 	seenCB[cb] = struct{}{}
 	for _, item := range cb.Map() {
+		if item != nil && item.Ref != "" {
+			continue
+		}
 		walkPathItemEnums(item, seen, seenCB, visit)
 	}
 }

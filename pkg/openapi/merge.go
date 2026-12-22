@@ -125,12 +125,16 @@ func retargetLocalPathRefs(doc *openapi3.T, remaps map[string]string) {
 	if doc == nil || len(remaps) == 0 {
 		return
 	}
-	seen := make(map[*openapi3.Callback]*openapi3.Callback)
-	walking := make(map[*openapi3.Callback]struct{})
+	rt := &pathRefRetarget{
+		remaps:  remaps,
+		seen:    make(map[*openapi3.Callback]*openapi3.Callback),
+		walking: make(map[*openapi3.Callback]struct{}),
+		opIDs:   operationIDPaths(doc),
+	}
 	if doc.Components != nil {
-		cbs, cbsChanged := retargetCallbackMap(doc.Components.Callbacks, remaps, seen, walking)
-		links, linksChanged := retargetLinkMap(doc.Components.Links, remaps)
-		resps, respsChanged := retargetResponseMap(doc.Components.Responses, remaps)
+		cbs, cbsChanged := retargetCallbackMap(doc.Components.Callbacks, rt)
+		links, linksChanged := retargetLinkMap(doc.Components.Links, rt)
+		resps, respsChanged := retargetResponseMap(doc.Components.Responses, rt)
 		if cbsChanged || linksChanged || respsChanged {
 			comps := *doc.Components
 			comps.Callbacks = cbs
@@ -142,28 +146,50 @@ func retargetLocalPathRefs(doc *openapi3.T, remaps map[string]string) {
 	if doc.Paths != nil {
 		for _, path := range append([]string(nil), doc.Paths.Keys()...) {
 			item := doc.Paths.Value(path)
-			if next := retargetPathItemRefs(item, remaps, seen, walking); next != item {
+			if next := retargetPathItemRefs(item, rt); next != item {
 				doc.Paths.Set(path, next)
 			}
 		}
 	}
 }
 
+type pathRefRetarget struct {
+	remaps  map[string]string
+	seen    map[*openapi3.Callback]*openapi3.Callback
+	walking map[*openapi3.Callback]struct{}
+	opIDs   map[string]string
+}
+
+func operationIDPaths(doc *openapi3.T) map[string]string {
+	if doc == nil || doc.Paths == nil {
+		return nil
+	}
+	out := make(map[string]string)
+	for _, path := range doc.Paths.Keys() {
+		item := doc.Paths.Value(path)
+		if item == nil {
+			continue
+		}
+		for _, op := range item.Operations() {
+			if op == nil || op.OperationID == "" {
+				continue
+			}
+			if _, exists := out[op.OperationID]; !exists {
+				out[op.OperationID] = path
+			}
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 func rewriteLocalPathPointer(ref string, remaps map[string]string) (string, bool) {
-	if !strings.HasPrefix(ref, "#") {
+	token, suffix, found, ok := splitLocalPathPointer(ref)
+	if !ok {
 		return ref, false
 	}
-	// RFC 6901 §6: percent-decode the entire URI fragment before splitting
-	// JSON Pointer tokens. "%2F" is a separator; "~1" is a literal '/' in a token.
-	decoded, err := url.PathUnescape(ref[1:])
-	if err != nil {
-		return ref, false
-	}
-	if !strings.HasPrefix(decoded, "/paths/") {
-		return ref, false
-	}
-	rest := decoded[len("/paths/"):]
-	token, suffix, found := strings.Cut(rest, "/")
 	neu, ok := remaps[unescapeJSONPointerToken(token)]
 	if !ok {
 		return ref, false
@@ -180,6 +206,40 @@ func rewriteLocalPathPointer(ref string, remaps map[string]string) (string, bool
 		return ref, false
 	}
 	return next, true
+}
+
+func splitLocalPathPointer(ref string) (token, suffix string, found, ok bool) {
+	if !strings.HasPrefix(ref, "#") {
+		return "", "", false, false
+	}
+	// RFC 6901 §6: percent-decode the entire URI fragment before splitting
+	// JSON Pointer tokens. "%2F" is a separator; "~1" is a literal '/' in a token.
+	decoded, err := url.PathUnescape(ref[1:])
+	if err != nil {
+		return "", "", false, false
+	}
+	if !strings.HasPrefix(decoded, "/paths/") {
+		return "", "", false, false
+	}
+	rest := decoded[len("/paths/"):]
+	token, suffix, found = strings.Cut(rest, "/")
+	return token, suffix, found, true
+}
+
+func localPathFromPointer(ref string) (string, bool) {
+	token, _, _, ok := splitLocalPathPointer(ref)
+	if !ok {
+		return "", false
+	}
+	key := unescapeJSONPointerToken(token)
+	if key == "" {
+		return "", false
+	}
+	return key, true
+}
+
+func sameDocumentRef(ref string) bool {
+	return ref == "" || strings.HasPrefix(ref, "#")
 }
 
 // encodeURIFragmentPath percent-encodes each slash-separated fragment segment
@@ -226,14 +286,14 @@ func uriFragmentByteAllowed(c byte) bool {
 	return false
 }
 
-func retargetCallbackMap(cbs openapi3.Callbacks, remaps map[string]string, seen map[*openapi3.Callback]*openapi3.Callback, walking map[*openapi3.Callback]struct{}) (openapi3.Callbacks, bool) {
+func retargetCallbackMap(cbs openapi3.Callbacks, rt *pathRefRetarget) (openapi3.Callbacks, bool) {
 	if len(cbs) == 0 {
 		return cbs, false
 	}
 	changed := false
 	out := make(openapi3.Callbacks, len(cbs))
 	for k, ref := range cbs {
-		nr := retargetCallbackRef(ref, remaps, seen, walking)
+		nr := retargetCallbackRef(ref, rt)
 		out[k] = nr
 		if nr != ref {
 			changed = true
@@ -245,60 +305,71 @@ func retargetCallbackMap(cbs openapi3.Callbacks, remaps map[string]string, seen 
 	return out, true
 }
 
-func retargetCallbackRef(ref *openapi3.CallbackRef, remaps map[string]string, seen map[*openapi3.Callback]*openapi3.Callback, walking map[*openapi3.Callback]struct{}) *openapi3.CallbackRef {
-	if ref == nil || ref.Ref != "" || ref.Value == nil {
-		return ref
+func retargetCallbackRef(ref *openapi3.CallbackRef, rt *pathRefRetarget) *openapi3.CallbackRef {
+	if ref == nil {
+		return nil
 	}
-	cb := retargetCallback(ref.Value, remaps, seen, walking)
-	if cb == ref.Value {
+	nextRef, refChanged := rewriteLocalPathPointer(ref.Ref, rt.remaps)
+	nextVal := ref.Value
+	valChanged := false
+	if ref.Value != nil && sameDocumentRef(ref.Ref) {
+		nextVal = retargetCallback(ref.Value, rt)
+		valChanged = nextVal != ref.Value
+	}
+	if !refChanged && !valChanged {
 		return ref
 	}
 	cp := *ref
-	cp.Value = cb
+	if refChanged {
+		cp.Ref = nextRef
+	}
+	if valChanged {
+		cp.Value = nextVal
+	}
 	return &cp
 }
 
-func retargetCallback(cb *openapi3.Callback, remaps map[string]string, seen map[*openapi3.Callback]*openapi3.Callback, walking map[*openapi3.Callback]struct{}) *openapi3.Callback {
+func retargetCallback(cb *openapi3.Callback, rt *pathRefRetarget) *openapi3.Callback {
 	if cb == nil {
 		return nil
 	}
-	if prev, ok := seen[cb]; ok {
+	if prev, ok := rt.seen[cb]; ok {
 		return prev
 	}
-	if _, inProgress := walking[cb]; inProgress {
+	if _, inProgress := rt.walking[cb]; inProgress {
 		// Cycle: do not record the original as the rewritten result.
 		return cb
 	}
-	walking[cb] = struct{}{}
+	rt.walking[cb] = struct{}{}
 	m := cb.Map()
 	changed := false
 	nextItems := make(map[string]*openapi3.PathItem, len(m))
 	for k, item := range m {
-		next := retargetPathItemRefs(item, remaps, seen, walking)
+		next := retargetPathItemRefs(item, rt)
 		nextItems[k] = next
 		if next != item {
 			changed = true
 		}
 	}
-	delete(walking, cb)
+	delete(rt.walking, cb)
 	if !changed {
-		seen[cb] = cb
+		rt.seen[cb] = cb
 		return cb
 	}
 	out := openapi3.NewCallbackWithCapacity(len(nextItems))
 	for _, k := range cb.Keys() {
 		out.Set(k, nextItems[k])
 	}
-	seen[cb] = out
+	rt.seen[cb] = out
 	return out
 }
 
-func retargetPathItemRefs(item *openapi3.PathItem, remaps map[string]string, seen map[*openapi3.Callback]*openapi3.Callback, walking map[*openapi3.Callback]struct{}) *openapi3.PathItem {
+func retargetPathItemRefs(item *openapi3.PathItem, rt *pathRefRetarget) *openapi3.PathItem {
 	if item == nil {
 		return nil
 	}
 	if item.Ref != "" {
-		next, ok := rewriteLocalPathPointer(item.Ref, remaps)
+		next, ok := rewriteLocalPathPointer(item.Ref, rt.remaps)
 		if !ok {
 			return item
 		}
@@ -308,7 +379,7 @@ func retargetPathItemRefs(item *openapi3.PathItem, remaps map[string]string, see
 	}
 	var cp *openapi3.PathItem
 	for method, op := range item.Operations() {
-		nop := retargetOperationRefs(op, remaps, seen, walking)
+		nop := retargetOperationRefs(op, rt)
 		if nop == op {
 			continue
 		}
@@ -324,12 +395,12 @@ func retargetPathItemRefs(item *openapi3.PathItem, remaps map[string]string, see
 	return cp
 }
 
-func retargetOperationRefs(op *openapi3.Operation, remaps map[string]string, seen map[*openapi3.Callback]*openapi3.Callback, walking map[*openapi3.Callback]struct{}) *openapi3.Operation {
+func retargetOperationRefs(op *openapi3.Operation, rt *pathRefRetarget) *openapi3.Operation {
 	if op == nil {
 		return nil
 	}
-	cbs, cbsChanged := retargetCallbackMap(op.Callbacks, remaps, seen, walking)
-	resps := retargetResponses(op.Responses, remaps)
+	cbs, cbsChanged := retargetCallbackMap(op.Callbacks, rt)
+	resps := retargetResponses(op.Responses, rt)
 	if !cbsChanged && resps == op.Responses {
 		return op
 	}
@@ -339,7 +410,7 @@ func retargetOperationRefs(op *openapi3.Operation, remaps map[string]string, see
 	return &cp
 }
 
-func retargetResponses(resps *openapi3.Responses, remaps map[string]string) *openapi3.Responses {
+func retargetResponses(resps *openapi3.Responses, rt *pathRefRetarget) *openapi3.Responses {
 	if resps == nil || resps.Len() == 0 {
 		return resps
 	}
@@ -350,7 +421,7 @@ func retargetResponses(resps *openapi3.Responses, remaps map[string]string) *ope
 	pairs := make([]pair, 0, resps.Len())
 	changed := false
 	for status, ref := range resps.Map() {
-		nr := retargetResponseRef(ref, remaps)
+		nr := retargetResponseRef(ref, rt)
 		if nr != ref {
 			changed = true
 		}
@@ -366,14 +437,14 @@ func retargetResponses(resps *openapi3.Responses, remaps map[string]string) *ope
 	return out
 }
 
-func retargetResponseMap(resps openapi3.ResponseBodies, remaps map[string]string) (openapi3.ResponseBodies, bool) {
+func retargetResponseMap(resps openapi3.ResponseBodies, rt *pathRefRetarget) (openapi3.ResponseBodies, bool) {
 	if len(resps) == 0 {
 		return resps, false
 	}
 	changed := false
 	out := make(openapi3.ResponseBodies, len(resps))
 	for k, ref := range resps {
-		nr := retargetResponseRef(ref, remaps)
+		nr := retargetResponseRef(ref, rt)
 		out[k] = nr
 		if nr != ref {
 			changed = true
@@ -385,29 +456,43 @@ func retargetResponseMap(resps openapi3.ResponseBodies, remaps map[string]string
 	return out, true
 }
 
-func retargetResponseRef(ref *openapi3.ResponseRef, remaps map[string]string) *openapi3.ResponseRef {
-	if ref == nil || ref.Ref != "" || ref.Value == nil {
+func retargetResponseRef(ref *openapi3.ResponseRef, rt *pathRefRetarget) *openapi3.ResponseRef {
+	if ref == nil {
+		return nil
+	}
+	nextRef, refChanged := rewriteLocalPathPointer(ref.Ref, rt.remaps)
+	nextVal := ref.Value
+	valChanged := false
+	if ref.Value != nil && sameDocumentRef(ref.Ref) {
+		links, changed := retargetLinkMap(ref.Value.Links, rt)
+		if changed {
+			rv := *ref.Value
+			rv.Links = links
+			nextVal = &rv
+			valChanged = true
+		}
+	}
+	if !refChanged && !valChanged {
 		return ref
 	}
-	links, changed := retargetLinkMap(ref.Value.Links, remaps)
-	if !changed {
-		return ref
-	}
-	rv := *ref.Value
-	rv.Links = links
 	cp := *ref
-	cp.Value = &rv
+	if refChanged {
+		cp.Ref = nextRef
+	}
+	if valChanged {
+		cp.Value = nextVal
+	}
 	return &cp
 }
 
-func retargetLinkMap(links openapi3.Links, remaps map[string]string) (openapi3.Links, bool) {
+func retargetLinkMap(links openapi3.Links, rt *pathRefRetarget) (openapi3.Links, bool) {
 	if len(links) == 0 {
 		return links, false
 	}
 	changed := false
 	out := make(openapi3.Links, len(links))
 	for k, ref := range links {
-		nr := retargetLinkRef(ref, remaps)
+		nr := retargetLinkRef(ref, rt)
 		out[k] = nr
 		if nr != ref {
 			changed = true
@@ -419,19 +504,119 @@ func retargetLinkMap(links openapi3.Links, remaps map[string]string) (openapi3.L
 	return out, true
 }
 
-func retargetLinkRef(ref *openapi3.LinkRef, remaps map[string]string) *openapi3.LinkRef {
-	if ref == nil || ref.Ref != "" || ref.Value == nil {
+func retargetLinkRef(ref *openapi3.LinkRef, rt *pathRefRetarget) *openapi3.LinkRef {
+	if ref == nil {
+		return nil
+	}
+	nextRef, refChanged := rewriteLocalPathPointer(ref.Ref, rt.remaps)
+	nextVal := ref.Value
+	valChanged := false
+	if ref.Value != nil && sameDocumentRef(ref.Ref) {
+		if v, ok := retargetLinkValue(ref.Value, rt); ok {
+			nextVal = v
+			valChanged = true
+		}
+	}
+	if !refChanged && !valChanged {
 		return ref
 	}
-	next, ok := rewriteLocalPathPointer(ref.Value.OperationRef, remaps)
-	if !ok {
-		return ref
-	}
-	lv := *ref.Value
-	lv.OperationRef = next
 	cp := *ref
-	cp.Value = &lv
+	if refChanged {
+		cp.Ref = nextRef
+	}
+	if valChanged {
+		cp.Value = nextVal
+	}
 	return &cp
+}
+
+func retargetLinkValue(link *openapi3.Link, rt *pathRefRetarget) (*openapi3.Link, bool) {
+	if link == nil {
+		return nil, false
+	}
+	nextOp, opChanged := rewriteLocalPathPointer(link.OperationRef, rt.remaps)
+	params, paramsChanged := rewriteLinkParameterKeys(link.Parameters, linkTargetPathParamRenames(link, rt))
+	if !opChanged && !paramsChanged {
+		return link, false
+	}
+	cp := *link
+	if opChanged {
+		cp.OperationRef = nextOp
+	}
+	if paramsChanged {
+		cp.Parameters = params
+	}
+	return &cp, true
+}
+
+func linkTargetPathParamRenames(link *openapi3.Link, rt *pathRefRetarget) map[string]string {
+	if link == nil || rt == nil || len(rt.remaps) == 0 {
+		return nil
+	}
+	var oldPath, newPath string
+	if key, ok := localPathFromPointer(link.OperationRef); ok {
+		if neu, mapped := rt.remaps[key]; mapped {
+			oldPath, newPath = key, neu
+		}
+	} else if link.OperationID != "" && rt.opIDs != nil {
+		if path, ok := rt.opIDs[link.OperationID]; ok {
+			for old, neu := range rt.remaps {
+				if neu == path {
+					oldPath, newPath = old, neu
+					break
+				}
+			}
+		}
+	}
+	if oldPath == "" || newPath == "" {
+		return nil
+	}
+	return pathParamNameMapping(oldPath, newPath)
+}
+
+func rewriteLinkParameterKeys(params map[string]any, names map[string]string) (map[string]any, bool) {
+	if len(params) == 0 || len(names) == 0 {
+		return params, false
+	}
+	out := make(map[string]any, len(params))
+	changed := false
+	for k, v := range params {
+		next := rewriteLinkParameterKey(k, names)
+		if next != k {
+			if _, exists := params[next]; exists {
+				next = k
+			}
+		}
+		if next != k {
+			changed = true
+		}
+		out[next] = v
+	}
+	if !changed {
+		return params, false
+	}
+	return out, true
+}
+
+func rewriteLinkParameterKey(key string, names map[string]string) string {
+	const pathPrefix = "path."
+	if strings.HasPrefix(key, pathPrefix) {
+		old := key[len(pathPrefix):]
+		if neu, ok := names[old]; ok {
+			return pathPrefix + neu
+		}
+		return key
+	}
+	if i := strings.IndexByte(key, '.'); i >= 0 {
+		switch key[:i] {
+		case "query", "header", "cookie":
+			return key
+		}
+	}
+	if neu, ok := names[key]; ok {
+		return neu
+	}
+	return key
 }
 
 func mergeInfo(base, gen *openapi3.Info) *openapi3.Info {
@@ -976,6 +1161,9 @@ func exampleRefsDiffer(a, b *openapi3.ExampleRef) bool {
 	if a.Value == nil || b.Value == nil {
 		return a.Value != b.Value
 	}
+	if a.Value.ExternalValue != b.Value.ExternalValue {
+		return true
+	}
 	return !reflect.DeepEqual(a.Value.Value, b.Value.Value)
 }
 
@@ -984,9 +1172,23 @@ func contentSchemaExamplesDiffer(op, path openapi3.Content, seen map[schemaPair]
 		if amt == nil {
 			continue
 		}
+		var bmt *openapi3.MediaType
+		if path != nil {
+			bmt = path[k]
+		}
 		var bschema *openapi3.SchemaRef
-		if bmt := path[k]; bmt != nil {
+		var bEx any
+		var bExs openapi3.Examples
+		if bmt != nil {
 			bschema = bmt.Schema
+			bEx = bmt.Example
+			bExs = bmt.Examples
+		}
+		if amt.Example != nil && !reflect.DeepEqual(amt.Example, bEx) {
+			return true
+		}
+		if exampleMapsDiffer(amt.Examples, bExs) {
+			return true
 		}
 		if schemaRefExamplesDiffer(amt.Schema, bschema, seen) {
 			return true

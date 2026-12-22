@@ -1734,22 +1734,24 @@ func TestRetargetCallback_SharedCallbackUsesRewrittenCopy(t *testing.T) {
 	shared := openapi3.NewCallback(openapi3.WithCallback("{$url}", &openapi3.PathItem{
 		Ref: "#/paths/~1files~1{id}",
 	}))
-	remaps := map[string]string{"/files/{id}": "/files/{fileID}"}
-	seen := make(map[*openapi3.Callback]*openapi3.Callback)
-	walking := make(map[*openapi3.Callback]struct{})
+	rt := &pathRefRetarget{
+		remaps:  map[string]string{"/files/{id}": "/files/{fileID}"},
+		seen:    make(map[*openapi3.Callback]*openapi3.Callback),
+		walking: make(map[*openapi3.Callback]struct{}),
+	}
 	cbs := openapi3.Callbacks{
 		"a": {Value: shared},
 		"b": {Value: shared},
 	}
 
-	out, changed := retargetCallbackMap(cbs, remaps, seen, walking)
+	out, changed := retargetCallbackMap(cbs, rt)
 	require.True(t, changed)
 	require.Equal(t, "#/paths/~1files~1{id}", shared.Value("{$url}").Ref, "original callback must stay unrewritten")
 	require.Equal(t, "#/paths/~1files~1{fileID}", out["a"].Value.Value("{$url}").Ref)
 	require.Equal(t, "#/paths/~1files~1{fileID}", out["b"].Value.Value("{$url}").Ref)
 	require.Equal(t, out["a"].Value, out["b"].Value, "shared callback must reuse the rewritten copy")
 	require.NotEqual(t, shared, out["a"].Value)
-	require.Equal(t, out["a"].Value, seen[shared], "seen must map the original to the rewritten copy")
+	require.Equal(t, out["a"].Value, rt.seen[shared], "seen must map the original to the rewritten copy")
 }
 
 func TestMergePreserving_SharedCallbackNotMutated(t *testing.T) {
@@ -1808,6 +1810,272 @@ func TestMergePreserving_SharedCallbackNotMutated(t *testing.T) {
 	require.Equal(t, "#/paths/~1files~1{fileID}", merged.Components.Callbacks["OnEvent"].Value.Value("{$url}").Ref)
 	require.Equal(t, "#/paths/~1files~1{fileID}", merged.Paths.Value("/hooks").Get.Callbacks["onHook"].Value.Value("{$url}").Ref)
 	require.Equal(t, merged.Components.Callbacks["OnEvent"].Value, merged.Paths.Value("/hooks").Get.Callbacks["onHook"].Value)
+}
+
+func TestMergePreserving_RetargetsCallbackResponseLinkRefs(t *testing.T) {
+	const baseYAML = `
+openapi: 3.0.3
+info:
+  title: Files
+  version: 1.0.0
+paths:
+  /files/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+    get:
+      operationId: getFile
+      callbacks:
+        onFetch:
+          '{$request.body#/callbackUrl}':
+            post:
+              operationId: onFetchCb
+              responses:
+                '200':
+                  description: ok
+      responses:
+        '200':
+          description: ok
+          links:
+            self:
+              operationRef: '#/paths/~1files~1{id}/get'
+`
+	base, err := openapi3.NewLoader().LoadFromData([]byte(baseYAML))
+	require.NoError(t, err)
+	require.NoError(t, base.Validate(context.Background()))
+	if base.Components == nil {
+		base.Components = &openapi3.Components{}
+	}
+	base.Components.Callbacks = openapi3.Callbacks{
+		"Alias":    {Ref: "#/paths/~1files~1{id}/get/callbacks/onFetch"},
+		"External": {Ref: "https://example.com/openapi.yaml#/paths/~1files~1{id}/get/callbacks/onFetch"},
+	}
+	base.Components.Responses = openapi3.ResponseBodies{
+		"AliasOK": {Ref: "#/paths/~1files~1{id}/get/responses/200"},
+	}
+	base.Components.Links = openapi3.Links{
+		"AliasLink": {Ref: "#/paths/~1files~1{id}/get/responses/200/links/self"},
+		"Unchanged": {Ref: "#/components/links/AliasLink"},
+	}
+
+	const oldCallbackRef = "#/paths/~1files~1{id}/get/callbacks/onFetch"
+	const oldResponseRef = "#/paths/~1files~1{id}/get/responses/200"
+	const oldLinkRef = "#/paths/~1files~1{id}/get/responses/200/links/self"
+	require.Equal(t, oldCallbackRef, base.Components.Callbacks["Alias"].Ref)
+	require.Equal(t, oldResponseRef, base.Components.Responses["AliasOK"].Ref)
+	require.Equal(t, oldLinkRef, base.Components.Links["AliasLink"].Ref)
+
+	generated := FromSpec(&extract.Spec{
+		Title:   "Files",
+		Version: "1.0.0",
+		Routes:  []extract.Route{validateRoute(http.MethodGet, "/files/{fileID}")},
+	})
+	merged := MergePreserving(base, generated)
+
+	require.Equal(t, oldCallbackRef, base.Components.Callbacks["Alias"].Ref)
+	require.Equal(t, oldResponseRef, base.Components.Responses["AliasOK"].Ref)
+	require.Equal(t, oldLinkRef, base.Components.Links["AliasLink"].Ref)
+	require.Equal(t, "https://example.com/openapi.yaml#/paths/~1files~1{id}/get/callbacks/onFetch", base.Components.Callbacks["External"].Ref)
+
+	const newCallbackRef = "#/paths/~1files~1{fileID}/get/callbacks/onFetch"
+	const newResponseRef = "#/paths/~1files~1{fileID}/get/responses/200"
+	const newLinkRef = "#/paths/~1files~1{fileID}/get/responses/200/links/self"
+	require.Equal(t, newCallbackRef, merged.Components.Callbacks["Alias"].Ref)
+	require.Equal(t, newResponseRef, merged.Components.Responses["AliasOK"].Ref)
+	require.Equal(t, newLinkRef, merged.Components.Links["AliasLink"].Ref)
+	require.Equal(t, "#/components/links/AliasLink", merged.Components.Links["Unchanged"].Ref)
+	require.Equal(t, "https://example.com/openapi.yaml#/paths/~1files~1{id}/get/callbacks/onFetch", merged.Components.Callbacks["External"].Ref)
+
+	raw, err := MarshalYAML(merged)
+	require.NoError(t, err)
+	text := string(raw)
+	require.Contains(t, text, newCallbackRef)
+	require.Contains(t, text, newResponseRef)
+	require.Contains(t, text, newLinkRef)
+	require.Contains(t, text, "#/components/links/AliasLink")
+	require.Contains(t, text, "https://example.com/openapi.yaml#/paths/~1files~1{id}/get/callbacks/onFetch")
+	require.NotRegexp(t, `(?m)\$ref: ['"]#/paths/~1files~1\{id\}/`, text)
+}
+
+func TestMergePreserving_RetargetsLinkParameterKeys(t *testing.T) {
+	const baseYAML = `
+openapi: 3.0.3
+info:
+  title: Files
+  version: 1.0.0
+paths:
+  /files/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+    get:
+      operationId: getFile
+      responses:
+        '200':
+          description: ok
+          links:
+            self:
+              operationRef: '#/paths/~1files~1{id}/get'
+              parameters:
+                id: '$response.body#/id'
+                path.id: '$request.path.id'
+                query.id: '$request.query.id'
+                header.id: '$request.header.id'
+            byOp:
+              operationId: getFile
+              parameters:
+                id: '$response.body#/id'
+                path.id: '$request.path.id'
+                query.id: '$request.query.id'
+components:
+  links:
+    GetFile:
+      operationRef: '#/paths/~1files~1{id}/get'
+      parameters:
+        id: '$response.body#/id'
+        path.id: '$request.path.id'
+        query.id: '$request.query.id'
+    GetFileByOp:
+      operationId: getFile
+      parameters:
+        id: '$response.body#/id'
+        path.id: '$request.path.id'
+        query.id: '$request.query.id'
+`
+	base, err := openapi3.NewLoader().LoadFromData([]byte(baseYAML))
+	require.NoError(t, err)
+	require.NoError(t, base.Validate(context.Background()))
+
+	generated := FromSpec(&extract.Spec{
+		Title:   "Files",
+		Version: "1.0.0",
+		Routes:  []extract.Route{validateRoute(http.MethodGet, "/files/{fileID}")},
+	})
+	merged := MergePreserving(base, generated)
+
+	assertLinkParamKeys := func(t *testing.T, params map[string]any) {
+		t.Helper()
+		require.Contains(t, params, "fileID")
+		require.Contains(t, params, "path.fileID")
+		require.Contains(t, params, "query.id")
+		require.NotContains(t, params, "id")
+		require.NotContains(t, params, "path.id")
+		require.Equal(t, "$response.body#/id", params["fileID"])
+		require.Equal(t, "$request.path.id", params["path.fileID"])
+		require.Equal(t, "$request.query.id", params["query.id"])
+	}
+
+	links := merged.Paths.Value("/files/{fileID}").Get.Responses.Value("200").Value.Links
+	assertLinkParamKeys(t, links["self"].Value.Parameters)
+	require.Contains(t, links["self"].Value.Parameters, "header.id")
+	assertLinkParamKeys(t, links["byOp"].Value.Parameters)
+	assertLinkParamKeys(t, merged.Components.Links["GetFile"].Value.Parameters)
+	assertLinkParamKeys(t, merged.Components.Links["GetFileByOp"].Value.Parameters)
+
+	require.Contains(t, base.Paths.Value("/files/{id}").Get.Responses.Value("200").Value.Links["self"].Value.Parameters, "id")
+	require.Contains(t, base.Components.Links["GetFile"].Value.Parameters, "id")
+
+	raw, err := MarshalYAML(merged)
+	require.NoError(t, err)
+	text := string(raw)
+	require.Contains(t, text, "fileID:")
+	require.Contains(t, text, "path.fileID:")
+	require.Contains(t, text, "query.id:")
+	require.Contains(t, text, "header.id:")
+	require.NotContains(t, text, "path.id:")
+
+	loaded, err := openapi3.NewLoader().LoadFromData(raw)
+	require.NoError(t, err)
+	require.NoError(t, loaded.Validate(context.Background()))
+	got := loaded.Paths.Value("/files/{fileID}").Get.Responses.Value("200").Value.Links
+	assertLinkParamKeys(t, got["self"].Value.Parameters)
+	assertLinkParamKeys(t, got["byOp"].Value.Parameters)
+	assertLinkParamKeys(t, loaded.Components.Links["GetFile"].Value.Parameters)
+	assertLinkParamKeys(t, loaded.Components.Links["GetFileByOp"].Value.Parameters)
+}
+
+func TestMergePreserving_CallbackRefCachedValueMatchesYAML(t *testing.T) {
+	const baseYAML = `
+openapi: 3.0.3
+info:
+  title: Files
+  version: 1.0.0
+paths:
+  /files/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+    get:
+      operationId: getFile
+      callbacks:
+        onFetch:
+          $ref: '#/components/callbacks/OnEvent'
+        nested:
+          '{$request.body#/nested}':
+            post:
+              operationId: nestedPost
+              callbacks:
+                inner:
+                  $ref: '#/components/callbacks/OnEvent'
+              responses:
+                '200':
+                  description: ok
+      responses:
+        '200':
+          description: ok
+components:
+  callbacks:
+    OnEvent:
+      '{$request.body#/url}':
+        $ref: '#/paths/~1files~1{id}'
+`
+	base, err := openapi3.NewLoader().LoadFromData([]byte(baseYAML))
+	require.NoError(t, err)
+	require.NoError(t, base.Validate(context.Background()))
+
+	opCB := base.Paths.Value("/files/{id}").Get.Callbacks["onFetch"]
+	require.Equal(t, "#/components/callbacks/OnEvent", opCB.Ref)
+	require.NotNil(t, opCB.Value)
+	require.Equal(t, "#/paths/~1files~1{id}", opCB.Value.Value("{$request.body#/url}").Ref)
+
+	generated := FromSpec(&extract.Spec{
+		Title:   "Files",
+		Version: "1.0.0",
+		Routes:  []extract.Route{validateRoute(http.MethodGet, "/files/{fileID}")},
+	})
+	merged := MergePreserving(base, generated)
+
+	const newRef = "#/paths/~1files~1{fileID}"
+	require.Equal(t, newRef, merged.Components.Callbacks["OnEvent"].Value.Value("{$request.body#/url}").Ref)
+
+	get := merged.Paths.Value("/files/{fileID}").Get
+	require.Equal(t, "#/components/callbacks/OnEvent", get.Callbacks["onFetch"].Ref)
+	require.NotNil(t, get.Callbacks["onFetch"].Value)
+	require.Equal(t, newRef, get.Callbacks["onFetch"].Value.Value("{$request.body#/url}").Ref)
+	require.Same(t, merged.Components.Callbacks["OnEvent"].Value, get.Callbacks["onFetch"].Value)
+
+	nested := get.Callbacks["nested"].Value.Value("{$request.body#/nested}")
+	require.Equal(t, "#/components/callbacks/OnEvent", nested.Post.Callbacks["inner"].Ref)
+	require.Equal(t, newRef, nested.Post.Callbacks["inner"].Value.Value("{$request.body#/url}").Ref)
+	require.Same(t, merged.Components.Callbacks["OnEvent"].Value, nested.Post.Callbacks["inner"].Value)
+
+	raw, err := MarshalYAML(merged)
+	require.NoError(t, err)
+	loaded, err := openapi3.NewLoader().LoadFromData(raw)
+	require.NoError(t, err)
+	require.NoError(t, loaded.Validate(context.Background()))
+	require.Equal(t, newRef, loaded.Components.Callbacks["OnEvent"].Value.Value("{$request.body#/url}").Ref)
+	require.Equal(t, newRef, loaded.Paths.Value("/files/{fileID}").Get.Callbacks["onFetch"].Value.Value("{$request.body#/url}").Ref)
+	require.Equal(t, newRef, get.Callbacks["onFetch"].Value.Value("{$request.body#/url}").Ref)
 }
 
 func TestMergePreserving_OperationCallbacks(t *testing.T) {
@@ -2346,6 +2614,281 @@ components:
 	require.Contains(t, limit.Examples, "large")
 	require.Contains(t, loaded.Components.Parameters["Offset"].Value.Examples, "zero")
 	require.Equal(t, "start", loaded.Components.Parameters["Offset"].Value.Examples["zero"].Value.Summary)
+}
+
+func TestMergePreserving_ExampleExternalValueOverride(t *testing.T) {
+	t.Run("different externalValue kept", func(t *testing.T) {
+		merged := mergeExternalValueDocs(t, "https://example.com/a.json", "https://example.com/b.json")
+		op := merged.Paths.Value("/items").Get.Parameters.GetByInAndName(openapi3.ParameterInQuery, "limit")
+		require.NotNil(t, op)
+		require.Equal(t, "https://example.com/b.json", op.Examples["remote"].Value.ExternalValue)
+		require.Equal(t, "https://example.com/a.json", merged.Paths.Value("/items").Parameters.GetByInAndName(openapi3.ParameterInQuery, "limit").Examples["remote"].Value.ExternalValue)
+
+		raw, err := MarshalYAML(merged)
+		require.NoError(t, err)
+		require.Contains(t, string(raw), "https://example.com/b.json")
+		loaded, err := openapi3.NewLoader().LoadFromData(raw)
+		require.NoError(t, err)
+		got := loaded.Paths.Value("/items").Get.Parameters.GetByInAndName(openapi3.ParameterInQuery, "limit")
+		require.NotNil(t, got)
+		require.Equal(t, "https://example.com/b.json", got.Examples["remote"].Value.ExternalValue)
+	})
+
+	t.Run("same externalValue stripped", func(t *testing.T) {
+		merged := mergeExternalValueDocs(t, "https://example.com/a.json", "https://example.com/a.json")
+		require.Nil(t, merged.Paths.Value("/items").Get.Parameters.GetByInAndName(openapi3.ParameterInQuery, "limit"))
+		require.Equal(t, "https://example.com/a.json", merged.Paths.Value("/items").Parameters.GetByInAndName(openapi3.ParameterInQuery, "limit").Examples["remote"].Value.ExternalValue)
+	})
+}
+
+func mergeExternalValueDocs(t *testing.T, pathURL, opURL string) *openapi3.T {
+	t.Helper()
+	example := func(url string) openapi3.Examples {
+		return openapi3.Examples{"remote": {Value: &openapi3.Example{ExternalValue: url}}}
+	}
+	ok := func() *openapi3.Responses {
+		desc := "ok"
+		return openapi3.NewResponses(openapi3.WithStatus(200, &openapi3.ResponseRef{
+			Value: &openapi3.Response{Description: &desc},
+		}))
+	}
+	limit := func(url string) *openapi3.ParameterRef {
+		return &openapi3.ParameterRef{Value: &openapi3.Parameter{
+			Name:     "limit",
+			In:       openapi3.ParameterInQuery,
+			Schema:   &openapi3.SchemaRef{Value: &openapi3.Schema{Type: &openapi3.Types{"integer"}}},
+			Examples: example(url),
+		}}
+	}
+
+	basePaths := openapi3.NewPaths()
+	basePaths.Set("/items", &openapi3.PathItem{
+		Parameters: openapi3.Parameters{limit(pathURL)},
+		Get: &openapi3.Operation{
+			OperationID: "listItems",
+			Parameters:  openapi3.Parameters{limit(opURL)},
+			Responses:   ok(),
+		},
+	})
+	base := &openapi3.T{
+		OpenAPI: Version303,
+		Info:    &openapi3.Info{Title: "Items", Version: "1.0.0"},
+		Paths:   basePaths,
+	}
+	genPaths := openapi3.NewPaths()
+	genPaths.Set("/items", &openapi3.PathItem{
+		Get: &openapi3.Operation{OperationID: "listItems", Responses: ok()},
+	})
+	generated := &openapi3.T{
+		OpenAPI: Version303,
+		Info:    &openapi3.Info{Title: "Items", Version: "1.0.0"},
+		Paths:   genPaths,
+	}
+	return MergePreserving(base, generated)
+}
+
+func TestMergePreserving_ContentMediaTypeExampleOverride(t *testing.T) {
+	t.Run("different media type example kept", func(t *testing.T) {
+		merged := mergeContentLimitDocs(t, 20, 10)
+		item := merged.Paths.Value("/items")
+		op := item.Get.Parameters.GetByInAndName(openapi3.ParameterInQuery, "limit")
+		require.NotNil(t, op)
+		require.EqualValues(t, 10, op.Content["application/json"].Example)
+		require.EqualValues(t, 20, item.Parameters.GetByInAndName(openapi3.ParameterInQuery, "limit").Content["application/json"].Example)
+
+		raw, err := MarshalYAML(merged)
+		require.NoError(t, err)
+		loaded, err := openapi3.NewLoader().LoadFromData(raw)
+		require.NoError(t, err)
+		require.NoError(t, loaded.Validate(context.Background()))
+		got := loaded.Paths.Value("/items").Get.Parameters.GetByInAndName(openapi3.ParameterInQuery, "limit")
+		require.NotNil(t, got)
+		require.EqualValues(t, 10, got.Content["application/json"].Example)
+	})
+
+	t.Run("same media type example stripped", func(t *testing.T) {
+		merged := mergeContentLimitDocs(t, 20, 20)
+		require.Nil(t, merged.Paths.Value("/items").Get.Parameters.GetByInAndName(openapi3.ParameterInQuery, "limit"))
+		require.EqualValues(t, 20, merged.Paths.Value("/items").Parameters.GetByInAndName(openapi3.ParameterInQuery, "limit").Content["application/json"].Example)
+	})
+
+	t.Run("operation without media type example stripped", func(t *testing.T) {
+		merged := mergeContentLimitDocs(t, 20, nil)
+		require.Nil(t, merged.Paths.Value("/items").Get.Parameters.GetByInAndName(openapi3.ParameterInQuery, "limit"))
+		require.EqualValues(t, 20, merged.Paths.Value("/items").Parameters.GetByInAndName(openapi3.ParameterInQuery, "limit").Content["application/json"].Example)
+	})
+}
+
+func mergeContentLimitDocs(t *testing.T, pathExample, opExample any) *openapi3.T {
+	t.Helper()
+	content := func(example any) openapi3.Content {
+		mt := &openapi3.MediaType{
+			Schema: &openapi3.SchemaRef{Value: &openapi3.Schema{Type: &openapi3.Types{"integer"}}},
+		}
+		if example != nil {
+			mt.Example = example
+		}
+		return openapi3.Content{"application/json": mt}
+	}
+	ok := func() *openapi3.Responses {
+		desc := "ok"
+		return openapi3.NewResponses(openapi3.WithStatus(200, &openapi3.ResponseRef{
+			Value: &openapi3.Response{Description: &desc},
+		}))
+	}
+	limit := func(example any) *openapi3.ParameterRef {
+		return &openapi3.ParameterRef{Value: &openapi3.Parameter{
+			Name:    "limit",
+			In:      openapi3.ParameterInQuery,
+			Content: content(example),
+		}}
+	}
+
+	basePaths := openapi3.NewPaths()
+	basePaths.Set("/items", &openapi3.PathItem{
+		Parameters: openapi3.Parameters{limit(pathExample)},
+		Get: &openapi3.Operation{
+			OperationID: "listItems",
+			Parameters:  openapi3.Parameters{limit(opExample)},
+			Responses:   ok(),
+		},
+	})
+	base := &openapi3.T{
+		OpenAPI: Version303,
+		Info:    &openapi3.Info{Title: "Items", Version: "1.0.0"},
+		Paths:   basePaths,
+	}
+	require.NoError(t, base.Validate(context.Background()))
+
+	genPaths := openapi3.NewPaths()
+	genPaths.Set("/items", &openapi3.PathItem{
+		Get: &openapi3.Operation{OperationID: "listItems", Responses: ok()},
+	})
+	generated := &openapi3.T{
+		OpenAPI: Version303,
+		Info:    &openapi3.Info{Title: "Items", Version: "1.0.0"},
+		Paths:   genPaths,
+	}
+	require.NoError(t, generated.Validate(context.Background()))
+	return MergePreserving(base, generated)
+}
+
+func TestMergePreserving_OperationServersAndExternalDocs(t *testing.T) {
+	const baseYAML = `
+openapi: 3.0.3
+info:
+  title: Items
+  version: 1.0.0
+paths:
+  /items:
+    get:
+      operationId: listItems
+      externalDocs:
+        description: item docs
+        url: https://docs.example.com/items
+      servers:
+        - url: https://items.example.com
+          description: items API
+      responses:
+        '200':
+          description: ok
+`
+	base, err := openapi3.NewLoader().LoadFromData([]byte(baseYAML))
+	require.NoError(t, err)
+	require.NoError(t, base.Validate(context.Background()))
+
+	generated := FromSpec(&extract.Spec{
+		Title:   "Items",
+		Version: "1.0.0",
+		Routes: []extract.Route{{
+			Method:    http.MethodGet,
+			Path:      "/items",
+			Responses: []extract.Response{{Status: http.StatusOK, Description: "OK"}},
+		}},
+	})
+	merged := MergePreserving(base, generated)
+	op := merged.Paths.Value("/items").Get
+	require.NotNil(t, op.ExternalDocs)
+	require.Equal(t, "https://docs.example.com/items", op.ExternalDocs.URL)
+	require.Equal(t, "item docs", op.ExternalDocs.Description)
+	require.NotNil(t, op.Servers)
+	require.Len(t, *op.Servers, 1)
+	require.Equal(t, "https://items.example.com", (*op.Servers)[0].URL)
+
+	raw, err := MarshalYAML(merged)
+	require.NoError(t, err)
+	text := string(raw)
+	require.Contains(t, text, "https://docs.example.com/items")
+	require.Contains(t, text, "item docs")
+	require.Contains(t, text, "https://items.example.com")
+	pathBlock := yamlPathBlock(t, text, "/items")
+	require.Contains(t, pathBlock, "externalDocs:")
+	require.Contains(t, pathBlock, "servers:")
+
+	loaded, err := openapi3.NewLoader().LoadFromData(raw)
+	require.NoError(t, err)
+	require.NoError(t, loaded.Validate(context.Background()))
+	got := loaded.Paths.Value("/items").Get
+	require.Equal(t, "https://docs.example.com/items", got.ExternalDocs.URL)
+	require.Equal(t, "item docs", got.ExternalDocs.Description)
+	require.NotNil(t, got.Servers)
+	require.Equal(t, "https://items.example.com", (*got.Servers)[0].URL)
+	require.Equal(t, "items API", (*got.Servers)[0].Description)
+}
+
+func TestMergePreserving_ParameterAllowEmptyValueAndAllowReserved(t *testing.T) {
+	const baseYAML = `
+openapi: 3.0.3
+info:
+  title: Items
+  version: 1.0.0
+paths:
+  /items:
+    get:
+      operationId: listItems
+      parameters:
+        - name: filter
+          in: query
+          allowEmptyValue: true
+          allowReserved: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: ok
+`
+	base, err := openapi3.NewLoader().LoadFromData([]byte(baseYAML))
+	require.NoError(t, err)
+	require.NoError(t, base.Validate(context.Background()))
+
+	generated := FromSpec(&extract.Spec{
+		Title:   "Items",
+		Version: "1.0.0",
+		Routes: []extract.Route{{
+			Method:    http.MethodGet,
+			Path:      "/items",
+			Responses: []extract.Response{{Status: http.StatusOK, Description: "OK"}},
+		}},
+	})
+	merged := MergePreserving(base, generated)
+	p := merged.Paths.Value("/items").Get.Parameters.GetByInAndName(openapi3.ParameterInQuery, "filter")
+	require.NotNil(t, p)
+	require.True(t, p.AllowEmptyValue)
+	require.True(t, p.AllowReserved)
+
+	raw, err := MarshalYAML(merged)
+	require.NoError(t, err)
+	text := string(raw)
+	require.Contains(t, text, "allowEmptyValue: true")
+	require.Contains(t, text, "allowReserved: true")
+
+	loaded, err := openapi3.NewLoader().LoadFromData(raw)
+	require.NoError(t, err)
+	require.NoError(t, loaded.Validate(context.Background()))
+	got := loaded.Paths.Value("/items").Get.Parameters.GetByInAndName(openapi3.ParameterInQuery, "filter")
+	require.NotNil(t, got)
+	require.True(t, got.AllowEmptyValue)
+	require.True(t, got.AllowReserved)
 }
 
 func requireQueryMaximum(t *testing.T, params openapi3.Parameters, name string, max float64) {
