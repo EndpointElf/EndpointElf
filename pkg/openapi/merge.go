@@ -168,14 +168,62 @@ func rewriteLocalPathPointer(ref string, remaps map[string]string) (string, bool
 	if !ok {
 		return ref, false
 	}
-	next := "#/paths/" + escapeJSONPointerToken(neu)
+	// Rebuild, then percent-encode so URI parsers recover this pointer.
+	// Otherwise '%' in a token (path key /files/%25/{fileID}) is treated as an
+	// escape and the ref targets /files/%/{fileID}. The suffix was decoded with
+	// the rest of the fragment, so re-encode each of its '/' segments too.
+	next := "#/paths/" + encodeURIFragmentSegment(escapeJSONPointerToken(neu))
 	if found {
-		next += "/" + suffix
+		next += "/" + encodeURIFragmentPath(suffix)
 	}
 	if next == ref {
 		return ref, false
 	}
 	return next, true
+}
+
+// encodeURIFragmentPath percent-encodes each slash-separated fragment segment
+// so JSON Pointer '/' separators stay literal.
+func encodeURIFragmentPath(s string) string {
+	parts := strings.Split(s, "/")
+	for i, p := range parts {
+		parts[i] = encodeURIFragmentSegment(p)
+	}
+	return strings.Join(parts, "/")
+}
+
+// encodeURIFragmentSegment percent-encodes bytes that RFC 3986 does not allow
+// unescaped in a URI fragment (unreserved, sub-delims, ':', '@', '?').
+// '{' and '}' are left as-is so OpenAPI path templates match existing
+// #/paths/~1files~1{fileID} refs; kin-openapi resolves either form.
+func encodeURIFragmentSegment(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if uriFragmentByteAllowed(c) {
+			b.WriteByte(c)
+			continue
+		}
+		const hex = "0123456789ABCDEF"
+		b.WriteByte('%')
+		b.WriteByte(hex[c>>4])
+		b.WriteByte(hex[c&0x0F])
+	}
+	return b.String()
+}
+
+func uriFragmentByteAllowed(c byte) bool {
+	if 'A' <= c && c <= 'Z' || 'a' <= c && c <= 'z' || '0' <= c && c <= '9' {
+		return true
+	}
+	switch c {
+	case '-', '.', '_', '~',
+		'!', '$', '&', '\'', '(', ')', '*', '+', ',', ';', '=',
+		':', '@', '?',
+		'{', '}':
+		return true
+	}
+	return false
 }
 
 func retargetCallbackMap(cbs openapi3.Callbacks, remaps map[string]string, seen map[*openapi3.Callback]*openapi3.Callback, walking map[*openapi3.Callback]struct{}) (openapi3.Callbacks, bool) {

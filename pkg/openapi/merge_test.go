@@ -1109,6 +1109,30 @@ func TestRewriteLocalPathPointer(t *testing.T) {
 	got, ok = rewriteLocalPathPointer("x#%2Fpaths%2F~1files~1%7Bid%7D%2Fget", remaps)
 	require.False(t, ok)
 	require.Equal(t, "x#%2Fpaths%2F~1files~1%7Bid%7D%2Fget", got)
+
+	pctRemaps := map[string]string{
+		"/files/%25/{id}": "/files/%25/{fileID}",
+		"/files/{id}":     "/files/%25/{fileID}",
+	}
+	got, ok = rewriteLocalPathPointer("#/paths/~1files~1%2525~1{id}", pctRemaps)
+	require.True(t, ok)
+	require.Equal(t, "#/paths/~1files~1%2525~1{fileID}", got)
+
+	got, ok = rewriteLocalPathPointer("#/paths/~1files~1%2525~1{id}/get", pctRemaps)
+	require.True(t, ok)
+	require.Equal(t, "#/paths/~1files~1%2525~1{fileID}/get", got)
+
+	got, ok = rewriteLocalPathPointer("#/paths/~1files~1{id}", pctRemaps)
+	require.True(t, ok)
+	require.Equal(t, "#/paths/~1files~1%2525~1{fileID}", got)
+
+	got, ok = rewriteLocalPathPointer("#/paths/~1files~1%2525~1{id}/foo%2525bar", pctRemaps)
+	require.True(t, ok)
+	require.Equal(t, "#/paths/~1files~1%2525~1{fileID}/foo%2525bar", got)
+
+	got, ok = rewriteLocalPathPointer("#/paths/~1files~1{id}", remaps)
+	require.True(t, ok)
+	require.Equal(t, "#/paths/~1files~1{fileID}", got)
 }
 
 const pathRefBaseYAML = `
@@ -1482,6 +1506,90 @@ func TestMergePreserving_RetargetsPercentEncodedSeparatorPathRefs(t *testing.T) 
 	require.NoError(t, loaded.Validate(context.Background()))
 	require.Equal(t, newRef, loaded.Paths.Value("/files/{fileID}").Get.Callbacks["onFetch"].Value.Value("{$request.body#/callbackUrl}").Ref)
 	require.Equal(t, newOpRef, loaded.Paths.Value("/files/{fileID}").Get.Responses.Value("200").Value.Links["self"].Value.OperationRef)
+}
+
+const pathRefPercent25KeyBaseYAML = `
+openapi: 3.0.3
+info:
+  title: Files
+  version: 1.0.0
+paths:
+  "/files/%25/{id}":
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+    get:
+      operationId: getFile
+      callbacks:
+        onFetch:
+          '{$request.body#/callbackUrl}':
+            $ref: '#/paths/~1files~1%2525~1{id}'
+      responses:
+        '200':
+          description: ok
+          links:
+            self:
+              operationRef: '#/paths/~1files~1%2525~1{id}/get'
+`
+
+func TestMergePreserving_RetargetsPercent25PathKeyRefs(t *testing.T) {
+	base, err := openapi3.NewLoader().LoadFromData([]byte(pathRefPercent25KeyBaseYAML))
+	require.NoError(t, err)
+	require.NoError(t, base.Validate(context.Background()))
+
+	const oldCallbackRef = "#/paths/~1files~1%2525~1{id}"
+	const oldOpRef = "#/paths/~1files~1%2525~1{id}/get"
+	baseCallbackRef := base.Paths.Value("/files/%25/{id}").Get.Callbacks["onFetch"].Value.Value("{$request.body#/callbackUrl}").Ref
+	baseOpRef := base.Paths.Value("/files/%25/{id}").Get.Responses.Value("200").Value.Links["self"].Value.OperationRef
+	require.Equal(t, oldCallbackRef, baseCallbackRef)
+	require.Equal(t, oldOpRef, baseOpRef)
+
+	generated := FromSpec(&extract.Spec{
+		Title:   "Files",
+		Version: "1.0.0",
+		Routes:  []extract.Route{validateRoute(http.MethodGet, "/files/%25/{fileID}")},
+	})
+
+	merged := MergePreserving(base, generated)
+	require.Contains(t, merged.Paths.Map(), "/files/%25/{fileID}")
+	require.NotContains(t, merged.Paths.Map(), "/files/%25/{id}")
+
+	require.Equal(t, oldCallbackRef, base.Paths.Value("/files/%25/{id}").Get.Callbacks["onFetch"].Value.Value("{$request.body#/callbackUrl}").Ref)
+	require.Equal(t, oldOpRef, base.Paths.Value("/files/%25/{id}").Get.Responses.Value("200").Value.Links["self"].Value.OperationRef)
+
+	const newRef = "#/paths/~1files~1%2525~1{fileID}"
+	const newOpRef = "#/paths/~1files~1%2525~1{fileID}/get"
+	get := merged.Paths.Value("/files/%25/{fileID}").Get
+	require.NotNil(t, get)
+	require.Equal(t, newRef, get.Callbacks["onFetch"].Value.Value("{$request.body#/callbackUrl}").Ref)
+	require.Equal(t, newOpRef, get.Responses.Value("200").Value.Links["self"].Value.OperationRef)
+
+	raw, err := MarshalYAML(merged)
+	require.NoError(t, err)
+	text := string(raw)
+	require.Contains(t, text, "%2525")
+	require.Regexp(t, `(?m)\$ref: ['"]#/paths/~1files~1%2525~1\{fileID\}['"]`, text)
+	require.Contains(t, text, "#/paths/~1files~1%2525~1{fileID}/get")
+
+	loaded, err := openapi3.NewLoader().LoadFromData(raw)
+	require.NoError(t, err)
+	require.NoError(t, loaded.Validate(context.Background()))
+
+	target := loaded.Paths.Value("/files/%25/{fileID}")
+	require.NotNil(t, target)
+	loadedGet := target.Get
+	require.NotNil(t, loadedGet)
+	require.Equal(t, newRef, loadedGet.Callbacks["onFetch"].Value.Value("{$request.body#/callbackUrl}").Ref)
+	require.Equal(t, newOpRef, loadedGet.Responses.Value("200").Value.Links["self"].Value.OperationRef)
+
+	resolved := loadedGet.Callbacks["onFetch"].Value.Value("{$request.body#/callbackUrl}")
+	require.NotNil(t, resolved)
+	require.NotNil(t, resolved.Get)
+	require.Equal(t, target.Get.OperationID, resolved.Get.OperationID)
+	require.Equal(t, target.Get, resolved.Get)
 }
 
 func TestMergePreserving_GeneratedResponseMapsUnchanged(t *testing.T) {
