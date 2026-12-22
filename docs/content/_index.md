@@ -14,7 +14,7 @@ keeping your docs in sync with your implementation.
 EndpointElf **does not require additional configuration** to extract routes. We believe that source code is the source
 of truth for what software does and docs are an artifact of source code, so when the code changes the docs should follow.
 
-EndpointElf uses AST parsing to inspect source code. AI engines (self-hosted or cloud based) can be utilized as well.
+EndpointElf analyzes source code offline with AST parsing and type information (`go/packages`, `go/types`). No source code leaves your machine. Opt-in AI handoffs are planned but not available today.
 
 <--->
 
@@ -22,7 +22,7 @@ EndpointElf uses AST parsing to inspect source code. AI engines (self-hosted or 
 
 EndpointElf automates the manual updates to OpenAPI docs when routes are changed or added. EndpointElf removes error-prone
 and time-consuming documentation updates so your docs match the code. Other solutions require you update docs in order to
-update the code, but that isn't how software is maintained or the simpliest way.
+update the code, but that isn't how software is maintained or the simplest way.
 
 If your code uses [`gorilla/mux`](https://github.com/gorilla/mux), standard library [`net/http`](https://pkg.go.dev/net/http#hdr-Servers),
 [`ServeMux`](https://pkg.go.dev/net/http#ServeMux), [`gin`](https://github.com/gin-gonic/gin), [`chi`](https://github.com/go-chi/chi), or [`httprouter`](https://github.com/julienschmidt/httprouter) write
@@ -37,7 +37,7 @@ defined and build an OpenAPI document describing the system.
 - **Conditional Responses**: All possible responses statuses, types, headers, etc of an endpoint documented.
 - **CI/CD Ready**: Seamlessly integrate into your pipeline.
 - **Time-Saving**: Focus on development, not docs.
-- **OpenAPI 3.0 Compliant**: Generate precise and correct OpenAPI documents.
+- **OpenAPI 3.0 and 3.1**: Generate precise OpenAPI 3.0.3 documents by default, with optional OpenAPI 3.1.1 output.
 
 ## How It Works
 
@@ -46,5 +46,5 @@ defined and build an OpenAPI document describing the system.
 - **Generate**: Get an OpenAPI doc that reflects your implementation.
 
 ```shell
-endpointelf -output api.yaml update ./code/
+endpointelf update -o api.yaml ./code/
 ```

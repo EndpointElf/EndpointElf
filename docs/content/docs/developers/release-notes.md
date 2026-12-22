@@ -9,22 +9,15 @@ weight: 80
 ADDITIONS
 
 - TypeSpec (`.tsp`) output via `--format typespec`, `--output.format typespec`, `outputFormat: typespec`, or a `.tsp` output path. Default output remains OpenAPI.
+- Offline AST extraction for net/http and gorilla/mux, plus Gin (#19), chi (#23), and httprouter (#24).
+- Manual catch-all handler dispatch and per-method attribution (#18).
+- OpenAPI 3.1.1 output (#6).
+- Preserving components and path parameters when merging (#38).
+- go-kit response types (#41).
+- Wrapper helper routes (#54).
 
-### v0.4.0 (Unreleased 2024-11-14)
+### Earlier pre-rewrite builds
 
-ADDITIONS
+Earlier pre-rewrite beta builds (v0.3.x) existed before the project was re-imported under GNU GPL v3 on 2026-12-18. Those builds are not the current CLI. The current CLI is offline and AST-only. Development of the offline AST CLI resumed 2026-12-18.
 
-- Added Anthropic / Claude (Sonnet) to supported AI engines
-
-IMPROVEMENTS
-
-- Enhanced CLI output and flag ordering
-- Push AI models towards generating shared schemas
-
-BUG FIXES
-
-- openai: change default model to gpt-4o
-
-### v0.3.x (First Beta Release)
-
-We are actively developing EndpointElf and are working on the first release. If you'd like to help beta test reach out to [`support@endpointelf.com`](mailto:support@endpointelf.com).
+We are actively developing EndpointElf. If you'd like to help test, reach out to [`support@endpointelf.com`](mailto:support@endpointelf.com).
