@@ -115,7 +115,7 @@ func TestRelMatch(t *testing.T) {
 
 func TestSkipSecondaryMains_WatchmanLike(t *testing.T) {
 	t.Parallel()
-	mod := "/mod"
+	mod := filepath.FromSlash("/mod")
 	api := synthPkg("api", "example.com/app/pkg/api", mod, "/mod/pkg/api/api.go")
 	postal := synthPkg("postal", "example.com/app/pkg/postal", mod, "/mod/pkg/postal/postal.go")
 	uiLib := synthPkg("ui", "example.com/app/internal/ui", mod, "/mod/internal/ui/ui.go")
@@ -153,7 +153,7 @@ func TestSkipSecondaryMains_WatchmanLike(t *testing.T) {
 
 func TestSkipSecondaryMains_IndependentMains(t *testing.T) {
 	t.Parallel()
-	mod := "/mod"
+	mod := filepath.FromSlash("/mod")
 	aLib := synthPkg("alib", "example.com/app/pkg/a", mod, "/mod/pkg/a/a.go")
 	bLib := synthPkg("blib", "example.com/app/pkg/b", mod, "/mod/pkg/b/b.go")
 	aMain := synthPkg("main", "example.com/app/cmd/a", mod, "/mod/cmd/a/main.go")
@@ -174,7 +174,7 @@ func TestSkipSecondaryMains_IndependentMains(t *testing.T) {
 
 func TestSkipSecondaryMains_SingleMain(t *testing.T) {
 	t.Parallel()
-	mod := "/mod"
+	mod := filepath.FromSlash("/mod")
 	lib := synthPkg("lib", "example.com/app/lib", mod, "/mod/lib/lib.go")
 	main := synthPkg("main", "example.com/app", mod, "/mod/main.go")
 	main.Imports = map[string]*packages.Package{"example.com/app/lib": lib}
@@ -190,7 +190,7 @@ func TestSkipSecondaryMains_SingleMain(t *testing.T) {
 
 func TestSkipSecondaryMains_ExplicitSubpackageTarget(t *testing.T) {
 	t.Parallel()
-	mod := "/mod"
+	mod := filepath.FromSlash("/mod")
 	api := synthPkg("api", "example.com/app/pkg/api", mod, "/mod/pkg/api/api.go")
 	auxlib := synthPkg("auxlib", "example.com/app/pkg/auxlib", mod, "/mod/pkg/auxlib/auxlib.go")
 	server := synthPkg("main", "example.com/app/cmd/server", mod, "/mod/cmd/server/main.go")
@@ -205,7 +205,7 @@ func TestSkipSecondaryMains_ExplicitSubpackageTarget(t *testing.T) {
 
 	p := &Program{
 		pkgs:  []*packages.Package{aux, auxlib},
-		roots: []string{"/mod/cmd/aux"},
+		roots: []string{filepath.FromSlash("/mod/cmd/aux")},
 	}
 	skipped := p.computeSkipped()
 	require.False(t, skipped[aux], "explicit secondary binary stays")
@@ -214,7 +214,7 @@ func TestSkipSecondaryMains_ExplicitSubpackageTarget(t *testing.T) {
 
 func TestSkipSecondaryMains_RootMainIsTop(t *testing.T) {
 	t.Parallel()
-	mod := "/mod"
+	mod := filepath.FromSlash("/mod")
 	srv := synthPkg("server", "example.com/app/server", mod, "/mod/server/server.go")
 	root := synthPkg("main", "example.com/app", mod, "/mod/main.go")
 	cli := synthPkg("main", "example.com/app/cmd/cli", mod, "/mod/cmd/cli/main.go")
@@ -232,7 +232,7 @@ func TestSkipSecondaryMains_RootMainIsTop(t *testing.T) {
 
 func TestSkipSecondaryMains_EqualReachLexTieBreak(t *testing.T) {
 	t.Parallel()
-	mod := "/mod"
+	mod := filepath.FromSlash("/mod")
 	lib := synthPkg("lib", "example.com/app/lib", mod, "/mod/lib/lib.go")
 	a := synthPkg("main", "example.com/app/cmd/a", mod, "/mod/cmd/a/main.go")
 	b := synthPkg("main", "example.com/app/cmd/b", mod, "/mod/cmd/b/main.go")
@@ -251,7 +251,7 @@ func TestSkipSecondaryMains_EqualReachLexTieBreak(t *testing.T) {
 
 func TestSkipSecondaryMains_EqualReachPrefersCmdServer(t *testing.T) {
 	t.Parallel()
-	mod := "/mod"
+	mod := filepath.FromSlash("/mod")
 	lib := synthPkg("lib", "example.com/app/lib", mod, "/mod/lib/lib.go")
 	server := synthPkg("main", "example.com/app/cmd/server", mod, "/mod/cmd/server/main.go")
 	other := synthPkg("main", "example.com/app/cmd/aaa", mod, "/mod/cmd/aaa/main.go")
@@ -270,7 +270,7 @@ func TestSkipSecondaryMains_EqualReachPrefersCmdServer(t *testing.T) {
 
 func TestSkipSecondaryMains_EqualReachPrefersRootMain(t *testing.T) {
 	t.Parallel()
-	mod := "/mod"
+	mod := filepath.FromSlash("/mod")
 	lib := synthPkg("lib", "example.com/app/lib", mod, "/mod/lib/lib.go")
 	root := synthPkg("main", "example.com/app", mod, "/mod/main.go")
 	cli := synthPkg("main", "example.com/app/cmd/cli", mod, "/mod/cmd/cli/main.go")
@@ -289,7 +289,7 @@ func TestSkipSecondaryMains_EqualReachPrefersRootMain(t *testing.T) {
 
 func TestSkipSecondaryMains_FailedImportIgnored(t *testing.T) {
 	t.Parallel()
-	mod := "/mod"
+	mod := filepath.FromSlash("/mod")
 	api := synthPkg("api", "example.com/app/pkg/api", mod, "/mod/pkg/api/api.go")
 	server := synthPkg("main", "example.com/app/cmd/server", mod, "/mod/cmd/server/main.go")
 	aux := synthPkg("main", "example.com/app/cmd/aux", mod, "/mod/cmd/aux/main.go")
@@ -312,7 +312,7 @@ func TestSkipSecondaryMains_FailedImportIgnored(t *testing.T) {
 
 func TestSkipSecondaryMains_IncludePathsKeepsAuxMain(t *testing.T) {
 	t.Parallel()
-	mod := "/mod"
+	mod := filepath.FromSlash("/mod")
 	api := synthPkg("api", "example.com/app/pkg/api", mod, "/mod/pkg/api/api.go")
 	server := synthPkg("main", "example.com/app/cmd/server", mod, "/mod/cmd/server/main.go")
 	aux := synthPkg("main", "example.com/app/cmd/aux", mod, "/mod/cmd/aux/main.go")
@@ -330,7 +330,7 @@ func TestSkipSecondaryMains_IncludePathsKeepsAuxMain(t *testing.T) {
 
 func TestSkipSecondaryMains_ResearchDirAlreadySkipped(t *testing.T) {
 	t.Parallel()
-	mod := "/mod"
+	mod := filepath.FromSlash("/mod")
 	api := synthPkg("api", "example.com/app/pkg/api", mod, "/mod/pkg/api/api.go")
 	server := synthPkg("main", "example.com/app/cmd/server", mod, "/mod/cmd/server/main.go")
 	research := synthPkg("main", "example.com/app/research/pairs", mod, "/mod/research/pairs/main.go")
@@ -347,7 +347,7 @@ func TestSkipSecondaryMains_ResearchDirAlreadySkipped(t *testing.T) {
 
 func TestSkipSecondaryMains_AchStyleLibraryRootStays(t *testing.T) {
 	t.Parallel()
-	mod := "/mod"
+	mod := filepath.FromSlash("/mod")
 	lib := synthPkg("ach", "example.com/ach", mod, "/mod/ach.go")
 	srv := synthPkg("server", "example.com/ach/server", mod, "/mod/server/server.go")
 	cmd := synthPkg("main", "example.com/ach/cmd/server", mod, "/mod/cmd/server/main.go")
@@ -373,12 +373,12 @@ func TestSkipSecondaryMains_AchStyleLibraryRootStays(t *testing.T) {
 
 func TestAnalyzingModuleRoot(t *testing.T) {
 	t.Parallel()
-	mod := "/mod"
+	mod := filepath.FromSlash("/mod")
 	pkg := synthPkg("main", "example.com/app", mod, "/mod/main.go")
 	p := &Program{pkgs: []*packages.Package{pkg}, roots: []string{mod}}
 	require.True(t, p.analyzingModuleRoot())
 
-	p.roots = []string{"/mod/cmd/aux"}
+	p.roots = []string{filepath.FromSlash("/mod/cmd/aux")}
 	require.False(t, p.analyzingModuleRoot())
 
 	p.pkgs[0].Module = nil
@@ -388,8 +388,8 @@ func TestAnalyzingModuleRoot(t *testing.T) {
 
 func TestPreferredMain(t *testing.T) {
 	t.Parallel()
-	mod := "/mod"
-	rootDirs := map[string]bool{mod: true}
+	mod := filepath.FromSlash("/mod")
+	rootDirs := map[string]bool{filepath.Clean(mod): true}
 	root := synthPkg("main", "example.com/app", mod, "/mod/main.go")
 	server := synthPkg("main", "example.com/app/cmd/server", mod, "/mod/cmd/server/main.go")
 	cli := synthPkg("main", "example.com/app/cmd/cli", mod, "/mod/cmd/cli/main.go")
@@ -408,7 +408,7 @@ func synthPkg(name, pkgPath, modDir, file string) *packages.Package {
 	return &packages.Package{
 		Name:    name,
 		PkgPath: pkgPath,
-		GoFiles: []string{file},
-		Module:  &packages.Module{Dir: modDir, Path: "example.com/app"},
+		GoFiles: []string{filepath.FromSlash(file)},
+		Module:  &packages.Module{Dir: filepath.FromSlash(modDir), Path: "example.com/app"},
 	}
 }

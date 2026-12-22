@@ -219,7 +219,7 @@ func isCmdServerPkg(pkg *packages.Package) bool {
 	if dir == "" {
 		return false
 	}
-	rel, err := filepath.Rel(pkg.Module.Dir, dir)
+	rel, err := filepath.Rel(filepath.Clean(pkg.Module.Dir), filepath.Clean(dir))
 	return err == nil && filepath.ToSlash(rel) == "cmd/server"
 }
 
