@@ -27,6 +27,9 @@ type handlerInfo struct {
 	// alwaysWrites is true when every path through a Gin function writes or
 	// aborts. Callers treat that callee as a definite write.
 	alwaysWrites bool
+	// methodOut is the live r.Method / c.Request.Method after walking this
+	// function. Middleware chains seed the next function with it.
+	methodOut methodKnow
 }
 
 type resolvedHandler struct {
@@ -42,7 +45,11 @@ func (p *Program) inspectHandler(pkg *packages.Package, expr ast.Expr, schemas m
 }
 
 func (p *Program) inspectHandlerFilter(pkg *packages.Package, expr ast.Expr, schemas map[string]*Schema, filterMethod string) handlerInfo {
-	info := p.inspectHandlerRawFilter(pkg, expr, schemas, filterMethod)
+	return p.inspectHandlerFilterIn(pkg, expr, schemas, filterMethod, methodKnow{})
+}
+
+func (p *Program) inspectHandlerFilterIn(pkg *packages.Package, expr ast.Expr, schemas map[string]*Schema, filterMethod string, incoming methodKnow) handlerInfo {
+	info := p.inspectHandlerRawFilterIn(pkg, expr, schemas, filterMethod, incoming)
 	return finalizeHandlerInfo(info)
 }
 
@@ -51,10 +58,16 @@ func (p *Program) inspectHandlerRaw(pkg *packages.Package, expr ast.Expr, schema
 }
 
 func (p *Program) inspectHandlerRawFilter(pkg *packages.Package, expr ast.Expr, schemas map[string]*Schema, filterMethod string) handlerInfo {
+	return p.inspectHandlerRawFilterIn(pkg, expr, schemas, filterMethod, methodKnow{})
+}
+
+func (p *Program) inspectHandlerRawFilterIn(pkg *packages.Package, expr ast.Expr, schemas map[string]*Schema, filterMethod string, incoming methodKnow) handlerInfo {
 	var info handlerInfo
+	info.methodOut = incoming
 	visited := make(map[string]bool)
+	hadMethod := false
 	for _, h := range p.resolveHandler(pkg, expr, 0) {
-		got := p.inspectResolved(h, schemas, visited, 0, filterMethod)
+		got := p.inspectResolvedIn(h, schemas, visited, 0, filterMethod, incoming)
 		info.params = mergeParams(info.params, got.params)
 		if info.body == nil {
 			info.body = got.body
@@ -70,10 +83,17 @@ func (p *Program) inspectHandlerRawFilter(pkg *packages.Package, expr ast.Expr, 
 		if got.alwaysWrites && !got.fallOpen {
 			info.alwaysWrites = true
 		}
+		if !hadMethod {
+			info.methodOut = got.methodOut
+			hadMethod = true
+		} else {
+			info.methodOut = joinMethodKnow(info.methodOut, got.methodOut)
+		}
 	}
 	if info.fallOpen {
 		info.alwaysWrites = false
 	}
+	p.applyGoKitEndpointResponses(pkg, expr, &info, schemas)
 	return info
 }
 
@@ -120,11 +140,20 @@ func hasSuccessOrRedirect(resps []Response) bool {
 }
 
 func (p *Program) inspectResolved(h resolvedHandler, schemas map[string]*Schema, visited map[string]bool, depth int, filterMethod string) handlerInfo {
-	return p.inspectResolvedBound(h, schemas, visited, depth, filterMethod, nil)
+	return p.inspectResolvedBoundIn(h, schemas, visited, depth, filterMethod, nil, methodKnow{})
 }
 
 func (p *Program) inspectResolvedBound(h resolvedHandler, schemas map[string]*Schema, visited map[string]bool, depth int, filterMethod string, bind *argBindings) handlerInfo {
+	return p.inspectResolvedBoundIn(h, schemas, visited, depth, filterMethod, bind, methodKnow{})
+}
+
+func (p *Program) inspectResolvedIn(h resolvedHandler, schemas map[string]*Schema, visited map[string]bool, depth int, filterMethod string, incoming methodKnow) handlerInfo {
+	return p.inspectResolvedBoundIn(h, schemas, visited, depth, filterMethod, nil, incoming)
+}
+
+func (p *Program) inspectResolvedBoundIn(h resolvedHandler, schemas map[string]*Schema, visited map[string]bool, depth int, filterMethod string, bind *argBindings, incoming methodKnow) handlerInfo {
 	var info handlerInfo
+	info.methodOut = incoming
 	if h.body == nil || depth > maxHandlerDepth {
 		return info
 	}
@@ -137,6 +166,7 @@ func (p *Program) inspectResolvedBound(h resolvedHandler, schemas map[string]*Sc
 	in := p.newInspector(h, schemas, visited, depth, filterMethod)
 	in.applyArgBindings(bind)
 	in.seedIncomingRequest(h.fn)
+	in.restoreMethodKnow(incoming)
 	in.walkBlock(h.body)
 	info.params = in.params
 	info.body = in.reqBody
@@ -146,6 +176,7 @@ func (p *Program) inspectResolvedBound(h resolvedHandler, schemas map[string]*Sc
 	in.finishOpen()
 	info.fallOpen = in.fallOpen
 	info.alwaysWrites = in.wroteDefinite && !in.fallOpen
+	info.methodOut = in.snapshotMethodKnow()
 	return info
 }
 
@@ -346,6 +377,13 @@ type inspector struct {
 	methodSnapshots map[types.Object]methodKnow
 	unknownStatus   bool
 
+	// breakTargets is the innermost-last stack of for/range/switch/
+	// type-switch/select statements that an unlabeled break would exit.
+	// pendingLabels are labels from enclosing LabeledStmt nodes, consumed
+	// when the labeled statement is a break target.
+	breakTargets  []breakTarget
+	pendingLabels []string
+
 	headers   []Header
 	params    []Param
 	reqBody   *Body
@@ -473,6 +511,106 @@ func (in *inspector) walkStmt(stmt ast.Stmt) {
 		in.walkExpr(s.Call)
 	case *ast.DeferStmt:
 		in.walkExpr(s.Call)
+	case *ast.LabeledStmt:
+		in.walkLabeledStmt(s)
+	case *ast.BranchStmt:
+		in.walkBranchStmt(s)
+	}
+}
+
+type breakTargetKind int
+
+const (
+	breakKindLoop breakTargetKind = iota
+	breakKindSwitch
+	breakKindSelect
+)
+
+type breakTarget struct {
+	kind   breakTargetKind
+	labels []string
+	exited bool
+}
+
+func (in *inspector) walkLabeledStmt(s *ast.LabeledStmt) {
+	if s == nil {
+		return
+	}
+	prev := len(in.pendingLabels)
+	if s.Label != nil {
+		in.pendingLabels = append(in.pendingLabels, s.Label.Name)
+	}
+	in.walkStmt(s.Stmt)
+	if len(in.pendingLabels) > prev {
+		in.pendingLabels = in.pendingLabels[:prev]
+	}
+}
+
+func (in *inspector) walkBranchStmt(s *ast.BranchStmt) {
+	if s == nil || s.Tok != token.BREAK {
+		return
+	}
+	label := ""
+	if s.Label != nil {
+		label = s.Label.Name
+	}
+	in.noteBreak(label)
+}
+
+func (in *inspector) pushBreakTarget(kind breakTargetKind) {
+	in.breakTargets = append(in.breakTargets, breakTarget{
+		kind:   kind,
+		labels: in.pendingLabels,
+	})
+	in.pendingLabels = nil
+}
+
+func (in *inspector) popBreakTarget() bool {
+	n := len(in.breakTargets)
+	if n == 0 {
+		return false
+	}
+	t := in.breakTargets[n-1]
+	in.breakTargets = in.breakTargets[:n-1]
+	return t.exited
+}
+
+// noteBreak records a reachable break. An unlabeled break exits the
+// innermost for/range/switch/type-switch/select. A labeled break exits
+// the target carrying that label.
+func (in *inspector) noteBreak(label string) {
+	if in.filterMethod == "" || in.unreachable {
+		return
+	}
+	n := len(in.breakTargets)
+	if n == 0 {
+		return
+	}
+	if label == "" {
+		if in.breakTargets[n-1].isBreakable() {
+			in.breakTargets[n-1].exited = true
+		}
+		return
+	}
+	for i := n - 1; i >= 0; i-- {
+		if !in.breakTargets[i].isBreakable() {
+			continue
+		}
+		for _, l := range in.breakTargets[i].labels {
+			if l == label {
+				in.breakTargets[i].exited = true
+				return
+			}
+		}
+	}
+}
+
+func (t breakTarget) isBreakable() bool {
+	switch t.kind {
+	case breakKindLoop, breakKindSwitch, breakKindSelect:
+		return true
+	default:
+		return false
 	}
 }
 
@@ -578,6 +716,8 @@ func (in *inspector) walkSwitchStmt(s *ast.SwitchStmt) {
 		in.walkStmt(s.Init)
 	}
 	in.walkExpr(s.Tag)
+	in.pushBreakTarget(breakKindSwitch)
+	defer in.popBreakTarget()
 	methodSwitch := in.isMethodSwitch(s)
 	if in.filterMethod != "" && methodSwitch {
 		if _, ok := in.switchTagMethod(s); ok {
@@ -887,6 +1027,8 @@ func (in *inspector) walkSelectStmt(s *ast.SelectStmt) {
 	if s == nil || s.Body == nil {
 		return
 	}
+	in.pushBreakTarget(breakKindSelect)
+	defer in.popBreakTarget()
 	snap := in.snapshotTrack()
 	methodBefore := in.snapshotMethodKnow()
 	unreachBefore := in.unreachable
@@ -967,6 +1109,8 @@ func (in *inspector) walkTypeSwitchStmt(s *ast.TypeSwitchStmt) {
 	if s.Body == nil {
 		return
 	}
+	in.pushBreakTarget(breakKindSwitch)
+	defer in.popBreakTarget()
 	snap := in.snapshotTrack()
 	methodBefore := in.snapshotMethodKnow()
 	unreachBefore := in.unreachable
@@ -1040,7 +1184,9 @@ func (in *inspector) walkRangeStmt(s *ast.RangeStmt) {
 	snap := in.snapshotTrack()
 	methodBefore := in.snapshotMethodKnow()
 	sawBefore := in.sawWrite
+	in.pushBreakTarget(breakKindLoop)
 	in.walkBlock(s.Body)
+	in.popBreakTarget()
 	body := in.snapshotTrack()
 	bodyMethod := in.snapshotMethodKnow()
 	in.restoreTrack(joinTrack(body, snap))
@@ -1063,10 +1209,12 @@ func (in *inspector) walkForStmt(s *ast.ForStmt) {
 	snap := in.snapshotTrack()
 	methodBefore := in.snapshotMethodKnow()
 	sawBefore := in.sawWrite
+	in.pushBreakTarget(breakKindLoop)
 	in.walkBlock(s.Body)
 	if s.Post != nil && !in.unreachable {
 		in.walkStmt(s.Post)
 	}
+	exited := in.popBreakTarget()
 	bodyUnreach := in.unreachable
 	body := in.snapshotTrack()
 	bodyMethod := in.snapshotMethodKnow()
@@ -1077,7 +1225,7 @@ func (in *inspector) walkForStmt(s *ast.ForStmt) {
 		in.sawWrite = sawBefore || in.sawWrite
 		return
 	}
-	if !bodyUnreach {
+	if !bodyUnreach || (in.filterMethod != "" && exited) {
 		in.unreachable = unreachBefore
 	}
 }
@@ -1091,13 +1239,13 @@ func (in *inspector) walkExpr(expr ast.Expr) {
 		in.handleCall(e)
 	case *ast.FuncLit:
 		// Nested handler / middleware callback.
-		child := in.p.inspectResolved(resolvedHandler{
+		child := in.p.inspectResolvedIn(resolvedHandler{
 			pkg:  in.pkg,
 			file: in.file,
 			body: e.Body,
 			fn:   e,
 			name: "funcLit",
-		}, in.schemas, in.visited, in.depth+1, in.filterMethod)
+		}, in.schemas, in.visited, in.depth+1, in.filterMethod, in.snapshotMethodKnow())
 		in.mergeChild(child)
 	case *ast.ParenExpr:
 		in.walkExpr(e.X)
@@ -1358,6 +1506,8 @@ func (in *inspector) inspectCallee(call *ast.CallExpr, sc staticCall) {
 	// inspectVisitKey (bindings included) so the same helper is re-walked
 	// with different concrete argument types.
 	seen := map[token.Pos]bool{}
+	var out methodKnow
+	hadMethod := false
 	for _, h := range targets {
 		if h.body == nil {
 			continue
@@ -1367,13 +1517,24 @@ func (in *inspector) inspectCallee(call *ast.CallExpr, sc staticCall) {
 		}
 		seen[h.body.Pos()] = true
 		bind := in.bindingsForCallee(call, h)
-		child := in.p.inspectResolvedBound(h, in.schemas, in.visited, in.depth+1, in.filterMethod, bind)
+		child := in.p.inspectResolvedBoundIn(h, in.schemas, in.visited, in.depth+1, in.filterMethod, bind, in.snapshotMethodKnow())
 		in.mergeChild(child)
+		if in.filterMethod != "" {
+			if !hadMethod {
+				out = child.methodOut
+				hadMethod = true
+			} else {
+				out = joinMethodKnow(out, child.methodOut)
+			}
+		}
 	}
 	// factory(inner)(w, r, …) — inspect the innermost user handler and any
 	// wrapper factory bodies already collected via resolveHandler.
 	inner, ok := unparen(call.Fun).(*ast.CallExpr)
 	if !ok {
+		if hadMethod {
+			in.restoreMethodKnow(out)
+		}
 		return
 	}
 	for _, h := range in.p.unwrapHandlerFactories(in.pkg, inner, in.depth+1) {
@@ -1384,8 +1545,19 @@ func (in *inspector) inspectCallee(call *ast.CallExpr, sc staticCall) {
 			continue
 		}
 		seen[h.body.Pos()] = true
-		child := in.p.inspectResolved(h, in.schemas, in.visited, in.depth+1, in.filterMethod)
+		child := in.p.inspectResolvedIn(h, in.schemas, in.visited, in.depth+1, in.filterMethod, in.snapshotMethodKnow())
 		in.mergeChild(child)
+		if in.filterMethod != "" {
+			if !hadMethod {
+				out = child.methodOut
+				hadMethod = true
+			} else {
+				out = joinMethodKnow(out, child.methodOut)
+			}
+		}
+	}
+	if hadMethod {
+		in.restoreMethodKnow(out)
 	}
 }
 
@@ -2113,6 +2285,9 @@ func (in *inspector) addHeader(key, value string) {
 
 func (in *inspector) addResponse(code int, body *Body) {
 	in.sawWrite = true
+	if body != nil && body.ContentType != "" {
+		body.ContentType = normalizeContentType(body.ContentType)
+	}
 	headers := append([]Header(nil), in.headers...)
 	if body != nil && body.ContentType != "" {
 		hasCT := false
@@ -2285,7 +2460,11 @@ func (in *inspector) isMethodSwitch(s *ast.SwitchStmt) bool {
 
 func (in *inspector) isLiveRequestMethod(expr ast.Expr) bool {
 	sel, ok := unparen(expr).(*ast.SelectorExpr)
-	return ok && sel.Sel.Name == "Method" && in.isTrackedRequest(sel.X)
+	if !ok || sel.Sel.Name != "Method" {
+		return false
+	}
+	// stdlib r.Method and gin c.Request.Method / ctx.Request.Method.
+	return in.isRequestIdent(sel.X)
 }
 
 func (in *inspector) isRequestMethod(expr ast.Expr) bool {
@@ -2586,7 +2765,7 @@ func (in *inspector) recordMethodMutation(stmt *ast.AssignStmt) {
 	}
 	for i, lhs := range stmt.Lhs {
 		sel, ok := unparen(lhs).(*ast.SelectorExpr)
-		if !ok || sel.Sel.Name != "Method" || !in.isTrackedRequest(sel.X) {
+		if !ok || sel.Sel.Name != "Method" || !in.isRequestIdent(sel.X) {
 			continue
 		}
 		var rhs ast.Expr

@@ -167,8 +167,10 @@ func TestMarshal_UnrepresentableOperationAuthCommentedOut(t *testing.T) {
 			Responses:   okResponse(),
 		},
 	})
-	got, err := Marshal(doc)
+	got, stats, err := MarshalWithStats(doc)
 	require.NoError(t, err)
+	require.Equal(t, 1, stats.EmittedOperations)
+	require.Equal(t, 1, stats.OmittedOperations)
 	text := string(got)
 	require.Contains(t, text, `@useAuth(BearerAuth)`)
 	require.Contains(t, text, `// operation "digestOp" omitted: explicit security requirement cannot be represented by @typespec/http: "digest"`)
@@ -183,8 +185,10 @@ func TestMarshal_UnrepresentableOperationAuthCommentedOut(t *testing.T) {
 func TestMarshal_UnrepresentableDocumentAuthOmitsInheritingOps(t *testing.T) {
 	t.Parallel()
 	doc := unrepresentableDocumentAuthDoc()
-	got, err := Marshal(doc)
+	got, stats, err := MarshalWithStats(doc)
 	require.NoError(t, err)
+	require.Equal(t, 2, stats.EmittedOperations)
+	require.Equal(t, 2, stats.OmittedOperations)
 	text := string(got)
 	require.Contains(t, text, `// operation "inheritedOp" omitted: document security requirement cannot be represented by @typespec/http: "digest"`)
 	require.Contains(t, text, `// @get op inheritedOp()`)

@@ -37,7 +37,66 @@ func (g *generator) operationDecls() string {
 	if len(ops) == 0 {
 		return ""
 	}
+	if g.splitServers {
+		g.assignOpNames(ops)
+		return g.operationDeclsByServer(ops)
+	}
+	prefixes := uniquePrefixes(ops)
+	ifaceNames := assignInterfaceNames(prefixes, g.used)
+	g.assignOpNames(ops)
+	return g.writePrefixInterfaces(ops, "", ifaceNames)
+}
 
+func (g *generator) operationDeclsByServer(ops []pathOp) string {
+	type srvGroup struct {
+		key  string
+		srvs openapi3.Servers
+		ops  []pathOp
+	}
+	byKey := map[string]*srvGroup{}
+	var keys []string
+	docServers := openapi3.Servers(nil)
+	if g.doc != nil {
+		docServers = g.doc.Servers
+	}
+	for _, op := range ops {
+		srvs := effectiveOpServers(docServers, op)
+		key := serversKey(srvs)
+		grp, ok := byKey[key]
+		if !ok {
+			grp = &srvGroup{key: key, srvs: srvs}
+			byKey[key] = grp
+			keys = append(keys, key)
+		}
+		grp.ops = append(grp.ops, op)
+	}
+	sort.Strings(keys)
+
+	var b strings.Builder
+	for i, key := range keys {
+		if i > 0 {
+			b.WriteByte('\n')
+		}
+		grp := byKey[key]
+		prefixes := uniquePrefixes(grp.ops)
+		ifaceNames := assignInterfaceNames(prefixes, g.used)
+		if len(grp.srvs) == 0 {
+			b.WriteString(g.writePrefixInterfaces(grp.ops, "", ifaceNames))
+			continue
+		}
+		ns := serverNamespaceName(grp.srvs, g.used)
+		for _, srv := range grp.srvs {
+			g.writeServer(&b, srv)
+		}
+		fmt.Fprintf(&b, "namespace %s {\n", ident(ns))
+		inner := g.writePrefixInterfaces(grp.ops, "  ", ifaceNames)
+		b.WriteString(inner)
+		b.WriteString("}\n")
+	}
+	return b.String()
+}
+
+func uniquePrefixes(ops []pathOp) []string {
 	var prefixes []string
 	seenPrefix := map[string]struct{}{}
 	for _, op := range ops {
@@ -47,12 +106,19 @@ func (g *generator) operationDecls() string {
 		}
 	}
 	sort.Strings(prefixes)
+	return prefixes
+}
 
+func assignInterfaceNames(prefixes []string, used map[string]struct{}) map[string]string {
 	ifaceNames := make(map[string]string, len(prefixes))
 	for _, prefix := range prefixes {
-		ifaceNames[prefix] = uniqueInterfaceName(interfaceNameFromPrefix(prefix), "Routes", g.used)
+		ifaceNames[prefix] = uniqueInterfaceName(interfaceNameFromPrefix(prefix), "Routes", used)
 	}
-	g.assignOpNames(ops)
+	return ifaceNames
+}
+
+func (g *generator) writePrefixInterfaces(ops []pathOp, indent string, ifaceNames map[string]string) string {
+	prefixes := uniquePrefixes(ops)
 
 	groups := map[string][]pathOp{}
 	for _, op := range ops {
@@ -64,11 +130,11 @@ func (g *generator) operationDecls() string {
 		if i > 0 {
 			b.WriteByte('\n')
 		}
-		fmt.Fprintf(&b, "@route(%s)\ninterface %s {\n", quote(prefix), ident(ifaceNames[prefix]))
+		fmt.Fprintf(&b, "%s@route(%s)\n%sinterface %s {\n", indent, quote(prefix), indent, ident(ifaceNames[prefix]))
 		for _, op := range groups[prefix] {
-			g.writeOp(&b, "  ", op)
+			g.writeOp(&b, indent+"  ", op)
 		}
-		b.WriteString("}\n")
+		fmt.Fprintf(&b, "%s}\n", indent)
 	}
 	return b.String()
 }
@@ -125,6 +191,7 @@ func (g *generator) assignOpNames(ops []pathOp) {
 
 func (g *generator) writeOp(b *strings.Builder, indent string, po pathOp) {
 	if _, ok := httpVerbDecorator(po.method); !ok {
+		g.stats.OmittedOperations++
 		fmt.Fprintf(b, "%s// HTTP %s operation %s: omitted because @typespec/http has no verb decorator for %s.\n",
 			indent, strings.ToUpper(po.method), quote(po.name), strings.ToUpper(po.method))
 		return
@@ -132,16 +199,19 @@ func (g *generator) writeOp(b *strings.Builder, indent string, po pathOp) {
 	op := po.op
 	reason, authComments, unrepresentable := g.operationAuthUnrepresentable(op)
 	if unrepresentable {
+		g.stats.OmittedOperations++
 		g.writeUnrepresentableAuthOp(b, indent, po, "explicit", reason, authComments)
 		return
 	}
 	if op.Security == nil {
 		reason, authComments, unrepresentable = g.documentAuthUnrepresentable()
 		if unrepresentable {
+			g.stats.OmittedOperations++
 			g.writeUnrepresentableAuthOp(b, indent, po, "document", reason, authComments)
 			return
 		}
 	}
+	g.stats.EmittedOperations++
 	g.writeOpDecl(b, indent, po, true)
 }
 
@@ -175,6 +245,22 @@ func writeCommentedLines(b *strings.Builder, indent, text string) {
 }
 
 func (g *generator) writeOpDecl(b *strings.Builder, indent string, po pathOp, withAuth bool) {
+	var inner strings.Builder
+	var approx bool
+	prev := g.approxSink
+	g.approxSink = &approx
+	g.writeOpDeclBody(&inner, indent, po, withAuth)
+	g.approxSink = prev
+	if prev != nil && approx {
+		*prev = true
+	}
+	if approx {
+		g.writeApproxComment(b, indent, po.name)
+	}
+	b.WriteString(inner.String())
+}
+
+func (g *generator) writeOpDeclBody(b *strings.Builder, indent string, po pathOp, withAuth bool) {
 	op := po.op
 	if op.Deprecated {
 		b.WriteString(indent + "#deprecated \"Deprecated.\"\n")
@@ -644,9 +730,18 @@ func (g *generator) ensurePayloadDefaultModel(op *openapi3.Operation, r *openapi
 		return name
 	}
 	name := uniqueIdent("DefaultResponse", "DefaultResponse", g.used)
+	var approx bool
+	prev := g.approxSink
+	g.approxSink = &approx
+	fields := g.payloadResponseFields(r, map[string]struct{}{"statusCode": {}})
+	g.approxSink = prev
+	if prev != nil && approx {
+		*prev = true
+	}
 	g.defaultPayloads = append(g.defaultPayloads, defaultErrorModel{
 		name:   name,
-		fields: g.payloadResponseFields(r, map[string]struct{}{"statusCode": {}}),
+		fields: fields,
+		approx: approx,
 	})
 	g.defaultModelByOp[op] = name
 	return name
