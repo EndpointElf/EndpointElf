@@ -30,8 +30,14 @@ func main() {
 	mux.HandleFunc("GET /passvalue", passValueHelper)
 	mux.HandleFunc("GET /iife", iifeHelper)
 	mux.HandleFunc("GET /iifeparam", iifeParamHelper)
+	mux.HandleFunc("GET /compositeaddr", compositeAddrHelper)
+	mux.HandleFunc("GET /mapaddr", mapAddrHelper)
+	mux.HandleFunc("GET /structaddr", structAddrHelper)
 	mux.HandleFunc("GET /maybe", maybeThenWrite)
 	mux.HandleFunc("GET /alwayswrite", alwaysThenWrite)
+	mux.HandleFunc("GET /maybeswitch", maybeSwitchThenWrite)
+	mux.HandleFunc("GET /maybemethodswitch", maybeMethodSwitchThenWrite)
+	mux.HandleFunc("GET /allswitch", allSwitchThenWrite)
 	mux.HandleFunc("GET /narrow", narrowHelper)
 	mux.HandleFunc("GET /normalize", normalizeHelper)
 	mux.HandleFunc("GET /chainnorm", chainNormalizeHelper)
@@ -190,6 +196,53 @@ func writePassValue(w http.ResponseWriter, code int) {
 
 func ignore(int) {}
 
+func compositeAddrHelper(w http.ResponseWriter, r *http.Request) {
+	writeCompositeAddr(w, http.StatusCreated)
+}
+
+func writeCompositeAddr(w http.ResponseWriter, code int) {
+	overwriteAll([]*int{&code})
+	w.WriteHeader(code)
+}
+
+func overwriteAll(ps []*int) {
+	for _, p := range ps {
+		*p = runtimeStatus()
+	}
+}
+
+func mapAddrHelper(w http.ResponseWriter, r *http.Request) {
+	writeMapAddr(w, http.StatusCreated)
+}
+
+func writeMapAddr(w http.ResponseWriter, code int) {
+	overwriteMap(map[string]*int{"c": &code})
+	w.WriteHeader(code)
+}
+
+func overwriteMap(m map[string]*int) {
+	for _, p := range m {
+		*p = runtimeStatus()
+	}
+}
+
+type addrHolder struct {
+	p *int
+}
+
+func structAddrHelper(w http.ResponseWriter, r *http.Request) {
+	writeStructAddr(w, http.StatusCreated)
+}
+
+func writeStructAddr(w http.ResponseWriter, code int) {
+	overwriteStruct(addrHolder{p: &code})
+	w.WriteHeader(code)
+}
+
+func overwriteStruct(h addrHolder) {
+	*h.p = runtimeStatus()
+}
+
 func iifeHelper(w http.ResponseWriter, r *http.Request) {
 	writeIIFE(w, http.StatusCreated)
 }
@@ -225,6 +278,50 @@ func maybe(w http.ResponseWriter, r *http.Request, code int) {
 func alwaysThenWrite(w http.ResponseWriter, r *http.Request) {
 	writeHeaderOnly(w, http.StatusAccepted)
 	_, _ = w.Write([]byte("ok"))
+}
+
+func maybeSwitchThenWrite(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		maybeSwitch(w, r, http.StatusAccepted)
+		_, _ = w.Write([]byte("ok"))
+	}
+}
+
+func maybeSwitch(w http.ResponseWriter, r *http.Request, code int) {
+	switch {
+	case r.Header.Get("X-Maybe") != "":
+		w.WriteHeader(code)
+	default:
+	}
+}
+
+func maybeMethodSwitchThenWrite(w http.ResponseWriter, r *http.Request) {
+	maybeMethodSwitch(w, r, http.StatusAccepted)
+	_, _ = w.Write([]byte("ok"))
+}
+
+func maybeMethodSwitch(w http.ResponseWriter, r *http.Request, code int) {
+	switch r.Method {
+	case http.MethodGet:
+		if r.Header.Get("X-Maybe") != "" {
+			w.WriteHeader(code)
+		}
+	default:
+	}
+}
+
+func allSwitchThenWrite(w http.ResponseWriter, r *http.Request) {
+	allSwitch(w, r, http.StatusAccepted)
+	_, _ = w.Write([]byte("ok"))
+}
+
+func allSwitch(w http.ResponseWriter, r *http.Request, code int) {
+	switch {
+	case r.Header.Get("X-A") != "":
+		w.WriteHeader(code)
+	default:
+		w.WriteHeader(code)
+	}
 }
 
 func narrowHelper(w http.ResponseWriter, r *http.Request) {

@@ -725,8 +725,10 @@ func (in *inspector) walkMethodSwitchFiltered(s *ast.SwitchStmt) {
 	snap := in.snapshotTrack()
 	methodBefore := in.snapshotMethodKnow()
 	unreachBefore := in.unreachable
+	mustBefore := in.mustWrite
 	caseUnreach := false
 	sawCase := false
+	mustAcc := true
 	for i, cc := range cases {
 		if cc.List == nil {
 			continue
@@ -738,6 +740,7 @@ func (in *inspector) walkMethodSwitchFiltered(s *ast.SwitchStmt) {
 		in.restoreTrack(snap)
 		in.restoreMethodKnow(methodBefore)
 		in.unreachable = unreachBefore
+		in.mustWrite = mustBefore
 		in.walkSwitchCasesFrom(cases, i)
 		if !sawCase {
 			caseUnreach = in.unreachable
@@ -745,6 +748,7 @@ func (in *inspector) walkMethodSwitchFiltered(s *ast.SwitchStmt) {
 		} else {
 			caseUnreach = caseUnreach && in.unreachable
 		}
+		mustAcc = mustAcc && in.mustWrite
 	}
 	if !matched {
 		for i, cc := range cases {
@@ -754,18 +758,22 @@ func (in *inspector) walkMethodSwitchFiltered(s *ast.SwitchStmt) {
 			in.restoreTrack(snap)
 			in.restoreMethodKnow(methodBefore)
 			in.unreachable = unreachBefore
+			in.mustWrite = mustBefore
 			in.walkSwitchCasesFrom(cases, i)
 			caseUnreach = in.unreachable
 			sawCase = true
+			mustAcc = mustAcc && in.mustWrite
 			break
 		}
 	}
 	if sawCase {
 		in.unreachable = caseUnreach
+		in.mustWrite = mustAcc
 	} else {
 		in.unreachable = unreachBefore
 		in.restoreTrack(snap)
 		in.restoreMethodKnow(methodBefore)
+		in.mustWrite = mustBefore
 	}
 }
 
@@ -782,6 +790,7 @@ func (in *inspector) walkTaglessSwitchFiltered(s *ast.SwitchStmt) {
 	snap := in.snapshotTrack()
 	methodBefore := in.snapshotMethodKnow()
 	unreachBefore := in.unreachable
+	mustBefore := in.mustWrite
 	acc := emptyTrack()
 	accValid := false
 	methodAcc := methodBefore
@@ -789,10 +798,12 @@ func (in *inspector) walkTaglessSwitchFiltered(s *ast.SwitchStmt) {
 	matchedTrue := false
 	hasDefault := false
 	caseUnreach := false
+	mustAcc := true
 	for i, cc := range cases {
 		in.restoreTrack(snap)
 		in.restoreMethodKnow(methodBefore)
 		in.unreachable = unreachBefore
+		in.mustWrite = mustBefore
 		if cc.List == nil {
 			hasDefault = true
 			continue
@@ -821,6 +832,7 @@ func (in *inspector) walkTaglessSwitchFiltered(s *ast.SwitchStmt) {
 		} else {
 			caseUnreach = caseUnreach && in.unreachable
 		}
+		mustAcc = mustAcc && in.mustWrite
 		hasCase = true
 	}
 	if !matchedTrue && hasDefault {
@@ -831,6 +843,7 @@ func (in *inspector) walkTaglessSwitchFiltered(s *ast.SwitchStmt) {
 			in.restoreTrack(snap)
 			in.restoreMethodKnow(methodBefore)
 			in.unreachable = unreachBefore
+			in.mustWrite = mustBefore
 			in.walkSwitchCasesFrom(cases, i)
 			if accValid {
 				acc = joinTrack(acc, in.snapshotTrack())
@@ -845,6 +858,7 @@ func (in *inspector) walkTaglessSwitchFiltered(s *ast.SwitchStmt) {
 			} else {
 				caseUnreach = caseUnreach && in.unreachable
 			}
+			mustAcc = mustAcc && in.mustWrite
 			hasCase = true
 			break
 		}
@@ -862,16 +876,19 @@ func (in *inspector) walkTaglessSwitchFiltered(s *ast.SwitchStmt) {
 		} else {
 			caseUnreach = unreachBefore
 		}
+		mustAcc = mustAcc && mustBefore
 		hasCase = true
 	}
 	if hasCase {
 		in.restoreTrack(acc)
 		in.restoreMethodKnow(methodAcc)
 		in.unreachable = caseUnreach
+		in.mustWrite = mustAcc
 	} else {
 		in.restoreTrack(snap)
 		in.restoreMethodKnow(methodBefore)
 		in.unreachable = unreachBefore
+		in.mustWrite = mustBefore
 	}
 }
 

@@ -86,6 +86,15 @@ func TestExtract_StdlibIssue36HelperStatusArgs(t *testing.T) {
 	require.True(t, hasStatus(iifeParam, http.StatusCreated), "IIFE parameter reassignment must not invalidate the enclosing helper param")
 	require.False(t, hasStatus(iifeParam, http.StatusTeapot), "IIFE's own parameter must not leak as a status")
 
+	compositeAddr := got["GET /compositeaddr"]
+	require.False(t, hasStatus(compositeAddr, http.StatusCreated), "address-taken inside a composite literal must not keep the call-site constant")
+
+	mapAddr := got["GET /mapaddr"]
+	require.False(t, hasStatus(mapAddr, http.StatusCreated), "address-taken inside a map composite literal must not keep the call-site constant")
+
+	structAddr := got["GET /structaddr"]
+	require.False(t, hasStatus(structAddr, http.StatusCreated), "address-taken inside a struct composite literal must not keep the call-site constant")
+
 	maybe := got["GET /maybe"]
 	require.True(t, hasStatus(maybe, http.StatusAccepted), "conditional helper path should emit 202")
 	require.True(t, hasStatus(maybe, http.StatusOK), "Write after a helper that does not write on every path must keep 200")
@@ -93,6 +102,18 @@ func TestExtract_StdlibIssue36HelperStatusArgs(t *testing.T) {
 	alwaysWrite := got["GET /alwayswrite"]
 	require.True(t, hasStatus(alwaysWrite, http.StatusAccepted), "unconditional helper should emit 202")
 	require.False(t, hasStatus(alwaysWrite, http.StatusOK), "Write after an unconditional response helper must not emit 200")
+
+	maybeSwitch := got["GET /maybeswitch"]
+	require.True(t, hasStatus(maybeSwitch, http.StatusAccepted), "tagless switch helper path should emit 202")
+	require.True(t, hasStatus(maybeSwitch, http.StatusOK), "Write after a tagless switch that does not write on every path must keep 200")
+
+	maybeMethodSwitch := got["GET /maybemethodswitch"]
+	require.True(t, hasStatus(maybeMethodSwitch, http.StatusAccepted), "method-switch helper path should emit 202")
+	require.True(t, hasStatus(maybeMethodSwitch, http.StatusOK), "Write after a method switch that does not write on every path must keep 200")
+
+	allSwitch := got["GET /allswitch"]
+	require.True(t, hasStatus(allSwitch, http.StatusAccepted), "unconditional write on every switch case should emit 202")
+	require.False(t, hasStatus(allSwitch, http.StatusOK), "unconditional write on every case still suppresses implicit 200")
 
 	narrow := got["GET /narrow"]
 	require.True(t, hasStatus(narrow, http.StatusOK), "int(uint8(456)) is 200 in Go")

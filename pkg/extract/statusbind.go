@@ -209,21 +209,22 @@ func (in *inspector) invalidateStatusExpr(expr ast.Expr) {
 }
 
 // invalidateAddrTaken drops binds for identifiers whose address is taken in
-// expr. Nested call arguments are scanned without handleCall so Write/Set/etc.
-// early returns still see &code. FuncLit bodies are left to walkExpr.
+// expr. Arbitrary sub-expressions (nested calls, composite literals) are
+// scanned without handleCall so Write/Set/etc. early returns still see &code.
+// FuncLit bodies are left to walkExpr.
 func (in *inspector) invalidateAddrTaken(expr ast.Expr) {
 	if expr == nil {
 		return
 	}
-	switch e := unparen(expr).(type) {
-	case *ast.UnaryExpr:
-		if e.Op == token.AND {
-			in.invalidateStatusExpr(e.X)
+	ast.Inspect(expr, func(n ast.Node) bool {
+		switch e := n.(type) {
+		case *ast.FuncLit:
+			return false
+		case *ast.UnaryExpr:
+			if e.Op == token.AND {
+				in.invalidateStatusExpr(e.X)
+			}
 		}
-		in.invalidateAddrTaken(e.X)
-	case *ast.CallExpr:
-		for _, a := range e.Args {
-			in.invalidateAddrTaken(a)
-		}
-	}
+		return true
+	})
 }
