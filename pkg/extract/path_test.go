@@ -189,7 +189,8 @@ func TestPinGoCommandUsesCompiledToolchain(t *testing.T) {
 	_, hadRoot := os.LookupEnv("GOROOT")
 	_, hadTC := os.LookupEnv("GOTOOLCHAIN")
 
-	restore := pinGoCommand()
+	restore, userSet := pinGoCommand()
+	require.False(t, userSet)
 	require.Equal(t, "local", os.Getenv("GOTOOLCHAIN"))
 	require.Equal(t, compiledGOROOT(), os.Getenv("GOROOT"))
 	bin := filepath.Dir(goBin)

@@ -6,6 +6,7 @@ import (
 	"go/token"
 	"go/types"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -158,8 +159,7 @@ func LoadWithOptions(paths []string, opts Options) (*Program, error) {
 	// not Config.Env. Pin the process environment for the duration of the load
 	// so a newer `go` on PATH, or a module toolchain line, cannot make
 	// go/packages log.Fatalf ("package without types was imported").
-	_, userSetToolchain := os.LookupEnv("GOTOOLCHAIN")
-	restoreGo := pinGoCommand()
+	restoreGo, userSetToolchain := pinGoCommand()
 	defer restoreGo()
 
 	// When loading multiple roots, pass absolute patterns so Dir is only a default.
@@ -167,14 +167,20 @@ func LoadWithOptions(paths []string, opts Options) (*Program, error) {
 	var origErr error
 	var origPkgs []*packages.Package
 	if !userSetToolchain && shouldRetryToolchain(err, pkgs) {
-		origErr, origPkgs = err, pkgs
-		_ = os.Setenv("GOTOOLCHAIN", "auto")
-		retryPkgs, retryErr := packages.Load(cfg, patterns...)
-		if isGoToolchainError(retryErr, retryPkgs) && (retryErr != nil || !hasTypeCheckable(retryPkgs)) {
-			return nil, toolchainLoadError(origErr, origPkgs, retryErr, retryPkgs)
+		// Process env is unset. Honor a saved GOTOOLCHAIN from `go env -w`
+		// (or default auto) before overriding it with GOTOOLCHAIN=auto.
+		if val, ok := configuredGoToolchain(); ok && !allowsAutoToolchainRetry(val) {
+			userSetToolchain = true
+		} else {
+			origErr, origPkgs = err, pkgs
+			_ = os.Setenv("GOTOOLCHAIN", "auto")
+			retryPkgs, retryErr := packages.Load(cfg, patterns...)
+			if isGoToolchainError(retryErr, retryPkgs) && (retryErr != nil || !hasTypeCheckable(retryPkgs)) {
+				return nil, toolchainLoadError(origErr, origPkgs, retryErr, retryPkgs)
+			}
+			// Successful retry (or a non-toolchain failure) replaces the pinned load.
+			pkgs, err = retryPkgs, retryErr
 		}
-		// Successful retry (or a non-toolchain failure) replaces the pinned load.
-		pkgs, err = retryPkgs, retryErr
 	}
 	if err != nil {
 		return nil, fmt.Errorf("loading packages: %w", err)
@@ -231,8 +237,13 @@ func LoadWithOptions(paths []string, opts Options) (*Program, error) {
 
 // pinGoCommand points this process at the Go toolchain that compiled it so
 // go/packages cannot be crashed by a newer `go` on PATH. It sets
-// GOTOOLCHAIN=local unless the user already set GOTOOLCHAIN, in which case
-// that value is left unchanged.
+// GOTOOLCHAIN=local unless the user already set a non-empty GOTOOLCHAIN, in
+// which case that value is left unchanged. An empty GOTOOLCHAIN= is treated as
+// unset, matching the go command.
+//
+// userSetToolchain is captured after goPinMu is acquired and before any env
+// change, so a concurrent load's temporary GOTOOLCHAIN=local (or auto) is not
+// mistaken for a user override.
 //
 // The returned function restores the previous environment (including after a
 // GOTOOLCHAIN=auto retry) and must be called. It also releases the pin mutex.
@@ -240,13 +251,14 @@ func LoadWithOptions(paths []string, opts Options) (*Program, error) {
 // go/packages runs `exec.Command("go")`, which resolves the binary with
 // LookPath against the process PATH. Config.Env is applied only after that
 // lookup, so PATH has to change on the process itself.
-func pinGoCommand() func() {
+func pinGoCommand() (restore func(), userSetToolchain bool) {
 	goPinMu.Lock()
 	oldPath, hadPath := os.LookupEnv("PATH")
 	oldRoot, hadRoot := os.LookupEnv("GOROOT")
 	oldTC, hadTC := os.LookupEnv("GOTOOLCHAIN")
+	userSetToolchain = hadTC && oldTC != ""
 
-	restore := func() {
+	restore = func() {
 		restoreEnv("PATH", oldPath, hadPath)
 		restoreEnv("GOROOT", oldRoot, hadRoot)
 		restoreEnv("GOTOOLCHAIN", oldTC, hadTC)
@@ -255,7 +267,7 @@ func pinGoCommand() func() {
 
 	goBin := compiledGoBinary()
 	if goBin == "" {
-		return restore
+		return restore, userSetToolchain
 	}
 	goroot := compiledGOROOT()
 	bin := filepath.Dir(goBin)
@@ -265,10 +277,40 @@ func pinGoCommand() func() {
 	}
 	_ = os.Setenv("PATH", path)
 	_ = os.Setenv("GOROOT", goroot)
-	if !hadTC {
+	if !userSetToolchain {
 		_ = os.Setenv("GOTOOLCHAIN", "local")
 	}
-	return restore
+	return restore, userSetToolchain
+}
+
+// configuredGoToolchain returns the effective GOTOOLCHAIN from the compiled go
+// binary and the user's environment file, not this process's temporary pin.
+// The second return is false if the value cannot be determined; callers then
+// keep the GOTOOLCHAIN=auto retry so a missing binary does not regress #61.
+//
+// The caller must hold goPinMu. GOTOOLCHAIN is cleared for the query so
+// `go env` sees GOENV/defaults rather than GOTOOLCHAIN=local.
+func configuredGoToolchain() (string, bool) {
+	goBin := compiledGoBinary()
+	if goBin == "" {
+		return "", false
+	}
+	old, had := os.LookupEnv("GOTOOLCHAIN")
+	_ = os.Unsetenv("GOTOOLCHAIN")
+	defer restoreEnv("GOTOOLCHAIN", old, had)
+
+	out, err := exec.Command(goBin, "env", "GOTOOLCHAIN").Output()
+	if err != nil {
+		return "", false
+	}
+	return strings.TrimSpace(string(out)), true
+}
+
+// allowsAutoToolchainRetry reports whether an effective GOTOOLCHAIN value
+// permits automatic toolchain upgrades.
+func allowsAutoToolchainRetry(val string) bool {
+	val = strings.TrimSpace(val)
+	return val == "auto" || strings.HasSuffix(val, "+auto")
 }
 
 func restoreEnv(key, val string, had bool) {

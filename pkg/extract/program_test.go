@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"golang.org/x/tools/go/packages"
@@ -28,7 +29,8 @@ func TestPinGoCommandRespectsUserGOTOOLCHAIN(t *testing.T) {
 	oldPath := os.Getenv("PATH")
 	oldRoot, hadRoot := os.LookupEnv("GOROOT")
 
-	restore := pinGoCommand()
+	restore, userSet := pinGoCommand()
+	require.True(t, userSet)
 	require.Equal(t, "go1.22.0", os.Getenv("GOTOOLCHAIN"), "user GOTOOLCHAIN must not be overridden")
 	require.Equal(t, compiledGOROOT(), os.Getenv("GOROOT"))
 	bin := filepath.Dir(goBin)
@@ -160,6 +162,7 @@ func TestToolchainLoadError(t *testing.T) {
 
 func TestLoadNormalModulePinsWithoutRetry(t *testing.T) {
 	unsetGoToolchain(t)
+	setTempGoEnv(t, "")
 	compiled := mustCompiledGoVersion(t)
 	dir := writeLoadTestModule(t, compatibleGoModVersion(compiled))
 
@@ -199,6 +202,7 @@ func TestLoadUserGOTOOLCHAINSkipsFallback(t *testing.T) {
 
 func TestLoadNewerGoModuleFallsBackToAuto(t *testing.T) {
 	unsetGoToolchain(t)
+	setTempGoEnv(t, "")
 	compiled := mustCompiledGoVersion(t)
 	newer, ok := firstAvailableNewerToolchain(t, compiled)
 	if !ok {
@@ -220,6 +224,7 @@ func TestLoadNewerGoModuleFallsBackToAuto(t *testing.T) {
 
 func TestLoadMissingToolchainReturnsActionableError(t *testing.T) {
 	unsetGoToolchain(t)
+	setTempGoEnv(t, "")
 	compiled := mustCompiledGoVersion(t)
 	missing := missingToolchainVersion(compiled)
 	dir := writeLoadTestModule(t, missing)
@@ -237,6 +242,156 @@ func TestLoadMissingToolchainReturnsActionableError(t *testing.T) {
 	require.Contains(t, msg, "upgrade/rebuild EndpointElf")
 	require.Regexp(t, `(?i)toolchain not available|download go1\.|requires go`, msg)
 	assertEnvRestored(t, oldPath, hadRoot, oldRoot, hadTC)
+}
+
+func TestLoadOverlappingPinDoesNotSkipFallback(t *testing.T) {
+	unsetGoToolchain(t)
+	setTempGoEnv(t, "")
+	compiled := mustCompiledGoVersion(t)
+	newer, ok := firstAvailableNewerToolchain(t, compiled)
+	if !ok {
+		t.Skipf("no Go toolchain newer than %s is available to test GOTOOLCHAIN=auto fallback", compiled)
+	}
+	dir := writeLoadTestModule(t, newer)
+
+	oldPath := os.Getenv("PATH")
+	oldRoot, hadRoot := os.LookupEnv("GOROOT")
+	_, hadTC := os.LookupEnv("GOTOOLCHAIN")
+
+	goPinMu.Lock()
+	require.NoError(t, os.Setenv("GOTOOLCHAIN", "local"))
+
+	type loadResult struct {
+		prog *Program
+		err  error
+	}
+	ch := make(chan loadResult, 1)
+	go func() {
+		prog, err := Load([]string{dir})
+		ch <- loadResult{prog, err}
+	}()
+
+	time.Sleep(200 * time.Millisecond)
+	require.NoError(t, os.Unsetenv("GOTOOLCHAIN"))
+	goPinMu.Unlock()
+
+	got := <-ch
+	require.NoError(t, got.err)
+	require.NotNil(t, got.prog)
+	require.NotEmpty(t, got.prog.pkgs)
+	assertEnvRestored(t, oldPath, hadRoot, oldRoot, hadTC)
+}
+
+func TestLoadSavedGOTOOLCHAINLocalSkipsFallback(t *testing.T) {
+	if compiledGoBinary() == "" {
+		t.Skip("compiled GOROOT has no go binary")
+	}
+	unsetGoToolchain(t)
+	setTempGoEnv(t, "GOTOOLCHAIN=local\n")
+	compiled := mustCompiledGoVersion(t)
+	newer := compiled.bumpPatch().String()
+	dir := writeLoadTestModule(t, newer)
+
+	oldPath := os.Getenv("PATH")
+	oldRoot, hadRoot := os.LookupEnv("GOROOT")
+	_, hadTC := os.LookupEnv("GOTOOLCHAIN")
+
+	_, err := Load([]string{dir})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "GOTOOLCHAIN=local")
+	require.NotContains(t, err.Error(), "upgrade/rebuild EndpointElf")
+	assertEnvRestored(t, oldPath, hadRoot, oldRoot, hadTC)
+}
+
+func TestLoadSavedGOTOOLCHAINAutoFallsBack(t *testing.T) {
+	if compiledGoBinary() == "" {
+		t.Skip("compiled GOROOT has no go binary")
+	}
+	unsetGoToolchain(t)
+	setTempGoEnv(t, "GOTOOLCHAIN=auto\n")
+	compiled := mustCompiledGoVersion(t)
+	newer, ok := firstAvailableNewerToolchain(t, compiled)
+	if !ok {
+		t.Skipf("no Go toolchain newer than %s is available to test GOTOOLCHAIN=auto fallback", compiled)
+	}
+	dir := writeLoadTestModule(t, newer)
+
+	oldPath := os.Getenv("PATH")
+	oldRoot, hadRoot := os.LookupEnv("GOROOT")
+	_, hadTC := os.LookupEnv("GOTOOLCHAIN")
+
+	prog, err := Load([]string{dir})
+	require.NoError(t, err)
+	require.NotNil(t, prog)
+	require.NotEmpty(t, prog.pkgs)
+	assertEnvRestored(t, oldPath, hadRoot, oldRoot, hadTC)
+}
+
+func TestLoadEmptyGOENVFallsBack(t *testing.T) {
+	if compiledGoBinary() == "" {
+		t.Skip("compiled GOROOT has no go binary")
+	}
+	unsetGoToolchain(t)
+	setTempGoEnv(t, "")
+	compiled := mustCompiledGoVersion(t)
+	newer, ok := firstAvailableNewerToolchain(t, compiled)
+	if !ok {
+		t.Skipf("no Go toolchain newer than %s is available to test GOTOOLCHAIN=auto fallback", compiled)
+	}
+	dir := writeLoadTestModule(t, newer)
+
+	oldPath := os.Getenv("PATH")
+	oldRoot, hadRoot := os.LookupEnv("GOROOT")
+	_, hadTC := os.LookupEnv("GOTOOLCHAIN")
+
+	prog, err := Load([]string{dir})
+	require.NoError(t, err)
+	require.NotNil(t, prog)
+	require.NotEmpty(t, prog.pkgs)
+	assertEnvRestored(t, oldPath, hadRoot, oldRoot, hadTC)
+}
+
+func TestLoadNormalModuleWithSavedGOTOOLCHAINLocal(t *testing.T) {
+	if compiledGoBinary() == "" {
+		t.Skip("compiled GOROOT has no go binary")
+	}
+	unsetGoToolchain(t)
+	setTempGoEnv(t, "GOTOOLCHAIN=local\n")
+	compiled := mustCompiledGoVersion(t)
+	dir := writeLoadTestModule(t, compatibleGoModVersion(compiled))
+
+	oldPath := os.Getenv("PATH")
+	oldRoot, hadRoot := os.LookupEnv("GOROOT")
+	_, hadTC := os.LookupEnv("GOTOOLCHAIN")
+
+	prog, err := Load([]string{dir})
+	require.NoError(t, err)
+	require.NotNil(t, prog)
+	assertEnvRestored(t, oldPath, hadRoot, oldRoot, hadTC)
+}
+
+func TestAllowsAutoToolchainRetry(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		val  string
+		want bool
+	}{
+		{"auto", true},
+		{"  auto\n", true},
+		{"go1.26.12+auto", true},
+		{"go1.26.12+auto ", true},
+		{"local", false},
+		{"path", false},
+		{"off", false},
+		{"go1.26.12", false},
+		{"go1.26.12+path", false},
+		{"", false},
+		{"AUTO", false},
+		{"min", false},
+	}
+	for _, tc := range cases {
+		require.Equal(t, tc.want, allowsAutoToolchainRetry(tc.val), "%q", tc.val)
+	}
 }
 
 func TestShouldRetryToolchain(t *testing.T) {
@@ -284,6 +439,13 @@ func unsetGoToolchain(t *testing.T) {
 	t.Cleanup(func() {
 		restoreEnv("GOTOOLCHAIN", old, had)
 	})
+}
+
+func setTempGoEnv(t *testing.T, contents string) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "goenv")
+	require.NoError(t, os.WriteFile(path, []byte(contents), 0o644))
+	t.Setenv("GOENV", path)
 }
 
 func writeLoadTestModule(t *testing.T, goVersion string) string {
