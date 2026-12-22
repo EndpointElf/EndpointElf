@@ -17,6 +17,7 @@ import (
 	"github.com/EndpointElf/EndpointElf/internal/syncbuf"
 	"github.com/EndpointElf/EndpointElf/pkg/extract"
 	"github.com/EndpointElf/EndpointElf/pkg/openapi"
+	"github.com/EndpointElf/EndpointElf/pkg/typespec"
 	"github.com/stretchr/testify/require"
 )
 
@@ -416,8 +417,53 @@ func TestRun_TypeSpecLogsWrite(t *testing.T) {
 	require.NoError(t, err)
 	logText := logBuf.String()
 	require.Contains(t, logText, strconv.Quote("wrote 5 operation(s) to "+out))
+	require.NotContains(t, logText, "omitted")
 	_, err = os.Stat(out)
 	require.NoError(t, err)
+}
+
+func TestRun_TypeSpecLogsOmittedOperations(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	prev := license.DefaultPublicKeyBase64
+	license.DefaultPublicKeyBase64 = base64.StdEncoding.EncodeToString(pub)
+	t.Cleanup(func() { license.DefaultPublicKeyBase64 = prev })
+
+	tok, err := license.Sign(license.Payload{Plan: "pro", MaxOperations: 0}, priv)
+	require.NoError(t, err)
+	lic, err := endpointelf.ApplyLicenseKey(endpointelf.License{}, tok)
+	require.NoError(t, err)
+
+	src := filepath.Join("..", "..", "..", "pkg", "extract", "testdata", "chi", "basic")
+	res, err := openapi.GenerateWithOptions([]string{src}, openapi.GenerateOptions{
+		Extract: extract.Options{Engine: "chi"},
+	})
+	require.NoError(t, err)
+	_, stats, err := typespec.MarshalWithStats(res.Document)
+	require.NoError(t, err)
+	require.Greater(t, stats.OmittedOperations, 0)
+	require.Greater(t, stats.EmittedOperations, 0)
+
+	dir := t.TempDir()
+	out := filepath.Join(dir, "main.tsp")
+	var logBuf bytes.Buffer
+	err = Run([]string{src}, Options{
+		Config: endpointelf.Config{
+			OutputPath:   out,
+			OutputFormat: "typespec",
+			Engine:       "chi",
+			License:      lic,
+		},
+		Logger: syncbuf.New(&logBuf, &syncbuf.Options{Level: syncbuf.LevelTrace}),
+	})
+	require.NoError(t, err)
+	logText := logBuf.String()
+	require.Contains(t, logText, strconv.Quote("wrote "+strconv.Itoa(stats.EmittedOperations)+" operation(s) to "+out))
+	require.Contains(t, logText, strconv.Quote("omitted "+strconv.Itoa(stats.OmittedOperations)+" operation(s) that cannot be represented in TypeSpec"))
+	raw, err := os.ReadFile(out)
+	require.NoError(t, err)
+	require.Contains(t, string(raw), "no verb decorator for TRACE")
+	require.NotEqual(t, res.DocumentOperations, stats.EmittedOperations)
 }
 
 func TestRun_OpenAPIFormatPreservesExistingAtTspPath(t *testing.T) {

@@ -709,8 +709,10 @@ func TestOperations_OptionsAndTraceOmitted(t *testing.T) {
 		Trace:   &openapi3.Operation{OperationID: "traceX", Responses: okResponse()},
 		Head:    &openapi3.Operation{OperationID: "headX", Responses: okResponse()},
 	})
-	got, err := Marshal(doc)
+	got, stats, err := MarshalWithStats(doc)
 	require.NoError(t, err)
+	require.Equal(t, 2, stats.EmittedOperations)
+	require.Equal(t, 2, stats.OmittedOperations)
 	text := string(got)
 	require.Contains(t, text, "@get op getX()")
 	require.Contains(t, text, "@head op headX()")
@@ -720,6 +722,31 @@ func TestOperations_OptionsAndTraceOmitted(t *testing.T) {
 	require.NotContains(t, text, "@trace")
 	require.NotContains(t, text, "op optionsX")
 	require.NotContains(t, text, "op traceX")
+	compileTSP(t, got)
+}
+
+func TestOperations_BoundedApproxComment(t *testing.T) {
+	t.Parallel()
+	doc := boundedOpenAltDoc()
+	doc.Paths = openapi3.NewPaths()
+	doc.Paths.Set("/x", &openapi3.PathItem{
+		Post: &openapi3.Operation{
+			OperationID: "create",
+			RequestBody: &openapi3.RequestBodyRef{Value: &openapi3.RequestBody{
+				Required: true,
+				Content:  openapi3.NewContentWithJSONSchema(boundedOpenAltSchema()),
+			}},
+			Responses: okResponse(),
+		},
+	})
+	got, err := Marshal(doc)
+	require.NoError(t, err)
+	text := string(got)
+	require.Contains(t, text, "// "+approxAllOfComment)
+	require.Contains(t, text, "@post op create(")
+	iface := text[strings.Index(text, "interface"):]
+	require.True(t, strings.Index(iface, "// "+approxAllOfComment) < strings.Index(iface, "@post op create("),
+		"approximation comment must sit next to the operation")
 	compileTSP(t, got)
 }
 

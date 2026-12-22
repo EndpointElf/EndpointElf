@@ -3,6 +3,7 @@ package typespec
 import (
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"math"
 	"reflect"
 	"sort"
@@ -14,6 +15,10 @@ import (
 	"github.com/getkin/kin-openapi/openapi3"
 )
 
+// approxAllOfComment is emitted as a TypeSpec // line comment next to a
+// declaration whose type was produced by renderBoundedIntersect.
+const approxAllOfComment = "approximated: allOf intersection exceeded 64 combinations; exclusive alternatives were merged and some required properties may be optional"
+
 func (g *generator) writeSchemaDecl(b *strings.Builder, name string, ref *openapi3.SchemaRef) {
 	id := ident(name)
 	if ref == nil || (ref.Ref == "" && ref.Value == nil) {
@@ -21,7 +26,11 @@ func (g *generator) writeSchemaDecl(b *strings.Builder, name string, ref *openap
 		return
 	}
 	if ref.Ref != "" {
-		fmt.Fprintf(b, "alias %s = %s;\n", id, g.typeExpr(ref))
+		typ, approx := g.typeExprApprox(ref)
+		if approx {
+			g.writeApproxComment(b, "", id)
+		}
+		fmt.Fprintf(b, "alias %s = %s;\n", id, typ)
 		return
 	}
 	s := ref.Value
@@ -29,7 +38,12 @@ func (g *generator) writeSchemaDecl(b *strings.Builder, name string, ref *openap
 		g.writeModel(b, id, s)
 		return
 	}
-	fmt.Fprintf(b, "alias %s = %s;\n", id, g.renderSchema(s))
+	before := g.boundedApprox
+	typ := g.renderSchema(s)
+	if g.boundedApprox > before {
+		g.writeApproxComment(b, "", id)
+	}
+	fmt.Fprintf(b, "alias %s = %s;\n", id, typ)
 }
 
 func isPlainObjectModel(s *openapi3.Schema) bool {
@@ -63,11 +77,11 @@ func (g *generator) writeModel(b *strings.Builder, name string, s *openapi3.Sche
 	g.visiting[s]++
 	defer func() { g.visiting[s]-- }()
 	fmt.Fprintf(b, "model %s {\n", name)
-	g.writeModelBody(b, "  ", s)
+	g.writeModelBody(b, "  ", name, s)
 	b.WriteString("}\n")
 }
 
-func (g *generator) writeModelBody(b *strings.Builder, indent string, s *openapi3.Schema) {
+func (g *generator) writeModelBody(b *strings.Builder, indent, modelName string, s *openapi3.Schema) {
 	required := requiredSet(s.Required)
 	keys := sortedSchemaKeys(s.Properties)
 	for _, k := range keys {
@@ -75,18 +89,37 @@ func (g *generator) writeModelBody(b *strings.Builder, indent string, s *openapi
 		if prop == nil {
 			continue
 		}
-		if desc := propertyDoc(prop); desc != "" {
-			fmt.Fprintf(b, "%s@doc(%s)\n", indent, quote(desc))
-		}
 		opt := "?"
 		if required[k] {
 			opt = ""
 		}
-		fmt.Fprintf(b, "%s%s%s: %s;\n", indent, ident(k), opt, g.typeExpr(prop))
+		typ, approx := g.typeExprApprox(prop)
+		if approx {
+			g.writeApproxComment(b, indent, modelName+"."+k)
+		}
+		if desc := propertyDoc(prop); desc != "" {
+			fmt.Fprintf(b, "%s@doc(%s)\n", indent, quote(desc))
+		}
+		fmt.Fprintf(b, "%s%s%s: %s;\n", indent, ident(k), opt, typ)
 	}
+	before := g.boundedApprox
 	if t, ok := g.additionalRecordType(s); ok {
+		if g.boundedApprox > before {
+			g.writeApproxComment(b, indent, modelName+"...Record")
+		}
 		fmt.Fprintf(b, "%s...Record<%s>;\n", indent, t)
 	}
+}
+
+func (g *generator) typeExprApprox(ref *openapi3.SchemaRef) (string, bool) {
+	before := g.boundedApprox
+	typ := g.typeExpr(ref)
+	return typ, g.boundedApprox > before
+}
+
+func (g *generator) writeApproxComment(b *strings.Builder, indent, decl string) {
+	fmt.Fprintf(b, "%s// %s\n", indent, approxAllOfComment)
+	slog.Warn("typespec: approximating allOf that exceeded 64 intersection combinations", "declaration", decl)
 }
 
 func propertyDoc(ref *openapi3.SchemaRef) string {
@@ -671,6 +704,7 @@ func (g *generator) renderBoundedIntersect(groups [][]string) string {
 		shapes = append(shapes, unionMergeShapes(alts))
 	}
 	merged := g.mergeShapes(shapes)
+	g.boundedApprox++
 	if !merged.ok {
 		return unknownType
 	}
@@ -773,11 +807,11 @@ func missingPropFallback(sh modelShape) string {
 		return unknownType
 	}
 	recs := compactParts(sh.records)
-	if len(sh.props) == 0 && len(recs) == 0 {
-		return unknownType
-	}
 	if len(recs) == 0 {
-		return ""
+		// OpenAPI objects that omit additionalProperties are open. An
+		// alternative that does not declare this property may still
+		// accept it as an additional property of unknown type.
+		return unknownType
 	}
 	rec := recs[0]
 	for _, r := range recs[1:] {

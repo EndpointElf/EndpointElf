@@ -1,7 +1,9 @@
 package typespec
 
 import (
+	"bytes"
 	"fmt"
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
@@ -624,7 +626,10 @@ func TestSchemaAllOfManyUnionsBounded(t *testing.T) {
 	require.Contains(t, text, "a0?: string")
 	require.Contains(t, text, "b23?: string")
 	require.NotContains(t, text, "alias Wide = (")
-	require.Less(t, strings.Count(text, " | "), 5)
+	require.NotContains(t, text, "} | {")
+	require.Contains(t, text, "// "+approxAllOfComment)
+	require.True(t, strings.Index(text, "// "+approxAllOfComment) < strings.Index(text, "alias Wide = {"),
+		"approximation comment must sit next to the affected alias")
 	compileTSP(t, got)
 }
 
@@ -761,12 +766,12 @@ func TestUnionMergeShapes_RecordAndUnconstrainedFallbacks(t *testing.T) {
 			records:  []string{"unknown"},
 		},
 		{
-			name: "closed other properties stay optional without extra type",
+			name: "omitted additionalProperties fallback to unknown",
 			shapes: []modelShape{
 				{props: []propDecl{{name: "y", required: true, typ: "string"}}, ok: true},
 				{props: []propDecl{{name: "x", required: true, typ: "int32"}}, ok: true},
 			},
-			wantTyp:  "int32",
+			wantTyp:  "int32 | unknown",
 			required: false,
 		},
 	}
@@ -790,6 +795,121 @@ func TestUnionMergeShapes_RecordAndUnconstrainedFallbacks(t *testing.T) {
 	}
 }
 
+func TestMissingPropFallback_EmptyRecsUnknown(t *testing.T) {
+	t.Parallel()
+	require.Equal(t, unknownType, missingPropFallback(modelShape{ok: true}))
+	require.Equal(t, unknownType, missingPropFallback(modelShape{
+		ok:    true,
+		props: []propDecl{{name: "y", required: true, typ: "string"}},
+	}))
+	require.Equal(t, "string", missingPropFallback(modelShape{
+		ok:      true,
+		records: []string{"string"},
+	}))
+	require.Equal(t, unknownType, missingPropFallback(modelShape{
+		ok:      true,
+		records: []string{"string", "int32"},
+	}))
+	require.Equal(t, unknownType, missingPropFallback(modelShape{}))
+}
+
+func TestSchemaBoundedOpenAlternativeUnknownFallback(t *testing.T) {
+	t.Parallel()
+	doc := boundedOpenAltDoc()
+	got, err := Marshal(doc)
+	require.NoError(t, err)
+	text := string(got)
+	require.Regexp(t, `x\?: (int32 \| unknown|unknown \| int32)`, text)
+	require.Regexp(t, `y\?: (string \| unknown|unknown \| string)`, text)
+	require.Contains(t, text, "// "+approxAllOfComment)
+	compileTSP(t, got)
+}
+
+func TestSchemaAnyOfDisjointObjectsNotUnknown(t *testing.T) {
+	t.Parallel()
+	doc := schemaDoc("Alt", &openapi3.Schema{
+		AnyOf: openapi3.SchemaRefs{
+			{Value: &openapi3.Schema{
+				Type:       &openapi3.Types{openapi3.TypeObject},
+				Properties: openapi3.Schemas{"x": {Value: openapi3.NewIntegerSchema()}},
+				Required:   []string{"x"},
+			}},
+			{Value: &openapi3.Schema{
+				Type:       &openapi3.Types{openapi3.TypeObject},
+				Properties: openapi3.Schemas{"y": {Value: openapi3.NewStringSchema()}},
+				Required:   []string{"y"},
+			}},
+		},
+	})
+	got, err := Marshal(doc)
+	require.NoError(t, err)
+	text := string(got)
+	require.Contains(t, text, "alias Alt = { x: int32 } | { y: string };")
+	require.NotContains(t, text, "unknown")
+	require.NotContains(t, text, approxAllOfComment)
+	compileTSP(t, got)
+}
+
+func TestSchemaBoundedApproxCommentOnProperty(t *testing.T) {
+	t.Parallel()
+	doc := &openapi3.T{
+		Info: &openapi3.Info{Title: "S"},
+		Components: &openapi3.Components{
+			Schemas: openapi3.Schemas{
+				"Holder": {Value: &openapi3.Schema{
+					Type: &openapi3.Types{openapi3.TypeObject},
+					Properties: openapi3.Schemas{
+						"nested": {Value: boundedOpenAltSchema()},
+					},
+				}},
+			},
+		},
+	}
+	got, err := Marshal(doc)
+	require.NoError(t, err)
+	text := string(got)
+	require.Contains(t, text, "model Holder {")
+	require.Contains(t, text, "// "+approxAllOfComment)
+	holder := text[strings.Index(text, "model Holder {"):]
+	require.Contains(t, holder, "nested?:")
+	require.True(t, strings.Index(holder, "// "+approxAllOfComment) < strings.Index(holder, "nested?:"),
+		"approximation comment must sit on the property, not inside the inline type")
+	line := holder[strings.Index(holder, "nested?:"):]
+	if n := strings.IndexByte(line, '\n'); n >= 0 {
+		line = line[:n]
+	}
+	require.NotContains(t, line, "//")
+	compileTSP(t, got)
+}
+
+func TestSchemaBoundedApproxWarns(t *testing.T) {
+	prev := slog.Default()
+	var buf bytes.Buffer
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn})))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	got, err := Marshal(boundedOpenAltDoc())
+	require.NoError(t, err)
+	require.Contains(t, string(got), approxAllOfComment)
+	require.Contains(t, buf.String(), "approximating allOf that exceeded 64 intersection combinations")
+	require.Contains(t, buf.String(), "OpenAlt")
+}
+
+func TestSchemaSmallAllOfNoApproxComment(t *testing.T) {
+	t.Parallel()
+	doc := schemaDoc("Mix", &openapi3.Schema{
+		AllOf: openapi3.SchemaRefs{
+			{Ref: "#/components/schemas/A"},
+			{Ref: "#/components/schemas/B"},
+		},
+	})
+	doc.Components.Schemas["A"] = &openapi3.SchemaRef{Value: openapi3.NewObjectSchema()}
+	doc.Components.Schemas["B"] = &openapi3.SchemaRef{Value: openapi3.NewObjectSchema()}
+	got, err := Marshal(doc)
+	require.NoError(t, err)
+	require.NotContains(t, string(got), approxAllOfComment)
+}
+
 func TestSchemaAllOfManyUnionsRecordSpreadFallback(t *testing.T) {
 	t.Parallel()
 	doc := recordSpreadUnionBoundedDoc()
@@ -801,6 +921,7 @@ func TestSchemaAllOfManyUnionsRecordSpreadFallback(t *testing.T) {
 	require.Contains(t, text, "string")
 	require.Regexp(t, `x\?: (int32 \| string|string \| int32)`, text)
 	require.Contains(t, text, "...Record<")
+	require.Contains(t, text, "// "+approxAllOfComment)
 	compileTSP(t, got)
 }
 
@@ -856,6 +977,36 @@ func TestSplitIdent_Unicode(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, "café", name)
 	require.Equal(t, ": string", rest)
+}
+
+func boundedOpenAltSchema() *openapi3.Schema {
+	allOf := openapi3.SchemaRefs{
+		{Value: &openapi3.Schema{
+			AnyOf: openapi3.SchemaRefs{
+				{Value: &openapi3.Schema{
+					Type:       &openapi3.Types{openapi3.TypeObject},
+					Properties: openapi3.Schemas{"x": {Value: openapi3.NewIntegerSchema()}},
+					Required:   []string{"x"},
+				}},
+				{Value: &openapi3.Schema{
+					Type:       &openapi3.Types{openapi3.TypeObject},
+					Properties: openapi3.Schemas{"y": {Value: openapi3.NewStringSchema()}},
+					Required:   []string{"y"},
+				}},
+			},
+		}},
+	}
+	for i := 0; i < 6; i++ {
+		allOf = append(allOf, twoWayRequiredUnion(
+			fmt.Sprintf("a%d", i), fmt.Sprintf("b%d", i),
+			openapi3.NewStringSchema(), openapi3.NewStringSchema(),
+		))
+	}
+	return &openapi3.Schema{AllOf: allOf}
+}
+
+func boundedOpenAltDoc() *openapi3.T {
+	return schemaDoc("OpenAlt", boundedOpenAltSchema())
 }
 
 func recordSpreadUnionBoundedDoc() *openapi3.T {

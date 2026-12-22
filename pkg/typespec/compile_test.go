@@ -180,6 +180,98 @@ func TestCompile(t *testing.T) {
 		require.NoError(t, err)
 		compileTSP(t, got)
 	})
+	t.Run("boundedOpenAlternativeUnknown", func(t *testing.T) {
+		got, err := Marshal(boundedOpenAltDoc())
+		require.NoError(t, err)
+		require.Contains(t, string(got), approxAllOfComment)
+		compileTSP(t, got)
+	})
+	t.Run("boundedApproxProperty", func(t *testing.T) {
+		doc := &openapi3.T{
+			Info: &openapi3.Info{Title: "S"},
+			Components: &openapi3.Components{
+				Schemas: openapi3.Schemas{
+					"Holder": {Value: &openapi3.Schema{
+						Type: &openapi3.Types{openapi3.TypeObject},
+						Properties: openapi3.Schemas{
+							"nested": {Value: boundedOpenAltSchema()},
+						},
+					}},
+				},
+			},
+		}
+		got, err := Marshal(doc)
+		require.NoError(t, err)
+		compileTSP(t, got)
+	})
+	t.Run("nestedServersComment", func(t *testing.T) {
+		doc := &openapi3.T{
+			Info:    &openapi3.Info{Title: "API"},
+			Servers: openapi3.Servers{{URL: "https://doc.example.com"}},
+			Paths:   openapi3.NewPaths(),
+		}
+		doc.Paths.Set("/a", &openapi3.PathItem{
+			Servers: openapi3.Servers{{URL: "https://path.example.com"}},
+			Get:     &openapi3.Operation{OperationID: "getA", Responses: okResponse()},
+		})
+		got, err := Marshal(doc)
+		require.NoError(t, err)
+		compileTSP(t, got)
+	})
+	t.Run("serversRoundTrip", func(t *testing.T) {
+		got, err := Marshal(serverRoundTripDoc())
+		require.NoError(t, err)
+		compileTSP(t, got)
+		oa, ok := emitOpenAPI3(t, got)
+		if !ok {
+			return
+		}
+		raw, _ := oa["servers"].([]any)
+		require.Len(t, raw, 6)
+		byURL := map[string]map[string]any{}
+		for _, item := range raw {
+			srv, _ := item.(map[string]any)
+			require.NotNil(t, srv)
+			url, _ := srv["url"].(string)
+			byURL[url] = srv
+		}
+		prod := byURL["https://prod.example.com"]
+		require.NotNil(t, prod)
+		staging := byURL["https://staging.example.com"]
+		require.NotNil(t, staging)
+		require.Equal(t, "Staging", staging["description"])
+		regional := byURL["https://{region}.example.com"]
+		require.NotNil(t, regional)
+		require.Equal(t, "Regional", regional["description"])
+		vars, _ := regional["variables"].(map[string]any)
+		require.NotNil(t, vars)
+		region, _ := vars["region"].(map[string]any)
+		require.NotNil(t, region)
+		require.Equal(t, "us", region["default"])
+		require.Equal(t, "AWS region", region["description"])
+		enum, _ := region["enum"].([]any)
+		require.ElementsMatch(t, []any{"us", "eu"}, enum)
+		envSrv := byURL["https://{env}.example.com"]
+		require.NotNil(t, envSrv)
+		envVars, _ := envSrv["variables"].(map[string]any)
+		require.NotNil(t, envVars)
+		_, okEnv := envVars["env"]
+		require.True(t, okEnv)
+		modelSrv := byURL["https://example.com/{model}"]
+		require.NotNil(t, modelSrv)
+		modelVars, _ := modelSrv["variables"].(map[string]any)
+		require.NotNil(t, modelVars)
+		_, okModel := modelVars["model"]
+		require.True(t, okModel)
+		usedSrv := byURL["https://example.com/{used}"]
+		require.NotNil(t, usedSrv)
+		usedVars, _ := usedSrv["variables"].(map[string]any)
+		require.NotNil(t, usedVars)
+		usedVar, _ := usedVars["used"].(map[string]any)
+		require.Equal(t, "a", usedVar["default"])
+		unusedVar, _ := usedVars["unused"].(map[string]any)
+		require.Equal(t, "b", unusedVar["default"])
+	})
 	t.Run("emittedPropertyIdentOverlap", func(t *testing.T) {
 		doc := &openapi3.T{
 			Info: &openapi3.Info{Title: "S"},

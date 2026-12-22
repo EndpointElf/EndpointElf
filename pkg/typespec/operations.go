@@ -125,6 +125,7 @@ func (g *generator) assignOpNames(ops []pathOp) {
 
 func (g *generator) writeOp(b *strings.Builder, indent string, po pathOp) {
 	if _, ok := httpVerbDecorator(po.method); !ok {
+		g.stats.OmittedOperations++
 		fmt.Fprintf(b, "%s// HTTP %s operation %s: omitted because @typespec/http has no verb decorator for %s.\n",
 			indent, strings.ToUpper(po.method), quote(po.name), strings.ToUpper(po.method))
 		return
@@ -132,16 +133,19 @@ func (g *generator) writeOp(b *strings.Builder, indent string, po pathOp) {
 	op := po.op
 	reason, authComments, unrepresentable := g.operationAuthUnrepresentable(op)
 	if unrepresentable {
+		g.stats.OmittedOperations++
 		g.writeUnrepresentableAuthOp(b, indent, po, "explicit", reason, authComments)
 		return
 	}
 	if op.Security == nil {
 		reason, authComments, unrepresentable = g.documentAuthUnrepresentable()
 		if unrepresentable {
+			g.stats.OmittedOperations++
 			g.writeUnrepresentableAuthOp(b, indent, po, "document", reason, authComments)
 			return
 		}
 	}
+	g.stats.EmittedOperations++
 	g.writeOpDecl(b, indent, po, true)
 }
 
@@ -175,6 +179,16 @@ func writeCommentedLines(b *strings.Builder, indent, text string) {
 }
 
 func (g *generator) writeOpDecl(b *strings.Builder, indent string, po pathOp, withAuth bool) {
+	var inner strings.Builder
+	before := g.boundedApprox
+	g.writeOpDeclBody(&inner, indent, po, withAuth)
+	if g.boundedApprox > before {
+		g.writeApproxComment(b, indent, po.name)
+	}
+	b.WriteString(inner.String())
+}
+
+func (g *generator) writeOpDeclBody(b *strings.Builder, indent string, po pathOp, withAuth bool) {
 	op := po.op
 	if op.Deprecated {
 		b.WriteString(indent + "#deprecated \"Deprecated.\"\n")
@@ -644,9 +658,12 @@ func (g *generator) ensurePayloadDefaultModel(op *openapi3.Operation, r *openapi
 		return name
 	}
 	name := uniqueIdent("DefaultResponse", "DefaultResponse", g.used)
+	before := g.boundedApprox
+	fields := g.payloadResponseFields(r, map[string]struct{}{"statusCode": {}})
 	g.defaultPayloads = append(g.defaultPayloads, defaultErrorModel{
 		name:   name,
-		fields: g.payloadResponseFields(r, map[string]struct{}{"statusCode": {}}),
+		fields: fields,
+		approx: g.boundedApprox > before,
 	})
 	g.defaultModelByOp[op] = name
 	return name
