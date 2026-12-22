@@ -540,10 +540,10 @@ func (p *Program) routerIDsOf(pkg *packages.Package, expr ast.Expr) []string {
 }
 
 func (p *Program) applyRouterMiddleware(routerID string, info handlerInfo, schemas map[string]*Schema) handlerInfo {
-	return p.applyRouterMiddlewareAt(routerID, info, schemas, token.NoPos)
+	return p.applyRouterMiddlewareAt(routerID, info, schemas, token.NoPos, "")
 }
 
-func (p *Program) applyRouterMiddlewareAt(routerID string, info handlerInfo, schemas map[string]*Schema, routePos token.Pos) handlerInfo {
+func (p *Program) applyRouterMiddlewareAt(routerID string, info handlerInfo, schemas map[string]*Schema, routePos token.Pos, filterMethod string) handlerInfo {
 	if routerID == "" || p.routerUses == nil {
 		return info
 	}
@@ -557,7 +557,7 @@ func (p *Program) applyRouterMiddlewareAt(routerID string, info handlerInfo, sch
 	for i := len(ids) - 1; i >= 0; i-- {
 		chain = append(chain, p.routerUses[ids[i]]...)
 	}
-	return p.applyMiddlewareChain(chain, info, schemas, routePos)
+	return p.applyMiddlewareChain(chain, info, schemas, routePos, filterMethod)
 }
 
 // applyChiMiddleware applies chi mux Use/With middleware. Chi builds
@@ -576,10 +576,10 @@ func (p *Program) applyChiMiddleware(ids []string, info handlerInfo, schemas map
 		seenRouter[id] = true
 		chain = append(chain, p.routerUses[id]...)
 	}
-	return p.applyMiddlewareChain(chain, info, schemas, token.NoPos)
+	return p.applyMiddlewareChain(chain, info, schemas, token.NoPos, "")
 }
 
-func (p *Program) applyMiddlewareChain(chain []gorillaMW, info handlerInfo, schemas map[string]*Schema, routePos token.Pos) handlerInfo {
+func (p *Program) applyMiddlewareChain(chain []gorillaMW, info handlerInfo, schemas map[string]*Schema, routePos token.Pos, filterMethod string) handlerInfo {
 	if len(chain) == 0 {
 		return info
 	}
@@ -595,7 +595,7 @@ func (p *Program) applyMiddlewareChain(chain []gorillaMW, info handlerInfo, sche
 			continue
 		}
 		seenMW[key] = true
-		got := p.inspectHandlerRaw(mw.pkg, mw.expr, schemas)
+		got := p.inspectHandlerRawFilter(mw.pkg, mw.expr, schemas, filterMethod)
 		mwInfo.params = mergeParams(mwInfo.params, got.params)
 		mwInfo.responses = mergeResponses(mwInfo.responses, got.responses)
 		if mwInfo.body == nil {

@@ -1138,6 +1138,96 @@ func TestExtract_GinReviewFixes(t *testing.T) {
 	assertRouteOrder(t, spec)
 }
 
+func TestExtract_GinConditionalMiddleware(t *testing.T) {
+	spec := mustExtract(t, "gin/conditionalmw", extract.Options{Engine: "gin"})
+	got := indexRoutes(spec)
+
+	getHead := []string{
+		"GET /health", "HEAD /health", "GET /version", "GET /plain",
+		"GET /any", "HEAD /any", "GET /admin/users", "GET /inline",
+		"GET /or/x", "GET /sw/x", "GET /maybe/x",
+	}
+	for _, key := range getHead {
+		require.Contains(t, got, key, "missing %s", key)
+		r := got[key]
+		require.False(t, hasStatus(r, http.StatusBadRequest), "%s must not get method-guarded middleware 400", key)
+		require.True(t, hasStatus(r, http.StatusUnauthorized), "%s keeps auth 401", key)
+	}
+
+	require.True(t, hasStatus(got["GET /health"], http.StatusOK))
+	require.True(t, hasStatus(got["HEAD /health"], http.StatusOK))
+	require.True(t, hasStatus(got["GET /version"], http.StatusOK))
+	require.True(t, hasStatus(got["GET /plain"], http.StatusOK))
+
+	plainOK := responseByStatus(got["GET /plain"], http.StatusOK)
+	require.NotNil(t, plainOK)
+	require.NotNil(t, plainOK.Body)
+	require.Equal(t, "text/plain", plainOK.Body.ContentType)
+	require.Equal(t, "text/plain", contentTypeHeaderDesc(plainOK))
+
+	mutating := []string{
+		"POST /items", "PUT /items", "POST /any", "PUT /any",
+		"PATCH /any", "DELETE /any", "POST /admin/users", "POST /inline",
+	}
+	for _, key := range mutating {
+		require.Contains(t, got, key, "missing %s", key)
+		r := got[key]
+		require.True(t, hasStatus(r, http.StatusBadRequest), "%s keeps method-guarded middleware 400", key)
+		require.True(t, hasStatus(r, http.StatusUnauthorized), "%s keeps auth 401", key)
+		bad := responseByStatus(r, http.StatusBadRequest)
+		require.NotNil(t, bad, key)
+		if bad.Body != nil {
+			require.NotContains(t, bad.Body.ContentType, ";", "%s media type must drop parameters", key)
+			require.Equal(t, "text/plain", bad.Body.ContentType, key)
+			require.Equal(t, "text/plain", contentTypeHeaderDesc(bad), key)
+		}
+	}
+
+	postItems := got["POST /items"]
+	require.True(t, hasStatus(postItems, http.StatusCreated))
+	require.NotNil(t, postItems.RequestBody)
+	require.Equal(t, "application/json", postItems.RequestBody.ContentType)
+
+	adminGET := got["GET /admin/users"]
+	require.True(t, hasParam(adminGET, extract.InHeader, "Authorization"))
+	require.True(t, hasParam(adminGET, extract.InHeader, "X-Admin"))
+	require.True(t, hasStatus(adminGET, http.StatusForbidden))
+	require.True(t, hasStatus(adminGET, http.StatusOK))
+	require.False(t, hasStatus(adminGET, http.StatusBadRequest))
+
+	adminPOST := got["POST /admin/users"]
+	require.True(t, hasStatus(adminPOST, http.StatusForbidden))
+	require.True(t, hasStatus(adminPOST, http.StatusCreated))
+	require.True(t, hasStatus(adminPOST, http.StatusBadRequest))
+	admin400 := responseByStatus(adminPOST, http.StatusBadRequest)
+	require.NotNil(t, admin400)
+	require.NotNil(t, admin400.Body)
+	require.Equal(t, "text/plain", admin400.Body.ContentType)
+	require.Equal(t, "text/plain", contentTypeHeaderDesc(admin400))
+
+	// || combination: 409 only on POST/PUT.
+	require.False(t, hasStatus(got["GET /or/x"], http.StatusConflict))
+	require.True(t, hasStatus(got["POST /or/x"], http.StatusConflict))
+	require.True(t, hasStatus(got["PUT /or/x"], http.StatusConflict))
+	require.True(t, hasStatus(got["GET /or/x"], http.StatusUnauthorized))
+
+	// Method switch: 415 only on POST.
+	require.False(t, hasStatus(got["GET /sw/x"], http.StatusUnsupportedMediaType))
+	require.True(t, hasStatus(got["POST /sw/x"], http.StatusUnsupportedMediaType))
+
+	// Unknown non-method condition: keep 418 on every method.
+	require.True(t, hasStatus(got["GET /maybe/x"], http.StatusTeapot))
+	require.True(t, hasStatus(got["POST /maybe/x"], http.StatusTeapot))
+
+	// Post-c.Next() error handler: 400 is kept (unknown Errors condition).
+	after := got["GET /after/ping"]
+	require.True(t, hasStatus(after, http.StatusNoContent))
+	require.True(t, hasStatus(after, http.StatusBadRequest))
+	require.True(t, hasStatus(after, http.StatusUnauthorized))
+
+	assertRouteOrder(t, spec)
+}
+
 func TestExtract_GinAutoEngine(t *testing.T) {
 	spec := mustExtract(t, "gin/basic", extract.Options{})
 	got := indexRoutes(spec)
@@ -1261,6 +1351,18 @@ func hasRespHeader(resp *extract.Response, name string) bool {
 		}
 	}
 	return false
+}
+
+func contentTypeHeaderDesc(resp *extract.Response) string {
+	if resp == nil {
+		return ""
+	}
+	for _, h := range resp.Headers {
+		if http.CanonicalHeaderKey(h.Name) == "Content-Type" {
+			return h.Description
+		}
+	}
+	return ""
 }
 
 func hasParam(r extract.Route, in, name string) bool {

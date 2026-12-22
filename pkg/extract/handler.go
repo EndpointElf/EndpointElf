@@ -1724,6 +1724,9 @@ func (in *inspector) addHeader(key, value string) {
 
 func (in *inspector) addResponse(code int, body *Body) {
 	in.sawWrite = true
+	if body != nil && body.ContentType != "" {
+		body.ContentType = normalizeContentType(body.ContentType)
+	}
 	headers := append([]Header(nil), in.headers...)
 	if body != nil && body.ContentType != "" {
 		hasCT := false
@@ -1896,7 +1899,11 @@ func (in *inspector) isMethodSwitch(s *ast.SwitchStmt) bool {
 
 func (in *inspector) isLiveRequestMethod(expr ast.Expr) bool {
 	sel, ok := unparen(expr).(*ast.SelectorExpr)
-	return ok && sel.Sel.Name == "Method" && in.isTrackedRequest(sel.X)
+	if !ok || sel.Sel.Name != "Method" {
+		return false
+	}
+	// stdlib r.Method and gin c.Request.Method / ctx.Request.Method.
+	return in.isRequestIdent(sel.X)
 }
 
 func (in *inspector) isRequestMethod(expr ast.Expr) bool {

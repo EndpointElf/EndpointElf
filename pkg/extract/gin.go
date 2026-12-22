@@ -194,7 +194,6 @@ func (p *Program) routesFromGinCall(pkg *packages.Package, file *ast.File, call 
 		return nil
 	}
 
-	info := p.applyGinHandlers(pkg, handlers, schemas)
 	summary := commentBefore(file, call.Pos(), p.fset)
 	src := p.position(call.Pos())
 	methods = sortMethods(methods)
@@ -209,11 +208,8 @@ func (p *Program) routesFromGinCall(pkg *packages.Package, file *ast.File, call 
 		path, pathParams := ginOpenAPIPath(full)
 
 		for _, method := range methods {
-			scoped := info
-			if len(info.methods) > 0 {
-				scoped = p.applyGinHandlersFilter(pkg, handlers, schemas, method)
-			}
-			refInfo := p.applyRouterMiddlewareAt(ref.routerID, scoped, schemas, call.Pos())
+			scoped := p.applyGinHandlersFilter(pkg, handlers, schemas, method)
+			refInfo := p.applyRouterMiddlewareAt(ref.routerID, scoped, schemas, call.Pos(), method)
 			params := mergeParams(pathParams, refInfo.params)
 			routes = append(routes, Route{
 				Method:      method,
@@ -249,11 +245,11 @@ func (p *Program) ginStaticRoutes(pkg *packages.Package, file *ast.File, call *a
 		if catchAll {
 			paths = []string{joinGinPaths(base, "/*filepath")}
 		}
-		refInfo := p.applyRouterMiddlewareAt(ref.routerID, info, schemas, call.Pos())
 		for _, raw := range paths {
 			path, pathParams := ginOpenAPIPath(raw)
-			params := mergeParams(pathParams, refInfo.params)
 			for _, method := range methods {
+				refInfo := p.applyRouterMiddlewareAt(ref.routerID, info, schemas, call.Pos(), method)
+				params := mergeParams(pathParams, refInfo.params)
 				routes = append(routes, Route{
 					Method:      method,
 					Path:        path,
@@ -268,10 +264,6 @@ func (p *Program) ginStaticRoutes(pkg *packages.Package, file *ast.File, call *a
 		}
 	}
 	return routes
-}
-
-func (p *Program) applyGinHandlers(pkg *packages.Package, handlers []ast.Expr, schemas map[string]*Schema) handlerInfo {
-	return p.applyGinHandlersFilter(pkg, handlers, schemas, "")
 }
 
 func (p *Program) applyGinHandlersFilter(pkg *packages.Package, handlers []ast.Expr, schemas map[string]*Schema, filterMethod string) handlerInfo {
@@ -292,7 +284,7 @@ func (p *Program) applyGinHandlersFilter(pkg *packages.Package, handlers []ast.E
 			continue
 		}
 		seenMW[key] = true
-		got := p.inspectHandlerRaw(pkg, h, schemas)
+		got := p.inspectHandlerRawFilter(pkg, h, schemas, filterMethod)
 		mwInfo.params = mergeParams(mwInfo.params, got.params)
 		mwInfo.responses = mergeResponses(mwInfo.responses, got.responses)
 		if mwInfo.body == nil {
@@ -700,7 +692,7 @@ func (in *inspector) handleGinCall(call *ast.CallExpr, sc staticCall) bool {
 			ct := "application/octet-stream"
 			if len(sc.Args) >= 2 {
 				if s, ok := in.p.stringValue(in.pkg, sc.Args[1]); ok && s != "" {
-					ct = s
+					ct = normalizeContentType(s)
 				}
 			}
 			in.addResponse(code, &Body{ContentType: ct, Schema: &Schema{Type: "string"}})
