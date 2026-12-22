@@ -130,16 +130,47 @@ func serversNode(servers openapi3.Servers) *yaml.Node {
 		if s == nil {
 			continue
 		}
-		item := mapping()
-		if s.URL != "" {
-			put(item, "url", scalar(s.URL))
-		}
-		if s.Description != "" {
-			put(item, "description", scalar(s.Description))
-		}
-		seq.Content = append(seq.Content, item)
+		seq.Content = append(seq.Content, serverNode(s))
 	}
 	return seq
+}
+
+func serverNode(s *openapi3.Server) *yaml.Node {
+	item := mapping()
+	if s == nil {
+		return item
+	}
+	if s.URL != "" {
+		put(item, "url", scalar(s.URL))
+	}
+	if s.Description != "" {
+		put(item, "description", scalar(s.Description))
+	}
+	if len(s.Variables) > 0 {
+		putSortedMap(item, "variables", keysOf(s.Variables), func(k string) *yaml.Node {
+			return serverVariableNode(s.Variables[k])
+		})
+	}
+	return item
+}
+
+func serverVariableNode(v *openapi3.ServerVariable) *yaml.Node {
+	n := mapping()
+	if v == nil {
+		return n
+	}
+	put(n, "default", scalar(v.Default))
+	if len(v.Enum) > 0 {
+		seq := sequence()
+		for _, e := range v.Enum {
+			seq.Content = append(seq.Content, scalar(e))
+		}
+		put(n, "enum", seq)
+	}
+	if v.Description != "" {
+		put(n, "description", scalar(v.Description))
+	}
+	return n
 }
 
 func tagsNode(tags openapi3.Tags) *yaml.Node {
@@ -208,6 +239,9 @@ func pathItemNode(item *openapi3.PathItem) *yaml.Node {
 	if item.Description != "" {
 		put(n, "description", scalar(item.Description))
 	}
+	if len(item.Parameters) > 0 {
+		put(n, "parameters", parametersNode(item.Parameters))
+	}
 	// OpenAPI 3.0 PathItem fields. CONNECT is not in the spec; addRoute
 	// warns and omits it so it is not silently dropped here.
 	for _, method := range []string{"get", "put", "post", "delete", "options", "head", "patch", "trace"} {
@@ -233,15 +267,14 @@ func operationNode(op *openapi3.Operation) *yaml.Node {
 	if op.Description != "" {
 		put(n, "description", scalar(op.Description))
 	}
+	if op.ExternalDocs != nil {
+		put(n, "externalDocs", externalDocsNode(op.ExternalDocs))
+	}
 	if op.OperationID != "" {
 		put(n, "operationId", scalar(op.OperationID))
 	}
 	if len(op.Parameters) > 0 {
-		params := sequence()
-		for _, p := range op.Parameters {
-			params.Content = append(params.Content, parameterNode(p))
-		}
-		put(n, "parameters", params)
+		put(n, "parameters", parametersNode(op.Parameters))
 	}
 	if op.RequestBody != nil {
 		put(n, "requestBody", requestBodyNode(op.RequestBody))
@@ -249,13 +282,29 @@ func operationNode(op *openapi3.Operation) *yaml.Node {
 	if op.Responses != nil && op.Responses.Len() > 0 {
 		put(n, "responses", responsesNode(op.Responses))
 	}
+	if len(op.Callbacks) > 0 {
+		putSortedMap(n, "callbacks", keysOf(op.Callbacks), func(k string) *yaml.Node {
+			return callbackRefNode(op.Callbacks[k])
+		})
+	}
 	if op.Deprecated {
 		put(n, "deprecated", boolNode(true))
 	}
 	if op.Security != nil {
 		put(n, "security", securityNode(*op.Security))
 	}
+	if op.Servers != nil && len(*op.Servers) > 0 {
+		put(n, "servers", serversNode(*op.Servers))
+	}
 	return n
+}
+
+func parametersNode(params openapi3.Parameters) *yaml.Node {
+	seq := sequence()
+	for _, p := range params {
+		seq.Content = append(seq.Content, parameterNode(p))
+	}
+	return seq
 }
 
 func parameterNode(ref *openapi3.ParameterRef) *yaml.Node {
@@ -280,11 +329,34 @@ func parameterNode(ref *openapi3.ParameterRef) *yaml.Node {
 	if p.Required {
 		put(n, "required", boolNode(true))
 	}
+	if p.Deprecated {
+		put(n, "deprecated", boolNode(true))
+	}
+	if p.AllowEmptyValue {
+		put(n, "allowEmptyValue", boolNode(true))
+	}
+	if p.Style != "" {
+		put(n, "style", scalar(p.Style))
+	}
+	if p.Explode != nil {
+		put(n, "explode", boolNode(*p.Explode))
+	}
+	if p.AllowReserved {
+		put(n, "allowReserved", boolNode(true))
+	}
 	if p.Schema != nil {
 		put(n, "schema", schemaRefNode(p.Schema))
 	}
+	if len(p.Content) > 0 {
+		put(n, "content", contentNode(p.Content))
+	}
 	if p.Example != nil {
 		put(n, "example", anyNode(p.Example))
+	}
+	if len(p.Examples) > 0 {
+		putSortedMap(n, "examples", keysOf(p.Examples), func(k string) *yaml.Node {
+			return exampleRefNode(p.Examples[k])
+		})
 	}
 	return n
 }
@@ -373,6 +445,11 @@ func responseRefNode(ref *openapi3.ResponseRef) *yaml.Node {
 	if len(r.Content) > 0 {
 		put(n, "content", contentNode(r.Content))
 	}
+	if len(r.Links) > 0 {
+		putSortedMap(n, "links", keysOf(r.Links), func(k string) *yaml.Node {
+			return linkRefNode(r.Links[k])
+		})
+	}
 	return n
 }
 
@@ -389,11 +466,35 @@ func headerRefNode(ref *openapi3.HeaderRef) *yaml.Node {
 	if ref.Value == nil {
 		return n
 	}
-	if ref.Value.Description != "" {
-		put(n, "description", scalar(ref.Value.Description))
+	h := ref.Value
+	if h.Description != "" {
+		put(n, "description", scalar(h.Description))
 	}
-	if ref.Value.Schema != nil {
-		put(n, "schema", schemaRefNode(ref.Value.Schema))
+	if h.Required {
+		put(n, "required", boolNode(true))
+	}
+	if h.Deprecated {
+		put(n, "deprecated", boolNode(true))
+	}
+	if h.Style != "" {
+		put(n, "style", scalar(h.Style))
+	}
+	if h.Explode != nil {
+		put(n, "explode", boolNode(*h.Explode))
+	}
+	if h.Schema != nil {
+		put(n, "schema", schemaRefNode(h.Schema))
+	}
+	if len(h.Content) > 0 {
+		put(n, "content", contentNode(h.Content))
+	}
+	if h.Example != nil {
+		put(n, "example", anyNode(h.Example))
+	}
+	if len(h.Examples) > 0 {
+		putSortedMap(n, "examples", keysOf(h.Examples), func(k string) *yaml.Node {
+			return exampleRefNode(h.Examples[k])
+		})
 	}
 	return n
 }
@@ -413,6 +514,11 @@ func contentNode(content openapi3.Content) *yaml.Node {
 		}
 		if mt != nil && mt.Example != nil {
 			put(item, "example", anyNode(mt.Example))
+		}
+		if mt != nil && len(mt.Examples) > 0 {
+			putSortedMap(item, "examples", keysOf(mt.Examples), func(ek string) *yaml.Node {
+				return exampleRefNode(mt.Examples[ek])
+			})
 		}
 		put(n, k, item)
 	}
@@ -695,6 +801,7 @@ func checkUnrepresentableEnumNumbers(doc *openapi3.T) error {
 		return nil
 	}
 	seen := make(map[*openapi3.Schema]struct{})
+	seenCB := make(map[*openapi3.Callback]struct{})
 	var err error
 	visit := func(s *openapi3.Schema) {
 		if err != nil || s == nil {
@@ -723,14 +830,17 @@ func checkUnrepresentableEnumNumbers(doc *openapi3.T) error {
 		for _, ref := range doc.Components.Responses {
 			walkResponseEnums(ref, seen, visit)
 		}
+		for _, ref := range doc.Components.Callbacks {
+			walkCallbackRefEnums(ref, seen, seenCB, visit)
+		}
 	}
 	if doc.Paths != nil {
 		for _, item := range doc.Paths.Map() {
-			walkPathItemEnums(item, seen, visit)
+			walkPathItemEnums(item, seen, seenCB, visit)
 		}
 	}
 	for _, item := range doc.Webhooks {
-		walkPathItemEnums(item, seen, visit)
+		walkPathItemEnums(item, seen, seenCB, visit)
 	}
 	return err
 }
@@ -754,7 +864,7 @@ func unrepresentableEnumNumber(v any) error {
 	return fmt.Errorf("cannot encode enum integer %s as YAML: %w", lit, err)
 }
 
-func walkPathItemEnums(item *openapi3.PathItem, seen map[*openapi3.Schema]struct{}, visit func(*openapi3.Schema)) {
+func walkPathItemEnums(item *openapi3.PathItem, seen map[*openapi3.Schema]struct{}, seenCB map[*openapi3.Callback]struct{}, visit func(*openapi3.Schema)) {
 	if item == nil {
 		return
 	}
@@ -762,11 +872,11 @@ func walkPathItemEnums(item *openapi3.PathItem, seen map[*openapi3.Schema]struct
 		walkParameterEnums(p, seen, visit)
 	}
 	for _, method := range []string{"get", "put", "post", "delete", "options", "head", "patch", "trace"} {
-		walkOperationEnums(item.GetOperation(strings.ToUpper(method)), seen, visit)
+		walkOperationEnums(item.GetOperation(strings.ToUpper(method)), seen, seenCB, visit)
 	}
 }
 
-func walkOperationEnums(op *openapi3.Operation, seen map[*openapi3.Schema]struct{}, visit func(*openapi3.Schema)) {
+func walkOperationEnums(op *openapi3.Operation, seen map[*openapi3.Schema]struct{}, seenCB map[*openapi3.Callback]struct{}, visit func(*openapi3.Schema)) {
 	if op == nil {
 		return
 	}
@@ -778,6 +888,32 @@ func walkOperationEnums(op *openapi3.Operation, seen map[*openapi3.Schema]struct
 		for _, r := range op.Responses.Map() {
 			walkResponseEnums(r, seen, visit)
 		}
+	}
+	for _, ref := range op.Callbacks {
+		walkCallbackRefEnums(ref, seen, seenCB, visit)
+	}
+}
+
+func walkCallbackRefEnums(ref *openapi3.CallbackRef, seen map[*openapi3.Schema]struct{}, seenCB map[*openapi3.Callback]struct{}, visit func(*openapi3.Schema)) {
+	if ref == nil || ref.Ref != "" || ref.Value == nil {
+		return
+	}
+	walkCallbackEnums(ref.Value, seen, seenCB, visit)
+}
+
+func walkCallbackEnums(cb *openapi3.Callback, seen map[*openapi3.Schema]struct{}, seenCB map[*openapi3.Callback]struct{}, visit func(*openapi3.Schema)) {
+	if cb == nil {
+		return
+	}
+	if _, ok := seenCB[cb]; ok {
+		return
+	}
+	seenCB[cb] = struct{}{}
+	for _, item := range cb.Map() {
+		if item != nil && item.Ref != "" {
+			continue
+		}
+		walkPathItemEnums(item, seen, seenCB, visit)
 	}
 }
 
@@ -859,29 +995,159 @@ func walkSchemaEnums(s *openapi3.Schema, seen map[*openapi3.Schema]struct{}, vis
 
 func componentsNode(c *openapi3.Components) *yaml.Node {
 	n := mapping()
-	if len(c.Schemas) > 0 {
-		schemas := mapping()
-		keys := make([]string, 0, len(c.Schemas))
-		for k := range c.Schemas {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		for _, k := range keys {
-			schemas.Content = append(schemas.Content, scalar(k), schemaRefNode(c.Schemas[k]))
-		}
-		put(n, "schemas", schemas)
+	putSortedMap(n, "schemas", keysOf(c.Schemas), func(k string) *yaml.Node {
+		return schemaRefNode(c.Schemas[k])
+	})
+	putSortedMap(n, "responses", keysOf(c.Responses), func(k string) *yaml.Node {
+		return responseRefNode(c.Responses[k])
+	})
+	putSortedMap(n, "parameters", keysOf(c.Parameters), func(k string) *yaml.Node {
+		return parameterNode(c.Parameters[k])
+	})
+	putSortedMap(n, "examples", keysOf(c.Examples), func(k string) *yaml.Node {
+		return exampleRefNode(c.Examples[k])
+	})
+	putSortedMap(n, "requestBodies", keysOf(c.RequestBodies), func(k string) *yaml.Node {
+		return requestBodyNode(c.RequestBodies[k])
+	})
+	putSortedMap(n, "headers", keysOf(c.Headers), func(k string) *yaml.Node {
+		return headerRefNode(c.Headers[k])
+	})
+	putSortedMap(n, "securitySchemes", keysOf(c.SecuritySchemes), func(k string) *yaml.Node {
+		return securitySchemeNode(c.SecuritySchemes[k])
+	})
+	putSortedMap(n, "links", keysOf(c.Links), func(k string) *yaml.Node {
+		return linkRefNode(c.Links[k])
+	})
+	putSortedMap(n, "callbacks", keysOf(c.Callbacks), func(k string) *yaml.Node {
+		return callbackRefNode(c.Callbacks[k])
+	})
+	return n
+}
+
+func keysOf[M ~map[string]V, V any](m M) []string {
+	if len(m) == 0 {
+		return nil
 	}
-	if len(c.SecuritySchemes) > 0 {
-		schemes := mapping()
-		keys := make([]string, 0, len(c.SecuritySchemes))
-		for k := range c.SecuritySchemes {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		for _, k := range keys {
-			schemes.Content = append(schemes.Content, scalar(k), securitySchemeNode(c.SecuritySchemes[k]))
-		}
-		put(n, "securitySchemes", schemes)
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	return keys
+}
+
+func putSortedMap(n *yaml.Node, key string, keys []string, value func(string) *yaml.Node) {
+	if len(keys) == 0 {
+		return
+	}
+	sort.Strings(keys)
+	inner := mapping()
+	for _, k := range keys {
+		inner.Content = append(inner.Content, scalar(k), value(k))
+	}
+	put(n, key, inner)
+}
+
+func exampleRefNode(ref *openapi3.ExampleRef) *yaml.Node {
+	if ref == nil {
+		return mapping()
+	}
+	if ref.Ref != "" {
+		n := mapping()
+		put(n, "$ref", scalar(ref.Ref))
+		return n
+	}
+	n := mapping()
+	if ref.Value == nil {
+		return n
+	}
+	e := ref.Value
+	if e.Summary != "" {
+		put(n, "summary", scalar(e.Summary))
+	}
+	if e.Description != "" {
+		put(n, "description", scalar(e.Description))
+	}
+	if e.Value != nil {
+		put(n, "value", anyNode(e.Value))
+	}
+	if e.ExternalValue != "" {
+		put(n, "externalValue", scalar(e.ExternalValue))
+	}
+	return n
+}
+
+func linkRefNode(ref *openapi3.LinkRef) *yaml.Node {
+	if ref == nil {
+		return mapping()
+	}
+	if ref.Ref != "" {
+		n := mapping()
+		put(n, "$ref", scalar(ref.Ref))
+		return n
+	}
+	n := mapping()
+	if ref.Value == nil {
+		return n
+	}
+	l := ref.Value
+	if l.OperationRef != "" {
+		put(n, "operationRef", scalar(l.OperationRef))
+	}
+	if l.OperationID != "" {
+		put(n, "operationId", scalar(l.OperationID))
+	}
+	if l.Description != "" {
+		put(n, "description", scalar(l.Description))
+	}
+	if len(l.Parameters) > 0 {
+		putSortedMap(n, "parameters", keysOf(l.Parameters), func(k string) *yaml.Node {
+			return anyNode(l.Parameters[k])
+		})
+	}
+	if l.RequestBody != nil {
+		put(n, "requestBody", anyNode(l.RequestBody))
+	}
+	if l.Server != nil {
+		put(n, "server", serverNode(l.Server))
+	}
+	return n
+}
+
+func callbackRefNode(ref *openapi3.CallbackRef) *yaml.Node {
+	if ref == nil {
+		return mapping()
+	}
+	if ref.Ref != "" {
+		n := mapping()
+		put(n, "$ref", scalar(ref.Ref))
+		return n
+	}
+	n := mapping()
+	if ref.Value == nil {
+		return n
+	}
+	m := ref.Value.Map()
+	keys := keysOf(m)
+	sort.Strings(keys)
+	for _, k := range keys {
+		put(n, k, callbackPathItemNode(m[k]))
+	}
+	return n
+}
+
+func callbackPathItemNode(item *openapi3.PathItem) *yaml.Node {
+	if item == nil {
+		return mapping()
+	}
+	if item.Ref != "" {
+		n := mapping()
+		put(n, "$ref", scalar(item.Ref))
+		return n
+	}
+	n := pathItemNode(item)
+	if len(item.Servers) > 0 {
+		put(n, "servers", serversNode(item.Servers))
 	}
 	return n
 }
@@ -933,7 +1199,8 @@ func externalDocsNode(d *openapi3.ExternalDocs) *yaml.Node {
 
 func componentsEmpty(c *openapi3.Components) bool {
 	return len(c.Schemas) == 0 && len(c.Responses) == 0 && len(c.Parameters) == 0 &&
-		len(c.RequestBodies) == 0 && len(c.Headers) == 0 && len(c.SecuritySchemes) == 0
+		len(c.RequestBodies) == 0 && len(c.Headers) == 0 && len(c.SecuritySchemes) == 0 &&
+		len(c.Examples) == 0 && len(c.Links) == 0 && len(c.Callbacks) == 0
 }
 
 func mapping() *yaml.Node {
