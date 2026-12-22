@@ -423,6 +423,151 @@ paths:
 	require.NotContains(t, pathBlock, "{env}")
 }
 
+func TestWrite_ParameterExamples(t *testing.T) {
+	const src = `
+openapi: 3.0.3
+info:
+  title: Params
+  version: 1.0.0
+paths:
+  /items:
+    parameters:
+      - name: limit
+        in: query
+        schema:
+          type: integer
+        examples:
+          small:
+            summary: a little
+            value: 10
+          large:
+            value: 100
+    get:
+      operationId: listItems
+      responses:
+        '200':
+          description: ok
+components:
+  parameters:
+    Offset:
+      name: offset
+      in: query
+      schema:
+        type: integer
+      examples:
+        zero:
+          summary: start
+          value: 0
+`
+	doc, err := openapi3.NewLoader().LoadFromData([]byte(src))
+	require.NoError(t, err)
+	require.NoError(t, doc.Validate(context.Background()))
+
+	raw, err := MarshalYAML(doc)
+	require.NoError(t, err)
+	text := string(raw)
+	require.Contains(t, text, "examples:")
+	require.Contains(t, text, "small:")
+	require.Contains(t, text, "large:")
+	require.Contains(t, text, "zero:")
+	require.Contains(t, text, "summary: start")
+
+	loaded, err := openapi3.NewLoader().LoadFromData(raw)
+	require.NoError(t, err)
+	require.NoError(t, loaded.Validate(context.Background()))
+	limit := loaded.Paths.Value("/items").Parameters.GetByInAndName(openapi3.ParameterInQuery, "limit")
+	require.Contains(t, limit.Examples, "small")
+	require.Contains(t, limit.Examples, "large")
+	require.EqualValues(t, 10, limit.Examples["small"].Value.Value)
+	require.Contains(t, loaded.Components.Parameters["Offset"].Value.Examples, "zero")
+}
+
+func TestWrite_ResponseLinksAndMediaTypeExamples(t *testing.T) {
+	const src = `
+openapi: 3.0.3
+info:
+  title: LinksAndExamples
+  version: 1.0.0
+paths:
+  /ping:
+    post:
+      operationId: ping
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+            examples:
+              sample:
+                summary: a ping
+                value:
+                  ok: true
+      responses:
+        '200':
+          description: ok
+          headers:
+            X-Meta:
+              content:
+                application/json:
+                  schema:
+                    type: object
+                  examples:
+                    hdr:
+                      value:
+                        n: 1
+          content:
+            application/json:
+              schema:
+                type: object
+              examples:
+                body:
+                  summary: a pong
+                  value:
+                    pong: true
+          links:
+            retry:
+              operationId: ping
+              description: retry ping
+components:
+  responses:
+    OK:
+      description: ok
+      links:
+        next:
+          operationId: ping
+          description: next ping
+`
+	doc, err := openapi3.NewLoader().LoadFromData([]byte(src))
+	require.NoError(t, err)
+	require.NoError(t, doc.Validate(context.Background()))
+
+	raw, err := MarshalYAML(doc)
+	require.NoError(t, err)
+	text := string(raw)
+	require.Contains(t, text, "retry:")
+	require.Contains(t, text, "operationId: ping")
+	require.Contains(t, text, "next:")
+	require.Contains(t, text, "examples:")
+	require.Contains(t, text, "sample:")
+	require.Contains(t, text, "body:")
+	require.Contains(t, text, "hdr:")
+
+	loaded, err := openapi3.NewLoader().LoadFromData(raw)
+	require.NoError(t, err)
+	require.NoError(t, loaded.Validate(context.Background()))
+
+	post := loaded.Paths.Value("/ping").Post
+	require.Contains(t, post.RequestBody.Value.Content["application/json"].Examples, "sample")
+	require.Equal(t, "a ping", post.RequestBody.Value.Content["application/json"].Examples["sample"].Value.Summary)
+	resp := post.Responses.Value("200").Value
+	require.Contains(t, resp.Links, "retry")
+	require.Equal(t, "ping", resp.Links["retry"].Value.OperationID)
+	require.Contains(t, resp.Content["application/json"].Examples, "body")
+	require.Contains(t, resp.Headers["X-Meta"].Value.Content["application/json"].Examples, "hdr")
+	require.Contains(t, loaded.Components.Responses["OK"].Value.Links, "next")
+	require.Equal(t, "ping", loaded.Components.Responses["OK"].Value.Links["next"].Value.OperationID)
+}
+
 func serverBlock(t *testing.T, text, url string) string {
 	t.Helper()
 	start := strings.Index(text, url)

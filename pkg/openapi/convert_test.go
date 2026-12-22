@@ -1772,6 +1772,62 @@ func TestWrite_UnrepresentableIntegerEnumErrors(t *testing.T) {
 		require.Error(t, statErr)
 		require.True(t, os.IsNotExist(statErr))
 	})
+
+	hugeParam := &openapi3.Parameter{
+		Name: "n",
+		In:   openapi3.ParameterInQuery,
+		Schema: &openapi3.SchemaRef{
+			Value: &openapi3.Schema{
+				Type: &openapi3.Types{"number"},
+				Enum: []any{huge},
+			},
+		},
+	}
+	okOp := func(id string) *openapi3.Operation {
+		desc := "OK"
+		return &openapi3.Operation{
+			OperationID: id,
+			Responses: openapi3.NewResponses(openapi3.WithStatus(200, &openapi3.ResponseRef{
+				Value: &openapi3.Response{Description: &desc},
+			})),
+		}
+	}
+	callbackWithHugeParam := func() *openapi3.Callback {
+		return openapi3.NewCallback(openapi3.WithCallback("{$url}", &openapi3.PathItem{
+			Post: &openapi3.Operation{
+				OperationID: "cb",
+				Parameters:  openapi3.Parameters{{Value: hugeParam}},
+				Responses: openapi3.NewResponses(openapi3.WithStatus(200, &openapi3.ResponseRef{
+					Value: &openapi3.Response{Description: strPtr("ok")},
+				})),
+			},
+		}))
+	}
+
+	t.Run("component callback parameter schema", func(t *testing.T) {
+		doc := emptyDocument()
+		doc.Paths.Set("/x", &openapi3.PathItem{Get: okOp("getX")})
+		doc.Components.Callbacks = openapi3.Callbacks{
+			"OnEvent": {Value: callbackWithHugeParam()},
+		}
+		_, err := MarshalYAML(doc)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), string(huge))
+		require.Contains(t, err.Error(), "YAML")
+	})
+
+	t.Run("inline operation callback parameter schema", func(t *testing.T) {
+		doc := emptyDocument()
+		op := okOp("getX")
+		op.Callbacks = openapi3.Callbacks{
+			"OnEvent": {Value: callbackWithHugeParam()},
+		}
+		doc.Paths.Set("/x", &openapi3.PathItem{Get: op})
+		_, err := MarshalYAML(doc)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), string(huge))
+		require.Contains(t, err.Error(), "YAML")
+	})
 }
 
 func TestConvert_TypedNullableNotKeepsBindingOnNull31(t *testing.T) {

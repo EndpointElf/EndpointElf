@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"fmt"
+	"reflect"
 	"strings"
 
 	"github.com/getkin/kin-openapi/openapi3"
@@ -83,7 +84,296 @@ func MergePreserving(base, generated *openapi3.T) *openapi3.T {
 	}
 
 	out.Components = mergeComponents(base.Components, generated.Components)
+	if remaps := droppedPathKeyRemaps(base.Paths, generated.Paths, out.Paths); len(remaps) > 0 {
+		retargetLocalPathRefs(&out, remaps)
+	}
 	return &out
+}
+
+// droppedPathKeyRemaps records old path keys from base or generated that are
+// no longer present on out but have a same-shape canonical key that is.
+func droppedPathKeyRemaps(base, generated, out *openapi3.Paths) map[string]string {
+	if out == nil {
+		return nil
+	}
+	remaps := map[string]string{}
+	record := func(paths *openapi3.Paths) {
+		if paths == nil {
+			return
+		}
+		for _, old := range paths.Keys() {
+			if out.Value(old) != nil {
+				continue
+			}
+			canonical, item := findPathByTemplate(out, old)
+			if item == nil || canonical == "" || canonical == old {
+				continue
+			}
+			remaps[old] = canonical
+		}
+	}
+	record(base)
+	record(generated)
+	if len(remaps) == 0 {
+		return nil
+	}
+	return remaps
+}
+
+func retargetLocalPathRefs(doc *openapi3.T, remaps map[string]string) {
+	if doc == nil || len(remaps) == 0 {
+		return
+	}
+	seen := make(map[*openapi3.Callback]*openapi3.Callback)
+	walking := make(map[*openapi3.Callback]struct{})
+	if doc.Components != nil {
+		cbs, cbsChanged := retargetCallbackMap(doc.Components.Callbacks, remaps, seen, walking)
+		links, linksChanged := retargetLinkMap(doc.Components.Links, remaps)
+		resps, respsChanged := retargetResponseMap(doc.Components.Responses, remaps)
+		if cbsChanged || linksChanged || respsChanged {
+			comps := *doc.Components
+			comps.Callbacks = cbs
+			comps.Links = links
+			comps.Responses = resps
+			doc.Components = &comps
+		}
+	}
+	if doc.Paths != nil {
+		for _, path := range append([]string(nil), doc.Paths.Keys()...) {
+			item := doc.Paths.Value(path)
+			if next := retargetPathItemRefs(item, remaps, seen, walking); next != item {
+				doc.Paths.Set(path, next)
+			}
+		}
+	}
+}
+
+func rewriteLocalPathPointer(ref string, remaps map[string]string) (string, bool) {
+	if ref == "" || !strings.HasPrefix(ref, "#/paths/") {
+		return ref, false
+	}
+	rest := strings.TrimPrefix(ref, "#/paths/")
+	token, suffix, found := strings.Cut(rest, "/")
+	neu, ok := remaps[unescapeJSONPointerToken(token)]
+	if !ok {
+		return ref, false
+	}
+	next := "#/paths/" + escapeJSONPointerToken(neu)
+	if found {
+		next += "/" + suffix
+	}
+	if next == ref {
+		return ref, false
+	}
+	return next, true
+}
+
+func retargetCallbackMap(cbs openapi3.Callbacks, remaps map[string]string, seen map[*openapi3.Callback]*openapi3.Callback, walking map[*openapi3.Callback]struct{}) (openapi3.Callbacks, bool) {
+	if len(cbs) == 0 {
+		return cbs, false
+	}
+	changed := false
+	out := make(openapi3.Callbacks, len(cbs))
+	for k, ref := range cbs {
+		nr := retargetCallbackRef(ref, remaps, seen, walking)
+		out[k] = nr
+		if nr != ref {
+			changed = true
+		}
+	}
+	if !changed {
+		return cbs, false
+	}
+	return out, true
+}
+
+func retargetCallbackRef(ref *openapi3.CallbackRef, remaps map[string]string, seen map[*openapi3.Callback]*openapi3.Callback, walking map[*openapi3.Callback]struct{}) *openapi3.CallbackRef {
+	if ref == nil || ref.Ref != "" || ref.Value == nil {
+		return ref
+	}
+	cb := retargetCallback(ref.Value, remaps, seen, walking)
+	if cb == ref.Value {
+		return ref
+	}
+	cp := *ref
+	cp.Value = cb
+	return &cp
+}
+
+func retargetCallback(cb *openapi3.Callback, remaps map[string]string, seen map[*openapi3.Callback]*openapi3.Callback, walking map[*openapi3.Callback]struct{}) *openapi3.Callback {
+	if cb == nil {
+		return nil
+	}
+	if prev, ok := seen[cb]; ok {
+		return prev
+	}
+	if _, inProgress := walking[cb]; inProgress {
+		// Cycle: do not record the original as the rewritten result.
+		return cb
+	}
+	walking[cb] = struct{}{}
+	m := cb.Map()
+	changed := false
+	nextItems := make(map[string]*openapi3.PathItem, len(m))
+	for k, item := range m {
+		next := retargetPathItemRefs(item, remaps, seen, walking)
+		nextItems[k] = next
+		if next != item {
+			changed = true
+		}
+	}
+	delete(walking, cb)
+	if !changed {
+		seen[cb] = cb
+		return cb
+	}
+	out := openapi3.NewCallbackWithCapacity(len(nextItems))
+	for _, k := range cb.Keys() {
+		out.Set(k, nextItems[k])
+	}
+	seen[cb] = out
+	return out
+}
+
+func retargetPathItemRefs(item *openapi3.PathItem, remaps map[string]string, seen map[*openapi3.Callback]*openapi3.Callback, walking map[*openapi3.Callback]struct{}) *openapi3.PathItem {
+	if item == nil {
+		return nil
+	}
+	if item.Ref != "" {
+		next, ok := rewriteLocalPathPointer(item.Ref, remaps)
+		if !ok {
+			return item
+		}
+		cp := *item
+		cp.Ref = next
+		return &cp
+	}
+	var cp *openapi3.PathItem
+	for method, op := range item.Operations() {
+		nop := retargetOperationRefs(op, remaps, seen, walking)
+		if nop == op {
+			continue
+		}
+		if cp == nil {
+			cloned := *item
+			cp = &cloned
+		}
+		cp.SetOperation(method, nop)
+	}
+	if cp == nil {
+		return item
+	}
+	return cp
+}
+
+func retargetOperationRefs(op *openapi3.Operation, remaps map[string]string, seen map[*openapi3.Callback]*openapi3.Callback, walking map[*openapi3.Callback]struct{}) *openapi3.Operation {
+	if op == nil {
+		return nil
+	}
+	cbs, cbsChanged := retargetCallbackMap(op.Callbacks, remaps, seen, walking)
+	resps := retargetResponses(op.Responses, remaps)
+	if !cbsChanged && resps == op.Responses {
+		return op
+	}
+	cp := *op
+	cp.Callbacks = cbs
+	cp.Responses = resps
+	return &cp
+}
+
+func retargetResponses(resps *openapi3.Responses, remaps map[string]string) *openapi3.Responses {
+	if resps == nil || resps.Len() == 0 {
+		return resps
+	}
+	type pair struct {
+		status string
+		ref    *openapi3.ResponseRef
+	}
+	pairs := make([]pair, 0, resps.Len())
+	changed := false
+	for status, ref := range resps.Map() {
+		nr := retargetResponseRef(ref, remaps)
+		if nr != ref {
+			changed = true
+		}
+		pairs = append(pairs, pair{status, nr})
+	}
+	if !changed {
+		return resps
+	}
+	out := openapi3.NewResponses()
+	for _, p := range pairs {
+		out.Set(p.status, p.ref)
+	}
+	return out
+}
+
+func retargetResponseMap(resps openapi3.ResponseBodies, remaps map[string]string) (openapi3.ResponseBodies, bool) {
+	if len(resps) == 0 {
+		return resps, false
+	}
+	changed := false
+	out := make(openapi3.ResponseBodies, len(resps))
+	for k, ref := range resps {
+		nr := retargetResponseRef(ref, remaps)
+		out[k] = nr
+		if nr != ref {
+			changed = true
+		}
+	}
+	if !changed {
+		return resps, false
+	}
+	return out, true
+}
+
+func retargetResponseRef(ref *openapi3.ResponseRef, remaps map[string]string) *openapi3.ResponseRef {
+	if ref == nil || ref.Ref != "" || ref.Value == nil {
+		return ref
+	}
+	links, changed := retargetLinkMap(ref.Value.Links, remaps)
+	if !changed {
+		return ref
+	}
+	rv := *ref.Value
+	rv.Links = links
+	cp := *ref
+	cp.Value = &rv
+	return &cp
+}
+
+func retargetLinkMap(links openapi3.Links, remaps map[string]string) (openapi3.Links, bool) {
+	if len(links) == 0 {
+		return links, false
+	}
+	changed := false
+	out := make(openapi3.Links, len(links))
+	for k, ref := range links {
+		nr := retargetLinkRef(ref, remaps)
+		out[k] = nr
+		if nr != ref {
+			changed = true
+		}
+	}
+	if !changed {
+		return links, false
+	}
+	return out, true
+}
+
+func retargetLinkRef(ref *openapi3.LinkRef, remaps map[string]string) *openapi3.LinkRef {
+	if ref == nil || ref.Ref != "" || ref.Value == nil {
+		return ref
+	}
+	next, ok := rewriteLocalPathPointer(ref.Value.OperationRef, remaps)
+	if !ok {
+		return ref
+	}
+	lv := *ref.Value
+	lv.OperationRef = next
+	cp := *ref
+	cp.Value = &lv
+	return &cp
 }
 
 func mergeInfo(base, gen *openapi3.Info) *openapi3.Info {
@@ -270,7 +560,20 @@ func mergeOperation(base, gen *openapi3.Operation, pathParams openapi3.Parameter
 		out.RequestBody = base.RequestBody
 	}
 	out.Responses = mergeResponsesPreserve(base.Responses, gen.Responses)
+	out.Callbacks = mergeOperationCallbacks(base.Callbacks, gen.Callbacks)
 	return &out
+}
+
+// mergeOperationCallbacks keeps generated callback entries and fills in base
+// keys that generation omitted. An empty generated map yields the base map.
+func mergeOperationCallbacks(base, gen openapi3.Callbacks) openapi3.Callbacks {
+	if len(gen) == 0 {
+		return base
+	}
+	if len(base) == 0 {
+		return gen
+	}
+	return mergeComponentMap(base, gen)
 }
 
 // mergeOperationParameters prefers generated parameters, but keeps a base
@@ -388,7 +691,10 @@ func parameterCoveredBy(p *openapi3.ParameterRef, present openapi3.Parameters) b
 		if !qOk || qKey != key {
 			continue
 		}
-		return parametersEquivalent(p, q)
+		if !parametersEquivalent(p, q) {
+			return false
+		}
+		return !parameterExamplesDiffer(p.Value, q.Value)
 	}
 	return false
 }
@@ -410,7 +716,9 @@ func parameterDefsEquivalent(a, b *openapi3.Parameter) bool {
 	if a == b {
 		return true
 	}
-	// Description, Example, and Examples are documentation-only and ignored.
+	// Description is documentation-only and ignored. Example/Examples are
+	// ignored here; parameterCoveredBy keeps an operation parameter that
+	// carries a differing example as an override.
 	if a.Name != b.Name || a.In != b.In {
 		return false
 	}
@@ -545,6 +853,151 @@ func stripSchemasDocs(schemas openapi3.Schemas, seen map[*openapi3.Schema]*opena
 	return out
 }
 
+// parameterExamplesDiffer reports whether op carries an example/examples
+// (parameter-level or nested schema Example/Examples that stripSchemaDocs
+// visits) that is not equal to path's. An operation parameter with no
+// examples of its own is not considered different.
+func parameterExamplesDiffer(op, path *openapi3.Parameter) bool {
+	if op == nil {
+		return false
+	}
+	var pathEx any
+	var pathExs openapi3.Examples
+	var pathSchema *openapi3.SchemaRef
+	var pathContent openapi3.Content
+	if path != nil {
+		pathEx = path.Example
+		pathExs = path.Examples
+		pathSchema = path.Schema
+		pathContent = path.Content
+	}
+	if op.Example != nil && !reflect.DeepEqual(op.Example, pathEx) {
+		return true
+	}
+	if exampleMapsDiffer(op.Examples, pathExs) {
+		return true
+	}
+	seen := make(map[*openapi3.Schema]struct{})
+	if schemaRefExamplesDiffer(op.Schema, pathSchema, seen) {
+		return true
+	}
+	return contentSchemaExamplesDiffer(op.Content, pathContent, seen)
+}
+
+func exampleMapsDiffer(op, path openapi3.Examples) bool {
+	if len(op) == 0 {
+		return false
+	}
+	if len(op) != len(path) {
+		return true
+	}
+	for k, ov := range op {
+		pv, ok := path[k]
+		if !ok || exampleRefsDiffer(ov, pv) {
+			return true
+		}
+	}
+	return false
+}
+
+func exampleRefsDiffer(a, b *openapi3.ExampleRef) bool {
+	if a == nil || b == nil {
+		return a != b
+	}
+	if a.Ref != b.Ref {
+		return true
+	}
+	if a.Value == nil || b.Value == nil {
+		return a.Value != b.Value
+	}
+	return !reflect.DeepEqual(a.Value.Value, b.Value.Value)
+}
+
+func contentSchemaExamplesDiffer(op, path openapi3.Content, seen map[*openapi3.Schema]struct{}) bool {
+	for k, amt := range op {
+		if amt == nil {
+			continue
+		}
+		var bschema *openapi3.SchemaRef
+		if bmt := path[k]; bmt != nil {
+			bschema = bmt.Schema
+		}
+		if schemaRefExamplesDiffer(amt.Schema, bschema, seen) {
+			return true
+		}
+	}
+	return false
+}
+
+func schemaRefExamplesDiffer(op, path *openapi3.SchemaRef, seen map[*openapi3.Schema]struct{}) bool {
+	if op == nil {
+		return false
+	}
+	var pv *openapi3.Schema
+	if path != nil {
+		pv = path.Value
+	}
+	return schemaExamplesDiffer(op.Value, pv, seen)
+}
+
+func schemaExamplesDiffer(a, b *openapi3.Schema, seen map[*openapi3.Schema]struct{}) bool {
+	if a == nil {
+		return false
+	}
+	if _, ok := seen[a]; ok {
+		return false
+	}
+	seen[a] = struct{}{}
+	if a.Example != nil && (b == nil || !reflect.DeepEqual(a.Example, b.Example)) {
+		return true
+	}
+	if len(a.Examples) > 0 && (b == nil || !reflect.DeepEqual(a.Examples, b.Examples)) {
+		return true
+	}
+	if b == nil {
+		b = &openapi3.Schema{}
+	}
+	return schemaRefsExamplesDiffer(a.OneOf, b.OneOf, seen) ||
+		schemaRefsExamplesDiffer(a.AnyOf, b.AnyOf, seen) ||
+		schemaRefsExamplesDiffer(a.AllOf, b.AllOf, seen) ||
+		schemaRefExamplesDiffer(a.Not, b.Not, seen) ||
+		schemaRefExamplesDiffer(a.Items, b.Items, seen) ||
+		schemasMapExamplesDiffer(a.Properties, b.Properties, seen) ||
+		schemaRefExamplesDiffer(a.AdditionalProperties.Schema, b.AdditionalProperties.Schema, seen) ||
+		schemaRefsExamplesDiffer(a.PrefixItems, b.PrefixItems, seen) ||
+		schemaRefExamplesDiffer(a.Contains, b.Contains, seen) ||
+		schemasMapExamplesDiffer(a.PatternProperties, b.PatternProperties, seen) ||
+		schemasMapExamplesDiffer(a.DependentSchemas, b.DependentSchemas, seen) ||
+		schemaRefExamplesDiffer(a.PropertyNames, b.PropertyNames, seen) ||
+		schemaRefExamplesDiffer(a.If, b.If, seen) ||
+		schemaRefExamplesDiffer(a.Then, b.Then, seen) ||
+		schemaRefExamplesDiffer(a.Else, b.Else, seen) ||
+		schemaRefExamplesDiffer(a.UnevaluatedItems.Schema, b.UnevaluatedItems.Schema, seen) ||
+		schemaRefExamplesDiffer(a.UnevaluatedProperties.Schema, b.UnevaluatedProperties.Schema, seen)
+}
+
+func schemaRefsExamplesDiffer(a, b openapi3.SchemaRefs, seen map[*openapi3.Schema]struct{}) bool {
+	for i, ar := range a {
+		var br *openapi3.SchemaRef
+		if i < len(b) {
+			br = b[i]
+		}
+		if schemaRefExamplesDiffer(ar, br, seen) {
+			return true
+		}
+	}
+	return false
+}
+
+func schemasMapExamplesDiffer(a, b openapi3.Schemas, seen map[*openapi3.Schema]struct{}) bool {
+	for k, ar := range a {
+		if schemaRefExamplesDiffer(ar, b[k], seen) {
+			return true
+		}
+	}
+	return false
+}
+
 func contentEquivalent(a, b openapi3.Content) bool {
 	if len(a) != len(b) {
 		return len(a) == 0 && len(b) == 0
@@ -599,16 +1052,27 @@ func mergeResponseRef(base, gen *openapi3.ResponseRef) *openapi3.ResponseRef {
 		out.Description = base.Value.Description
 	}
 	if len(base.Value.Headers) > 0 {
-		if out.Headers == nil {
-			out.Headers = make(openapi3.Headers)
-		}
-		for k, v := range base.Value.Headers {
-			if _, ok := out.Headers[k]; !ok {
-				out.Headers[k] = v
-			}
-		}
+		out.Headers = cloneMapKeepExtra(out.Headers, base.Value.Headers)
+	}
+	if len(base.Value.Links) > 0 {
+		out.Links = cloneMapKeepExtra(out.Links, base.Value.Links)
 	}
 	return &openapi3.ResponseRef{Value: &out}
+}
+
+// cloneMapKeepExtra copies dst and adds keys from extra that dst lacks.
+// The returned map is always new so dst and extra are left unchanged.
+func cloneMapKeepExtra[M ~map[string]V, V any](dst, extra M) M {
+	out := make(M, len(dst)+len(extra))
+	for k, v := range dst {
+		out[k] = v
+	}
+	for k, v := range extra {
+		if _, ok := out[k]; !ok {
+			out[k] = v
+		}
+	}
+	return out
 }
 
 func isGenericDescription(s string) bool {

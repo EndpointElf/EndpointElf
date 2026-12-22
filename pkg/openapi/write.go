@@ -279,6 +279,11 @@ func operationNode(op *openapi3.Operation) *yaml.Node {
 	if op.Responses != nil && op.Responses.Len() > 0 {
 		put(n, "responses", responsesNode(op.Responses))
 	}
+	if len(op.Callbacks) > 0 {
+		putSortedMap(n, "callbacks", keysOf(op.Callbacks), func(k string) *yaml.Node {
+			return callbackRefNode(op.Callbacks[k])
+		})
+	}
 	if op.Deprecated {
 		put(n, "deprecated", boolNode(true))
 	}
@@ -335,6 +340,11 @@ func parameterNode(ref *openapi3.ParameterRef) *yaml.Node {
 	}
 	if p.Example != nil {
 		put(n, "example", anyNode(p.Example))
+	}
+	if len(p.Examples) > 0 {
+		putSortedMap(n, "examples", keysOf(p.Examples), func(k string) *yaml.Node {
+			return exampleRefNode(p.Examples[k])
+		})
 	}
 	return n
 }
@@ -423,6 +433,11 @@ func responseRefNode(ref *openapi3.ResponseRef) *yaml.Node {
 	if len(r.Content) > 0 {
 		put(n, "content", contentNode(r.Content))
 	}
+	if len(r.Links) > 0 {
+		putSortedMap(n, "links", keysOf(r.Links), func(k string) *yaml.Node {
+			return linkRefNode(r.Links[k])
+		})
+	}
 	return n
 }
 
@@ -487,6 +502,11 @@ func contentNode(content openapi3.Content) *yaml.Node {
 		}
 		if mt != nil && mt.Example != nil {
 			put(item, "example", anyNode(mt.Example))
+		}
+		if mt != nil && len(mt.Examples) > 0 {
+			putSortedMap(item, "examples", keysOf(mt.Examples), func(ek string) *yaml.Node {
+				return exampleRefNode(mt.Examples[ek])
+			})
 		}
 		put(n, k, item)
 	}
@@ -769,6 +789,7 @@ func checkUnrepresentableEnumNumbers(doc *openapi3.T) error {
 		return nil
 	}
 	seen := make(map[*openapi3.Schema]struct{})
+	seenCB := make(map[*openapi3.Callback]struct{})
 	var err error
 	visit := func(s *openapi3.Schema) {
 		if err != nil || s == nil {
@@ -797,14 +818,17 @@ func checkUnrepresentableEnumNumbers(doc *openapi3.T) error {
 		for _, ref := range doc.Components.Responses {
 			walkResponseEnums(ref, seen, visit)
 		}
+		for _, ref := range doc.Components.Callbacks {
+			walkCallbackRefEnums(ref, seen, seenCB, visit)
+		}
 	}
 	if doc.Paths != nil {
 		for _, item := range doc.Paths.Map() {
-			walkPathItemEnums(item, seen, visit)
+			walkPathItemEnums(item, seen, seenCB, visit)
 		}
 	}
 	for _, item := range doc.Webhooks {
-		walkPathItemEnums(item, seen, visit)
+		walkPathItemEnums(item, seen, seenCB, visit)
 	}
 	return err
 }
@@ -828,7 +852,7 @@ func unrepresentableEnumNumber(v any) error {
 	return fmt.Errorf("cannot encode enum integer %s as YAML: %w", lit, err)
 }
 
-func walkPathItemEnums(item *openapi3.PathItem, seen map[*openapi3.Schema]struct{}, visit func(*openapi3.Schema)) {
+func walkPathItemEnums(item *openapi3.PathItem, seen map[*openapi3.Schema]struct{}, seenCB map[*openapi3.Callback]struct{}, visit func(*openapi3.Schema)) {
 	if item == nil {
 		return
 	}
@@ -836,11 +860,11 @@ func walkPathItemEnums(item *openapi3.PathItem, seen map[*openapi3.Schema]struct
 		walkParameterEnums(p, seen, visit)
 	}
 	for _, method := range []string{"get", "put", "post", "delete", "options", "head", "patch", "trace"} {
-		walkOperationEnums(item.GetOperation(strings.ToUpper(method)), seen, visit)
+		walkOperationEnums(item.GetOperation(strings.ToUpper(method)), seen, seenCB, visit)
 	}
 }
 
-func walkOperationEnums(op *openapi3.Operation, seen map[*openapi3.Schema]struct{}, visit func(*openapi3.Schema)) {
+func walkOperationEnums(op *openapi3.Operation, seen map[*openapi3.Schema]struct{}, seenCB map[*openapi3.Callback]struct{}, visit func(*openapi3.Schema)) {
 	if op == nil {
 		return
 	}
@@ -852,6 +876,29 @@ func walkOperationEnums(op *openapi3.Operation, seen map[*openapi3.Schema]struct
 		for _, r := range op.Responses.Map() {
 			walkResponseEnums(r, seen, visit)
 		}
+	}
+	for _, ref := range op.Callbacks {
+		walkCallbackRefEnums(ref, seen, seenCB, visit)
+	}
+}
+
+func walkCallbackRefEnums(ref *openapi3.CallbackRef, seen map[*openapi3.Schema]struct{}, seenCB map[*openapi3.Callback]struct{}, visit func(*openapi3.Schema)) {
+	if ref == nil || ref.Ref != "" || ref.Value == nil {
+		return
+	}
+	walkCallbackEnums(ref.Value, seen, seenCB, visit)
+}
+
+func walkCallbackEnums(cb *openapi3.Callback, seen map[*openapi3.Schema]struct{}, seenCB map[*openapi3.Callback]struct{}, visit func(*openapi3.Schema)) {
+	if cb == nil {
+		return
+	}
+	if _, ok := seenCB[cb]; ok {
+		return
+	}
+	seenCB[cb] = struct{}{}
+	for _, item := range cb.Map() {
+		walkPathItemEnums(item, seen, seenCB, visit)
 	}
 }
 
