@@ -36,6 +36,10 @@ func (p *Program) Extract(opts Options) (*Spec, error) {
 	// after a package is excluded. Rebuild from the current package filter.
 	p.routerUses = make(map[string][]gorillaMW)
 	p.chiUsesCollected = false
+	p.wrappers = nil
+	p.wrapperDecl = nil
+	p.wrapperHitsCache = nil
+	p.wrapperHitsDone = false
 
 	schemas := make(map[string]*Schema)
 	var routes []Route
