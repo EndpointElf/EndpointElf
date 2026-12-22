@@ -5111,3 +5111,200 @@ func componentHas(c *openapi3.Components, section, name string) bool {
 		return false
 	}
 }
+func TestMergePreserving_RetainedSchemaNameCollision(t *testing.T) {
+	baseUser := &openapi3.Schema{
+		Type: &openapi3.Types{openapi3.TypeObject},
+		Properties: openapi3.Schemas{
+			"name": {Value: openapi3.NewStringSchema()},
+		},
+		Required: []string{"name"},
+	}
+	genUser := &openapi3.Schema{
+		Type: &openapi3.Types{openapi3.TypeObject},
+		Properties: openapi3.Schemas{
+			"item":  {Value: openapi3.NewObjectSchema()},
+			"error": {Value: openapi3.NewObjectSchema()},
+		},
+	}
+	okDesc := "OK"
+	base := &openapi3.T{
+		OpenAPI: Version303,
+		Info:    &openapi3.Info{Title: "API", Version: "1.0.0"},
+		Paths:   openapi3.NewPaths(),
+		Components: &openapi3.Components{
+			Schemas: openapi3.Schemas{
+				"User": {Value: baseUser},
+			},
+			Parameters: openapi3.ParametersMap{
+				"legacyHeader": &openapi3.ParameterRef{
+					Value: &openapi3.Parameter{
+						Name:     "X-Legacy",
+						In:       openapi3.ParameterInHeader,
+						Required: true,
+						Schema:   &openapi3.SchemaRef{Value: openapi3.NewStringSchema()},
+					},
+				},
+			},
+		},
+	}
+	base.Paths.Set("/legacy", &openapi3.PathItem{
+		Parameters: openapi3.Parameters{
+			{Ref: "#/components/parameters/legacyHeader"},
+		},
+		Get: &openapi3.Operation{
+			OperationID: "getLegacy",
+			Responses: openapi3.NewResponses(
+				openapi3.WithStatus(http.StatusOK, &openapi3.ResponseRef{
+					Value: &openapi3.Response{
+						Description: &okDesc,
+						Content: openapi3.Content{
+							"application/json": {Schema: &openapi3.SchemaRef{Ref: "#/components/schemas/User"}},
+						},
+					},
+				}),
+			),
+		},
+	})
+	generated := &openapi3.T{
+		OpenAPI: Version303,
+		Info:    &openapi3.Info{Title: "API", Version: "1.0.0"},
+		Paths:   openapi3.NewPaths(),
+		Components: &openapi3.Components{
+			Schemas: openapi3.Schemas{
+				"User": {Value: genUser},
+			},
+		},
+	}
+	generated.Paths.Set("/item", &openapi3.PathItem{
+		Get: &openapi3.Operation{
+			OperationID: "getItem",
+			Responses: openapi3.NewResponses(
+				openapi3.WithStatus(http.StatusOK, &openapi3.ResponseRef{
+					Value: &openapi3.Response{
+						Description: &okDesc,
+						Content: openapi3.Content{
+							"application/json": {Schema: &openapi3.SchemaRef{Ref: "#/components/schemas/User"}},
+						},
+					},
+				}),
+			),
+		},
+	})
+
+	merged := MergePreserving(base, generated)
+	require.NotNil(t, merged)
+	require.NotNil(t, merged.Components)
+	require.Contains(t, merged.Components.Schemas, "User")
+	require.Contains(t, merged.Components.Parameters, "legacyHeader")
+
+	legacy := merged.Paths.Find("/legacy")
+	require.NotNil(t, legacy)
+	require.NotNil(t, legacy.Get)
+	legacyRef := legacy.Get.Responses.Value("200").Value.Content["application/json"].Schema.Ref
+	require.Equal(t, "#/components/schemas/User", legacyRef)
+	user := merged.Components.Schemas["User"]
+	require.NotNil(t, user)
+	require.NotNil(t, user.Value)
+	require.Contains(t, user.Value.Properties, "name")
+	require.NotContains(t, user.Value.Properties, "item")
+
+	item := merged.Paths.Find("/item")
+	require.NotNil(t, item)
+	require.NotNil(t, item.Get)
+	itemRef := item.Get.Responses.Value("200").Value.Content["application/json"].Schema.Ref
+	require.NotEqual(t, "#/components/schemas/User", itemRef)
+	require.True(t, strings.HasPrefix(itemRef, "#/components/schemas/"))
+	genName := strings.TrimPrefix(itemRef, "#/components/schemas/")
+	require.Contains(t, merged.Components.Schemas, genName)
+	renamed := merged.Components.Schemas[genName]
+	require.NotNil(t, renamed)
+	require.NotNil(t, renamed.Value)
+	require.Contains(t, renamed.Value.Properties, "item")
+	require.Contains(t, renamed.Value.Properties, "error")
+
+	raw, err := MarshalYAML(merged)
+	require.NoError(t, err)
+	loaded, err := openapi3.NewLoader().LoadFromData(raw)
+	require.NoError(t, err)
+	require.NoError(t, loaded.Validate(context.Background()))
+	require.Equal(t, "#/components/schemas/User", loaded.Paths.Find("/legacy").Get.Responses.Value("200").Value.Content["application/json"].Schema.Ref)
+	require.Equal(t, itemRef, loaded.Paths.Find("/item").Get.Responses.Value("200").Value.Content["application/json"].Schema.Ref)
+	require.Contains(t, loaded.Components.Schemas["User"].Value.Properties, "name")
+	require.Contains(t, loaded.Components.Schemas[genName].Value.Properties, "item")
+}
+
+func TestMergePreserving_EquivalentSchemaNoRename(t *testing.T) {
+	user := &openapi3.Schema{
+		Type: &openapi3.Types{openapi3.TypeObject},
+		Properties: openapi3.Schemas{
+			"name": {Value: openapi3.NewStringSchema()},
+		},
+	}
+	okDesc := "OK"
+	mkDoc := func(path string) *openapi3.T {
+		doc := &openapi3.T{
+			OpenAPI: Version303,
+			Info:    &openapi3.Info{Title: "API", Version: "1.0.0"},
+			Paths:   openapi3.NewPaths(),
+			Components: &openapi3.Components{
+				Schemas: openapi3.Schemas{"User": {Value: user}},
+			},
+		}
+		doc.Paths.Set(path, &openapi3.PathItem{
+			Get: &openapi3.Operation{
+				OperationID: strings.TrimPrefix(path, "/"),
+				Responses: openapi3.NewResponses(
+					openapi3.WithStatus(http.StatusOK, &openapi3.ResponseRef{
+						Value: &openapi3.Response{
+							Description: &okDesc,
+							Content: openapi3.Content{
+								"application/json": {Schema: &openapi3.SchemaRef{Ref: "#/components/schemas/User"}},
+							},
+						},
+					}),
+				),
+			},
+		})
+		return doc
+	}
+	base := mkDoc("/legacy")
+	generated := mkDoc("/item")
+	merged := MergePreserving(base, generated)
+	require.Contains(t, merged.Components.Schemas, "User")
+	require.NotContains(t, merged.Components.Schemas, "User2")
+	require.Equal(t, "#/components/schemas/User", merged.Paths.Find("/legacy").Get.Responses.Value("200").Value.Content["application/json"].Schema.Ref)
+	require.Equal(t, "#/components/schemas/User", merged.Paths.Find("/item").Get.Responses.Value("200").Value.Content["application/json"].Schema.Ref)
+}
+
+func TestMergePreserving_NoBaseLeavesGenerated(t *testing.T) {
+	okDesc := "OK"
+	generated := &openapi3.T{
+		OpenAPI: Version303,
+		Info:    &openapi3.Info{Title: "API", Version: "1.0.0"},
+		Paths:   openapi3.NewPaths(),
+		Components: &openapi3.Components{
+			Schemas: openapi3.Schemas{
+				"User": {Value: openapi3.NewObjectSchema()},
+			},
+		},
+	}
+	generated.Paths.Set("/item", &openapi3.PathItem{
+		Get: &openapi3.Operation{
+			OperationID: "getItem",
+			Responses: openapi3.NewResponses(
+				openapi3.WithStatus(http.StatusOK, &openapi3.ResponseRef{
+					Value: &openapi3.Response{
+						Description: &okDesc,
+						Content: openapi3.Content{
+							"application/json": {Schema: &openapi3.SchemaRef{Ref: "#/components/schemas/User"}},
+						},
+					},
+				}),
+			),
+		},
+	})
+	merged := MergePreserving(nil, generated)
+	require.Equal(t, generated, merged)
+	require.Contains(t, merged.Components.Schemas, "User")
+	require.NotContains(t, merged.Components.Schemas, "User2")
+}
