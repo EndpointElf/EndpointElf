@@ -65,6 +65,12 @@ type Program struct {
 	flagDefaults map[types.Object]string
 	varInits     map[types.Object][]varInit
 
+	// depPkgs and depFnParams cache syntax-only inspection of imported
+	// non-stdlib packages when a tracked *http.Request, *url.URL, or
+	// url.Values is passed to a function defined there.
+	depPkgs     map[string]*depPackage
+	depFnParams map[string][]Param
+
 	// Route-registration wrappers (user helpers that call mux.Handle on a
 	// path parameter). Rebuilt each Extract because package filters change.
 	wrappers         map[types.Object]*routeWrapper

@@ -279,6 +279,11 @@ type inspector struct {
 	pathVars     map[types.Object]bool
 	queryVisited map[string]bool
 	queryDepth   int
+	// stringLists tracks local/package slice or array variables holding
+	// string literals/constants. A present nil value means invalidated.
+	stringLists map[types.Object][]string
+	// rangeLists binds a range value variable to a string list for the loop.
+	rangeLists map[types.Object][]string
 }
 
 func (in *inspector) walkBlock(block *ast.BlockStmt) {
@@ -338,6 +343,8 @@ func (in *inspector) walkStmt(stmt ast.Stmt) {
 		in.walkExpr(s.Call)
 	case *ast.DeferStmt:
 		in.walkExpr(s.Call)
+	case *ast.SendStmt:
+		in.walkSendStmt(s)
 	}
 }
 
@@ -358,6 +365,7 @@ func (in *inspector) walkDeclStmt(s *ast.DeclStmt) {
 			in.walkExpr(v)
 		}
 		in.recordQueryValueSpec(vs)
+		in.recordStringListValueSpec(vs)
 	}
 }
 
@@ -893,11 +901,13 @@ func (in *inspector) walkRangeStmt(s *ast.RangeStmt) {
 	snap := in.snapshotTrack()
 	methodBefore := in.snapshotMethodKnow()
 	sawBefore := in.sawWrite
+	rangeObj := in.bindRangeStringList(s)
 	in.walkBlock(s.Body)
 	body := in.snapshotTrack()
 	bodyMethod := in.snapshotMethodKnow()
 	in.restoreTrack(joinTrack(body, snap))
 	in.restoreMethodKnow(joinMethodKnow(bodyMethod, methodBefore))
+	in.unbindRangeStringList(rangeObj)
 	in.unreachable = unreachBefore
 	in.sawWrite = sawBefore || in.sawWrite
 }
@@ -966,6 +976,8 @@ func (in *inspector) walkExpr(expr ast.Expr) {
 		in.observeIndex(e)
 		in.walkExpr(e.X)
 		in.walkExpr(e.Index)
+	default:
+		in.walkNestedExpr(e)
 	}
 }
 
@@ -986,6 +998,7 @@ func (in *inspector) mergeChild(child handlerInfo) {
 
 func (in *inspector) handleCall(call *ast.CallExpr) {
 	sc := in.p.resolveCall(in.pkg, call)
+	in.walkCallArgs(call)
 
 	// w.Header().Set / Add
 	if sc.Name == "Set" || sc.Name == "Add" {
@@ -1072,9 +1085,6 @@ func (in *inspector) handleCall(call *ast.CallExpr) {
 				in.addHeader("Content-Type", body.ContentType)
 			}
 		}
-		for _, a := range call.Args {
-			in.walkExpr(a)
-		}
 		return
 	}
 
@@ -1091,47 +1101,28 @@ func (in *inspector) handleCall(call *ast.CallExpr) {
 		if ct, sch := in.decodeSchema(call); ct != "" {
 			in.reqBody = &Body{ContentType: ct, Schema: sch, Required: true}
 		}
-		in.walkExpr(sc.Args[0])
 		return
 	}
 
 	// r.Header.Get / Values
 	if (sc.Name == "Get" || sc.Name == "Values") && in.isRequestHeader(sc.RecvExpr) && len(sc.Args) >= 1 {
-		if key, ok := in.p.stringValue(in.pkg, sc.Args[0]); ok {
-			in.params = mergeParams(in.params, []Param{{
-				Name:     http.CanonicalHeaderKey(key),
-				In:       InHeader,
-				Required: false,
-				Schema:   &Schema{Type: "string"},
-			}})
-		}
+		in.emitHeaderKeys(sc.Args[0])
 		return
 	}
 
 	// r.URL.Query().Get / Has, stored url.Values, or tracked *url.URL.Query()
 	if (sc.Name == "Get" || sc.Name == "Has") && in.isQueryValues(sc.RecvExpr) && len(sc.Args) >= 1 {
-		if key, ok := in.p.stringValue(in.pkg, sc.Args[0]); ok {
-			in.addQueryParam(key)
-		}
+		in.emitQueryKeys(sc.Args[0])
 		return
 	}
 
 	// r.FormValue / PostFormValue / PathValue
 	if (sc.Name == "FormValue" || sc.Name == "PostFormValue" || sc.Name == "PathValue") && in.isRequestIdent(sc.RecvExpr) && len(sc.Args) >= 1 {
-		if key, ok := in.p.stringValue(in.pkg, sc.Args[0]); ok {
-			loc := InQuery
-			req := false
-			if sc.Name == "PathValue" {
-				loc = InPath
-				req = true
-			}
-			if sc.Name == "PostFormValue" {
-				loc = InQuery
-			}
-			in.params = mergeParams(in.params, []Param{
-				{Name: key, In: loc, Required: req, Schema: &Schema{Type: "string"}},
-			})
+		if sc.Name == "PathValue" {
+			in.emitPathKeys(sc.Args[0])
+			return
 		}
+		in.emitQueryKeys(sc.Args[0])
 		return
 	}
 
@@ -1182,16 +1173,10 @@ func (in *inspector) handleCall(call *ast.CallExpr) {
 		return
 	}
 
-	// Recurse into FuncLit arguments (middleware).
-	for _, a := range sc.Args {
-		if lit, ok := a.(*ast.FuncLit); ok {
-			in.walkExpr(lit)
-		}
-	}
-
 	// Recurse into callees that take a ResponseWriter.
 	in.inspectCallee(call, sc)
 	in.followQueryHelper(call, sc)
+	in.followDepParams(call, sc)
 }
 
 func (in *inspector) inspectCallee(call *ast.CallExpr, sc staticCall) {
@@ -1276,6 +1261,7 @@ func (in *inspector) recordAssign(stmt *ast.AssignStmt) {
 	in.recordGinContextAssign(stmt)
 	in.recordQueryAssign(stmt)
 	in.recordMethodMutation(stmt)
+	in.recordStringListAssign(stmt)
 }
 
 type queryTrackKind int
@@ -1294,6 +1280,8 @@ type objTrack struct {
 	method     map[types.Object]bool
 	path       map[types.Object]bool
 	methodSnap map[types.Object]methodKnow
+	stringList map[types.Object][]string
+	rangeList  map[types.Object][]string
 }
 
 func emptyTrack() objTrack {
@@ -1338,6 +1326,8 @@ func (in *inspector) snapshotTrack() objTrack {
 		method:     cloneObjBoolMap(in.methodVars),
 		path:       cloneObjBoolMap(in.pathVars),
 		methodSnap: cloneMethodKnowMap(in.methodSnapshots),
+		stringList: cloneStringListMap(in.stringLists),
+		rangeList:  cloneStringListMap(in.rangeLists),
 	}
 }
 
@@ -1348,6 +1338,8 @@ func (in *inspector) restoreTrack(t objTrack) {
 	in.methodVars = cloneObjBoolMap(t.method)
 	in.pathVars = cloneObjBoolMap(t.path)
 	in.methodSnapshots = cloneMethodKnowMap(t.methodSnap)
+	in.stringLists = cloneStringListMap(t.stringList)
+	in.rangeLists = cloneStringListMap(t.rangeList)
 }
 
 func unionTrack(a, b objTrack) objTrack {
@@ -1358,6 +1350,8 @@ func unionTrack(a, b objTrack) objTrack {
 		method:     unionObjBoolMap(a.method, b.method),
 		path:       unionObjBoolMap(a.path, b.path),
 		methodSnap: joinMethodKnowMap(a.methodSnap, b.methodSnap),
+		stringList: joinStringListMap(a.stringList, b.stringList),
+		rangeList:  joinStringListMap(a.rangeList, b.rangeList),
 	}
 }
 
@@ -1369,6 +1363,8 @@ func joinTrack(a, b objTrack) objTrack {
 		method:     intersectObjBoolMap(a.method, b.method),
 		path:       intersectObjBoolMap(a.path, b.path),
 		methodSnap: joinMethodKnowMap(a.methodSnap, b.methodSnap),
+		stringList: joinStringListMap(a.stringList, b.stringList),
+		rangeList:  joinStringListMap(a.rangeList, b.rangeList),
 	}
 }
 
@@ -1939,23 +1935,21 @@ func (in *inspector) observeSelector(sel *ast.SelectorExpr) {
 }
 
 func (in *inspector) observeIndex(e *ast.IndexExpr) {
-	// mux.Vars(r)["id"] or vars["id"] where vars := mux.Vars(r)
-	key, ok := in.p.stringValue(in.pkg, e.Index)
-	if !ok || key == "" {
+	if e == nil {
 		return
 	}
+	// mux.Vars(r)["id"] or vars["id"] where vars := mux.Vars(r)
 	if in.isMuxVars(e.X) {
-		in.params = mergeParams(in.params, []Param{{
-			Name:     key,
-			In:       InPath,
-			Required: true,
-			Schema:   &Schema{Type: "string"},
-		}})
+		in.emitPathKeys(e.Index)
 		return
 	}
 	// r.URL.Query()["foo"] or queryParams["foo"]
 	if in.isQueryValues(e.X) {
-		in.addQueryParam(key)
+		in.emitQueryKeys(e.Index)
+		return
+	}
+	if in.isRequestHeader(e.X) {
+		in.emitHeaderKeys(e.Index)
 	}
 }
 
