@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/url"
 	"reflect"
+	"strconv"
 	"strings"
 
 	"github.com/getkin/kin-openapi/openapi3"
@@ -14,6 +15,16 @@ import (
 // MergePreserving overlays generated onto base while keeping hand-edited
 // documentation fields from base: info, servers, tags, security, and per-operation
 // summary/description/tags/operationId/deprecated/examples.
+//
+// Request body and response schemas keep the richer hand-authored base form
+// whenever the generated schema is weaker (empty, untyped, generic object map).
+// Named #/components/schemas $refs count as concrete even when the target is
+// an empty object. Concrete schemas of different kinds (array vs object,
+// primitive vs object) keep the base. New generated status codes, same-family
+// media types, and properties on concrete objects are merged in.
+// Generated-only media types of a different family (JSON vs text, JSON vs XML)
+// are dropped. Equal-specificity conflicts keep the base schema; see
+// mergeSchemaRef. Inputs are not mutated.
 //
 // Paths that exist only in base are kept. Generated paths are added or updated.
 func MergePreserving(base, generated *openapi3.T) *openapi3.T {
@@ -26,6 +37,10 @@ func MergePreserving(base, generated *openapi3.T) *openapi3.T {
 	if base == nil {
 		return generated
 	}
+
+	generated = cloneOpenAPIDoc(generated)
+	generated = isolateGeneratedSchemaCollisions(base, generated)
+	ctx := &schemaMergeCtx{base: base.Components, gen: generated.Components}
 
 	out := *generated
 	out.Info = mergeInfo(base.Info, generated.Info)
@@ -62,9 +77,9 @@ func MergePreserving(base, generated *openapi3.T) *openapi3.T {
 			if baseItem != nil && basePath != canonical {
 				baseItem = rewritePathItemTemplateNames(baseItem, basePath, canonical)
 			}
-			merged := mergePathItem(baseItem, genItem)
+			merged := mergePathItem(baseItem, genItem, ctx)
 			if existing := out.Paths.Value(canonical); existing != nil {
-				merged = mergePathItem(existing, merged)
+				merged = mergePathItem(existing, merged, ctx)
 			}
 			out.Paths.Set(canonical, merged)
 			seenShape[templatedPathShape(canonical)] = true
@@ -84,9 +99,13 @@ func MergePreserving(base, generated *openapi3.T) *openapi3.T {
 		}
 	}
 
-	out.Components = mergeComponents(base.Components, generated.Components)
+	out.Components = mergeComponents(base.Components, generated.Components, ctx)
 	if remaps := droppedPathKeyRemaps(base.Paths, generated.Paths, out.Paths); len(remaps) > 0 {
 		retargetLocalPathRefs(&out, remaps)
+	}
+	rebindLocalComponentRefs(&out)
+	if reconcileComponentRequiredWithExamples(&out, base) {
+		rebindLocalComponentRefs(&out)
 	}
 	return &out
 }
@@ -738,7 +757,7 @@ func rewriteOpenAPIParameters(params openapi3.Parameters, fromPath, toPath strin
 	return out
 }
 
-func mergePathItem(base, gen *openapi3.PathItem) *openapi3.PathItem {
+func mergePathItem(base, gen *openapi3.PathItem, ctx *schemaMergeCtx) *openapi3.PathItem {
 	if gen == nil {
 		return base
 	}
@@ -755,7 +774,7 @@ func mergePathItem(base, gen *openapi3.PathItem) *openapi3.PathItem {
 
 	ops := map[string]*openapi3.Operation{}
 	for method, op := range gen.Operations() {
-		ops[method] = mergeOperation(base.GetOperation(method), op, out.Parameters)
+		ops[method] = mergeOperation(base.GetOperation(method), op, out.Parameters, ctx)
 	}
 	// Keep extra methods the user documented that we did not generate.
 	for method, op := range base.Operations() {
@@ -772,7 +791,7 @@ func mergePathItem(base, gen *openapi3.PathItem) *openapi3.PathItem {
 	return &out
 }
 
-func mergeOperation(base, gen *openapi3.Operation, pathParams openapi3.Parameters) *openapi3.Operation {
+func mergeOperation(base, gen *openapi3.Operation, pathParams openapi3.Parameters, ctx *schemaMergeCtx) *openapi3.Operation {
 	if gen == nil {
 		return base
 	}
@@ -799,10 +818,8 @@ func mergeOperation(base, gen *openapi3.Operation, pathParams openapi3.Parameter
 		out.ExternalDocs = base.ExternalDocs
 	}
 	out.Parameters = mergeOperationParameters(base.Parameters, gen.Parameters, pathParams)
-	if gen.RequestBody == nil && base.RequestBody != nil {
-		out.RequestBody = base.RequestBody
-	}
-	out.Responses = mergeResponsesPreserve(base.Responses, gen.Responses)
+	out.RequestBody = mergeRequestBodyRef(base.RequestBody, gen.RequestBody, ctx)
+	out.Responses = mergeResponsesPreserve(base.Responses, gen.Responses, ctx)
 	out.Callbacks = mergeOperationCallbacks(base.Callbacks, gen.Callbacks)
 	return &out
 }
@@ -1289,7 +1306,7 @@ func contentEquivalent(a, b openapi3.Content) bool {
 	return true
 }
 
-func mergeResponsesPreserve(base, gen *openapi3.Responses) *openapi3.Responses {
+func mergeResponsesPreserve(base, gen *openapi3.Responses, ctx *schemaMergeCtx) *openapi3.Responses {
 	if gen == nil {
 		return base
 	}
@@ -1299,7 +1316,7 @@ func mergeResponsesPreserve(base, gen *openapi3.Responses) *openapi3.Responses {
 	out := openapi3.NewResponses()
 	for status, g := range gen.Map() {
 		b := base.Value(status)
-		out.Set(status, mergeResponseRef(b, g))
+		out.Set(status, mergeResponseRef(b, g, ctx))
 	}
 	for status, b := range base.Map() {
 		if out.Value(status) == nil {
@@ -1307,26 +1324,6 @@ func mergeResponsesPreserve(base, gen *openapi3.Responses) *openapi3.Responses {
 		}
 	}
 	return out
-}
-
-func mergeResponseRef(base, gen *openapi3.ResponseRef) *openapi3.ResponseRef {
-	if gen == nil {
-		return base
-	}
-	if base == nil || base.Value == nil || gen.Value == nil {
-		return gen
-	}
-	out := *gen.Value
-	if base.Value.Description != nil && (out.Description == nil || *out.Description == "" || isGenericDescription(*out.Description)) {
-		out.Description = base.Value.Description
-	}
-	if len(base.Value.Headers) > 0 {
-		out.Headers = cloneMapKeepExtra(out.Headers, base.Value.Headers)
-	}
-	if len(base.Value.Links) > 0 {
-		out.Links = cloneMapKeepExtra(out.Links, base.Value.Links)
-	}
-	return &openapi3.ResponseRef{Value: &out}
 }
 
 // cloneMapKeepExtra copies dst and adds keys from extra that dst lacks.
@@ -1354,7 +1351,7 @@ func isGenericDescription(s string) bool {
 	return false
 }
 
-func mergeComponents(base, gen *openapi3.Components) *openapi3.Components {
+func mergeComponents(base, gen *openapi3.Components, ctx *schemaMergeCtx) *openapi3.Components {
 	if gen == nil {
 		return base
 	}
@@ -1362,10 +1359,14 @@ func mergeComponents(base, gen *openapi3.Components) *openapi3.Components {
 		return gen
 	}
 	out := *gen
-	out.Schemas = mergeSchemas(base.Schemas, gen.Schemas)
-	out.Responses = mergeComponentMap(base.Responses, gen.Responses)
+	if ctx != nil {
+		out.Schemas = ctx.mergedComponentSchemas()
+	} else {
+		out.Schemas = mergeSchemas(base.Schemas, gen.Schemas, ctx)
+	}
+	out.Responses = mergeResponseBodyMap(base.Responses, gen.Responses, ctx)
 	out.Parameters = mergeComponentMap(base.Parameters, gen.Parameters)
-	out.RequestBodies = mergeComponentMap(base.RequestBodies, gen.RequestBodies)
+	out.RequestBodies = mergeRequestBodyMap(base.RequestBodies, gen.RequestBodies, ctx)
 	out.Headers = mergeComponentMap(base.Headers, gen.Headers)
 	out.SecuritySchemes = mergeComponentMap(base.SecuritySchemes, gen.SecuritySchemes)
 	out.Examples = mergeComponentMap(base.Examples, gen.Examples)
@@ -1375,7 +1376,8 @@ func mergeComponents(base, gen *openapi3.Components) *openapi3.Components {
 }
 
 // mergeComponentMap keeps every base entry and lets generated values win on
-// matching names, matching mergeSchemas' keep-and-overlay rule.
+// matching names. Schemas, request bodies, and responses use richness-aware
+// merges instead of this helper.
 func mergeComponentMap[M ~map[string]V, V any](base, gen M) M {
 	if len(base) == 0 {
 		return gen
@@ -1395,22 +1397,922 @@ func mergeComponentMap[M ~map[string]V, V any](base, gen M) M {
 	return out
 }
 
-func mergeSchemas(base, gen openapi3.Schemas) openapi3.Schemas {
-	out := make(openapi3.Schemas)
-	for k, v := range gen {
-		out[k] = v
-		if b, ok := base[k]; ok && b != nil && b.Value != nil && v != nil && v.Value != nil {
-			if v.Value.Description == "" {
-				v.Value.Description = b.Value.Description
-			}
+func mergeSchemas(base, gen openapi3.Schemas, ctx *schemaMergeCtx) openapi3.Schemas {
+	if len(base) == 0 {
+		return gen
+	}
+	if len(gen) == 0 {
+		return base
+	}
+	out := make(openapi3.Schemas, len(base)+len(gen))
+	for k, g := range gen {
+		if b, ok := base[k]; ok {
+			out[k] = mergeSchemaRef(b, g, ctx)
+		} else {
+			out[k] = g
 		}
 	}
-	for k, v := range base {
+	for k, b := range base {
 		if _, ok := out[k]; !ok {
-			out[k] = v
+			out[k] = b
 		}
 	}
 	return out
+}
+
+// isolateGeneratedSchemaCollisions keeps colliding generated component
+// schemas under a fresh name when publishing the shared name would lose the
+// generated definition for some consumers.
+//
+// Base-only retained operations keep the existing behavior: the generated
+// definition is moved off the shared name and every generated $ref is
+// rewritten, so mergeSchemas publishes the base schema.
+//
+// Generated-only consumers (generated-only operations, generated-only
+// statuses, generated-only request bodies on shared operations, generated-only
+// media types kept in shared content, generated-only parameters on shared
+// operations, and generated-only component request bodies/responses/schemas)
+// are rewritten to a copy of the generated definition when the merged shared
+// schema would not be equivalent to generated. Shared operations keep
+// following base-preferred merge rules under the original name.
+func isolateGeneratedSchemaCollisions(base, generated *openapi3.T) *openapi3.T {
+	if base == nil || generated == nil {
+		return generated
+	}
+	var genSchemas, baseSchemas openapi3.Schemas
+	if generated.Components != nil {
+		genSchemas = generated.Components.Schemas
+	}
+	if base.Components != nil {
+		baseSchemas = base.Components.Schemas
+	}
+	if len(genSchemas) == 0 || len(baseSchemas) == 0 {
+		return generated
+	}
+
+	taken := make(map[string]struct{}, len(genSchemas)+len(baseSchemas))
+	for k := range genSchemas {
+		taken[k] = struct{}{}
+	}
+	for k := range baseSchemas {
+		taken[k] = struct{}{}
+	}
+
+	retained := collectRetainedSchemaNames(base, generated)
+	retainedMapping := map[string]string{}
+	for name := range retained {
+		gs, gok := genSchemas[name]
+		bs, bok := baseSchemas[name]
+		if !gok || !bok {
+			continue
+		}
+		if schemaRefsEquivalent(bs, gs) {
+			continue
+		}
+		fresh := nextSchemaName(name, taken)
+		taken[fresh] = struct{}{}
+		retainedMapping[name] = fresh
+	}
+
+	newSchemas := make(openapi3.Schemas, len(genSchemas)+len(retainedMapping))
+	for k, v := range genSchemas {
+		if fresh, ok := retainedMapping[k]; ok {
+			newSchemas[fresh] = v
+			continue
+		}
+		newSchemas[k] = v
+	}
+	if len(retainedMapping) > 0 {
+		if generated.Components == nil {
+			generated.Components = &openapi3.Components{}
+		}
+		generated.Components.Schemas = newSchemas
+		rewriteDocSchemaRefs(generated, retainedMapping)
+	}
+
+	return isolateGeneratedOnlySchemaCollisions(base, generated, taken)
+}
+
+func isolateGeneratedOnlySchemaCollisions(base, generated *openapi3.T, taken map[string]struct{}) *openapi3.T {
+	if base == nil || generated == nil || generated.Components == nil {
+		return generated
+	}
+	genSchemas := generated.Components.Schemas
+	var baseSchemas openapi3.Schemas
+	if base.Components != nil {
+		baseSchemas = base.Components.Schemas
+	}
+	if len(genSchemas) == 0 || len(baseSchemas) == 0 {
+		return generated
+	}
+	if taken == nil {
+		taken = map[string]struct{}{}
+		for k := range genSchemas {
+			taken[k] = struct{}{}
+		}
+		for k := range baseSchemas {
+			taken[k] = struct{}{}
+		}
+	}
+
+	scope := collectGeneratedOnlyRefScope(base, generated)
+	if scope.empty() {
+		return generated
+	}
+	ctx := &schemaMergeCtx{base: base.Components, gen: generated.Components}
+	mapping := map[string]string{}
+	used := scope.referencedSchemaNames()
+	for name := range used {
+		if _, already := mapping[name]; already {
+			continue
+		}
+		gs, gok := genSchemas[name]
+		bs, bok := baseSchemas[name]
+		if !gok || !bok {
+			continue
+		}
+		if schemaRefsEquivalent(bs, gs) {
+			continue
+		}
+		merged := mergeSchemaRef(bs, gs, ctx)
+		if schemaRefsEquivalent(merged, gs) {
+			continue
+		}
+		fresh := nextSchemaName(name, taken)
+		taken[fresh] = struct{}{}
+		mapping[name] = fresh
+	}
+	if len(mapping) == 0 {
+		return generated
+	}
+
+	newSchemas := make(openapi3.Schemas, len(genSchemas)+len(mapping))
+	for k, v := range genSchemas {
+		newSchemas[k] = v
+	}
+	for name, fresh := range mapping {
+		src := genSchemas[name]
+		if src == nil {
+			continue
+		}
+		cp := *src
+		newSchemas[fresh] = &cp
+	}
+	generated.Components.Schemas = newSchemas
+	rewriteGeneratedOnlySchemaRefs(generated, mapping, scope)
+	return generated
+}
+
+func collectRetainedSchemaNames(base, gen *openapi3.T) map[string]struct{} {
+	used := make(map[string]struct{})
+	if base == nil || base.Paths == nil {
+		return used
+	}
+	var baseSchemas openapi3.Schemas
+	if base.Components != nil {
+		baseSchemas = base.Components.Schemas
+	}
+	// Read-only walk: schemaPruner binds unresolved $refs to their component
+	// values, which would mutate the caller's base document.
+	p := &retainedSchemaRefWalker{
+		schemas:    baseSchemas,
+		components: base.Components,
+		used:       used,
+		seen:       map[*openapi3.Schema]struct{}{},
+		seenRefs:   map[string]struct{}{},
+		seenOps:    map[*openapi3.Operation]struct{}{},
+		seenItems:  map[*openapi3.PathItem]struct{}{},
+	}
+	genIDs := operationIdentities(gen)
+	for path, item := range base.Paths.Map() {
+		if item == nil {
+			continue
+		}
+		shape := templatedPathShape(path)
+		retainedAny := false
+		allRetained := true
+		nOps := 0
+		for method, op := range item.Operations() {
+			nOps++
+			id := shape + "\x00" + strings.ToUpper(method)
+			if _, ok := genIDs[id]; ok {
+				allRetained = false
+				continue
+			}
+			retainedAny = true
+			p.walkOperation(op)
+		}
+		if retainedAny && (allRetained || nOps == 0) {
+			for _, param := range item.Parameters {
+				p.walkParameter(param)
+			}
+		}
+	}
+	return p.used
+}
+
+func nextSchemaName(base string, taken map[string]struct{}) string {
+	for i := 2; ; i++ {
+		cand := base + strconv.Itoa(i)
+		if _, ok := taken[cand]; !ok {
+			return cand
+		}
+	}
+}
+
+func rewriteDocSchemaRefs(doc *openapi3.T, mapping map[string]string) {
+	if doc == nil || len(mapping) == 0 {
+		return
+	}
+	w := schemaRefRewriter{mapping: mapping, seen: map[*openapi3.Schema]struct{}{}}
+	w.walkPaths(doc.Paths)
+	if doc.Components != nil {
+		w.walkComponents(doc.Components)
+	}
+}
+
+type schemaRefRewriter struct {
+	mapping map[string]string
+	seen    map[*openapi3.Schema]struct{}
+}
+
+func (w *schemaRefRewriter) rewrite(ref *string) {
+	if ref == nil || *ref == "" {
+		return
+	}
+	name := schemaNameFromRef(*ref)
+	if name == "" {
+		return
+	}
+	next, ok := w.mapping[name]
+	if !ok {
+		return
+	}
+	*ref = componentsSchemasPrefix + next
+}
+
+func (w *schemaRefRewriter) walkPaths(paths *openapi3.Paths) {
+	if paths == nil {
+		return
+	}
+	for _, item := range paths.Map() {
+		w.walkPathItem(item)
+	}
+}
+
+func (w *schemaRefRewriter) walkPathItem(item *openapi3.PathItem) {
+	if item == nil {
+		return
+	}
+	for _, param := range item.Parameters {
+		w.walkParameter(param)
+	}
+	for _, op := range item.Operations() {
+		w.walkOperation(op)
+	}
+}
+
+func (w *schemaRefRewriter) walkOperation(op *openapi3.Operation) {
+	if op == nil {
+		return
+	}
+	for _, param := range op.Parameters {
+		w.walkParameter(param)
+	}
+	w.walkRequestBody(op.RequestBody)
+	if op.Responses != nil {
+		for _, resp := range op.Responses.Map() {
+			w.walkResponse(resp)
+		}
+	}
+}
+
+func (w *schemaRefRewriter) walkComponents(c *openapi3.Components) {
+	if c == nil {
+		return
+	}
+	for _, s := range c.Schemas {
+		w.walkSchemaRef(s)
+	}
+	for _, p := range c.Parameters {
+		w.walkParameter(p)
+	}
+	for _, r := range c.RequestBodies {
+		w.walkRequestBody(r)
+	}
+	for _, r := range c.Responses {
+		w.walkResponse(r)
+	}
+	for _, h := range c.Headers {
+		w.walkHeader(h)
+	}
+}
+
+func (w *schemaRefRewriter) walkParameter(ref *openapi3.ParameterRef) {
+	if ref == nil {
+		return
+	}
+	w.rewrite(&ref.Ref)
+	if ref.Value == nil {
+		return
+	}
+	w.walkSchemaRef(ref.Value.Schema)
+	w.walkContent(ref.Value.Content)
+}
+
+func (w *schemaRefRewriter) walkRequestBody(ref *openapi3.RequestBodyRef) {
+	if ref == nil {
+		return
+	}
+	w.rewrite(&ref.Ref)
+	if ref.Value == nil {
+		return
+	}
+	w.walkContent(ref.Value.Content)
+}
+
+func (w *schemaRefRewriter) walkResponse(ref *openapi3.ResponseRef) {
+	if ref == nil {
+		return
+	}
+	w.rewrite(&ref.Ref)
+	if ref.Value == nil {
+		return
+	}
+	w.walkContent(ref.Value.Content)
+	for _, h := range ref.Value.Headers {
+		w.walkHeader(h)
+	}
+}
+
+func (w *schemaRefRewriter) walkHeader(ref *openapi3.HeaderRef) {
+	if ref == nil {
+		return
+	}
+	w.rewrite(&ref.Ref)
+	if ref.Value == nil {
+		return
+	}
+	w.walkSchemaRef(ref.Value.Schema)
+	w.walkContent(ref.Value.Content)
+}
+
+func (w *schemaRefRewriter) walkContent(content openapi3.Content) {
+	for _, mt := range content {
+		w.walkMediaType(mt)
+	}
+}
+
+func (w *schemaRefRewriter) walkMediaType(mt *openapi3.MediaType) {
+	if mt == nil {
+		return
+	}
+	w.walkSchemaRef(mt.Schema)
+}
+
+func (w *schemaRefRewriter) walkSchemaRef(ref *openapi3.SchemaRef) {
+	if ref == nil {
+		return
+	}
+	w.rewrite(&ref.Ref)
+	w.walkSchema(ref.Value)
+}
+
+func (w *schemaRefRewriter) walkSchema(s *openapi3.Schema) {
+	if s == nil {
+		return
+	}
+	if _, ok := w.seen[s]; ok {
+		return
+	}
+	w.seen[s] = struct{}{}
+	w.walkSchemaRef(s.Items)
+	w.walkSchemaRef(s.Not)
+	w.walkSchemaRef(s.PropertyNames)
+	w.walkSchemaRef(s.Contains)
+	w.walkSchemaRef(s.If)
+	w.walkSchemaRef(s.Then)
+	w.walkSchemaRef(s.Else)
+	w.walkSchemaRef(s.AdditionalProperties.Schema)
+	w.walkSchemaRef(s.UnevaluatedItems.Schema)
+	w.walkSchemaRef(s.UnevaluatedProperties.Schema)
+	for _, ref := range s.AllOf {
+		w.walkSchemaRef(ref)
+	}
+	for _, ref := range s.OneOf {
+		w.walkSchemaRef(ref)
+	}
+	for _, ref := range s.AnyOf {
+		w.walkSchemaRef(ref)
+	}
+	for _, ref := range s.PrefixItems {
+		w.walkSchemaRef(ref)
+	}
+	for _, ref := range s.Properties {
+		w.walkSchemaRef(ref)
+	}
+	for _, ref := range s.PatternProperties {
+		w.walkSchemaRef(ref)
+	}
+	for _, ref := range s.DependentSchemas {
+		w.walkSchemaRef(ref)
+	}
+	if s.Discriminator != nil {
+		for k, ref := range s.Discriminator.Mapping {
+			name := schemaNameFromRef(ref.Ref)
+			if next, ok := w.mapping[name]; ok {
+				cp := ref
+				cp.Ref = componentsSchemasPrefix + next
+				s.Discriminator.Mapping[k] = cp
+			}
+		}
+	}
+}
+
+type generatedOnlyRefScope struct {
+	ops           map[string]struct{}
+	statuses      map[string]map[string]struct{}
+	requestBodies map[string]struct{}
+	opReqMedia    map[string]map[string]struct{}
+	opRespMedia   map[string]map[string]map[string]struct{}
+	opParams      map[string]map[string]struct{}
+	compSchemas   map[string]struct{}
+	compReqBodies map[string]struct{}
+	compResponses map[string]struct{}
+	compParams    map[string]struct{}
+	compHeaders   map[string]struct{}
+	schemaNames   map[string]struct{}
+}
+
+func (s *generatedOnlyRefScope) empty() bool {
+	return s == nil || (len(s.ops) == 0 && len(s.statuses) == 0 &&
+		len(s.requestBodies) == 0 && len(s.opReqMedia) == 0 &&
+		len(s.opRespMedia) == 0 && len(s.opParams) == 0 &&
+		len(s.compSchemas) == 0 && len(s.compReqBodies) == 0 &&
+		len(s.compResponses) == 0 && len(s.compParams) == 0 && len(s.compHeaders) == 0)
+}
+
+func (s *generatedOnlyRefScope) referencedSchemaNames() map[string]struct{} {
+	if s == nil {
+		return nil
+	}
+	return s.schemaNames
+}
+
+func collectGeneratedOnlyRefScope(base, gen *openapi3.T) *generatedOnlyRefScope {
+	scope := &generatedOnlyRefScope{
+		ops:           map[string]struct{}{},
+		statuses:      map[string]map[string]struct{}{},
+		requestBodies: map[string]struct{}{},
+		opReqMedia:    map[string]map[string]struct{}{},
+		opRespMedia:   map[string]map[string]map[string]struct{}{},
+		opParams:      map[string]map[string]struct{}{},
+		compSchemas:   map[string]struct{}{},
+		compReqBodies: map[string]struct{}{},
+		compResponses: map[string]struct{}{},
+		compParams:    map[string]struct{}{},
+		compHeaders:   map[string]struct{}{},
+		schemaNames:   map[string]struct{}{},
+	}
+	if gen == nil {
+		return scope
+	}
+	baseIDs := operationIdentities(base)
+	var baseComps *openapi3.Components
+	if base != nil {
+		baseComps = base.Components
+	}
+	collector := newGeneratedOnlyNameCollector(gen, baseComps, scope)
+
+	if gen.Paths != nil {
+		for path, item := range gen.Paths.Map() {
+			if item == nil {
+				continue
+			}
+			shape := templatedPathShape(path)
+			var baseItem *openapi3.PathItem
+			if base != nil && base.Paths != nil {
+				_, baseItem = findPathByTemplate(base.Paths, path)
+			}
+			pathGenOnly := baseItem == nil
+			if pathGenOnly {
+				collector.walkPathItem(item)
+			}
+			for method, op := range item.Operations() {
+				if op == nil {
+					continue
+				}
+				id := shape + "\x00" + strings.ToUpper(method)
+				if _, shared := baseIDs[id]; !shared {
+					scope.ops[id] = struct{}{}
+					if !pathGenOnly {
+						collector.walkOperation(op)
+					}
+					continue
+				}
+				if pathGenOnly {
+					continue
+				}
+				var baseOp *openapi3.Operation
+				if baseItem != nil {
+					baseOp = baseItem.GetOperation(method)
+				}
+				collectSharedOpGeneratedOnly(scope, collector, id, baseOp, op, baseComps, gen.Components)
+			}
+		}
+	}
+
+	if gen.Components != nil {
+		for name, s := range gen.Components.Schemas {
+			if baseComps != nil && baseComps.Schemas[name] != nil {
+				continue
+			}
+			scope.compSchemas[name] = struct{}{}
+			collector.walkSchemaRef(s)
+		}
+		for name, r := range gen.Components.RequestBodies {
+			if baseComps != nil && baseComps.RequestBodies[name] != nil {
+				continue
+			}
+			scope.compReqBodies[name] = struct{}{}
+			collector.walkRequestBody(r)
+		}
+		for name, r := range gen.Components.Responses {
+			if baseComps != nil && baseComps.Responses[name] != nil {
+				continue
+			}
+			scope.compResponses[name] = struct{}{}
+			collector.walkResponse(r)
+		}
+		for name, p := range gen.Components.Parameters {
+			if baseComps != nil && baseComps.Parameters[name] != nil {
+				continue
+			}
+			scope.compParams[name] = struct{}{}
+			collector.walkParameter(p)
+		}
+		for name, h := range gen.Components.Headers {
+			if baseComps != nil && baseComps.Headers[name] != nil {
+				continue
+			}
+			scope.compHeaders[name] = struct{}{}
+			collector.walkHeader(h)
+		}
+	}
+	return scope
+}
+
+func collectSharedOpGeneratedOnly(scope *generatedOnlyRefScope, collector *generatedOnlyNameCollector, id string, baseOp, genOp *openapi3.Operation, baseComps, genComps *openapi3.Components) {
+	if genOp == nil {
+		return
+	}
+	if genOp.RequestBody != nil && (baseOp == nil || baseOp.RequestBody == nil) {
+		scope.requestBodies[id] = struct{}{}
+		collector.walkRequestBody(genOp.RequestBody)
+	} else if genOp.RequestBody != nil && baseOp != nil && baseOp.RequestBody != nil {
+		bVal := resolveRequestBody(baseOp.RequestBody, baseComps)
+		gVal := resolveRequestBody(genOp.RequestBody, genComps)
+		if bVal != nil && gVal != nil {
+			if mts := collectGeneratedOnlyMediaNames(collector, bVal.Content, gVal.Content, genComps); len(mts) > 0 {
+				scope.opReqMedia[id] = mts
+			}
+		}
+	}
+
+	baseParam := map[string]bool{}
+	if baseOp != nil {
+		for _, p := range baseOp.Parameters {
+			if key, ok := parameterIdentity(p); ok {
+				baseParam[key] = true
+			}
+		}
+	}
+	var paramKeys map[string]struct{}
+	for _, p := range genOp.Parameters {
+		key, ok := parameterIdentity(p)
+		if !ok || baseParam[key] {
+			continue
+		}
+		if paramKeys == nil {
+			paramKeys = map[string]struct{}{}
+		}
+		paramKeys[key] = struct{}{}
+		collector.walkParameter(p)
+	}
+	if len(paramKeys) > 0 {
+		scope.opParams[id] = paramKeys
+	}
+
+	if genOp.Responses == nil {
+		return
+	}
+	for status, resp := range genOp.Responses.Map() {
+		var baseResp *openapi3.ResponseRef
+		if baseOp != nil && baseOp.Responses != nil {
+			baseResp = baseOp.Responses.Value(status)
+		}
+		if baseResp == nil {
+			if scope.statuses[id] == nil {
+				scope.statuses[id] = map[string]struct{}{}
+			}
+			scope.statuses[id][status] = struct{}{}
+			collector.walkResponse(resp)
+			continue
+		}
+		bVal := resolveResponse(baseResp, baseComps)
+		gVal := resolveResponse(resp, genComps)
+		if bVal == nil || gVal == nil {
+			continue
+		}
+		mts := collectGeneratedOnlyMediaNames(collector, bVal.Content, gVal.Content, genComps)
+		if len(mts) == 0 {
+			continue
+		}
+		if scope.opRespMedia[id] == nil {
+			scope.opRespMedia[id] = map[string]map[string]struct{}{}
+		}
+		scope.opRespMedia[id][status] = mts
+	}
+}
+
+func collectGeneratedOnlyMediaNames(collector *generatedOnlyNameCollector, base, gen openapi3.Content, genComps *openapi3.Components) map[string]struct{} {
+	var out map[string]struct{}
+	for mt, g := range gen {
+		if _, ok := base[mt]; ok {
+			continue
+		}
+		if !shouldAddGeneratedMediaType(base, mt, g, genComps) {
+			continue
+		}
+		if out == nil {
+			out = map[string]struct{}{}
+		}
+		out[mt] = struct{}{}
+		if g != nil {
+			collector.walkSchemaRef(g.Schema)
+		}
+	}
+	return out
+}
+
+func newGeneratedOnlyNameCollector(doc *openapi3.T, baseComps *openapi3.Components, scope *generatedOnlyRefScope) *generatedOnlyNameCollector {
+	var schemas openapi3.Schemas
+	if doc != nil && doc.Components != nil {
+		schemas = doc.Components.Schemas
+	}
+	return &generatedOnlyNameCollector{
+		schemas:   schemas,
+		baseComps: baseComps,
+		used:      scope.schemaNames,
+		seen:      map[*openapi3.Schema]struct{}{},
+		seenOps:   map[*openapi3.Operation]struct{}{},
+		seenItems: map[*openapi3.PathItem]struct{}{},
+	}
+}
+
+// generatedOnlyNameCollector records component schema names referenced from
+// generated-only locations. Shared component definitions are not followed
+// (those keep merged/base-preferred rules); generated-only component schemas
+// are walked so their internal refs can be rewritten.
+type generatedOnlyNameCollector struct {
+	schemas   openapi3.Schemas
+	baseComps *openapi3.Components
+	used      map[string]struct{}
+	seen      map[*openapi3.Schema]struct{}
+	seenOps   map[*openapi3.Operation]struct{}
+	seenItems map[*openapi3.PathItem]struct{}
+}
+
+func (w *generatedOnlyNameCollector) walkPathItem(item *openapi3.PathItem) {
+	if item == nil {
+		return
+	}
+	if _, ok := w.seenItems[item]; ok {
+		return
+	}
+	w.seenItems[item] = struct{}{}
+	for _, ref := range item.Parameters {
+		w.walkParameter(ref)
+	}
+	for _, op := range item.Operations() {
+		w.walkOperation(op)
+	}
+}
+
+func (w *generatedOnlyNameCollector) walkOperation(op *openapi3.Operation) {
+	if op == nil {
+		return
+	}
+	if _, ok := w.seenOps[op]; ok {
+		return
+	}
+	w.seenOps[op] = struct{}{}
+	for _, ref := range op.Parameters {
+		w.walkParameter(ref)
+	}
+	w.walkRequestBody(op.RequestBody)
+	if op.Responses != nil {
+		for _, resp := range op.Responses.Map() {
+			w.walkResponse(resp)
+		}
+	}
+}
+
+func (w *generatedOnlyNameCollector) walkParameter(ref *openapi3.ParameterRef) {
+	if ref == nil || ref.Value == nil {
+		return
+	}
+	w.walkSchemaRef(ref.Value.Schema)
+	w.walkContent(ref.Value.Content)
+}
+
+func (w *generatedOnlyNameCollector) walkRequestBody(ref *openapi3.RequestBodyRef) {
+	if ref == nil || ref.Value == nil {
+		return
+	}
+	w.walkContent(ref.Value.Content)
+}
+
+func (w *generatedOnlyNameCollector) walkResponse(ref *openapi3.ResponseRef) {
+	if ref == nil || ref.Value == nil {
+		return
+	}
+	w.walkContent(ref.Value.Content)
+	for _, h := range ref.Value.Headers {
+		w.walkHeader(h)
+	}
+}
+
+func (w *generatedOnlyNameCollector) walkHeader(ref *openapi3.HeaderRef) {
+	if ref == nil || ref.Value == nil {
+		return
+	}
+	w.walkSchemaRef(ref.Value.Schema)
+	w.walkContent(ref.Value.Content)
+}
+
+func (w *generatedOnlyNameCollector) walkContent(content openapi3.Content) {
+	for _, mt := range content {
+		if mt != nil {
+			w.walkSchemaRef(mt.Schema)
+		}
+	}
+}
+
+func (w *generatedOnlyNameCollector) walkSchemaRef(ref *openapi3.SchemaRef) {
+	if ref == nil {
+		return
+	}
+	if name := schemaNameFromRef(ref.Ref); name != "" {
+		w.used[name] = struct{}{}
+		shared := w.baseComps != nil && w.baseComps.Schemas[name] != nil
+		if !shared {
+			if sr, ok := w.schemas[name]; ok && sr != nil {
+				w.walkSchema(sr.Value)
+			}
+		}
+	}
+	w.walkSchema(ref.Value)
+}
+
+func (w *generatedOnlyNameCollector) walkSchema(s *openapi3.Schema) {
+	if s == nil {
+		return
+	}
+	if _, ok := w.seen[s]; ok {
+		return
+	}
+	w.seen[s] = struct{}{}
+	w.walkSchemaRef(s.Items)
+	w.walkSchemaRef(s.Not)
+	w.walkSchemaRef(s.PropertyNames)
+	w.walkSchemaRef(s.Contains)
+	w.walkSchemaRef(s.If)
+	w.walkSchemaRef(s.Then)
+	w.walkSchemaRef(s.Else)
+	w.walkSchemaRef(s.AdditionalProperties.Schema)
+	w.walkSchemaRef(s.UnevaluatedItems.Schema)
+	w.walkSchemaRef(s.UnevaluatedProperties.Schema)
+	w.walkSchemaRef(s.ContentSchema)
+	for _, refs := range []openapi3.SchemaRefs{s.AllOf, s.OneOf, s.AnyOf, s.PrefixItems} {
+		for _, ref := range refs {
+			w.walkSchemaRef(ref)
+		}
+	}
+	for _, mm := range []openapi3.Schemas{s.Properties, s.PatternProperties, s.DependentSchemas, s.Defs} {
+		for _, ref := range mm {
+			w.walkSchemaRef(ref)
+		}
+	}
+	if s.Discriminator != nil {
+		for _, ref := range s.Discriminator.Mapping {
+			if name := schemaNameFromRef(ref.Ref); name != "" {
+				w.used[name] = struct{}{}
+			}
+		}
+	}
+}
+
+func rewriteGeneratedOnlySchemaRefs(doc *openapi3.T, mapping map[string]string, scope *generatedOnlyRefScope) {
+	if doc == nil || len(mapping) == 0 || scope == nil {
+		return
+	}
+	w := schemaRefRewriter{mapping: mapping, seen: map[*openapi3.Schema]struct{}{}}
+	if doc.Paths != nil {
+		for path, item := range doc.Paths.Map() {
+			if item == nil {
+				continue
+			}
+			shape := templatedPathShape(path)
+			pathGenOnly := true
+			for method := range item.Operations() {
+				id := shape + "\x00" + strings.ToUpper(method)
+				if _, ok := scope.ops[id]; !ok {
+					pathGenOnly = false
+					break
+				}
+			}
+			if pathGenOnly && len(item.Operations()) > 0 {
+				w.walkPathItem(item)
+				continue
+			}
+			for method, op := range item.Operations() {
+				id := shape + "\x00" + strings.ToUpper(method)
+				if _, ok := scope.ops[id]; ok {
+					w.walkOperation(op)
+					continue
+				}
+				if op == nil {
+					continue
+				}
+				if _, ok := scope.requestBodies[id]; ok {
+					w.walkRequestBody(op.RequestBody)
+				} else if op.RequestBody != nil && op.RequestBody.Value != nil {
+					for mt, media := range op.RequestBody.Value.Content {
+						if _, ok := scope.opReqMedia[id][mt]; ok {
+							w.walkMediaType(media)
+						}
+					}
+				}
+				if keys := scope.opParams[id]; len(keys) > 0 {
+					for _, p := range op.Parameters {
+						key, ok := parameterIdentity(p)
+						if !ok {
+							continue
+						}
+						if _, want := keys[key]; want {
+							w.walkParameter(p)
+						}
+					}
+				}
+				if op.Responses == nil {
+					continue
+				}
+				for status, resp := range op.Responses.Map() {
+					if _, ok := scope.statuses[id][status]; ok {
+						w.walkResponse(resp)
+						continue
+					}
+					if resp == nil || resp.Value == nil {
+						continue
+					}
+					for mt, media := range resp.Value.Content {
+						if _, ok := scope.opRespMedia[id][status][mt]; ok {
+							w.walkMediaType(media)
+						}
+					}
+				}
+			}
+		}
+	}
+	if doc.Components == nil {
+		return
+	}
+	for name, s := range doc.Components.Schemas {
+		if _, ok := scope.compSchemas[name]; ok {
+			w.walkSchemaRef(s)
+		}
+	}
+	for name, r := range doc.Components.RequestBodies {
+		if _, ok := scope.compReqBodies[name]; ok {
+			w.walkRequestBody(r)
+		}
+	}
+	for name, r := range doc.Components.Responses {
+		if _, ok := scope.compResponses[name]; ok {
+			w.walkResponse(r)
+		}
+	}
+	for name, p := range doc.Components.Parameters {
+		if _, ok := scope.compParams[name]; ok {
+			w.walkParameter(p)
+		}
+	}
+	for name, h := range doc.Components.Headers {
+		if _, ok := scope.compHeaders[name]; ok {
+			w.walkHeader(h)
+		}
+	}
 }
 
 func firstNonEmpty(a, b string) string {
@@ -1525,4 +2427,219 @@ func MergeFilepaths(path1, path2 string) (*openapi3.T, error) {
 		return nil, fmt.Errorf("opening %s: %w", path2, err)
 	}
 	return MergeOpenAPIDocuments(doc1, doc2)
+}
+
+// retainedSchemaRefWalker collects component schema names referenced by
+// retained base operations without modifying any ref (unlike schemaPruner,
+// which binds unresolved $refs to their component values).
+type retainedSchemaRefWalker struct {
+	schemas    openapi3.Schemas
+	components *openapi3.Components
+	used       map[string]struct{}
+	seen       map[*openapi3.Schema]struct{}
+	seenRefs   map[string]struct{}
+	seenOps    map[*openapi3.Operation]struct{}
+	seenItems  map[*openapi3.PathItem]struct{}
+}
+
+func (w *retainedSchemaRefWalker) firstVisit(ref string) bool {
+	if ref == "" {
+		return false
+	}
+	if _, ok := w.seenRefs[ref]; ok {
+		return false
+	}
+	w.seenRefs[ref] = struct{}{}
+	return true
+}
+
+func componentRefName(ref, prefix string) string {
+	if !strings.HasPrefix(ref, prefix) {
+		return ""
+	}
+	return unescapeJSONPointerToken(ref[len(prefix):])
+}
+
+func (w *retainedSchemaRefWalker) walkOperation(op *openapi3.Operation) {
+	if op == nil {
+		return
+	}
+	if _, ok := w.seenOps[op]; ok {
+		return
+	}
+	w.seenOps[op] = struct{}{}
+	for _, ref := range op.Parameters {
+		w.walkParameter(ref)
+	}
+	w.walkRequestBody(op.RequestBody)
+	if op.Responses != nil {
+		for _, resp := range op.Responses.Map() {
+			w.walkResponse(resp)
+		}
+	}
+	for _, cb := range op.Callbacks {
+		if cb == nil || cb.Value == nil {
+			continue
+		}
+		for _, item := range cb.Value.Map() {
+			w.walkPathItem(item)
+		}
+	}
+}
+
+func (w *retainedSchemaRefWalker) walkPathItem(item *openapi3.PathItem) {
+	if item == nil {
+		return
+	}
+	if _, ok := w.seenItems[item]; ok {
+		return
+	}
+	w.seenItems[item] = struct{}{}
+	for _, ref := range item.Parameters {
+		w.walkParameter(ref)
+	}
+	for _, op := range item.Operations() {
+		w.walkOperation(op)
+	}
+}
+
+func (w *retainedSchemaRefWalker) walkParameter(ref *openapi3.ParameterRef) {
+	if ref == nil {
+		return
+	}
+	if ref.Value == nil {
+		if w.components != nil && w.firstVisit(ref.Ref) {
+			if name := componentRefName(ref.Ref, "#/components/parameters/"); name != "" {
+				if cr := w.components.Parameters[name]; cr != nil && cr != ref {
+					w.walkParameter(cr)
+				}
+			}
+		}
+		return
+	}
+	w.walkSchemaRef(ref.Value.Schema)
+	w.walkContent(ref.Value.Content)
+}
+
+func (w *retainedSchemaRefWalker) walkRequestBody(ref *openapi3.RequestBodyRef) {
+	if ref == nil {
+		return
+	}
+	if ref.Value == nil {
+		if w.components != nil && w.firstVisit(ref.Ref) {
+			if name := componentRefName(ref.Ref, "#/components/requestBodies/"); name != "" {
+				if cr := w.components.RequestBodies[name]; cr != nil && cr != ref {
+					w.walkRequestBody(cr)
+				}
+			}
+		}
+		return
+	}
+	w.walkContent(ref.Value.Content)
+}
+
+func (w *retainedSchemaRefWalker) walkResponse(ref *openapi3.ResponseRef) {
+	if ref == nil {
+		return
+	}
+	if ref.Value == nil {
+		if w.components != nil && w.firstVisit(ref.Ref) {
+			if name := componentRefName(ref.Ref, "#/components/responses/"); name != "" {
+				if cr := w.components.Responses[name]; cr != nil && cr != ref {
+					w.walkResponse(cr)
+				}
+			}
+		}
+		return
+	}
+	w.walkContent(ref.Value.Content)
+	for _, h := range ref.Value.Headers {
+		w.walkHeader(h)
+	}
+}
+
+func (w *retainedSchemaRefWalker) walkHeader(ref *openapi3.HeaderRef) {
+	if ref == nil {
+		return
+	}
+	if ref.Value == nil {
+		if w.components != nil && w.firstVisit(ref.Ref) {
+			if name := componentRefName(ref.Ref, "#/components/headers/"); name != "" {
+				if cr := w.components.Headers[name]; cr != nil && cr != ref {
+					w.walkHeader(cr)
+				}
+			}
+		}
+		return
+	}
+	w.walkSchemaRef(ref.Value.Schema)
+	w.walkContent(ref.Value.Content)
+}
+
+func (w *retainedSchemaRefWalker) walkContent(content openapi3.Content) {
+	for _, mt := range content {
+		if mt != nil {
+			w.walkSchemaRef(mt.Schema)
+		}
+	}
+}
+
+func (w *retainedSchemaRefWalker) walkSchemaRef(ref *openapi3.SchemaRef) {
+	if ref == nil {
+		return
+	}
+	if name := schemaNameFromRef(ref.Ref); name != "" {
+		w.markSchema(name)
+	}
+	w.walkSchema(ref.Value)
+}
+
+func (w *retainedSchemaRefWalker) markSchema(name string) {
+	if _, ok := w.used[name]; ok {
+		return
+	}
+	w.used[name] = struct{}{}
+	if sr, ok := w.schemas[name]; ok && sr != nil {
+		if n := schemaNameFromRef(sr.Ref); n != "" {
+			w.markSchema(n)
+		}
+		w.walkSchema(sr.Value)
+	}
+}
+
+func (w *retainedSchemaRefWalker) walkSchema(s *openapi3.Schema) {
+	if s == nil {
+		return
+	}
+	if _, ok := w.seen[s]; ok {
+		return
+	}
+	w.seen[s] = struct{}{}
+	w.walkSchemaRef(s.Items)
+	w.walkSchemaRef(s.Not)
+	w.walkSchemaRef(s.PropertyNames)
+	w.walkSchemaRef(s.Contains)
+	w.walkSchemaRef(s.If)
+	w.walkSchemaRef(s.Then)
+	w.walkSchemaRef(s.Else)
+	w.walkSchemaRef(s.AdditionalProperties.Schema)
+	w.walkSchemaRef(s.UnevaluatedItems.Schema)
+	w.walkSchemaRef(s.UnevaluatedProperties.Schema)
+	for _, refs := range []openapi3.SchemaRefs{s.AllOf, s.OneOf, s.AnyOf, s.PrefixItems} {
+		for _, ref := range refs {
+			w.walkSchemaRef(ref)
+		}
+	}
+	for _, mm := range []openapi3.Schemas{s.Properties, s.PatternProperties, s.DependentSchemas} {
+		for _, ref := range mm {
+			w.walkSchemaRef(ref)
+		}
+	}
+	if s.Discriminator != nil {
+		for _, ref := range s.Discriminator.Mapping {
+			if name := schemaNameFromRef(ref.Ref); name != "" {
+				w.markSchema(name)
+			}
+		}
+	}
 }

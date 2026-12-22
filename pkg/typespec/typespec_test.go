@@ -21,9 +21,65 @@ func TestMarshal_NilDoc(t *testing.T) {
 	require.Contains(t, err.Error(), "nil openapi document")
 }
 
+func TestMarshalWithStats_NilDoc(t *testing.T) {
+	t.Parallel()
+	_, stats, err := MarshalWithStats(nil)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "nil openapi document")
+	require.Equal(t, Stats{}, stats)
+}
+
+func TestMarshalWithStats_EmittedAndOmitted(t *testing.T) {
+	t.Parallel()
+	doc := &openapi3.T{
+		Info:  &openapi3.Info{Title: "API"},
+		Paths: openapi3.NewPaths(),
+	}
+	doc.Paths.Set("/x", &openapi3.PathItem{
+		Get:     &openapi3.Operation{OperationID: "getX", Responses: okResponse()},
+		Post:    &openapi3.Operation{OperationID: "postX", Responses: okResponse()},
+		Options: &openapi3.Operation{OperationID: "optionsX", Responses: okResponse()},
+		Trace:   &openapi3.Operation{OperationID: "traceX", Responses: okResponse()},
+	})
+	got, stats, err := MarshalWithStats(doc)
+	require.NoError(t, err)
+	require.Equal(t, 2, stats.EmittedOperations)
+	require.Equal(t, 2, stats.OmittedOperations)
+	text := string(got)
+	require.Contains(t, text, "@get op getX()")
+	require.Contains(t, text, "@post op postX()")
+	require.Contains(t, text, `omitted because @typespec/http has no verb decorator for OPTIONS`)
+	require.Contains(t, text, `omitted because @typespec/http has no verb decorator for TRACE`)
+	compileTSP(t, got)
+}
+
+func TestWriteDocumentWithStats(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "main.tsp")
+	doc := &openapi3.T{
+		Info:  &openapi3.Info{Title: "API"},
+		Paths: openapi3.NewPaths(),
+	}
+	doc.Paths.Set("/x", &openapi3.PathItem{
+		Get:   &openapi3.Operation{OperationID: "getX", Responses: okResponse()},
+		Trace: &openapi3.Operation{OperationID: "traceX", Responses: okResponse()},
+	})
+	stats, err := WriteDocumentWithStats(doc, path)
+	require.NoError(t, err)
+	require.Equal(t, 1, stats.EmittedOperations)
+	require.Equal(t, 1, stats.OmittedOperations)
+	raw, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Contains(t, string(raw), "@get op getX()")
+}
+
 func TestWriteDocument_NilDoc(t *testing.T) {
 	t.Parallel()
 	err := WriteDocument(nil, filepath.Join(t.TempDir(), "main.tsp"))
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "nil openapi document")
+	_, err = WriteDocumentWithStats(nil, filepath.Join(t.TempDir(), "main.tsp"))
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "nil openapi document")
 }
@@ -79,6 +135,19 @@ func TestMarshal_FromExtractedRoutes(t *testing.T) {
 	require.Contains(t, text, "@get")
 	require.Contains(t, text, "@route(")
 	require.Contains(t, text, "op ")
+}
+
+func TestMarshal_GoKitOneOfSuccessTypes(t *testing.T) {
+	src := filepath.Join("..", "extract", "testdata", "gokit", "basic")
+	doc, err := openapi.Generate([]string{src}, extract.Options{Engine: "auto"}, "")
+	require.NoError(t, err)
+	got, err := Marshal(doc)
+	require.NoError(t, err)
+	text := string(got)
+	require.Contains(t, text, "@route(\"/dual\")")
+	require.Contains(t, text, "AlphaResponse")
+	require.Contains(t, text, "BetaResponse")
+	require.Contains(t, text, "@body body: AlphaResponse | BetaResponse;")
 }
 
 func TestMarshal_ModelInterfaceCollision(t *testing.T) {

@@ -137,17 +137,40 @@ func (p *Program) recordStringInit(pkg *packages.Package, lhs ast.Expr, rhs ast.
 }
 
 func (p *Program) varInitAt(obj types.Object, at token.Pos) (ast.Expr, bool) {
+	return p.varInitAtSkipping(obj, at, nil)
+}
+
+func (p *Program) varInitAtExcluding(obj types.Object, at token.Pos, skip ast.Expr) (ast.Expr, bool) {
+	var skipSet map[ast.Expr]bool
+	if skip != nil {
+		skipSet = map[ast.Expr]bool{skip: true}
+	}
+	return p.varInitAtSkipping(obj, at, skipSet)
+}
+
+func (p *Program) varInitAtSkipping(obj types.Object, at token.Pos, skip map[ast.Expr]bool) (ast.Expr, bool) {
 	inits := p.varInits[obj]
 	if len(inits) == 0 {
 		return nil, false
 	}
+	skipped := func(e ast.Expr) bool {
+		return skip != nil && skip[e]
+	}
 	if !at.IsValid() {
-		return inits[len(inits)-1].expr, true
+		for i := len(inits) - 1; i >= 0; i-- {
+			if !skipped(inits[i].expr) {
+				return inits[i].expr, true
+			}
+		}
+		return nil, false
 	}
 	var best ast.Expr
 	found := false
 	bestPos := token.NoPos
 	for _, in := range inits {
+		if skipped(in.expr) {
+			continue
+		}
 		if in.pos < at && (!found || in.pos >= bestPos) {
 			best = in.expr
 			bestPos = in.pos
@@ -160,7 +183,11 @@ func (p *Program) varInitAt(obj types.Object, at token.Pos) (ast.Expr, bool) {
 	// Package variables are initialized before init() and main(), so a use
 	// that appears earlier in the file still sees the declaration value.
 	if isPackageLevel(obj) {
-		return inits[0].expr, true
+		for _, in := range inits {
+			if !skipped(in.expr) {
+				return in.expr, true
+			}
+		}
 	}
 	return nil, false
 }
