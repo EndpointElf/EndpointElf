@@ -92,8 +92,19 @@ func TestExtract_GoKitEndpointResponseTypes(t *testing.T) {
 	require.NotNil(t, mapped.Body)
 	mappedSch := resolveSchema(spec, mapped.Body.Schema)
 	require.NotNil(t, mappedSch)
-	require.True(t, hasProp(mappedSch, "item"))
-	require.True(t, hasProp(mappedSch, "error"))
+	require.False(t, hasProp(mappedSch, "item"), "encoder wraps the endpoint response; item must not appear at the root")
+	require.False(t, hasProp(mappedSch, "error"), "encoder wraps the endpoint response; error must not appear at the root")
+	if hasProp(mappedSch, "wrapped") {
+		wrapped := propSchema(mappedSch, "wrapped")
+		require.NotNil(t, wrapped)
+		wsch := resolveSchema(spec, wrapped)
+		require.NotNil(t, wsch)
+		require.True(t, hasProp(wsch, "item"))
+		require.True(t, hasProp(wsch, "error"))
+	} else {
+		require.Equal(t, "object", mappedSch.Type)
+		require.NotNil(t, mappedSch.Additional)
+	}
 
 	plain := responseByStatus(got["GET /plain"], http.StatusOK)
 	require.NotNil(t, plain)
@@ -127,8 +138,9 @@ func TestExtract_GoKitEndpointResponseTypes(t *testing.T) {
 	require.NotNil(t, dual)
 	require.NotNil(t, dual.Body)
 	require.NotNil(t, dual.Body.Schema)
-	require.Len(t, dual.Body.Schema.OneOf, 2)
-	dualNames := oneOfRefNames(dual.Body.Schema)
+	require.Empty(t, dual.Body.Schema.OneOf)
+	require.Len(t, dual.Body.Schema.AnyOf, 2)
+	dualNames := anyOfRefNames(dual.Body.Schema)
 	require.Contains(t, dualNames, "alphaResponse")
 	require.Contains(t, dualNames, "betaResponse")
 	require.Contains(t, spec.Schemas, "alphaResponse")
@@ -140,6 +152,108 @@ func TestExtract_GoKitEndpointResponseTypes(t *testing.T) {
 	bangSch := resolveSchema(spec, bang.Body.Schema)
 	require.NotNil(t, bangSch)
 	require.True(t, hasProp(bangSch, "ok"))
+
+	require.Contains(t, got, "GET /cycle")
+	cycle := responseByStatus(got["GET /cycle"], http.StatusOK)
+	require.NotNil(t, cycle)
+	if cycle.Body != nil && cycle.Body.Schema != nil {
+		cycleSch := resolveSchema(spec, cycle.Body.Schema)
+		require.NotNil(t, cycleSch)
+		require.False(t, hasProp(cycleSch, "item") && hasProp(cycleSch, "error"))
+	}
+
+	require.Contains(t, got, "GET /helperarg")
+	helper := responseByStatus(got["GET /helperarg"], http.StatusOK)
+	require.NotNil(t, helper)
+	require.NotNil(t, helper.Body)
+	helperSch := resolveSchema(spec, helper.Body.Schema)
+	require.NotNil(t, helperSch)
+	require.True(t, hasProp(helperSch, "item"))
+	require.True(t, hasProp(helperSch, "error"))
+
+	require.Contains(t, got, "GET /factorybranch")
+	branch := responseByStatus(got["GET /factorybranch"], http.StatusOK)
+	require.NotNil(t, branch)
+	require.NotNil(t, branch.Body)
+	require.NotNil(t, branch.Body.Schema)
+	branchNames := anyOfRefNames(branch.Body.Schema)
+	require.Contains(t, branchNames, "alphaResponse")
+	require.Contains(t, branchNames, "betaResponse")
+
+	assertAnyOfAlphaBeta(t, spec, got["GET /noterr"])
+	assertAnyOfAlphaBeta(t, spec, got["GET /nilreq"])
+	assertAnyOfAlphaBeta(t, spec, got["GET /errvar"])
+
+	require.Contains(t, got, "GET /sameshape")
+	same := responseByStatus(got["GET /sameshape"], http.StatusOK)
+	require.NotNil(t, same)
+	require.NotNil(t, same.Body)
+	require.NotNil(t, same.Body.Schema)
+	require.Empty(t, same.Body.Schema.AnyOf)
+	require.Empty(t, same.Body.Schema.OneOf)
+	sameSch := resolveSchema(spec, same.Body.Schema)
+	require.NotNil(t, sameSch)
+	require.True(t, hasProp(sameSch, "value"))
+
+	require.Contains(t, got, "GET /discard")
+	discard := responseByStatus(got["GET /discard"], http.StatusOK)
+	require.NotNil(t, discard)
+	require.NotNil(t, discard.Body)
+	require.Equal(t, "application/json", discard.Body.ContentType)
+	discardSch := resolveSchema(spec, discard.Body.Schema)
+	require.NotNil(t, discardSch)
+	require.NotEqual(t, "string", discardSch.Type)
+	require.True(t, hasProp(discardSch, "n"))
+
+	require.Contains(t, got, "GET /fieldcopy")
+	fieldcopy := responseByStatus(got["GET /fieldcopy"], http.StatusOK)
+	require.NotNil(t, fieldcopy)
+	require.NotNil(t, fieldcopy.Body)
+	fieldSch := resolveSchema(spec, fieldcopy.Body.Schema)
+	require.NotNil(t, fieldSch)
+	require.True(t, hasProp(fieldSch, "item"))
+	require.True(t, hasProp(fieldSch, "error"))
+
+	assertItemSchema(t, spec, got["GET /re-a"])
+	assertPtrSchema(t, spec, got["GET /re-b"])
+	assertItemSchema(t, spec, got["GET /hold-a"])
+	assertPtrSchema(t, spec, got["GET /hold-b"])
+	assertItemSchema(t, spec, got["GET /pkg-a"])
+	assertPtrSchema(t, spec, got["GET /pkg-b"])
+}
+
+func assertAnyOfAlphaBeta(t *testing.T, spec *extract.Spec, route extract.Route) {
+	t.Helper()
+	resp := responseByStatus(route, http.StatusOK)
+	require.NotNil(t, resp)
+	require.NotNil(t, resp.Body)
+	require.NotNil(t, resp.Body.Schema)
+	names := anyOfRefNames(resp.Body.Schema)
+	require.Contains(t, names, "alphaResponse")
+	require.Contains(t, names, "betaResponse")
+}
+
+func assertItemSchema(t *testing.T, spec *extract.Spec, route extract.Route) {
+	t.Helper()
+	resp := responseByStatus(route, http.StatusOK)
+	require.NotNil(t, resp)
+	require.NotNil(t, resp.Body)
+	sch := resolveSchema(spec, resp.Body.Schema)
+	require.NotNil(t, sch)
+	require.True(t, hasProp(sch, "item"))
+	require.True(t, hasProp(sch, "error"))
+	require.False(t, hasProp(sch, "id"))
+}
+
+func assertPtrSchema(t *testing.T, spec *extract.Spec, route extract.Route) {
+	t.Helper()
+	resp := responseByStatus(route, http.StatusOK)
+	require.NotNil(t, resp)
+	require.NotNil(t, resp.Body)
+	sch := resolveSchema(spec, resp.Body.Schema)
+	require.NotNil(t, sch)
+	require.True(t, hasProp(sch, "id"))
+	require.False(t, hasProp(sch, "item"))
 }
 
 func assertNoLeakedGoKitSchema(t *testing.T, spec *extract.Spec, route extract.Route) {
@@ -156,17 +270,29 @@ func assertNoLeakedGoKitSchema(t *testing.T, spec *extract.Spec, route extract.R
 	}
 }
 
-func oneOfRefNames(s *extract.Schema) []string {
+func anyOfRefNames(s *extract.Schema) []string {
 	if s == nil {
 		return nil
 	}
 	var names []string
-	for _, o := range s.OneOf {
+	for _, o := range s.AnyOf {
 		if o != nil && o.Ref != "" {
 			names = append(names, o.Ref)
 		}
 	}
 	return names
+}
+
+func propSchema(s *extract.Schema, name string) *extract.Schema {
+	if s == nil {
+		return nil
+	}
+	for _, p := range s.Properties {
+		if p.Name == name {
+			return p.Schema
+		}
+	}
+	return nil
 }
 
 func resolveSchema(spec *extract.Spec, s *extract.Schema) *extract.Schema {

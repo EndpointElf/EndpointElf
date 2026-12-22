@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"reflect"
 	"strings"
 
 	"github.com/go-kit/kit/endpoint"
@@ -44,6 +45,18 @@ func main() {
 	mux.Handle("GET /wrapped", wrap(http.HandlerFunc(noopHandler)))
 	mux.Handle("GET /dual", httptransport.NewServer(dualEndpoint, decodeNop, encodeJSON))
 	mux.Handle("GET /bang", httptransport.NewServer(bangEndpoint, decodeNop, encodeJSON))
+	mux.Handle("GET /cycle", httptransport.NewServer(cycleEndpoint, decodeNop, encodeJSON))
+	mux.Handle("GET /helperarg", mk(factoryEndpoint()))
+	mux.Handle("GET /factorybranch", factoryBranch("a"))
+	mux.Handle("GET /noterr", httptransport.NewServer(notErrEndpoint, decodeNop, encodeJSON))
+	mux.Handle("GET /nilreq", httptransport.NewServer(nilReqEndpoint, decodeNop, encodeJSON))
+	mux.Handle("GET /errvar", httptransport.NewServer(errVarEndpoint, decodeNop, encodeJSON))
+	mux.Handle("GET /sameshape", httptransport.NewServer(sameShapeEndpoint, decodeNop, encodeJSON))
+	mux.Handle("GET /discard", httptransport.NewServer(jsonReaderEndpoint, decodeNop, encodeDiscard))
+	mux.Handle("GET /fieldcopy", httptransport.NewServer(itemEndpoint, decodeNop, encodeFieldCopy))
+	registerReassign(mux)
+	registerHolders(mux)
+	registerPkg(mux)
 	mux.HandleFunc("GET /plain", plainHandler)
 
 	r := gorillamux.NewRouter()
@@ -79,6 +92,53 @@ func factoryWithSvc(_ svc) endpoint.Endpoint {
 
 func kitHandler() http.Handler {
 	return httptransport.NewServer(itemEndpoint, decodeNop, encodeJSON)
+}
+
+func mk(e endpoint.Endpoint) http.Handler {
+	return httptransport.NewServer(e, decodeNop, encodeJSON)
+}
+
+func factoryBranch(which string) http.Handler {
+	if which == "a" {
+		return httptransport.NewServer(alphaOnly, decodeNop, encodeJSON)
+	}
+	return httptransport.NewServer(betaOnly, decodeNop, encodeJSON)
+}
+
+func alphaOnly(_ context.Context, _ interface{}) (interface{}, error) {
+	return alphaResponse{A: 1}, nil
+}
+
+func betaOnly(_ context.Context, _ interface{}) (interface{}, error) {
+	return betaResponse{B: true}, nil
+}
+
+var pkgHandler http.Handler
+
+func registerPkg(mux *http.ServeMux) {
+	pkgHandler = httptransport.NewServer(itemEndpoint, decodeNop, encodeJSON)
+	mux.Handle("GET /pkg-a", pkgHandler)
+	pkgHandler = httptransport.NewServer(ptrEndpoint, decodeNop, encodeJSON)
+	mux.Handle("GET /pkg-b", pkgHandler)
+}
+
+func registerReassign(mux *http.ServeMux) {
+	h := httptransport.NewServer(itemEndpoint, decodeNop, encodeJSON)
+	mux.Handle("GET /re-a", h)
+	h = httptransport.NewServer(ptrEndpoint, decodeNop, encodeJSON)
+	mux.Handle("GET /re-b", h)
+}
+
+type holder struct {
+	H http.Handler
+}
+
+func registerHolders(mux *http.ServeMux) {
+	var a, b holder
+	a.H = httptransport.NewServer(itemEndpoint, decodeNop, encodeJSON)
+	b.H = httptransport.NewServer(ptrEndpoint, decodeNop, encodeJSON)
+	mux.Handle("GET /hold-a", a.H)
+	mux.Handle("GET /hold-b", b.H)
 }
 
 type leakedResponse struct {
@@ -118,6 +178,64 @@ func dualEndpoint(_ context.Context, request interface{}) (interface{}, error) {
 		return alphaResponse{A: 1}, nil
 	}
 	return betaResponse{B: true}, nil
+}
+
+func notErrEndpoint(_ context.Context, request interface{}) (interface{}, error) {
+	flag, _ := request.(bool)
+	if !flag {
+		return alphaResponse{A: 1}, nil
+	}
+	return betaResponse{B: true}, nil
+}
+
+func nilReqEndpoint(_ context.Context, request interface{}) (interface{}, error) {
+	if request != nil {
+		return alphaResponse{A: 1}, nil
+	}
+	return betaResponse{B: true}, nil
+}
+
+func errVarEndpoint(_ context.Context, request interface{}) (interface{}, error) {
+	var err error
+	flag, _ := request.(bool)
+	if flag {
+		return alphaResponse{A: 1}, err
+	}
+	return betaResponse{B: true}, nil
+}
+
+type sameA struct {
+	Value string `json:"value"`
+}
+
+type sameB struct {
+	Value string `json:"value"`
+}
+
+func sameShapeEndpoint(_ context.Context, request interface{}) (interface{}, error) {
+	flag, _ := request.(bool)
+	if flag {
+		return sameA{Value: "a"}, nil
+	}
+	return sameB{Value: "b"}, nil
+}
+
+func cycleEndpoint(_ context.Context, _ interface{}) (interface{}, error) {
+	var r any = itemResponse{Item: Item{Name: "c"}}
+	r = r
+	return r, nil
+}
+
+type jsonReader struct {
+	N int `json:"n"`
+}
+
+func (jsonReader) Read(p []byte) (int, error) {
+	return 0, io.EOF
+}
+
+func jsonReaderEndpoint(_ context.Context, _ interface{}) (interface{}, error) {
+	return jsonReader{N: 1}, nil
 }
 
 type okResponse struct {
@@ -177,6 +295,31 @@ func encodeText(_ context.Context, w http.ResponseWriter, response interface{}) 
 		return err
 	}
 	return nil
+}
+
+func encodeDiscard(_ context.Context, w http.ResponseWriter, response interface{}) error {
+	_, _ = io.Copy(io.Discard, strings.NewReader("noise"))
+	w.Header().Set("Content-Type", "application/json")
+	return json.NewEncoder(w).Encode(response)
+}
+
+func encodeFieldCopy(_ context.Context, w http.ResponseWriter, response interface{}) error {
+	v := reflect.ValueOf(response)
+	if v.Kind() == reflect.Ptr {
+		v = v.Elem()
+	}
+	out := make(map[string]interface{}, v.NumField())
+	for i := 0; i < v.NumField(); i++ {
+		name := v.Type().Field(i).Name
+		value := v.Field(i).Interface()
+		if err, ok := value.(error); ok {
+			out["error"] = err.Error()
+		} else {
+			out[name] = value
+		}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	return json.NewEncoder(w).Encode(out)
 }
 
 func plainHandler(w http.ResponseWriter, r *http.Request) {

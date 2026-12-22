@@ -11,11 +11,39 @@ import (
 )
 
 const pkgGoKitHTTP = "github.com/go-kit/kit/transport/http"
+const pkgErrors = "errors"
+const pkgReflect = "reflect"
 
 type goKitServer struct {
 	pkg      *packages.Package
 	endpoint ast.Expr
 	encoder  ast.Expr
+	bind     map[types.Object]exprBinding
+}
+
+type exprBinding struct {
+	pkg  *packages.Package
+	expr ast.Expr
+}
+
+type encoderWriteKind int
+
+const (
+	encodeUnknown encoderWriteKind = iota
+	encodeDirect
+	encodeWrapped
+)
+
+type encoderWrite struct {
+	kind encoderWriteKind
+	keys []string
+}
+
+type goKitOverlay struct {
+	sch      *Schema
+	ct       string
+	wrap     bool
+	wrapKeys []string
 }
 
 func isGoKitTransportHTTP(path string) bool {
@@ -23,33 +51,190 @@ func isGoKitTransportHTTP(path string) bool {
 }
 
 func (p *Program) applyGoKitEndpointResponses(pkg *packages.Package, expr ast.Expr, info *handlerInfo, schemas map[string]*Schema) {
-	srv, ok := p.findGoKitNewServer(pkg, expr, 0)
+	srvs := p.findGoKitNewServers(pkg, expr, 0, nil, nil)
+	if len(srvs) == 0 {
+		return
+	}
+	var overlays []goKitOverlay
+	for _, srv := range srvs {
+		ov, ok := p.goKitOverlayFor(srv, *info, schemas)
+		if !ok {
+			continue
+		}
+		overlays = append(overlays, ov)
+	}
+	if len(overlays) == 0 {
+		return
+	}
+	combined, ok := combineGoKitOverlays(overlays, schemas)
 	if !ok {
 		return
 	}
-	if !p.shouldApplyGoKitOverlay(srv.pkg, srv.encoder, *info) {
-		return
+	applyGoKitSuccessSchema(info, combined.sch, combined.ct)
+}
+
+func (p *Program) goKitOverlayFor(srv goKitServer, info handlerInfo, schemas map[string]*Schema) (goKitOverlay, bool) {
+	encPkg, encExpr := p.resolveBound(srv.pkg, srv.encoder, srv.bind, 0)
+	if !p.shouldApplyGoKitOverlay(encPkg, encExpr, info) {
+		return goKitOverlay{}, false
 	}
-	found := p.collectEndpointResponseTypes(srv.pkg, srv.endpoint)
+	epPkg, epExpr := p.resolveBound(srv.pkg, srv.endpoint, srv.bind, 0)
+	found := p.collectEndpointResponseTypes(epPkg, epExpr, srv.bind)
 	if len(found) == 0 {
-		return
+		return goKitOverlay{}, false
 	}
-	ct := goKitSuccessContentType(*info)
-	readerText := p.encoderCopiesReader(srv.pkg, srv.encoder) ||
+	ct := goKitSuccessContentType(info)
+	readerText := p.encoderCopiesReader(encPkg, encExpr, srv.bind) ||
 		strings.Contains(ct, "text/plain") ||
 		strings.Contains(ct, "octet-stream")
 	sch := p.schemaFromEndpointTypes(found, schemas, readerText)
 	if sch == nil {
-		return
+		return goKitOverlay{}, false
 	}
+	if readerText && isStringSchema(sch) {
+		if ct == "" {
+			ct = "text/plain"
+		}
+		return goKitOverlay{sch: sch, ct: ct}, true
+	}
+	write := p.analyzeEncoderWrite(encPkg, encExpr, srv.bind)
+	switch write.kind {
+	case encodeDirect:
+		if ct == "" {
+			ct = "application/json"
+		}
+		return goKitOverlay{sch: sch, ct: ct}, true
+	case encodeWrapped:
+		if ct == "" {
+			ct = "application/json"
+		}
+		return goKitOverlay{
+			sch:      wrapGoKitSchema(write.keys, sch),
+			ct:       ct,
+			wrap:     true,
+			wrapKeys: append([]string(nil), write.keys...),
+		}, true
+	case encodeUnknown:
+		return goKitOverlay{}, false
+	default:
+		return goKitOverlay{}, false
+	}
+}
+
+func combineGoKitOverlays(overlays []goKitOverlay, schemas map[string]*Schema) (goKitOverlay, bool) {
+	if len(overlays) == 0 {
+		return goKitOverlay{}, false
+	}
+	first := overlays[0]
+	var parts []*Schema
+	for _, ov := range overlays {
+		if ov.sch == nil {
+			return goKitOverlay{}, false
+		}
+		if ov.wrap != first.wrap {
+			return goKitOverlay{}, false
+		}
+		if ov.wrap && !stringSliceEqual(ov.wrapKeys, first.wrapKeys) {
+			return goKitOverlay{}, false
+		}
+		if goKitSchemaKind(ov.sch) != goKitSchemaKind(first.sch) {
+			return goKitOverlay{}, false
+		}
+		if overlayContentFamily(ov.ct) != overlayContentFamily(first.ct) {
+			return goKitOverlay{}, false
+		}
+		parts = append(parts, flattenSchemaParts(ov.sch)...)
+	}
+	sch := unionGoKitSchemas(parts, schemas)
+	if sch == nil {
+		return goKitOverlay{}, false
+	}
+	ct := first.ct
 	if ct == "" {
-		if readerText && sch.Type == "string" {
+		if isStringSchema(sch) {
 			ct = "text/plain"
 		} else {
 			ct = "application/json"
 		}
 	}
-	applyGoKitSuccessSchema(info, sch, ct)
+	return goKitOverlay{sch: sch, ct: ct, wrap: first.wrap, wrapKeys: first.wrapKeys}, true
+}
+
+func overlayContentFamily(ct string) string {
+	ct = normalizeContentType(ct)
+	if strings.Contains(ct, "text/plain") || strings.Contains(ct, "octet-stream") {
+		return "text"
+	}
+	return "json"
+}
+
+func goKitSchemaKind(s *Schema) string {
+	if isStringSchema(s) {
+		return "text"
+	}
+	return "json"
+}
+
+func isStringSchema(s *Schema) bool {
+	return s != nil && s.Type == "string" && s.Ref == "" && len(s.AnyOf) == 0 && len(s.OneOf) == 0
+}
+
+func flattenSchemaParts(s *Schema) []*Schema {
+	if s == nil {
+		return nil
+	}
+	if len(s.AnyOf) > 0 {
+		var out []*Schema
+		for _, p := range s.AnyOf {
+			out = append(out, flattenSchemaParts(p)...)
+		}
+		return out
+	}
+	if len(s.OneOf) > 0 {
+		var out []*Schema
+		for _, p := range s.OneOf {
+			out = append(out, flattenSchemaParts(p)...)
+		}
+		return out
+	}
+	return []*Schema{s}
+}
+
+func unionGoKitSchemas(parts []*Schema, schemas map[string]*Schema) *Schema {
+	parts = coalesceEquivalentSchemas(parts, schemas)
+	if len(parts) == 0 {
+		return nil
+	}
+	if len(parts) == 1 {
+		return parts[0]
+	}
+	return &Schema{AnyOf: parts}
+}
+
+func wrapGoKitSchema(keys []string, inner *Schema) *Schema {
+	if inner == nil {
+		return nil
+	}
+	if len(keys) == 0 {
+		return inner
+	}
+	props := make([]Prop, 0, len(keys))
+	for _, k := range keys {
+		props = append(props, Prop{Name: k, Schema: inner})
+	}
+	return &Schema{Type: "object", Properties: props}
+}
+
+func stringSliceEqual(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func (p *Program) shouldApplyGoKitOverlay(pkg *packages.Package, encoder ast.Expr, info handlerInfo) bool {
@@ -63,70 +248,95 @@ func (p *Program) shouldApplyGoKitOverlay(pkg *packages.Package, encoder ast.Exp
 	return goKitSuccessSchemaUntyped(info)
 }
 
-func (p *Program) findGoKitNewServer(pkg *packages.Package, expr ast.Expr, depth int) (goKitServer, bool) {
+func (p *Program) findGoKitNewServers(pkg *packages.Package, expr ast.Expr, depth int, bind map[types.Object]exprBinding, seen map[token.Pos]bool) []goKitServer {
 	if expr == nil || pkg == nil || depth > maxHandlerDepth {
-		return goKitServer{}, false
+		return nil
+	}
+	if seen == nil {
+		seen = map[token.Pos]bool{}
 	}
 	expr = unparen(expr)
 	switch e := expr.(type) {
 	case *ast.CallExpr:
 		if p.isGoKitNewServer(pkg, e) && len(e.Args) >= 3 {
-			return goKitServer{pkg: pkg, endpoint: e.Args[0], encoder: e.Args[2]}, true
+			if e.Pos().IsValid() && seen[e.Pos()] {
+				return nil
+			}
+			if e.Pos().IsValid() {
+				seen[e.Pos()] = true
+			}
+			return []goKitServer{{
+				pkg:      pkg,
+				endpoint: e.Args[0],
+				encoder:  e.Args[2],
+				bind:     bind,
+			}}
 		}
 		if p.isTypeConversion(pkg, e) && len(e.Args) == 1 {
-			return p.findGoKitNewServer(pkg, e.Args[0], depth+1)
+			return p.findGoKitNewServers(pkg, e.Args[0], depth+1, bind, seen)
 		}
-		return p.findGoKitNewServerFromCallReturns(pkg, e, depth+1)
+		return p.findGoKitNewServersFromCallReturns(pkg, e, depth+1, bind, seen)
 	case *ast.Ident:
 		if pkg.TypesInfo == nil {
-			return goKitServer{}, false
+			return nil
 		}
-		if init := p.findObjAssign(pkg, pkg.TypesInfo.ObjectOf(e)); init != nil {
-			return p.findGoKitNewServer(pkg, init, depth+1)
+		if init := p.findObjAssign(pkg, pkg.TypesInfo.ObjectOf(e), e); init != nil {
+			return p.findGoKitNewServers(pkg, init, depth+1, bind, seen)
 		}
 	case *ast.SelectorExpr:
 		if pkg.TypesInfo == nil {
-			return goKitServer{}, false
+			return nil
 		}
-		if init := p.findObjAssign(pkg, pkg.TypesInfo.ObjectOf(e.Sel)); init != nil {
-			return p.findGoKitNewServer(pkg, init, depth+1)
+		if init := p.findObjAssign(pkg, pkg.TypesInfo.ObjectOf(e.Sel), e); init != nil {
+			return p.findGoKitNewServers(pkg, init, depth+1, bind, seen)
 		}
 	case *ast.UnaryExpr:
-		return p.findGoKitNewServer(pkg, e.X, depth+1)
+		return p.findGoKitNewServers(pkg, e.X, depth+1, bind, seen)
 	}
-	return goKitServer{}, false
+	return nil
 }
 
-func (p *Program) findGoKitNewServerFromCallReturns(pkg *packages.Package, call *ast.CallExpr, depth int) (goKitServer, bool) {
+func (p *Program) findGoKitNewServersFromCallReturns(pkg *packages.Package, call *ast.CallExpr, depth int, bind map[types.Object]exprBinding, seen map[token.Pos]bool) []goKitServer {
+	nextBind := bind
+	if obj := p.objectOf(pkg, call.Fun); obj != nil {
+		if fn, ok := obj.(*types.Func); ok {
+			if sig, ok := fn.Type().(*types.Signature); ok {
+				nextBind = withExprBind(bind, pkg, sig.Params(), call.Args)
+			}
+		}
+	}
 	if lit, ok := unparen(call.Fun).(*ast.FuncLit); ok {
-		return p.findGoKitNewServerFromReturns(pkg, lit.Body, depth)
+		if ft := lit.Type; ft != nil && pkg.TypesInfo != nil {
+			if tv, ok := pkg.TypesInfo.Types[ft]; ok {
+				if sig, ok := tv.Type.(*types.Signature); ok {
+					nextBind = withExprBind(bind, pkg, sig.Params(), call.Args)
+				}
+			}
+		}
+		return p.findGoKitNewServersFromReturns(pkg, lit.Body, depth, nextBind, seen)
 	}
 	obj := p.objectOf(pkg, call.Fun)
 	if fn, ok := obj.(*types.Func); ok {
 		if pkg2, decl := p.findFuncDecl(fn); decl != nil {
-			return p.findGoKitNewServerFromReturns(pkg2, decl.Body, depth)
+			return p.findGoKitNewServersFromReturns(pkg2, decl.Body, depth, nextBind, seen)
 		}
 	}
 	if obj != nil {
-		if init := p.findObjAssign(pkg, obj); init != nil {
+		if init := p.findObjAssign(pkg, obj, call.Fun); init != nil {
 			if lit, ok := unparen(init).(*ast.FuncLit); ok {
-				return p.findGoKitNewServerFromReturns(pkg, lit.Body, depth)
+				return p.findGoKitNewServersFromReturns(pkg, lit.Body, depth, nextBind, seen)
 			}
 		}
 	}
-	return goKitServer{}, false
+	return nil
 }
 
-func (p *Program) findGoKitNewServerFromReturns(pkg *packages.Package, body *ast.BlockStmt, depth int) (goKitServer, bool) {
+func (p *Program) findGoKitNewServersFromReturns(pkg *packages.Package, body *ast.BlockStmt, depth int, bind map[types.Object]exprBinding, seen map[token.Pos]bool) []goKitServer {
 	if body == nil {
-		return goKitServer{}, false
+		return nil
 	}
-	var found goKitServer
-	ok := false
+	var found []goKitServer
 	ast.Inspect(body, func(n ast.Node) bool {
-		if ok {
-			return false
-		}
 		if _, isLit := n.(*ast.FuncLit); isLit {
 			return false
 		}
@@ -135,15 +345,60 @@ func (p *Program) findGoKitNewServerFromReturns(pkg *packages.Package, body *ast
 			return true
 		}
 		for _, r := range ret.Results {
-			if srv, hit := p.findGoKitNewServer(pkg, r, depth); hit {
-				found = srv
-				ok = true
-				return false
-			}
+			found = append(found, p.findGoKitNewServers(pkg, r, depth, bind, seen)...)
 		}
 		return true
 	})
-	return found, ok
+	return found
+}
+
+func withExprBind(bind map[types.Object]exprBinding, pkg *packages.Package, params *types.Tuple, args []ast.Expr) map[types.Object]exprBinding {
+	if params == nil || params.Len() == 0 || len(args) == 0 {
+		return bind
+	}
+	out := make(map[types.Object]exprBinding, len(bind)+params.Len())
+	for k, v := range bind {
+		out[k] = v
+	}
+	n := params.Len()
+	if len(args) < n {
+		n = len(args)
+	}
+	for i := 0; i < n; i++ {
+		param := params.At(i)
+		if param == nil || args[i] == nil {
+			continue
+		}
+		if _, exists := out[param]; exists {
+			continue
+		}
+		out[param] = exprBinding{pkg: pkg, expr: args[i]}
+	}
+	return out
+}
+
+func (p *Program) resolveBound(pkg *packages.Package, expr ast.Expr, bind map[types.Object]exprBinding, depth int) (*packages.Package, ast.Expr) {
+	if expr == nil || pkg == nil || depth > maxHandlerDepth {
+		return pkg, expr
+	}
+	expr = unparen(expr)
+	id, ok := expr.(*ast.Ident)
+	if !ok || pkg.TypesInfo == nil || len(bind) == 0 {
+		return pkg, expr
+	}
+	obj := pkg.TypesInfo.ObjectOf(id)
+	if obj == nil {
+		return pkg, expr
+	}
+	b, ok := bind[obj]
+	if !ok || b.expr == nil {
+		return pkg, expr
+	}
+	nextPkg := b.pkg
+	if nextPkg == nil {
+		nextPkg = pkg
+	}
+	return p.resolveBound(nextPkg, b.expr, bind, depth+1)
 }
 
 func (p *Program) isTypeConversion(pkg *packages.Package, call *ast.CallExpr) bool {
@@ -217,9 +472,9 @@ func isEmptyInterface(t types.Type) bool {
 	return ok && iface.Empty()
 }
 
-func (p *Program) collectEndpointResponseTypes(pkg *packages.Package, expr ast.Expr) []types.Type {
+func (p *Program) collectEndpointResponseTypes(pkg *packages.Package, expr ast.Expr, bind map[types.Object]exprBinding) []types.Type {
 	var success, errorPath []types.Type
-	for _, ep := range p.resolveEndpoint(pkg, expr, 0) {
+	for _, ep := range p.resolveEndpoint(pkg, expr, 0, bind) {
 		s, e := p.endpointResultTypes(ep)
 		success = append(success, s...)
 		errorPath = append(errorPath, e...)
@@ -257,10 +512,11 @@ func uniqueTypes(ts []types.Type) []types.Type {
 	return out
 }
 
-func (p *Program) resolveEndpoint(pkg *packages.Package, expr ast.Expr, depth int) []resolvedHandler {
+func (p *Program) resolveEndpoint(pkg *packages.Package, expr ast.Expr, depth int, bind map[types.Object]exprBinding) []resolvedHandler {
 	if expr == nil || pkg == nil || depth > maxHandlerDepth {
 		return nil
 	}
+	pkg, expr = p.resolveBound(pkg, expr, bind, 0)
 	expr = unparen(expr)
 	switch e := expr.(type) {
 	case *ast.FuncLit:
@@ -275,26 +531,26 @@ func (p *Program) resolveEndpoint(pkg *packages.Package, expr ast.Expr, depth in
 		if pkg.TypesInfo == nil {
 			return nil
 		}
-		return p.resolveEndpointObj(pkg, pkg.TypesInfo.ObjectOf(e), depth)
+		return p.resolveEndpointObj(pkg, pkg.TypesInfo.ObjectOf(e), e, depth, bind)
 	case *ast.SelectorExpr:
 		if pkg.TypesInfo != nil {
-			if hs := p.resolveEndpointObj(pkg, pkg.TypesInfo.ObjectOf(e.Sel), depth); len(hs) > 0 {
+			if hs := p.resolveEndpointObj(pkg, pkg.TypesInfo.ObjectOf(e.Sel), e, depth, bind); len(hs) > 0 {
 				return hs
 			}
 		}
 		if t := p.typeOf(pkg, e.X); t != nil {
 			if fn := lookupMethod(t, e.Sel.Name); fn != nil {
-				return p.resolveEndpointObj(pkg, fn, depth)
+				return p.resolveEndpointObj(pkg, fn, e, depth, bind)
 			}
 		}
 	case *ast.CallExpr:
 		if lit, ok := unparen(e.Fun).(*ast.FuncLit); ok {
-			return p.endpointsFromBody(pkg, lit.Body, depth+1)
+			return p.endpointsFromBody(pkg, lit.Body, depth+1, bind)
 		}
 		if obj := p.objectOf(pkg, e.Fun); obj != nil {
 			if fn, ok := obj.(*types.Func); ok {
 				if pkg2, decl := p.findFuncDecl(fn); decl != nil && decl.Body != nil {
-					if hs := p.endpointsFromBody(pkg2, decl.Body, depth+1); len(hs) > 0 {
+					if hs := p.endpointsFromBody(pkg2, decl.Body, depth+1, bind); len(hs) > 0 {
 						return hs
 					}
 					if isEndpointSignature(fn.Type()) {
@@ -308,8 +564,8 @@ func (p *Program) resolveEndpoint(pkg *packages.Package, expr ast.Expr, depth in
 					}
 				}
 			}
-			if init := p.findObjAssign(pkg, obj); init != nil {
-				if hs := p.resolveEndpoint(pkg, init, depth+1); len(hs) > 0 {
+			if init := p.findObjAssign(pkg, obj, e.Fun); init != nil {
+				if hs := p.resolveEndpoint(pkg, init, depth+1, bind); len(hs) > 0 {
 					return hs
 				}
 			}
@@ -318,9 +574,16 @@ func (p *Program) resolveEndpoint(pkg *packages.Package, expr ast.Expr, depth in
 	return nil
 }
 
-func (p *Program) resolveEndpointObj(pkg *packages.Package, obj types.Object, depth int) []resolvedHandler {
+func (p *Program) resolveEndpointObj(pkg *packages.Package, obj types.Object, use ast.Expr, depth int, bind map[types.Object]exprBinding) []resolvedHandler {
 	if obj == nil {
 		return nil
+	}
+	if b, ok := bind[obj]; ok && b.expr != nil {
+		nextPkg := b.pkg
+		if nextPkg == nil {
+			nextPkg = pkg
+		}
+		return p.resolveEndpoint(nextPkg, b.expr, depth+1, bind)
 	}
 	switch obj := obj.(type) {
 	case *types.Func:
@@ -328,7 +591,7 @@ func (p *Program) resolveEndpointObj(pkg *packages.Package, obj types.Object, de
 		if decl == nil {
 			return nil
 		}
-		if hs := p.endpointsFromBody(pkg2, decl.Body, depth+1); len(hs) > 0 && !isEndpointSignature(obj.Type()) {
+		if hs := p.endpointsFromBody(pkg2, decl.Body, depth+1, bind); len(hs) > 0 && !isEndpointSignature(obj.Type()) {
 			return hs
 		}
 		if isEndpointSignature(obj.Type()) {
@@ -340,18 +603,18 @@ func (p *Program) resolveEndpointObj(pkg *packages.Package, obj types.Object, de
 				name: decl.Name.Name,
 			}}
 		}
-		if hs := p.endpointsFromBody(pkg2, decl.Body, depth+1); len(hs) > 0 {
+		if hs := p.endpointsFromBody(pkg2, decl.Body, depth+1, bind); len(hs) > 0 {
 			return hs
 		}
 	case *types.Var:
-		if init := p.findObjAssign(pkg, obj); init != nil {
-			return p.resolveEndpoint(pkg, init, depth+1)
+		if init := p.findObjAssign(pkg, obj, use); init != nil {
+			return p.resolveEndpoint(pkg, init, depth+1, bind)
 		}
 	}
 	return nil
 }
 
-func (p *Program) endpointsFromBody(pkg *packages.Package, body *ast.BlockStmt, depth int) []resolvedHandler {
+func (p *Program) endpointsFromBody(pkg *packages.Package, body *ast.BlockStmt, depth int, bind map[types.Object]exprBinding) []resolvedHandler {
 	if body == nil {
 		return nil
 	}
@@ -365,7 +628,7 @@ func (p *Program) endpointsFromBody(pkg *packages.Package, body *ast.BlockStmt, 
 			return true
 		}
 		for _, r := range ret.Results {
-			out = append(out, p.resolveEndpoint(pkg, r, depth)...)
+			out = append(out, p.resolveEndpoint(pkg, r, depth, bind)...)
 		}
 		return true
 	})
@@ -376,13 +639,21 @@ func (p *Program) endpointResultTypes(ep resolvedHandler) (success, errorPath []
 	if ep.body == nil {
 		return nil, nil
 	}
-	p.walkEndpointStmts(ep.pkg, ep.body.List, false, &success, &errorPath)
+	okVars := map[types.Object]bool{}
+	p.walkEndpointStmts(ep.pkg, ep.body.List, false, &success, &errorPath, okVars)
 	return success, errorPath
 }
 
-func (p *Program) walkEndpointStmts(pkg *packages.Package, stmts []ast.Stmt, inErr bool, success, errorPath *[]types.Type) {
+func (p *Program) walkEndpointStmts(pkg *packages.Package, stmts []ast.Stmt, inErr bool, success, errorPath *[]types.Type, okVars map[types.Object]bool) {
+	if okVars == nil {
+		okVars = map[types.Object]bool{}
+	}
 	for _, stmt := range stmts {
 		switch s := stmt.(type) {
+		case *ast.AssignStmt:
+			p.recordCommaOk(pkg, s, okVars)
+		case *ast.DeclStmt:
+			p.recordCommaOkDecl(pkg, s, okVars)
 		case *ast.ReturnStmt:
 			t, errNonNil := p.responseTypeFromReturn(pkg, s)
 			if t == nil {
@@ -394,7 +665,11 @@ func (p *Program) walkEndpointStmts(pkg *packages.Package, stmts []ast.Stmt, inE
 				*success = append(*success, t)
 			}
 		case *ast.IfStmt:
-			kind := condErrorKind(s.Cond)
+			branchOk := copyOkVars(okVars)
+			if s.Init != nil {
+				p.walkEndpointStmts(pkg, []ast.Stmt{s.Init}, inErr, success, errorPath, branchOk)
+			}
+			kind := p.condErrorKind(pkg, s.Cond, branchOk)
 			bodyErr, elseErr := inErr, inErr
 			if !inErr {
 				if kind > 0 {
@@ -404,33 +679,33 @@ func (p *Program) walkEndpointStmts(pkg *packages.Package, stmts []ast.Stmt, inE
 				}
 			}
 			if s.Body != nil {
-				p.walkEndpointStmts(pkg, s.Body.List, bodyErr, success, errorPath)
+				p.walkEndpointStmts(pkg, s.Body.List, bodyErr, success, errorPath, copyOkVars(branchOk))
 			}
 			switch el := s.Else.(type) {
 			case *ast.BlockStmt:
-				p.walkEndpointStmts(pkg, el.List, elseErr, success, errorPath)
+				p.walkEndpointStmts(pkg, el.List, elseErr, success, errorPath, copyOkVars(branchOk))
 			case *ast.IfStmt:
-				p.walkEndpointStmts(pkg, []ast.Stmt{el}, elseErr, success, errorPath)
+				p.walkEndpointStmts(pkg, []ast.Stmt{el}, elseErr, success, errorPath, copyOkVars(branchOk))
 			}
 		case *ast.BlockStmt:
-			p.walkEndpointStmts(pkg, s.List, inErr, success, errorPath)
+			p.walkEndpointStmts(pkg, s.List, inErr, success, errorPath, okVars)
 		case *ast.ForStmt:
 			if s.Body != nil {
-				p.walkEndpointStmts(pkg, s.Body.List, inErr, success, errorPath)
+				p.walkEndpointStmts(pkg, s.Body.List, inErr, success, errorPath, okVars)
 			}
 		case *ast.RangeStmt:
 			if s.Body != nil {
-				p.walkEndpointStmts(pkg, s.Body.List, inErr, success, errorPath)
+				p.walkEndpointStmts(pkg, s.Body.List, inErr, success, errorPath, okVars)
 			}
 		case *ast.SwitchStmt:
-			p.walkEndpointSwitch(pkg, s.Body, inErr, success, errorPath)
+			p.walkEndpointSwitch(pkg, s.Body, inErr, success, errorPath, okVars)
 		case *ast.TypeSwitchStmt:
-			p.walkEndpointSwitch(pkg, s.Body, inErr, success, errorPath)
+			p.walkEndpointSwitch(pkg, s.Body, inErr, success, errorPath, okVars)
 		}
 	}
 }
 
-func (p *Program) walkEndpointSwitch(pkg *packages.Package, body *ast.BlockStmt, inErr bool, success, errorPath *[]types.Type) {
+func (p *Program) walkEndpointSwitch(pkg *packages.Package, body *ast.BlockStmt, inErr bool, success, errorPath *[]types.Type, okVars map[types.Object]bool) {
 	if body == nil {
 		return
 	}
@@ -439,32 +714,113 @@ func (p *Program) walkEndpointSwitch(pkg *packages.Package, body *ast.BlockStmt,
 		if !ok {
 			continue
 		}
-		p.walkEndpointStmts(pkg, cc.Body, inErr, success, errorPath)
+		p.walkEndpointStmts(pkg, cc.Body, inErr, success, errorPath, copyOkVars(okVars))
 	}
 }
 
+func copyOkVars(m map[types.Object]bool) map[types.Object]bool {
+	out := make(map[types.Object]bool, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
+}
+
+func (p *Program) recordCommaOk(pkg *packages.Package, s *ast.AssignStmt, okVars map[types.Object]bool) {
+	if s == nil || pkg == nil || pkg.TypesInfo == nil || len(s.Lhs) != 2 || len(s.Rhs) != 1 {
+		return
+	}
+	if !isCommaOkRHS(s.Rhs[0]) {
+		return
+	}
+	id, ok := unparen(s.Lhs[1]).(*ast.Ident)
+	if !ok || id.Name == "_" {
+		return
+	}
+	obj := pkg.TypesInfo.ObjectOf(id)
+	if obj != nil {
+		okVars[obj] = true
+	}
+}
+
+func (p *Program) recordCommaOkDecl(pkg *packages.Package, s *ast.DeclStmt, okVars map[types.Object]bool) {
+	if s == nil {
+		return
+	}
+	gd, ok := s.Decl.(*ast.GenDecl)
+	if !ok {
+		return
+	}
+	for _, spec := range gd.Specs {
+		vs, ok := spec.(*ast.ValueSpec)
+		if !ok || len(vs.Names) != 2 || len(vs.Values) != 1 {
+			continue
+		}
+		if !isCommaOkRHS(vs.Values[0]) {
+			continue
+		}
+		id := vs.Names[1]
+		if id == nil || id.Name == "_" || pkg == nil || pkg.TypesInfo == nil {
+			continue
+		}
+		obj := pkg.TypesInfo.ObjectOf(id)
+		if obj != nil {
+			okVars[obj] = true
+		}
+	}
+}
+
+func isCommaOkRHS(expr ast.Expr) bool {
+	expr = unparen(expr)
+	switch e := expr.(type) {
+	case *ast.TypeAssertExpr:
+		return true
+	case *ast.IndexExpr, *ast.IndexListExpr:
+		return true
+	case *ast.UnaryExpr:
+		return e.Op == token.ARROW
+	}
+	return false
+}
+
 // condErrorKind reports whether expr is an error-path condition.
-// 1 = error path (err != nil, !ok), -1 = success path (err == nil), 0 = unknown.
-func condErrorKind(expr ast.Expr) int {
+// 1 = error path (err != nil, !ok from comma-ok), -1 = success path (err == nil), 0 = unknown.
+func (p *Program) condErrorKind(pkg *packages.Package, expr ast.Expr, okVars map[types.Object]bool) int {
 	expr = unparen(expr)
 	switch e := expr.(type) {
 	case *ast.UnaryExpr:
 		if e.Op == token.NOT {
-			// !ok from a comma-ok check. Do not treat !strings.Contains(...) as an error path.
-			if _, ok := unparen(e.X).(*ast.Ident); ok {
-				return 1
+			id, ok := unparen(e.X).(*ast.Ident)
+			if !ok {
+				return 0
 			}
+			if pkg != nil && pkg.TypesInfo != nil {
+				if obj := pkg.TypesInfo.ObjectOf(id); obj != nil && okVars[obj] {
+					return 1
+				}
+			}
+			return 0
 		}
 	case *ast.BinaryExpr:
 		if e.Op != token.NEQ && e.Op != token.EQL {
 			return 0
 		}
-		if isNilExpr(e.X) || isNilExpr(e.Y) {
-			if e.Op == token.NEQ {
-				return 1
-			}
-			return -1
+		var other ast.Expr
+		switch {
+		case isNilExpr(e.X):
+			other = e.Y
+		case isNilExpr(e.Y):
+			other = e.X
+		default:
+			return 0
 		}
+		if !isErrorType(p.typeOf(pkg, other)) {
+			return 0
+		}
+		if e.Op == token.NEQ {
+			return 1
+		}
+		return -1
 	}
 	return 0
 }
@@ -481,14 +837,46 @@ func (p *Program) responseTypeFromReturn(pkg *packages.Package, ret *ast.ReturnS
 	}
 	errNonNil := false
 	if len(ret.Results) >= 2 {
-		errNonNil = !isNilExpr(ret.Results[1])
+		errNonNil = p.errorExprNonNil(pkg, ret.Results[1])
 	}
 	t := p.concreteTypeOf(pkg, ret.Results[0])
 	return t, errNonNil
 }
 
-func (p *Program) concreteTypeOf(pkg *packages.Package, expr ast.Expr) types.Type {
+func (p *Program) errorExprNonNil(pkg *packages.Package, expr ast.Expr) bool {
 	if expr == nil {
+		return false
+	}
+	expr = unparen(expr)
+	if isNilExpr(expr) {
+		return false
+	}
+	switch e := expr.(type) {
+	case *ast.CallExpr:
+		sc := p.resolveCall(pkg, e)
+		switch sc.Name {
+		case "New", "Errorf":
+			if sc.PkgPath == pkgErrors || sc.PkgPath == pkgFmt || strings.HasSuffix(sc.PkgPath, "/errors") {
+				return true
+			}
+		}
+		return false
+	case *ast.UnaryExpr:
+		if e.Op == token.AND {
+			return p.errorExprNonNil(pkg, e.X)
+		}
+	case *ast.CompositeLit:
+		return isErrorType(p.typeOf(pkg, e))
+	}
+	return false
+}
+
+func (p *Program) concreteTypeOf(pkg *packages.Package, expr ast.Expr) types.Type {
+	return p.concreteTypeOfVisited(pkg, expr, make(map[types.Object]bool), 0)
+}
+
+func (p *Program) concreteTypeOfVisited(pkg *packages.Package, expr ast.Expr, visited map[types.Object]bool, depth int) types.Type {
+	if expr == nil || depth > maxHandlerDepth*4 {
 		return nil
 	}
 	expr = unparen(expr)
@@ -498,7 +886,7 @@ func (p *Program) concreteTypeOf(pkg *packages.Package, expr ast.Expr) types.Typ
 	switch e := expr.(type) {
 	case *ast.UnaryExpr:
 		if e.Op == token.AND {
-			if t := p.concreteTypeOf(pkg, e.X); t != nil {
+			if t := p.concreteTypeOfVisited(pkg, e.X, visited, depth+1); t != nil {
 				return t
 			}
 		}
@@ -517,15 +905,19 @@ func (p *Program) concreteTypeOf(pkg *packages.Package, expr ast.Expr) types.Typ
 		return t
 	}
 	ident, ok := expr.(*ast.Ident)
-	if !ok || pkg.TypesInfo == nil {
+	if !ok || pkg == nil || pkg.TypesInfo == nil {
 		return nil
 	}
 	obj := pkg.TypesInfo.ObjectOf(ident)
 	if obj == nil {
 		return nil
 	}
-	if init := p.findObjAssign(pkg, obj); init != nil {
-		if ct := p.concreteTypeOf(pkg, init); isConcreteResponseType(ct) {
+	if visited[obj] {
+		return nil
+	}
+	visited[obj] = true
+	if init := p.findObjAssign(pkg, obj, ident); init != nil {
+		if ct := p.concreteTypeOfVisited(pkg, init, visited, depth+1); isConcreteResponseType(ct) {
 			return ct
 		}
 	}
@@ -570,13 +962,142 @@ func (p *Program) schemaFromEndpointTypes(ts []types.Type, schemas map[string]*S
 			parts = append(parts, s)
 		}
 	}
-	if len(parts) == 0 {
-		return nil
+	return unionGoKitSchemas(parts, schemas)
+}
+
+func coalesceEquivalentSchemas(parts []*Schema, schemas map[string]*Schema) []*Schema {
+	var out []*Schema
+	for _, s := range parts {
+		if s == nil {
+			continue
+		}
+		dup := false
+		for _, existing := range out {
+			if schemasStructurallyEqual(existing, s, schemas, nil) {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			out = append(out, s)
+		}
 	}
-	if len(parts) == 1 {
-		return parts[0]
+	return out
+}
+
+func schemasStructurallyEqual(a, b *Schema, components map[string]*Schema, seen map[string]bool) bool {
+	if a == nil && b == nil {
+		return true
 	}
-	return &Schema{OneOf: parts}
+	if a == nil || b == nil {
+		return false
+	}
+	if seen == nil {
+		seen = map[string]bool{}
+	}
+	if a.Ref != "" || b.Ref != "" {
+		key := a.Ref + "\x00" + b.Ref
+		if seen[key] {
+			return true
+		}
+		seen[key] = true
+		ar, br := a, b
+		if a.Ref != "" {
+			if resolved := components[a.Ref]; resolved != nil {
+				cp := *resolved
+				cp.Ref = ""
+				ar = &cp
+			} else if b.Ref != a.Ref {
+				return false
+			}
+		}
+		if b.Ref != "" {
+			if resolved := components[b.Ref]; resolved != nil {
+				cp := *resolved
+				cp.Ref = ""
+				br = &cp
+			} else if a.Ref != b.Ref {
+				return false
+			}
+		}
+		if a.Ref != "" && b.Ref != "" && a.Ref == b.Ref {
+			return true
+		}
+		return schemasStructurallyEqual(ar, br, components, seen)
+	}
+	if a.Type != b.Type || a.Format != b.Format || a.Nullable != b.Nullable || a.Pattern != b.Pattern {
+		return false
+	}
+	if !stringSliceSetEqual(a.Required, b.Required) {
+		return false
+	}
+	if !schemasStructurallyEqual(a.Items, b.Items, components, seen) {
+		return false
+	}
+	if !schemasStructurallyEqual(a.Additional, b.Additional, components, seen) {
+		return false
+	}
+	if len(a.Properties) != len(b.Properties) {
+		return false
+	}
+	byName := make(map[string]*Schema, len(b.Properties))
+	for _, p := range b.Properties {
+		byName[p.Name] = p.Schema
+	}
+	for _, p := range a.Properties {
+		other, ok := byName[p.Name]
+		if !ok || !schemasStructurallyEqual(p.Schema, other, components, seen) {
+			return false
+		}
+	}
+	if !schemaListEqual(a.AnyOf, b.AnyOf, components, seen) {
+		return false
+	}
+	if !schemaListEqual(a.OneOf, b.OneOf, components, seen) {
+		return false
+	}
+	return true
+}
+
+func schemaListEqual(a, b []*Schema, components map[string]*Schema, seen map[string]bool) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	used := make([]bool, len(b))
+	for _, x := range a {
+		matched := false
+		for i, y := range b {
+			if used[i] {
+				continue
+			}
+			if schemasStructurallyEqual(x, y, components, seen) {
+				used[i] = true
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	return true
+}
+
+func stringSliceSetEqual(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	seen := make(map[string]int, len(a))
+	for _, s := range a {
+		seen[s]++
+	}
+	for _, s := range b {
+		seen[s]--
+		if seen[s] < 0 {
+			return false
+		}
+	}
+	return true
 }
 
 func implementsIOReader(t types.Type) bool {
@@ -619,9 +1140,14 @@ func isIOReaderType(t types.Type) bool {
 	return named.Obj().Name() == "Reader" && typePkgPath(t) == pkgIO
 }
 
-func (p *Program) encoderCopiesReader(pkg *packages.Package, encoder ast.Expr) bool {
+func (p *Program) encoderCopiesReader(pkg *packages.Package, encoder ast.Expr, bind map[types.Object]exprBinding) bool {
+	pkg, encoder = p.resolveBound(pkg, encoder, bind, 0)
 	for _, h := range p.resolveHandler(pkg, encoder, 0) {
 		if h.body == nil {
+			continue
+		}
+		writer, response := encoderFuncParams(h)
+		if writer == nil || response == nil {
 			continue
 		}
 		found := false
@@ -631,7 +1157,13 @@ func (p *Program) encoderCopiesReader(pkg *packages.Package, encoder ast.Expr) b
 				return true
 			}
 			sc := p.resolveCall(h.pkg, call)
-			if sc.Name == "Copy" && (sc.PkgPath == pkgIO || sc.PkgPath == "") {
+			if sc.Name != "Copy" || (sc.PkgPath != pkgIO && sc.PkgPath != "") {
+				return true
+			}
+			if len(call.Args) < 2 {
+				return true
+			}
+			if p.exprRefersTo(h.pkg, call.Args[0], writer, nil) && p.exprRefersTo(h.pkg, call.Args[1], response, nil) {
 				found = true
 				return false
 			}
@@ -642,6 +1174,356 @@ func (p *Program) encoderCopiesReader(pkg *packages.Package, encoder ast.Expr) b
 		}
 	}
 	return false
+}
+
+func encoderFuncParams(h resolvedHandler) (writer, response types.Object) {
+	params := funcParamFields(h.fn)
+	if params == nil {
+		return nil, nil
+	}
+	names := namedFieldIdents(params)
+	if len(names) < 3 || h.pkg == nil || h.pkg.TypesInfo == nil {
+		return nil, nil
+	}
+	writer = h.pkg.TypesInfo.Defs[names[1]]
+	if writer == nil {
+		writer = h.pkg.TypesInfo.ObjectOf(names[1])
+	}
+	response = h.pkg.TypesInfo.Defs[names[2]]
+	if response == nil {
+		response = h.pkg.TypesInfo.ObjectOf(names[2])
+	}
+	return writer, response
+}
+
+func funcParamFields(fn ast.Node) *ast.FieldList {
+	switch n := fn.(type) {
+	case *ast.FuncLit:
+		if n.Type != nil {
+			return n.Type.Params
+		}
+	case *ast.FuncDecl:
+		if n.Type != nil {
+			return n.Type.Params
+		}
+	}
+	return nil
+}
+
+func namedFieldIdents(fl *ast.FieldList) []*ast.Ident {
+	if fl == nil {
+		return nil
+	}
+	var out []*ast.Ident
+	for _, field := range fl.List {
+		if len(field.Names) == 0 {
+			out = append(out, nil)
+			continue
+		}
+		out = append(out, field.Names...)
+	}
+	return out
+}
+
+func (p *Program) exprRefersTo(pkg *packages.Package, expr ast.Expr, target types.Object, visited map[types.Object]bool) bool {
+	if expr == nil || target == nil || pkg == nil || pkg.TypesInfo == nil {
+		return false
+	}
+	expr = unparen(expr)
+	switch e := expr.(type) {
+	case *ast.Ident:
+		obj := pkg.TypesInfo.ObjectOf(e)
+		if obj == nil {
+			return false
+		}
+		if obj == target {
+			return true
+		}
+		if visited[obj] {
+			return false
+		}
+		if visited == nil {
+			visited = map[types.Object]bool{}
+		}
+		visited[obj] = true
+		if init := p.findObjAssign(pkg, obj, e); init != nil {
+			return p.exprRefersTo(pkg, init, target, visited)
+		}
+	case *ast.TypeAssertExpr:
+		return p.exprRefersTo(pkg, e.X, target, visited)
+	case *ast.CallExpr:
+		if p.isTypeConversion(pkg, e) && len(e.Args) == 1 {
+			return p.exprRefersTo(pkg, e.Args[0], target, visited)
+		}
+	case *ast.UnaryExpr:
+		return p.exprRefersTo(pkg, e.X, target, visited)
+	case *ast.ParenExpr:
+		return p.exprRefersTo(pkg, e.X, target, visited)
+	}
+	return false
+}
+
+func (p *Program) analyzeEncoderWrite(pkg *packages.Package, encoder ast.Expr, bind map[types.Object]exprBinding) encoderWrite {
+	pkg, encoder = p.resolveBound(pkg, encoder, bind, 0)
+	var writes []encoderWrite
+	for _, h := range p.resolveHandler(pkg, encoder, 0) {
+		_, response := encoderFuncParams(h)
+		if response == nil {
+			continue
+		}
+		writes = append(writes, p.analyzeEncoderBody(h.pkg, h.body, h.fn, response, 0)...)
+	}
+	return mergeEncoderWrites(writes)
+}
+
+func (p *Program) analyzeEncoderBody(pkg *packages.Package, body *ast.BlockStmt, fn ast.Node, response types.Object, depth int) []encoderWrite {
+	if body == nil || response == nil || depth > maxHandlerDepth {
+		return nil
+	}
+	var writes []encoderWrite
+	ast.Inspect(body, func(n ast.Node) bool {
+		if _, isLit := n.(*ast.FuncLit); isLit && n != fn {
+			return false
+		}
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		if w, hit := p.jsonEncodeWrite(pkg, body, call, response); hit {
+			writes = append(writes, w)
+			return true
+		}
+		if fnObj := p.objectOf(pkg, call.Fun); fnObj != nil {
+			if callee, ok := fnObj.(*types.Func); ok {
+				if pkg2, decl := p.findFuncDecl(callee); decl != nil && decl.Body != nil && decl != fn {
+					if next := p.responseArgParam(pkg, call, callee, response); next != nil {
+						writes = append(writes, p.analyzeEncoderBody(pkg2, decl.Body, decl, next, depth+1)...)
+					}
+				}
+			}
+		}
+		return true
+	})
+	return writes
+}
+
+func (p *Program) responseArgParam(pkg *packages.Package, call *ast.CallExpr, fn *types.Func, response types.Object) types.Object {
+	if call == nil || fn == nil || response == nil {
+		return nil
+	}
+	sig, ok := fn.Type().(*types.Signature)
+	if !ok {
+		return nil
+	}
+	for i, arg := range call.Args {
+		if i >= sig.Params().Len() {
+			break
+		}
+		if p.exprRefersTo(pkg, arg, response, nil) {
+			return sig.Params().At(i)
+		}
+	}
+	return nil
+}
+
+func (p *Program) jsonEncodeWrite(pkg *packages.Package, body *ast.BlockStmt, call *ast.CallExpr, response types.Object) (encoderWrite, bool) {
+	if !p.isJSONEncodeCall(pkg, call) || len(call.Args) == 0 {
+		return encoderWrite{}, false
+	}
+	arg := call.Args[0]
+	if p.exprRefersTo(pkg, arg, response, nil) {
+		return encoderWrite{kind: encodeDirect}, true
+	}
+	mapObj := p.identObject(pkg, arg)
+	if mapObj == nil {
+		return encoderWrite{}, false
+	}
+	keys := p.mapWrapKeys(pkg, body, mapObj, response)
+	fieldCopy := p.mapIsReflectFieldCopy(pkg, body, response)
+	switch {
+	case len(keys) > 0 && !fieldCopy:
+		return encoderWrite{kind: encodeWrapped, keys: keys}, true
+	case fieldCopy && len(keys) == 0:
+		return encoderWrite{kind: encodeDirect}, true
+	case len(keys) > 0 && fieldCopy:
+		return encoderWrite{kind: encodeUnknown}, true
+	default:
+		return encoderWrite{kind: encodeUnknown}, true
+	}
+}
+
+func (p *Program) isJSONEncodeCall(pkg *packages.Package, call *ast.CallExpr) bool {
+	sc := p.resolveCall(pkg, call)
+	if sc.Name != "Encode" && sc.Name != "Marshal" {
+		return false
+	}
+	if sc.PkgPath == pkgEncodingJSON {
+		return true
+	}
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok {
+		return false
+	}
+	if p.isPkgName(pkg, sel.X, pkgEncodingJSON) {
+		return true
+	}
+	if inner, ok := sel.X.(*ast.CallExpr); ok {
+		innerSC := p.resolveCall(pkg, inner)
+		if innerSC.Name == "NewEncoder" && innerSC.PkgPath == pkgEncodingJSON {
+			return true
+		}
+	}
+	if t := p.typeOf(pkg, sel.X); t != nil && typePkgPath(t) == pkgEncodingJSON && typeName(t) == "Encoder" {
+		return true
+	}
+	return false
+}
+
+func (p *Program) identObject(pkg *packages.Package, expr ast.Expr) types.Object {
+	if pkg == nil || pkg.TypesInfo == nil {
+		return nil
+	}
+	id, ok := unparen(expr).(*ast.Ident)
+	if !ok {
+		return nil
+	}
+	return pkg.TypesInfo.ObjectOf(id)
+}
+
+func (p *Program) mapWrapKeys(pkg *packages.Package, body *ast.BlockStmt, mapObj types.Object, response types.Object) []string {
+	if body == nil || mapObj == nil || response == nil {
+		return nil
+	}
+	var keys []string
+	seen := map[string]bool{}
+	ast.Inspect(body, func(n ast.Node) bool {
+		switch s := n.(type) {
+		case *ast.AssignStmt:
+			for i, lhs := range s.Lhs {
+				idx, ok := unparen(lhs).(*ast.IndexExpr)
+				if !ok || i >= len(s.Rhs) {
+					continue
+				}
+				if p.identObject(pkg, idx.X) != mapObj {
+					continue
+				}
+				if !p.exprRefersTo(pkg, s.Rhs[i], response, nil) {
+					continue
+				}
+				key, ok := p.stringValue(pkg, idx.Index)
+				if !ok || seen[key] {
+					continue
+				}
+				seen[key] = true
+				keys = append(keys, key)
+			}
+		case *ast.CompositeLit:
+			if !p.compositeAssignsMap(pkg, body, s, mapObj) {
+				return true
+			}
+			for _, elt := range s.Elts {
+				kv, ok := elt.(*ast.KeyValueExpr)
+				if !ok {
+					continue
+				}
+				if !p.exprRefersTo(pkg, kv.Value, response, nil) {
+					continue
+				}
+				key, ok := p.stringValue(pkg, kv.Key)
+				if !ok || seen[key] {
+					continue
+				}
+				seen[key] = true
+				keys = append(keys, key)
+			}
+		}
+		return true
+	})
+	return keys
+}
+
+func (p *Program) compositeAssignsMap(pkg *packages.Package, body *ast.BlockStmt, lit *ast.CompositeLit, mapObj types.Object) bool {
+	if body == nil || lit == nil || mapObj == nil || pkg == nil || pkg.TypesInfo == nil {
+		return false
+	}
+	found := false
+	ast.Inspect(body, func(n ast.Node) bool {
+		switch s := n.(type) {
+		case *ast.AssignStmt:
+			for i, rhs := range s.Rhs {
+				if unparen(rhs) != lit || i >= len(s.Lhs) {
+					continue
+				}
+				if p.identObject(pkg, s.Lhs[i]) == mapObj {
+					found = true
+					return false
+				}
+			}
+		case *ast.ValueSpec:
+			for i, val := range s.Values {
+				if unparen(val) != lit || i >= len(s.Names) {
+					continue
+				}
+				if pkg.TypesInfo.Defs[s.Names[i]] == mapObj || pkg.TypesInfo.ObjectOf(s.Names[i]) == mapObj {
+					found = true
+					return false
+				}
+			}
+		}
+		return true
+	})
+	return found
+}
+
+func (p *Program) mapIsReflectFieldCopy(pkg *packages.Package, body *ast.BlockStmt, response types.Object) bool {
+	if body == nil || response == nil {
+		return false
+	}
+	found := false
+	ast.Inspect(body, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		sc := p.resolveCall(pkg, call)
+		if (sc.Name != "ValueOf" && sc.Name != "TypeOf") || sc.PkgPath != pkgReflect {
+			return true
+		}
+		if len(call.Args) == 0 {
+			return true
+		}
+		if p.exprRefersTo(pkg, call.Args[0], response, nil) {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+func mergeEncoderWrites(writes []encoderWrite) encoderWrite {
+	var out encoderWrite
+	started := false
+	for _, w := range writes {
+		if w.kind == encodeUnknown {
+			return encoderWrite{kind: encodeUnknown}
+		}
+		if !started {
+			out = w
+			started = true
+			continue
+		}
+		if w.kind != out.kind {
+			return encoderWrite{kind: encodeUnknown}
+		}
+		if w.kind == encodeWrapped && !stringSliceEqual(w.keys, out.keys) {
+			return encoderWrite{kind: encodeUnknown}
+		}
+	}
+	if !started {
+		return encoderWrite{kind: encodeUnknown}
+	}
+	return out
 }
 
 func goKitSuccessContentType(info handlerInfo) string {
@@ -678,7 +1560,7 @@ func isUntypedObjectSchema(s *Schema) bool {
 	if s == nil {
 		return true
 	}
-	if s.Ref != "" || len(s.OneOf) > 0 {
+	if s.Ref != "" || len(s.OneOf) > 0 || len(s.AnyOf) > 0 {
 		return false
 	}
 	if s.Type == "object" && len(s.Properties) == 0 {
@@ -739,48 +1621,224 @@ func applyGoKitSuccessSchema(info *handlerInfo, sch *Schema, ct string) {
 	})
 }
 
-func (p *Program) findObjAssign(pkg *packages.Package, obj types.Object) ast.Expr {
+type objAssign struct {
+	rhs   ast.Expr
+	pos   token.Pos
+	fn    ast.Node
+	recv  types.Object
+	field bool
+}
+
+func (p *Program) findObjAssign(pkg *packages.Package, obj types.Object, use ast.Expr) ast.Expr {
 	if obj == nil || pkg == nil {
 		return nil
 	}
-	if e := findVarAssign(pkg, obj); e != nil {
-		return e
+	usePos := token.NoPos
+	if use != nil {
+		usePos = use.Pos()
 	}
+	useFn := enclosingFunc(pkg, usePos)
+	useSel, useIsSel := selectorUse(use)
+	var useRecv types.Object
+	useRecvOK := false
+	if useIsSel {
+		useRecv, useRecvOK = selectorRecvObj(pkg, useSel)
+		if !useRecvOK {
+			return nil
+		}
+	}
+
+	var cands []objAssign
 	for _, file := range pkg.Syntax {
-		var found ast.Expr
+		var stack []ast.Node
 		ast.Inspect(file, func(n ast.Node) bool {
-			switch s := n.(type) {
-			case *ast.AssignStmt:
-				for i, lhs := range s.Lhs {
-					var lhsObj types.Object
-					switch l := lhs.(type) {
-					case *ast.Ident:
-						if pkg.TypesInfo != nil {
-							lhsObj = pkg.TypesInfo.ObjectOf(l)
-						}
-					case *ast.SelectorExpr:
-						if pkg.TypesInfo != nil {
-							lhsObj = pkg.TypesInfo.ObjectOf(l.Sel)
-						}
-					}
-					if lhsObj == obj && i < len(s.Rhs) {
-						found = s.Rhs[i]
-						return false
-					}
+			if n == nil {
+				if len(stack) > 0 {
+					stack = stack[:len(stack)-1]
 				}
-			case *ast.ValueSpec:
-				for i, name := range s.Names {
-					if pkg.TypesInfo != nil && pkg.TypesInfo.Defs[name] == obj && i < len(s.Values) {
-						found = s.Values[i]
-						return false
-					}
-				}
+				return false
+			}
+			cur := ast.Node(nil)
+			if len(stack) > 0 {
+				cur = stack[len(stack)-1]
+			}
+			switch n.(type) {
+			case *ast.FuncDecl, *ast.FuncLit:
+				stack = append(stack, n)
+				cur = n
+			default:
+				stack = append(stack, cur)
+			}
+			collectAssigns(pkg, n, obj, useIsSel, useRecv, useRecvOK, cur, &cands)
+			return true
+		})
+	}
+
+	var bestSame, bestPkg objAssign
+	foundSame, foundPkg := false, false
+	for _, c := range cands {
+		if usePos.IsValid() && c.pos.IsValid() && c.pos >= usePos {
+			continue
+		}
+		sameFn := useFn != nil && c.fn != nil && useFn == c.fn
+		if sameFn {
+			if !foundSame || !bestSame.pos.IsValid() || (c.pos.IsValid() && c.pos >= bestSame.pos) {
+				bestSame = c
+				foundSame = true
+			}
+			continue
+		}
+		if c.fn == nil {
+			if !foundPkg || !bestPkg.pos.IsValid() || (c.pos.IsValid() && c.pos >= bestPkg.pos) {
+				bestPkg = c
+				foundPkg = true
+			}
+		}
+	}
+	if foundSame {
+		return bestSame.rhs
+	}
+	if foundPkg {
+		return bestPkg.rhs
+	}
+	return nil
+}
+
+func collectAssigns(pkg *packages.Package, n ast.Node, obj types.Object, useIsSel bool, useRecv types.Object, useRecvOK bool, fn ast.Node, cands *[]objAssign) bool {
+	switch s := n.(type) {
+	case *ast.AssignStmt:
+		for i, lhs := range s.Lhs {
+			if i >= len(s.Rhs) {
+				continue
+			}
+			a, ok := matchAssignLHS(pkg, lhs, obj, useIsSel, useRecv, useRecvOK)
+			if !ok {
+				continue
+			}
+			a.rhs = s.Rhs[i]
+			a.pos = s.Pos()
+			a.fn = fn
+			*cands = append(*cands, a)
+		}
+	case *ast.ValueSpec:
+		if useIsSel {
+			return true
+		}
+		for i, name := range s.Names {
+			if pkg.TypesInfo == nil {
+				continue
+			}
+			def := pkg.TypesInfo.Defs[name]
+			if def == nil {
+				def = pkg.TypesInfo.ObjectOf(name)
+			}
+			if def != obj || i >= len(s.Values) {
+				continue
+			}
+			*cands = append(*cands, objAssign{
+				rhs: s.Values[i],
+				pos: name.Pos(),
+				fn:  fn,
+			})
+		}
+	}
+	return true
+}
+
+func matchAssignLHS(pkg *packages.Package, lhs ast.Expr, obj types.Object, useIsSel bool, useRecv types.Object, useRecvOK bool) (objAssign, bool) {
+	lhs = unparen(lhs)
+	switch l := lhs.(type) {
+	case *ast.Ident:
+		if useIsSel || pkg.TypesInfo == nil {
+			return objAssign{}, false
+		}
+		if pkg.TypesInfo.ObjectOf(l) != obj {
+			return objAssign{}, false
+		}
+		return objAssign{}, true
+	case *ast.SelectorExpr:
+		if !useIsSel || pkg.TypesInfo == nil {
+			return objAssign{}, false
+		}
+		field := pkg.TypesInfo.ObjectOf(l.Sel)
+		if field != obj {
+			return objAssign{}, false
+		}
+		recv, ok := selectorRecvObj(pkg, l)
+		if !ok {
+			return objAssign{}, false
+		}
+		if !useRecvOK || recv != useRecv {
+			return objAssign{}, false
+		}
+		return objAssign{recv: recv, field: true}, true
+	}
+	return objAssign{}, false
+}
+
+func selectorUse(use ast.Expr) (*ast.SelectorExpr, bool) {
+	if use == nil {
+		return nil, false
+	}
+	sel, ok := unparen(use).(*ast.SelectorExpr)
+	return sel, ok
+}
+
+func selectorRecvObj(pkg *packages.Package, sel *ast.SelectorExpr) (types.Object, bool) {
+	if sel == nil || pkg == nil || pkg.TypesInfo == nil {
+		return nil, false
+	}
+	x := unparen(sel.X)
+	for {
+		switch t := x.(type) {
+		case *ast.ParenExpr:
+			x = unparen(t.X)
+			continue
+		case *ast.StarExpr:
+			x = unparen(t.X)
+			continue
+		case *ast.UnaryExpr:
+			if t.Op == token.AND || t.Op == token.MUL {
+				x = unparen(t.X)
+				continue
+			}
+			return nil, false
+		}
+		break
+	}
+	id, ok := x.(*ast.Ident)
+	if !ok {
+		return nil, false
+	}
+	obj := pkg.TypesInfo.ObjectOf(id)
+	if obj == nil {
+		return nil, false
+	}
+	return obj, true
+}
+
+func enclosingFunc(pkg *packages.Package, pos token.Pos) ast.Node {
+	if pkg == nil || !pos.IsValid() {
+		return nil
+	}
+	var found ast.Node
+	for _, file := range pkg.Syntax {
+		if file.Pos() > pos || pos > file.End() {
+			continue
+		}
+		ast.Inspect(file, func(n ast.Node) bool {
+			if n == nil || !n.Pos().IsValid() {
+				return false
+			}
+			if pos < n.Pos() || pos > n.End() {
+				return false
+			}
+			switch n.(type) {
+			case *ast.FuncDecl, *ast.FuncLit:
+				found = n
 			}
 			return true
 		})
-		if found != nil {
-			return found
-		}
 	}
-	return nil
+	return found
 }

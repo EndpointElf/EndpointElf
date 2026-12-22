@@ -84,9 +84,10 @@ func TestFromSpec_GoKitOneOfSuccessTypes(t *testing.T) {
 	require.NotNil(t, mt)
 	require.NotNil(t, mt.Schema)
 	require.NotNil(t, mt.Schema.Value)
-	require.Len(t, mt.Schema.Value.OneOf, 2)
+	require.Empty(t, mt.Schema.Value.OneOf)
+	require.Len(t, mt.Schema.Value.AnyOf, 2)
 	refs := make([]string, 0, 2)
-	for _, r := range mt.Schema.Value.OneOf {
+	for _, r := range mt.Schema.Value.AnyOf {
 		require.NotNil(t, r)
 		refs = append(refs, r.Ref)
 	}
@@ -96,14 +97,16 @@ func TestFromSpec_GoKitOneOfSuccessTypes(t *testing.T) {
 	raw, err := openapi.MarshalYAML(doc)
 	require.NoError(t, err)
 	text := string(raw)
-	require.Contains(t, text, "oneOf:")
+	require.Contains(t, text, "anyOf:")
+	require.NotContains(t, text, "oneOf:")
 	require.Contains(t, text, "#/components/schemas/alphaResponse")
 	require.Contains(t, text, "#/components/schemas/betaResponse")
 
 	loaded, err := openapi3.NewLoader().LoadFromData(raw)
 	require.NoError(t, err)
 	loadedDual := loaded.Paths.Find("/dual").Get.Responses.Value("200").Value.Content["application/json"].Schema.Value
-	require.Len(t, loadedDual.OneOf, 2)
+	require.Len(t, loadedDual.AnyOf, 2)
+	require.Empty(t, loadedDual.OneOf)
 }
 
 func TestFromSpec_BodyExamples(t *testing.T) {
