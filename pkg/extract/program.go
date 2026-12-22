@@ -570,7 +570,7 @@ func (p *Program) objectOf(pkg *packages.Package, expr ast.Expr) types.Object {
 	if pkg.TypesInfo == nil {
 		return nil
 	}
-	switch e := expr.(type) {
+	switch e := unwrapInstantiation(expr).(type) {
 	case *ast.Ident:
 		return pkg.TypesInfo.ObjectOf(e)
 	case *ast.SelectorExpr:

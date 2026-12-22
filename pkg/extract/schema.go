@@ -68,9 +68,12 @@ func (p *Program) schemaNamed(named *types.Named, schemas map[string]*Schema, vi
 		pkgPath = named.Obj().Pkg().Path()
 	}
 	name := named.Obj().Name()
-	key := pkgPath + "." + name
+	key, instName := namedSchemaIdentity(named)
+	if instName != "" {
+		name = instName
+	}
 
-	if s := wellKnownSchema(pkgPath, name); s != nil {
+	if s := wellKnownSchema(pkgPath, named.Obj().Name()); s != nil {
 		return s
 	}
 

@@ -20,6 +20,10 @@ type handlerInfo struct {
 	responses     []Response
 	methods       []string
 	unknownStatus bool
+	// finalStatus is the inspector's active WriteHeader code after walking
+	// this helper. mergeChild copies it onto the caller so a later body write
+	// attaches to the helper's status (WriteHeader(404) then caller Encode).
+	finalStatus int
 }
 
 type resolvedHandler struct {
@@ -28,6 +32,11 @@ type resolvedHandler struct {
 	body *ast.BlockStmt
 	fn   ast.Node
 	name string
+	// subst is the call-site instantiation of a generic helper (T → Status).
+	subst *typeSubst
+	// inheritedStatus is the caller's active WriteHeader code, used when the
+	// helper writes a body without calling WriteHeader itself.
+	inheritedStatus int
 }
 
 func (p *Program) inspectHandler(pkg *packages.Package, expr ast.Expr, schemas map[string]*Schema) handlerInfo {
@@ -87,13 +96,25 @@ func (p *Program) inspectResolved(h resolvedHandler, schemas map[string]*Schema,
 	if h.body == nil || depth > maxHandlerDepth {
 		return info
 	}
-	key := h.pkg.PkgPath + ":" + h.name + ":" + strconv.Itoa(int(h.body.Pos()))
+	key := h.pkg.PkgPath + ":" + h.name + ":" + strconv.Itoa(int(h.body.Pos())) + inspectKeySuffix(h)
 	if visited[key] {
 		return info
 	}
 	visited[key] = true
 
 	in := p.newInspector(h, schemas, visited, depth, filterMethod)
+	in.subst = h.subst
+	if h.inheritedStatus > 0 {
+		in.sawWrite = true
+		in.activeStatus = h.inheritedStatus
+	} else if h.inheritedStatus < 0 {
+		// Caller already committed WriteHeader with an unresolved code
+		// (ErrorResponseStatus(w, status, err) then encodeError). Seed
+		// sawWrite so encodeError does not invent 200; that 200 would
+		// mergeBody-steal a later success JsonResponse body. Same-function
+		// WriteHeader(code)+Encode still attaches to 200 (see attachBody).
+		in.sawWrite = true
+	}
 	in.seedIncomingRequest(h.fn)
 	in.walkBlock(h.body)
 	info.params = in.params
@@ -101,6 +122,7 @@ func (p *Program) inspectResolved(h resolvedHandler, schemas map[string]*Schema,
 	info.responses = in.responses
 	info.methods = sortMethods(in.methods)
 	info.unknownStatus = in.unknownStatus
+	info.finalStatus = in.activeStatus
 	return info
 }
 
@@ -266,6 +288,10 @@ type inspector struct {
 	responses []Response
 	methods   []string
 	sawWrite  bool
+	// activeStatus is the WriteHeader code on the current control-flow path.
+	// 0 means no status has been committed (implicit 200 on the next body write).
+	activeStatus int
+	subst        *typeSubst
 
 	encoderVars  map[string]string
 	marshalVars  map[string]*Body
@@ -317,9 +343,15 @@ func (in *inspector) walkStmt(stmt ast.Stmt) {
 		for _, r := range s.Results {
 			in.walkExpr(r)
 		}
-		if in.filterMethod != "" {
-			in.unreachable = true
-		}
+		// Always mark the rest of this block unreachable, including when
+		// filterMethod is empty. jsonResponse's error branch is
+		// WriteHeader(400); return encodeError(...) with no else. If return
+		// did not set unreachable, walkIfStmt would treat the then-branch as
+		// falling through (bodyUnreach=false, sawWrite=true) and the success
+		// w.Write(data) would never emit 200 (body attaches to 400, or 200 is
+		// skipped). Nested switch/select/type-switch restore unreachable after
+		// the construct, so statements after those still run.
+		in.unreachable = true
 	case *ast.IfStmt:
 		in.walkIfStmt(s)
 	case *ast.BlockStmt:
@@ -389,13 +421,16 @@ func (in *inspector) walkIfStmt(s *ast.IfStmt) {
 	methodBefore := in.snapshotMethodKnow()
 	unreachBefore := in.unreachable
 	sawBefore := in.sawWrite
+	statusBefore := in.activeStatus
 	in.walkBlock(s.Body)
 	body := in.snapshotTrack()
 	bodyMethod := in.snapshotMethodKnow()
 	bodyUnreach := in.unreachable
 	bodySaw := in.sawWrite
+	bodyStatus := in.activeStatus
 	in.unreachable = unreachBefore
 	in.sawWrite = sawBefore
+	in.activeStatus = statusBefore
 	in.restoreTrack(snap)
 	in.restoreMethodKnow(methodBefore)
 	if s.Else != nil {
@@ -403,17 +438,36 @@ func (in *inspector) walkIfStmt(s *ast.IfStmt) {
 	}
 	elseUnreach := in.unreachable
 	elseSaw := in.sawWrite
+	elseStatus := in.activeStatus
 	in.restoreTrack(joinTrack(body, in.snapshotTrack()))
 	in.restoreMethodKnow(joinMethodKnow(bodyMethod, in.snapshotMethodKnow()))
 	if s.Else == nil {
 		if bodyUnreach {
 			// Then returned; later statements are the implicit else path.
 			in.sawWrite = sawBefore
+			in.activeStatus = statusBefore
 		} else {
 			in.sawWrite = bodySaw
+			// Continuation joins "then wrote a status" with "then not taken".
+			// Keep a definite active status only when both sides agree.
+			if bodyStatus != statusBefore {
+				in.activeStatus = 0
+			} else {
+				in.activeStatus = bodyStatus
+			}
 		}
 	} else {
 		in.sawWrite = (bodySaw && !bodyUnreach) || elseSaw
+		switch {
+		case bodyUnreach:
+			in.activeStatus = elseStatus
+		case elseUnreach:
+			in.activeStatus = bodyStatus
+		case bodyStatus == elseStatus:
+			in.activeStatus = bodyStatus
+		default:
+			in.activeStatus = 0
+		}
 	}
 	if in.filterMethod != "" {
 		in.unreachable = unreachBefore || (bodyUnreach && elseUnreach)
@@ -449,12 +503,14 @@ func (in *inspector) walkSwitchStmt(s *ast.SwitchStmt) {
 	methodBefore := in.snapshotMethodKnow()
 	unreachBefore := in.unreachable
 	sawBefore := in.sawWrite
+	statusBefore := in.activeStatus
 	acc := emptyTrack()
 	accValid := false
 	methodAcc := methodBefore
 	allUnreach := true
 	hasCase := false
 	hasDefault := false
+	join := statusJoin{sawBefore: sawBefore, statusBefore: statusBefore, hasDefault: false}
 	if s.Body != nil {
 		for _, stmt := range s.Body.List {
 			cc, ok := stmt.(*ast.CaseClause)
@@ -464,11 +520,13 @@ func (in *inspector) walkSwitchStmt(s *ast.SwitchStmt) {
 			if cc.List == nil {
 				defaultBody = cc.Body
 				hasDefault = true
+				join.hasDefault = true
 			}
 			in.restoreTrack(snap)
 			in.restoreMethodKnow(methodBefore)
 			in.unreachable = unreachBefore
 			in.sawWrite = sawBefore
+			in.activeStatus = statusBefore
 			for _, e := range cc.List {
 				if methodSwitch {
 					if m, ok := in.p.methodValue(in.pkg, e); ok && isHTTPMethod(m) {
@@ -482,6 +540,7 @@ func (in *inspector) walkSwitchStmt(s *ast.SwitchStmt) {
 			for _, b := range cc.Body {
 				in.walkStmt(b)
 			}
+			join.record(in.unreachable, in.sawWrite, in.activeStatus)
 			if accValid {
 				acc = joinTrack(acc, in.snapshotTrack())
 				methodAcc = joinMethodKnow(methodAcc, in.snapshotMethodKnow())
@@ -511,6 +570,9 @@ func (in *inspector) walkSwitchStmt(s *ast.SwitchStmt) {
 		in.restoreTrack(snap)
 		in.restoreMethodKnow(methodBefore)
 	}
+	// A return inside a case does not make statements after the switch
+	// unreachable (other cases / implicit default still run), except when
+	// method-filtering an exhaustive switch whose every case returned.
 	if in.filterMethod != "" && (hasCase || hasDefault) {
 		if hasDefault {
 			in.unreachable = unreachBefore || allUnreach
@@ -520,9 +582,62 @@ func (in *inspector) walkSwitchStmt(s *ast.SwitchStmt) {
 	} else {
 		in.unreachable = unreachBefore
 	}
+	join.apply(in)
 	if in.filterMethod == "" && methodSwitch && defaultBody != nil && in.branchDocumentsDefaultGET(defaultBody) {
 		in.methods = append(in.methods, http.MethodGet)
 	}
+}
+
+// statusJoin combines WriteHeader state from switch/select cases for the
+// statements that run after the construct (same idea as if-without-else).
+type statusJoin struct {
+	sawBefore    bool
+	statusBefore int
+	hasDefault   bool
+	fallSet      bool
+	fallSaw      bool
+	fallStatus   int
+}
+
+func (j *statusJoin) record(unreach, saw bool, status int) {
+	if unreach {
+		return
+	}
+	if !j.fallSet {
+		j.fallSaw = saw
+		j.fallStatus = status
+		j.fallSet = true
+		return
+	}
+	j.fallSaw = j.fallSaw || saw
+	if status != j.fallStatus {
+		j.fallStatus = 0
+	}
+}
+
+func (j statusJoin) apply(in *inspector) {
+	if !j.hasDefault {
+		if !j.fallSet {
+			// Every case returned; continuation is the implicit default.
+			in.sawWrite = j.sawBefore
+			in.activeStatus = j.statusBefore
+			return
+		}
+		in.sawWrite = j.fallSaw || j.sawBefore
+		if j.fallStatus != j.statusBefore {
+			in.activeStatus = 0
+		} else {
+			in.activeStatus = j.fallStatus
+		}
+		return
+	}
+	if !j.fallSet {
+		in.sawWrite = j.sawBefore
+		in.activeStatus = j.statusBefore
+		return
+	}
+	in.sawWrite = j.fallSaw
+	in.activeStatus = j.fallStatus
 }
 
 func (in *inspector) walkMethodSwitchFiltered(s *ast.SwitchStmt) {
@@ -744,12 +859,14 @@ func (in *inspector) walkSelectStmt(s *ast.SelectStmt) {
 	methodBefore := in.snapshotMethodKnow()
 	unreachBefore := in.unreachable
 	sawBefore := in.sawWrite
+	statusBefore := in.activeStatus
 	acc := emptyTrack()
 	accValid := false
 	methodAcc := methodBefore
 	allUnreach := true
 	hasDefault := false
 	hasCase := false
+	join := statusJoin{sawBefore: sawBefore, statusBefore: statusBefore}
 	for _, stmt := range s.Body.List {
 		cc, ok := stmt.(*ast.CommClause)
 		if !ok {
@@ -757,17 +874,20 @@ func (in *inspector) walkSelectStmt(s *ast.SelectStmt) {
 		}
 		if cc.Comm == nil {
 			hasDefault = true
+			join.hasDefault = true
 		}
 		in.restoreTrack(snap)
 		in.restoreMethodKnow(methodBefore)
 		in.unreachable = unreachBefore
 		in.sawWrite = sawBefore
+		in.activeStatus = statusBefore
 		if cc.Comm != nil {
 			in.walkStmt(cc.Comm)
 		}
 		for _, b := range cc.Body {
 			in.walkStmt(b)
 		}
+		join.record(in.unreachable, in.sawWrite, in.activeStatus)
 		if accValid {
 			acc = joinTrack(acc, in.snapshotTrack())
 			methodAcc = joinMethodKnow(methodAcc, in.snapshotMethodKnow())
@@ -805,6 +925,7 @@ func (in *inspector) walkSelectStmt(s *ast.SelectStmt) {
 	} else {
 		in.unreachable = unreachBefore
 	}
+	join.apply(in)
 }
 
 func (in *inspector) walkTypeSwitchStmt(s *ast.TypeSwitchStmt) {
@@ -824,12 +945,14 @@ func (in *inspector) walkTypeSwitchStmt(s *ast.TypeSwitchStmt) {
 	methodBefore := in.snapshotMethodKnow()
 	unreachBefore := in.unreachable
 	sawBefore := in.sawWrite
+	statusBefore := in.activeStatus
 	acc := emptyTrack()
 	accValid := false
 	methodAcc := methodBefore
 	allUnreach := true
 	hasDefault := false
 	hasCase := false
+	join := statusJoin{sawBefore: sawBefore, statusBefore: statusBefore}
 	for _, stmt := range s.Body.List {
 		cc, ok := stmt.(*ast.CaseClause)
 		if !ok {
@@ -837,14 +960,17 @@ func (in *inspector) walkTypeSwitchStmt(s *ast.TypeSwitchStmt) {
 		}
 		if cc.List == nil {
 			hasDefault = true
+			join.hasDefault = true
 		}
 		in.restoreTrack(snap)
 		in.restoreMethodKnow(methodBefore)
 		in.unreachable = unreachBefore
 		in.sawWrite = sawBefore
+		in.activeStatus = statusBefore
 		for _, b := range cc.Body {
 			in.walkStmt(b)
 		}
+		join.record(in.unreachable, in.sawWrite, in.activeStatus)
 		if accValid {
 			acc = joinTrack(acc, in.snapshotTrack())
 			methodAcc = joinMethodKnow(methodAcc, in.snapshotMethodKnow())
@@ -882,6 +1008,7 @@ func (in *inspector) walkTypeSwitchStmt(s *ast.TypeSwitchStmt) {
 	} else {
 		in.unreachable = unreachBefore
 	}
+	join.apply(in)
 }
 
 func (in *inspector) walkRangeStmt(s *ast.RangeStmt) {
@@ -893,6 +1020,7 @@ func (in *inspector) walkRangeStmt(s *ast.RangeStmt) {
 	snap := in.snapshotTrack()
 	methodBefore := in.snapshotMethodKnow()
 	sawBefore := in.sawWrite
+	statusBefore := in.activeStatus
 	in.walkBlock(s.Body)
 	body := in.snapshotTrack()
 	bodyMethod := in.snapshotMethodKnow()
@@ -900,6 +1028,9 @@ func (in *inspector) walkRangeStmt(s *ast.RangeStmt) {
 	in.restoreMethodKnow(joinMethodKnow(bodyMethod, methodBefore))
 	in.unreachable = unreachBefore
 	in.sawWrite = sawBefore || in.sawWrite
+	if !in.sawWrite {
+		in.activeStatus = statusBefore
+	}
 }
 
 func (in *inspector) walkForStmt(s *ast.ForStmt) {
@@ -916,6 +1047,7 @@ func (in *inspector) walkForStmt(s *ast.ForStmt) {
 	snap := in.snapshotTrack()
 	methodBefore := in.snapshotMethodKnow()
 	sawBefore := in.sawWrite
+	statusBefore := in.activeStatus
 	in.walkBlock(s.Body)
 	if s.Post != nil && !in.unreachable {
 		in.walkStmt(s.Post)
@@ -928,6 +1060,9 @@ func (in *inspector) walkForStmt(s *ast.ForStmt) {
 		in.restoreMethodKnow(joinMethodKnow(bodyMethod, methodBefore))
 		in.unreachable = unreachBefore
 		in.sawWrite = sawBefore || in.sawWrite
+		if !in.sawWrite {
+			in.activeStatus = statusBefore
+		}
 		return
 	}
 	if !bodyUnreach {
@@ -945,11 +1080,12 @@ func (in *inspector) walkExpr(expr ast.Expr) {
 	case *ast.FuncLit:
 		// Nested handler / middleware callback.
 		child := in.p.inspectResolved(resolvedHandler{
-			pkg:  in.pkg,
-			file: in.file,
-			body: e.Body,
-			fn:   e,
-			name: "funcLit",
+			pkg:   in.pkg,
+			file:  in.file,
+			body:  e.Body,
+			fn:    e,
+			name:  "funcLit",
+			subst: in.subst,
 		}, in.schemas, in.visited, in.depth+1, in.filterMethod)
 		in.mergeChild(child)
 	case *ast.ParenExpr:
@@ -981,6 +1117,9 @@ func (in *inspector) mergeChild(child handlerInfo) {
 	}
 	if len(child.responses) > 0 {
 		in.sawWrite = true
+		if child.finalStatus > 0 {
+			in.activeStatus = child.finalStatus
+		}
 	}
 }
 
@@ -1008,6 +1147,7 @@ func (in *inspector) handleCall(call *ast.CallExpr) {
 		} else {
 			in.unknownStatus = true
 			in.sawWrite = true
+			in.activeStatus = statusUnknownCommitted
 		}
 		return
 	}
@@ -1038,6 +1178,7 @@ func (in *inspector) handleCall(call *ast.CallExpr) {
 		} else {
 			in.unknownStatus = true
 			in.sawWrite = true
+			in.activeStatus = statusUnknownCommitted
 		}
 		return
 	}
@@ -1210,6 +1351,8 @@ func (in *inspector) inspectCallee(call *ast.CallExpr, sc staticCall) {
 			continue
 		}
 		seen[h.body.Pos()] = true
+		h.subst = in.p.substForCall(in.pkg, call, in.subst)
+		h.inheritedStatus = in.inheritedWriteStatus()
 		child := in.p.inspectResolved(h, in.schemas, in.visited, in.depth+1, in.filterMethod)
 		in.mergeChild(child)
 	}
@@ -1534,7 +1677,7 @@ func (in *inspector) bodyFromEncode(call *ast.CallExpr, sc staticCall) *Body {
 	tag := tagForContentType(ct)
 	return in.finishBody(&Body{
 		ContentType: in.preferredContentType(ct),
-		Schema:      in.p.schemaOf(in.p.typeOf(in.pkg, call.Args[0]), in.schemas),
+		Schema:      in.schemaOfType(in.p.typeOf(in.pkg, call.Args[0])),
 		Example:     in.p.exampleFromExprTag(in.pkg, arg, tag),
 	})
 }
@@ -1580,7 +1723,7 @@ func (in *inspector) bodyFromMarshal(call *ast.CallExpr, sc staticCall) *Body {
 	arg := call.Args[0]
 	return in.finishBody(&Body{
 		ContentType: ct,
-		Schema:      in.p.schemaOf(in.p.typeOf(in.pkg, arg), in.schemas),
+		Schema:      in.schemaOfType(in.p.typeOf(in.pkg, arg)),
 		Example:     in.p.exampleFromExprTag(in.pkg, in.resolveValue(arg), tagForContentType(ct)),
 	})
 }
@@ -1629,7 +1772,7 @@ func (in *inspector) decodeSchema(call *ast.CallExpr) (contentType string, schem
 	if ptr, ok := t.(*types.Pointer); ok {
 		t = ptr.Elem()
 	}
-	return contentType, in.p.schemaOf(t, in.schemas)
+	return contentType, in.schemaOfType(t)
 }
 
 func (in *inspector) bodyFromWriteArg(arg ast.Expr) *Body {
@@ -1725,6 +1868,7 @@ func (in *inspector) addHeader(key, value string) {
 
 func (in *inspector) addResponse(code int, body *Body) {
 	in.sawWrite = true
+	in.activeStatus = code
 	headers := append([]Header(nil), in.headers...)
 	if body != nil && body.ContentType != "" {
 		hasCT := false
@@ -1756,14 +1900,37 @@ func (in *inspector) attachBody(body *Body) {
 		return
 	}
 	if len(in.responses) == 0 {
+		if in.activeStatus > 0 {
+			in.addResponse(in.activeStatus, body)
+			return
+		}
+		if in.sawWrite && in.activeStatus == 0 {
+			// Inherited unknown WriteHeader from the caller (inspectResolved
+			// seeded sawWrite without a concrete code). Inventing 200 here
+			// would let encodeError after ErrorResponseStatus(w, status, err)
+			// steal a later success 200 via mergeBody.
+			return
+		}
+		// No status yet, or unknown WriteHeader in this same function
+		// (activeStatus == statusUnknownCommitted): attach to implicit 200
+		// like master (writeStatusResponse(w, code, Status)).
 		in.addResponse(http.StatusOK, body)
 		return
 	}
 	idx := len(in.responses) - 1
-	for i := len(in.responses) - 1; i >= 0; i-- {
-		if in.responses[i].Status >= 200 && in.responses[i].Status < 300 {
-			idx = i
-			break
+	if in.activeStatus > 0 {
+		for i := len(in.responses) - 1; i >= 0; i-- {
+			if in.responses[i].Status == in.activeStatus {
+				idx = i
+				break
+			}
+		}
+	} else {
+		for i := len(in.responses) - 1; i >= 0; i-- {
+			if in.responses[i].Status >= 200 && in.responses[i].Status < 300 {
+				idx = i
+				break
+			}
 		}
 	}
 	in.responses[idx].Body = mergeBody(in.responses[idx].Body, body)
@@ -3112,6 +3279,8 @@ func (p *Program) resolveHandler(pkg *packages.Package, expr ast.Expr, depth int
 		return p.resolveSelectorHandler(pkg, e, depth)
 	case *ast.CallExpr:
 		return p.resolveCallHandler(pkg, e, depth)
+	case *ast.IndexExpr, *ast.IndexListExpr:
+		return p.resolveHandler(pkg, unwrapInstantiation(e), depth)
 	case *ast.UnaryExpr:
 		return p.resolveHandler(pkg, e.X, depth+1)
 	case *ast.ParenExpr:
