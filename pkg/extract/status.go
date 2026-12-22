@@ -91,14 +91,17 @@ var httpMethodByName = map[string]string{
 }
 
 func (p *Program) intValue(pkg *packages.Package, expr ast.Expr) (int, bool) {
-	if expr == nil {
+	if expr == nil || pkg == nil {
 		return 0, false
 	}
-	if tv, ok := pkg.TypesInfo.Types[expr]; ok && tv.Value != nil {
-		if n, ok := constantToInt(tv.Value); ok {
-			return n, true
+	if pkg.TypesInfo != nil {
+		if tv, ok := pkg.TypesInfo.Types[expr]; ok && tv.Value != nil {
+			if n, ok := constantToInt(tv.Value); ok {
+				return n, true
+			}
 		}
 	}
+	expr = unparen(expr)
 	switch e := expr.(type) {
 	case *ast.BasicLit:
 		if e.Kind == token.INT {
@@ -106,10 +109,12 @@ func (p *Program) intValue(pkg *packages.Package, expr ast.Expr) (int, bool) {
 			return n, err == nil
 		}
 	case *ast.Ident:
-		if obj := pkg.TypesInfo.ObjectOf(e); obj != nil {
-			if c, ok := obj.(*types.Const); ok {
-				if n, ok := constantToInt(c.Val()); ok {
-					return n, true
+		if pkg.TypesInfo != nil {
+			if obj := pkg.TypesInfo.ObjectOf(e); obj != nil {
+				if c, ok := obj.(*types.Const); ok {
+					if n, ok := constantToInt(c.Val()); ok {
+						return n, true
+					}
 				}
 			}
 		}
@@ -126,16 +131,19 @@ func (p *Program) intValue(pkg *packages.Package, expr ast.Expr) (int, bool) {
 				return n, true
 			}
 		}
-		if obj := pkg.TypesInfo.ObjectOf(e.Sel); obj != nil {
-			if c, ok := obj.(*types.Const); ok {
-				if n, ok := constantToInt(c.Val()); ok {
-					return n, true
+		if pkg.TypesInfo != nil {
+			if obj := pkg.TypesInfo.ObjectOf(e.Sel); obj != nil {
+				if c, ok := obj.(*types.Const); ok {
+					if n, ok := constantToInt(c.Val()); ok {
+						return n, true
+					}
 				}
 			}
 		}
 	case *ast.CallExpr:
-		// int(http.StatusOK) and similar conversions
-		if len(e.Args) == 1 {
+		// int(http.StatusOK) and similar conversions. Ordinary function
+		// calls are left to status resolution so their returned codes win.
+		if p.isTypeConversion(pkg, e) && len(e.Args) == 1 {
 			return p.intValue(pkg, e.Args[0])
 		}
 	}

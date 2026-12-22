@@ -23,26 +23,135 @@ type statusResolve struct {
 	complete bool
 }
 
+type goKitStatusBody struct {
+	codes  []int
+	bodies []*Body
+}
+
 type goKitErrorScan struct {
-	codes []int
-	body  *Body
+	items []goKitStatusBody
 }
 
+func (s *goKitErrorScan) union(o goKitErrorScan) {
+	s.items = append(s.items, o.items...)
+}
+
+type goKitItemKind int
+
+const (
+	goKitItemEmpty goKitItemKind = iota
+	goKitItemBodyOnly
+	goKitItemStatusOnly
+	goKitItemAssociated
+)
+
+func (it goKitStatusBody) kind() goKitItemKind {
+	hasC := len(it.codes) > 0
+	hasB := len(it.bodies) > 0
+	switch {
+	case hasC && hasB:
+		return goKitItemAssociated
+	case hasC:
+		return goKitItemStatusOnly
+	case hasB:
+		return goKitItemBodyOnly
+	default:
+		return goKitItemEmpty
+	}
+}
+
+// merge associates sequential status and body groups. A body-only run that
+// directly precedes a status run attaches to every status in that run; a
+// status run directly followed by a body run attaches every body alternative
+// to every status. Associated items (status plus body already paired inside a
+// branch) stay closed across later status-only items so sibling-branch bodies
+// are not mixed. Extra sequential bodies after an associated item still join
+// that item (WriteHeader; Encode(a); Encode(b) → oneOf).
 func (s *goKitErrorScan) merge(o goKitErrorScan) {
-	s.codes = append(s.codes, o.codes...)
-	if preferErrorBody(o.body, s.body) {
-		s.body = o.body
+	if len(o.items) == 0 {
+		return
+	}
+	if len(s.items) == 0 {
+		s.items = append(s.items, o.items...)
+		return
+	}
+	tStart, tKind := trailingOpenRun(s.items)
+	lEnd, lKind := leadingOpenRun(o.items)
+	switch {
+	case tKind == goKitItemBodyOnly && (lKind == goKitItemStatusOnly || lKind == goKitItemAssociated):
+		bodies := collectItemBodies(s.items[tStart:])
+		rest := append([]goKitStatusBody(nil), o.items...)
+		attachBodies(rest[:lEnd], bodies)
+		s.items = append(s.items[:tStart], rest...)
+	case (tKind == goKitItemStatusOnly || tKind == goKitItemAssociated) && lKind == goKitItemBodyOnly:
+		attachBodies(s.items[tStart:], collectItemBodies(o.items[:lEnd]))
+		s.items = append(s.items, o.items[lEnd:]...)
+	default:
+		s.items = append(s.items, o.items...)
 	}
 }
 
-func preferErrorBody(cand, cur *Body) bool {
-	if cand == nil {
-		return false
+func trailingOpenRun(items []goKitStatusBody) (int, goKitItemKind) {
+	n := len(items)
+	if n == 0 {
+		return 0, goKitItemEmpty
 	}
-	if cur == nil || isWeakErrorBody(cur) && !isWeakErrorBody(cand) {
-		return true
+	kind := items[n-1].kind()
+	if kind == goKitItemAssociated || kind == goKitItemEmpty {
+		return n - 1, kind
 	}
-	return false
+	start := n - 1
+	for start > 0 && items[start-1].kind() == kind {
+		start--
+	}
+	return start, kind
+}
+
+func leadingOpenRun(items []goKitStatusBody) (int, goKitItemKind) {
+	if len(items) == 0 {
+		return 0, goKitItemEmpty
+	}
+	kind := items[0].kind()
+	end := 1
+	if kind == goKitItemAssociated || kind == goKitItemEmpty {
+		return end, kind
+	}
+	for end < len(items) && items[end].kind() == kind {
+		end++
+	}
+	return end, kind
+}
+
+func collectItemBodies(items []goKitStatusBody) []*Body {
+	var out []*Body
+	for _, it := range items {
+		out = append(out, it.bodies...)
+	}
+	return out
+}
+
+func attachBodies(items []goKitStatusBody, bodies []*Body) {
+	if len(bodies) == 0 {
+		return
+	}
+	for i := range items {
+		items[i].bodies = append(append([]*Body(nil), items[i].bodies...), bodies...)
+	}
+}
+
+func goKitCodesScan(codes []int) goKitErrorScan {
+	codes = uniqueNon200(codes)
+	if len(codes) == 0 {
+		return goKitErrorScan{}
+	}
+	return goKitErrorScan{items: []goKitStatusBody{{codes: codes}}}
+}
+
+func goKitBodyScan(body *Body) goKitErrorScan {
+	if body == nil {
+		return goKitErrorScan{}
+	}
+	return goKitErrorScan{items: []goKitStatusBody{{bodies: []*Body{body}}}}
 }
 
 func isWeakErrorBody(b *Body) bool {
@@ -52,27 +161,96 @@ func isWeakErrorBody(b *Body) bool {
 func (p *Program) collectGoKitErrorResponses(srv goKitServer, schemas map[string]*Schema) []Response {
 	var scan goKitErrorScan
 	for _, opt := range p.expandGoKitOptions(srv.pkg, srv.options, srv.spread, srv.bind, 0) {
-		for _, h := range p.serverErrorEncoderFuncs(srv.pkg, opt, srv.bind) {
-			scan.merge(p.scanErrorWriter(h.pkg, h.body, h.fn, false, false, false, 0, nil, nil, schemas))
+		optPkg := opt.pkg
+		if optPkg == nil {
+			optPkg = srv.pkg
+		}
+		for _, h := range p.serverErrorEncoderFuncs(optPkg, opt.expr, srv.bind) {
+			scan.union(p.scanErrorWriter(h.pkg, h.body, h.fn, false, false, false, 0, nil, nil, schemas))
 		}
 	}
 	encPkg, encExpr := p.resolveBound(srv.pkg, srv.encoder, srv.bind, 0)
 	for _, h := range p.resolveHandler(encPkg, encExpr, 0) {
-		scan.merge(p.scanErrorWriter(h.pkg, h.body, h.fn, true, false, false, 0, nil, nil, schemas))
+		scan.union(p.scanErrorWriter(h.pkg, h.body, h.fn, true, false, false, 0, nil, nil, schemas))
 	}
-	codes := uniqueNon200(scan.codes)
-	if len(codes) == 0 {
+	return scan.responses(schemas)
+}
+
+func (s goKitErrorScan) responses(schemas map[string]*Schema) []Response {
+	byStatus := map[int][]*Body{}
+	for _, it := range s.items {
+		body := combineErrorBodyList(it.bodies, schemas)
+		for _, c := range uniqueNon200(it.codes) {
+			byStatus[c] = append(byStatus[c], body)
+		}
+	}
+	if len(byStatus) == 0 {
 		return nil
 	}
+	codes := make([]int, 0, len(byStatus))
+	for c := range byStatus {
+		codes = append(codes, c)
+	}
+	sort.Ints(codes)
 	var out []Response
 	for _, c := range codes {
 		out = append(out, Response{
 			Status:      c,
 			Description: statusText(c),
-			Body:        scan.body,
+			Body:        combineErrorBodyList(byStatus[c], schemas),
 		})
 	}
 	return out
+}
+
+func combineErrorBodyList(bodies []*Body, schemas map[string]*Schema) *Body {
+	var out *Body
+	for _, b := range bodies {
+		out = combineErrorBodies(out, b, schemas)
+	}
+	return out
+}
+
+func combineErrorBodies(a, b *Body, schemas map[string]*Schema) *Body {
+	if b == nil {
+		return a
+	}
+	if a == nil {
+		return b
+	}
+	if isWeakErrorBody(a) && !isWeakErrorBody(b) {
+		return b
+	}
+	if isWeakErrorBody(b) {
+		return a
+	}
+	if errorBodiesEqual(a, b, schemas) {
+		return a
+	}
+	ct := a.ContentType
+	if ct == "" {
+		ct = b.ContentType
+	}
+	parts := flattenSchemaParts(a.Schema)
+	parts = append(parts, flattenSchemaParts(b.Schema)...)
+	parts = coalesceEquivalentSchemas(parts, schemas)
+	if len(parts) == 0 {
+		return a
+	}
+	if len(parts) == 1 {
+		return &Body{ContentType: ct, Schema: parts[0]}
+	}
+	return &Body{ContentType: ct, Schema: &Schema{OneOf: parts}}
+}
+
+func errorBodiesEqual(a, b *Body, schemas map[string]*Schema) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	if a.ContentType != b.ContentType && a.ContentType != "" && b.ContentType != "" {
+		return false
+	}
+	return schemasStructurallyEqual(a.Schema, b.Schema, schemas, nil)
 }
 
 func attachGoKitErrorResponses(info *handlerInfo, resps []Response) {
@@ -128,11 +306,11 @@ func uniqueNon200(codes []int) []int {
 	return out
 }
 
-func (p *Program) expandGoKitOptions(pkg *packages.Package, args []ast.Expr, spread bool, bind map[types.Object]exprBinding, depth int) []ast.Expr {
+func (p *Program) expandGoKitOptions(pkg *packages.Package, args []ast.Expr, spread bool, bind map[types.Object]exprBinding, depth int) []exprBinding {
 	if pkg == nil || depth > maxHandlerDepth {
 		return nil
 	}
-	var out []ast.Expr
+	var out []exprBinding
 	for i, a := range args {
 		if a == nil {
 			continue
@@ -141,12 +319,12 @@ func (p *Program) expandGoKitOptions(pkg *packages.Package, args []ast.Expr, spr
 			out = append(out, p.expandGoKitOptionSlice(pkg, a, bind, depth)...)
 			continue
 		}
-		out = append(out, a)
+		out = append(out, exprBinding{pkg: pkg, expr: a})
 	}
 	return out
 }
 
-func (p *Program) expandGoKitOptionSlice(pkg *packages.Package, expr ast.Expr, bind map[types.Object]exprBinding, depth int) []ast.Expr {
+func (p *Program) expandGoKitOptionSlice(pkg *packages.Package, expr ast.Expr, bind map[types.Object]exprBinding, depth int) []exprBinding {
 	if expr == nil || pkg == nil || depth > maxHandlerDepth {
 		return nil
 	}
@@ -154,11 +332,17 @@ func (p *Program) expandGoKitOptionSlice(pkg *packages.Package, expr ast.Expr, b
 	expr = unparen(expr)
 	switch e := expr.(type) {
 	case *ast.CompositeLit:
-		return e.Elts
+		out := make([]exprBinding, 0, len(e.Elts))
+		for _, elt := range e.Elts {
+			if elt == nil {
+				continue
+			}
+			out = append(out, exprBinding{pkg: pkg, expr: elt})
+		}
+		return out
 	case *ast.CallExpr:
-		sc := p.resolveCall(pkg, e)
-		if sc.Name == "append" && len(e.Args) > 0 {
-			var out []ast.Expr
+		if p.isBuiltinAppend(pkg, e) && len(e.Args) > 0 {
+			var out []exprBinding
 			out = append(out, p.expandGoKitOptionSlice(pkg, e.Args[0], bind, depth+1)...)
 			restSpread := e.Ellipsis != token.NoPos
 			for i, a := range e.Args[1:] {
@@ -166,7 +350,9 @@ func (p *Program) expandGoKitOptionSlice(pkg *packages.Package, expr ast.Expr, b
 					out = append(out, p.expandGoKitOptionSlice(pkg, a, bind, depth+1)...)
 					continue
 				}
-				out = append(out, a)
+				if a != nil {
+					out = append(out, exprBinding{pkg: pkg, expr: a})
+				}
 			}
 			return out
 		}
@@ -277,9 +463,9 @@ func (p *Program) scanErrorIf(pkg *packages.Package, s *ast.IfStmt, fn ast.Node,
 	if s == nil {
 		return goKitErrorScan{}
 	}
-	var out goKitErrorScan
+	var init goKitErrorScan
 	if s.Init != nil {
-		out.merge(p.scanErrorNode(pkg, s.Init, fn, onlyGuarded, inErr, errGuard, depth, seen, facts, schemas))
+		init.merge(p.scanErrorNode(pkg, s.Init, fn, onlyGuarded, inErr, errGuard, depth, seen, facts, schemas))
 		if !inErr && p.stmtSetsNon200Status(pkg, s.Init, errGuard) {
 			inErr = true
 		}
@@ -291,16 +477,21 @@ func (p *Program) scanErrorIf(pkg *packages.Package, s *ast.IfStmt, fn ast.Node,
 	} else if kind < 0 {
 		elseGuard = true
 	}
+	var branches goKitErrorScan
 	if s.Body != nil {
-		out.merge(p.scanErrorStmts(pkg, s.Body.List, fn, onlyGuarded, inErr, bodyGuard, depth, seen, facts, schemas))
+		branches.union(p.scanErrorStmts(pkg, s.Body.List, fn, onlyGuarded, inErr, bodyGuard, depth, seen, facts, schemas))
 	}
 	switch el := s.Else.(type) {
 	case *ast.BlockStmt:
-		out.merge(p.scanErrorStmts(pkg, el.List, fn, onlyGuarded, inErr, elseGuard, depth, seen, facts, schemas))
+		branches.union(p.scanErrorStmts(pkg, el.List, fn, onlyGuarded, inErr, elseGuard, depth, seen, facts, schemas))
 	case *ast.IfStmt:
-		out.merge(p.scanErrorIf(pkg, el, fn, onlyGuarded, inErr, elseGuard, depth, seen, facts, schemas))
+		branches.union(p.scanErrorIf(pkg, el, fn, onlyGuarded, inErr, elseGuard, depth, seen, facts, schemas))
 	}
-	return out
+	// Init is sequential with the union of branches so
+	// `if w.WriteHeader(x); cond { encode ... }` pairs the init status
+	// with every branch body. Branches stay unioned with each other.
+	init.merge(branches)
+	return init
 }
 
 func (p *Program) scanErrorSwitch(pkg *packages.Package, swBody *ast.BlockStmt, fn ast.Node, onlyGuarded, inErr, errGuard bool, depth int, seen map[token.Pos]bool, facts map[types.Object]nilFact, schemas map[string]*Schema) goKitErrorScan {
@@ -313,7 +504,7 @@ func (p *Program) scanErrorSwitch(pkg *packages.Package, swBody *ast.BlockStmt, 
 		if !ok {
 			continue
 		}
-		out.merge(p.scanErrorStmts(pkg, cc.Body, fn, onlyGuarded, inErr, errGuard, depth, seen, facts, schemas))
+		out.union(p.scanErrorStmts(pkg, cc.Body, fn, onlyGuarded, inErr, errGuard, depth, seen, facts, schemas))
 	}
 	return out
 }
@@ -344,7 +535,7 @@ func (p *Program) scanErrorNode(pkg *packages.Package, n ast.Node, fn ast.Node, 
 		if p.isJSONEncodeCall(pkg, call) && len(call.Args) > 0 {
 			if collect {
 				if body := p.errorBodyFromEncode(pkg, call.Args[0], fn, schemas); body != nil {
-					out.merge(goKitErrorScan{body: body})
+					out.merge(goKitBodyScan(body))
 				}
 			}
 			return true
@@ -399,10 +590,10 @@ func (p *Program) codesFromStatusArg(pkg *packages.Package, status ast.Expr, fac
 		if code == http.StatusOK {
 			return goKitErrorScan{}
 		}
-		return goKitErrorScan{codes: []int{code}}
+		return goKitCodesScan([]int{code})
 	}
 	res := p.resolveStatusExpr(pkg, status, facts, 0, nil)
-	return goKitErrorScan{codes: uniqueNon200(res.codes)}
+	return goKitCodesScan(res.codes)
 }
 
 func (p *Program) errorBodyFromEncode(pkg *packages.Package, arg ast.Expr, fn ast.Node, schemas map[string]*Schema) *Body {
@@ -439,8 +630,8 @@ func (p *Program) schemaFromEncodedExpr(pkg *packages.Package, expr ast.Expr, bo
 		}
 	}
 	if obj := p.identObject(pkg, expr); obj != nil {
-		if keys := p.mapAssignedKeys(pkg, body, obj); len(keys) > 0 {
-			return objectSchemaWithStringProps(keys)
+		if props := p.mapAssignedProps(pkg, body, obj, schemas); len(props) > 0 {
+			return &Schema{Type: "object", Properties: props}
 		}
 		if init := p.findObjAssign(pkg, obj, expr); init != nil && unparen(init) != expr {
 			if sch := p.schemaFromEncodedExpr(pkg, init, body, schemas); sch != nil {
@@ -489,11 +680,11 @@ func (p *Program) schemaFromMapComposite(pkg *packages.Package, lit *ast.Composi
 	return &Schema{Type: "object", Properties: props}
 }
 
-func (p *Program) mapAssignedKeys(pkg *packages.Package, body *ast.BlockStmt, mapObj types.Object) []string {
+func (p *Program) mapAssignedProps(pkg *packages.Package, body *ast.BlockStmt, mapObj types.Object, schemas map[string]*Schema) []Prop {
 	if body == nil || mapObj == nil {
 		return nil
 	}
-	var keys []string
+	var props []Prop
 	seen := map[string]bool{}
 	ast.Inspect(body, func(n ast.Node) bool {
 		as, ok := n.(*ast.AssignStmt)
@@ -513,19 +704,15 @@ func (p *Program) mapAssignedKeys(pkg *packages.Package, body *ast.BlockStmt, ma
 				continue
 			}
 			seen[key] = true
-			keys = append(keys, key)
+			valSch := p.schemaOf(p.typeOf(pkg, as.Rhs[i]), schemas)
+			if valSch == nil {
+				valSch = &Schema{Type: "string"}
+			}
+			props = append(props, Prop{Name: key, Schema: valSch})
 		}
 		return true
 	})
-	return keys
-}
-
-func objectSchemaWithStringProps(keys []string) *Schema {
-	props := make([]Prop, 0, len(keys))
-	for _, k := range keys {
-		props = append(props, Prop{Name: k, Schema: &Schema{Type: "string"}})
-	}
-	return &Schema{Type: "object", Properties: props}
+	return props
 }
 
 func isMapType(t types.Type) bool {
@@ -700,6 +887,8 @@ func (p *Program) walkStatusStmt(pkg *packages.Package, stmt ast.Stmt, facts map
 			return
 		}
 		col.add(p.resolveStatusExpr(pkg, s.Results[0], facts, depth, seen))
+	case *ast.AssignStmt:
+		p.clearAssignedNilFacts(pkg, s, facts)
 	case *ast.IfStmt:
 		p.walkStatusIf(pkg, s, facts, depth, seen, col)
 	case *ast.BlockStmt:
@@ -725,6 +914,27 @@ func (p *Program) walkStatusStmt(pkg *packages.Package, stmt ast.Stmt, facts map
 	}
 }
 
+func (p *Program) clearAssignedNilFacts(pkg *packages.Package, as *ast.AssignStmt, facts map[types.Object]nilFact) {
+	if as == nil || facts == nil || pkg == nil || pkg.TypesInfo == nil {
+		return
+	}
+	for _, lhs := range as.Lhs {
+		p.clearLHSNilFact(pkg, lhs, facts)
+	}
+}
+
+func (p *Program) clearLHSNilFact(pkg *packages.Package, lhs ast.Expr, facts map[types.Object]nilFact) {
+	lhs = unparen(lhs)
+	switch e := lhs.(type) {
+	case *ast.Ident:
+		if obj := pkg.TypesInfo.ObjectOf(e); obj != nil {
+			facts[obj] = nilUnknown
+		}
+	case *ast.StarExpr:
+		p.clearLHSNilFact(pkg, e.X, facts)
+	}
+}
+
 func (p *Program) walkStatusIf(pkg *packages.Package, s *ast.IfStmt, facts map[types.Object]nilFact, depth int, seen map[token.Pos]bool, col *statusCollector) {
 	if s == nil {
 		return
@@ -734,16 +944,16 @@ func (p *Program) walkStatusIf(pkg *packages.Package, s *ast.IfStmt, facts map[t
 	}
 	skipBody, skipElse := p.condNilSkip(pkg, s.Cond, facts)
 	if !skipBody && s.Body != nil {
-		p.walkStatusStmts(pkg, s.Body.List, facts, depth, seen, col)
+		p.walkStatusStmts(pkg, s.Body.List, copyNilFacts(facts), depth, seen, col)
 	}
 	if skipElse {
 		return
 	}
 	switch el := s.Else.(type) {
 	case *ast.BlockStmt:
-		p.walkStatusStmts(pkg, el.List, facts, depth, seen, col)
+		p.walkStatusStmts(pkg, el.List, copyNilFacts(facts), depth, seen, col)
 	case *ast.IfStmt:
-		p.walkStatusIf(pkg, el, facts, depth, seen, col)
+		p.walkStatusIf(pkg, el, copyNilFacts(facts), depth, seen, col)
 	}
 }
 
@@ -756,7 +966,7 @@ func (p *Program) walkStatusSwitch(pkg *packages.Package, body *ast.BlockStmt, f
 		if !ok {
 			continue
 		}
-		p.walkStatusStmts(pkg, cc.Body, facts, depth, seen, col)
+		p.walkStatusStmts(pkg, cc.Body, copyNilFacts(facts), depth, seen, col)
 	}
 }
 
@@ -935,6 +1145,9 @@ func (p *Program) afterStmtNonNil(pkg *packages.Package, stmt ast.Stmt, obj type
 		if rhs, ok := p.assignRHSForObj(pkg, s, obj); ok {
 			return p.exprIsNonNilErrorValue(pkg, rhs, 0)
 		}
+		if p.stmtMayAssignObj(pkg, s, obj) {
+			return false
+		}
 	case *ast.DeclStmt:
 		if rhs, ok := p.declRHSForObj(pkg, s, obj); ok {
 			return p.exprIsNonNilErrorValue(pkg, rhs, 0)
@@ -943,6 +1156,10 @@ func (p *Program) afterStmtNonNil(pkg *packages.Package, stmt ast.Stmt, obj type
 		if p.isNilRepairIf(pkg, s, obj) {
 			return true
 		}
+		if p.stmtMayAssignObj(pkg, s, obj) {
+			return false
+		}
+	case *ast.ForStmt, *ast.RangeStmt, *ast.SwitchStmt, *ast.TypeSwitchStmt:
 		if p.stmtMayAssignObj(pkg, s, obj) {
 			return false
 		}
@@ -1004,6 +1221,22 @@ func (p *Program) blockAlwaysAssignsNonNil(pkg *packages.Package, body *ast.Bloc
 	return assigned
 }
 
+func (p *Program) assignStmtWritesObj(pkg *packages.Package, s *ast.AssignStmt, obj types.Object) bool {
+	if s == nil || obj == nil || pkg == nil || pkg.TypesInfo == nil {
+		return false
+	}
+	for _, lhs := range s.Lhs {
+		id, ok := unparen(lhs).(*ast.Ident)
+		if !ok {
+			continue
+		}
+		if pkg.TypesInfo.ObjectOf(id) == obj {
+			return true
+		}
+	}
+	return false
+}
+
 func (p *Program) assignRHSForObj(pkg *packages.Package, s *ast.AssignStmt, obj types.Object) (ast.Expr, bool) {
 	if s == nil || obj == nil || pkg == nil || pkg.TypesInfo == nil {
 		return nil, false
@@ -1056,7 +1289,7 @@ func (p *Program) stmtMayAssignObj(pkg *packages.Package, stmt ast.Stmt, obj typ
 			return false
 		}
 		if as, ok := n.(*ast.AssignStmt); ok {
-			if _, ok := p.assignRHSForObj(pkg, as, obj); ok {
+			if p.assignStmtWritesObj(pkg, as, obj) {
 				found = true
 				return false
 			}
@@ -1122,14 +1355,14 @@ func (p *Program) insideNonNilGuard(pkg *packages.Package, expr ast.Expr) bool {
 }
 
 func (p *Program) condNonNilExprs(pkg *packages.Package, cond ast.Expr) []ast.Expr {
-	return p.condNilCmpExprs(pkg, cond, token.NEQ)
+	return p.condNilCmpExprs(pkg, cond, token.NEQ, token.LAND)
 }
 
 func (p *Program) condNilExprs(pkg *packages.Package, cond ast.Expr) []ast.Expr {
-	return p.condNilCmpExprs(pkg, cond, token.EQL)
+	return p.condNilCmpExprs(pkg, cond, token.EQL, token.LOR)
 }
 
-func (p *Program) condNilCmpExprs(pkg *packages.Package, cond ast.Expr, op token.Token) []ast.Expr {
+func (p *Program) condNilCmpExprs(pkg *packages.Package, cond ast.Expr, cmp, conj token.Token) []ast.Expr {
 	cond = unparen(cond)
 	if cond == nil {
 		return nil
@@ -1138,13 +1371,13 @@ func (p *Program) condNilCmpExprs(pkg *packages.Package, cond ast.Expr, op token
 	if !ok {
 		return nil
 	}
-	if bin.Op == token.LAND {
+	if bin.Op == conj {
 		var out []ast.Expr
-		out = append(out, p.condNilCmpExprs(pkg, bin.X, op)...)
-		out = append(out, p.condNilCmpExprs(pkg, bin.Y, op)...)
+		out = append(out, p.condNilCmpExprs(pkg, bin.X, cmp, conj)...)
+		out = append(out, p.condNilCmpExprs(pkg, bin.Y, cmp, conj)...)
 		return out
 	}
-	if bin.Op != op {
+	if bin.Op != cmp {
 		return nil
 	}
 	var other ast.Expr
@@ -1178,8 +1411,8 @@ func (p *Program) sameErrorExpr(pkg *packages.Package, a, b ast.Expr) bool {
 		}
 		if pkg != nil && pkg.TypesInfo != nil {
 			oa, ob := pkg.TypesInfo.ObjectOf(x), pkg.TypesInfo.ObjectOf(y)
-			if oa != nil && oa == ob {
-				return true
+			if oa != nil && ob != nil {
+				return oa == ob
 			}
 		}
 		return x.Name == y.Name && x.Name != "_"
@@ -1190,6 +1423,11 @@ func (p *Program) sameErrorExpr(pkg *packages.Package, a, b ast.Expr) bool {
 		}
 		return p.sameErrorExpr(pkg, x.X, y.X)
 	case *ast.CallExpr:
+		// Repeated calls are treated as the same error value. This is
+		// required for guards like e.error() != nil that use the same
+		// accessor in the condition and later as a WriteHeader argument.
+		// Accessors are assumed to return a stable result; impure getters
+		// are not distinguished.
 		y, ok := b.(*ast.CallExpr)
 		if !ok || len(x.Args) != len(y.Args) {
 			return false

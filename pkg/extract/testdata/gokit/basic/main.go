@@ -10,6 +10,8 @@ import (
 	"reflect"
 	"strings"
 
+	"example.com/gokitbasic/factory"
+	"example.com/gokitbasic/userappend"
 	"github.com/go-kit/kit/endpoint"
 	httptransport "github.com/go-kit/kit/transport/http"
 	gorillamux "github.com/gorilla/mux"
@@ -80,6 +82,25 @@ func main() {
 	mux.Handle("GET /localmaybe", httptransport.NewServer(itemEndpoint, decodeNop, encodeLocalMaybe))
 	mux.Handle("GET /condassign", httptransport.NewServer(itemEndpoint, decodeNop, encodeCondAssign))
 	mux.Handle("GET /metrics-helper", httptransport.NewServer(itemEndpoint, decodeNop, encodeMetricsHelper))
+	crossOpts := []httptransport.ServerOption{httptransport.ServerErrorEncoder(encodeCaller403)}
+	mux.Handle("GET /crossopt", factory.New(itemEndpoint, decodeNop, encodeJSON, crossOpts...))
+	mux.Handle("GET /enc-split", httptransport.NewServer(itemEndpoint, decodeNop, encodeJSON, httptransport.ServerErrorEncoder(encodeSplitBodies)))
+	mux.Handle("GET /enc-altbody", httptransport.NewServer(itemEndpoint, decodeNop, encodeJSON, httptransport.ServerErrorEncoder(encodeAltBodies)))
+	mux.Handle("GET /enc-builtin-append", httptransport.NewServer(itemEndpoint, decodeNop, encodeJSON, append([]httptransport.ServerOption{}, httptransport.ServerErrorEncoder(encodeConst401))...))
+	mux.Handle("GET /enc-user-append", userappend.Handler(itemEndpoint, decodeNop, encodeJSON))
+	mux.Handle("GET /enc-typedmap", httptransport.NewServer(itemEndpoint, decodeNop, encodeJSON, httptransport.ServerErrorEncoder(encodeTypedMap)))
+	mux.Handle("GET /enc-translate", httptransport.NewServer(itemEndpoint, decodeNop, encodeJSON, httptransport.ServerErrorEncoder(encodeTranslate)))
+	mux.Handle("GET /enc-assign-nil", httptransport.NewServer(itemEndpoint, decodeNop, encodeJSON, httptransport.ServerErrorEncoder(encodeAssignNil)))
+	mux.Handle("GET /enc-unpaired", httptransport.NewServer(itemEndpoint, decodeNop, encodeJSON, httptransport.ServerErrorEncoder(encodeUnpaired)))
+	mux.Handle("GET /enc-loop-assign", httptransport.NewServer(itemEndpoint, decodeNop, encodeJSON, httptransport.ServerErrorEncoder(encodeLoopAssign)))
+	mux.Handle("GET /enc-false-and", httptransport.NewServer(itemEndpoint, decodeNop, encodeJSON, httptransport.ServerErrorEncoder(encodeFalseAnd)))
+	mux.Handle("GET /enc-false-or", httptransport.NewServer(itemEndpoint, decodeNop, encodeJSON, httptransport.ServerErrorEncoder(encodeFalseOr)))
+	mux.Handle("GET /enc-shadow", httptransport.NewServer(itemEndpoint, decodeNop, encodeJSON, httptransport.ServerErrorEncoder(encodeShadow)))
+	mux.Handle("GET /enc-nobody", httptransport.NewServer(itemEndpoint, decodeNop, encodeJSON, httptransport.ServerErrorEncoder(encodeNobody413)))
+	mux.Handle("GET /enc-body-then-status", httptransport.NewServer(itemEndpoint, decodeNop, encodeJSON, httptransport.ServerErrorEncoder(encodeBodyThenStatus)))
+	mux.Handle("GET /enc-status-then-body", httptransport.NewServer(itemEndpoint, decodeNop, encodeJSON, httptransport.ServerErrorEncoder(encodeStatusThenBody)))
+	mux.Handle("GET /enc-status-alts-then-body", httptransport.NewServer(itemEndpoint, decodeNop, encodeJSON, httptransport.ServerErrorEncoder(encodeStatusAltsThenBody)))
+	mux.Handle("GET /enc-if-init", httptransport.NewServer(itemEndpoint, decodeNop, encodeJSON, httptransport.ServerErrorEncoder(encodeIfInit)))
 	registerReassign(mux)
 	registerHolders(mux)
 	registerPkg(mux)
@@ -659,6 +680,212 @@ func recordMappedStatus(w http.ResponseWriter, err error) {
 	if err != nil {
 		w.WriteHeader(statusFrom(err))
 	}
+}
+
+func encodeCaller403(_ context.Context, err error, w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(int(http.StatusForbidden))
+	json.NewEncoder(w).Encode(map[string]interface{}{"error": err.Error()})
+}
+
+func encodeSplitBodies(_ context.Context, err error, w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	if errors.Is(err, errNotFound) {
+		w.WriteHeader(dyn404(err))
+		json.NewEncoder(w).Encode(map[string]string{"message": err.Error()})
+		return
+	}
+	w.WriteHeader(dyn500(err))
+	json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+}
+
+func dyn404(err error) int {
+	if err == nil {
+		return http.StatusOK
+	}
+	return http.StatusNotFound
+}
+
+func dyn500(err error) int {
+	if err == nil {
+		return http.StatusOK
+	}
+	return http.StatusInternalServerError
+}
+
+func encodeAltBodies(_ context.Context, err error, w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	if errors.Is(err, errNotFound) {
+		w.WriteHeader(http.StatusBadGateway)
+		json.NewEncoder(w).Encode(map[string]bool{"alpha": true})
+		return
+	}
+	w.WriteHeader(http.StatusBadGateway)
+	json.NewEncoder(w).Encode(map[string]bool{"beta": true})
+}
+
+func encodeBodyThenStatus(_ context.Context, err error, w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	if errors.Is(err, errNotFound) {
+		json.NewEncoder(w).Encode(map[string]bool{"alpha": true})
+	} else {
+		json.NewEncoder(w).Encode(map[string]bool{"beta": true})
+	}
+	w.WriteHeader(dyn502(err))
+}
+
+func encodeStatusThenBody(_ context.Context, err error, w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(dyn502(err))
+	if errors.Is(err, errNotFound) {
+		json.NewEncoder(w).Encode(map[string]bool{"alpha": true})
+	} else {
+		json.NewEncoder(w).Encode(map[string]bool{"beta": true})
+	}
+}
+
+func encodeStatusAltsThenBody(_ context.Context, err error, w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	if errors.Is(err, errNotFound) {
+		w.WriteHeader(http.StatusNotFound)
+	} else {
+		w.WriteHeader(http.StatusInternalServerError)
+	}
+	json.NewEncoder(w).Encode(map[string]bool{"shared": true})
+}
+
+func encodeIfInit(_ context.Context, err error, w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	if w.WriteHeader(http.StatusBadGateway); errors.Is(err, errNotFound) {
+		json.NewEncoder(w).Encode(map[string]bool{"alpha": true})
+	} else {
+		json.NewEncoder(w).Encode(map[string]bool{"beta": true})
+	}
+}
+
+func dyn502(err error) int {
+	if err == nil {
+		return http.StatusOK
+	}
+	return http.StatusBadGateway
+}
+
+func encodeConst401(_ context.Context, err error, w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusUnauthorized)
+	json.NewEncoder(w).Encode(map[string]interface{}{"error": err.Error()})
+}
+
+func encodeTypedMap(_ context.Context, err error, w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusUnprocessableEntity)
+	out := map[string]interface{}{}
+	out["error"] = err.Error()
+	out["retryable"] = true
+	json.NewEncoder(w).Encode(out)
+}
+
+func encodeTranslate(_ context.Context, err error, w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(outerStatus(err))
+	json.NewEncoder(w).Encode(map[string]interface{}{"error": err.Error()})
+}
+
+func outerStatus(err error) int {
+	return translateStatus(400)
+}
+
+func translateStatus(code int) int {
+	return http.StatusNotFound
+}
+
+func encodeAssignNil(_ context.Context, err error, w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(mapperClearsErr(errBug))
+	json.NewEncoder(w).Encode(map[string]interface{}{"error": err.Error()})
+}
+
+func mapperClearsErr(err error) int {
+	err = nil
+	if err == nil {
+		return http.StatusBadRequest
+	}
+	return http.StatusInternalServerError
+}
+
+func encodeUnpaired(_ context.Context, err error, w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	err2 := errBug
+	_, err2 = maybeNilPair()
+	w.WriteHeader(codeNil400(err2))
+	json.NewEncoder(w).Encode(map[string]interface{}{"error": err.Error()})
+}
+
+func encodeLoopAssign(_ context.Context, err error, w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	err2 := errBug
+	for i := 0; i < 1; i++ {
+		err2 = maybeNilErr()
+	}
+	w.WriteHeader(codeNil400(err2))
+	json.NewEncoder(w).Encode(map[string]interface{}{"error": err.Error()})
+}
+
+func maybeNilPair() (int, error) {
+	return 0, nil
+}
+
+func maybeNilErr() error {
+	return nil
+}
+
+func encodeFalseAnd(_ context.Context, err error, w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	cause := err
+	ready := shouldReady()
+	if cause == nil && ready {
+		w.WriteHeader(http.StatusOK)
+		return
+	} else {
+		w.WriteHeader(codeNil400(cause))
+		json.NewEncoder(w).Encode(map[string]interface{}{"error": "x"})
+	}
+}
+
+func encodeFalseOr(_ context.Context, err error, w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	var cause, other error
+	if cause == nil || other == nil {
+		return
+	} else {
+		w.WriteHeader(codeNil400(cause))
+		json.NewEncoder(w).Encode(map[string]interface{}{"error": "x"})
+	}
+}
+
+func encodeShadow(_ context.Context, err error, w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	if err != nil {
+		var err error
+		w.WriteHeader(codeNil400(err))
+		json.NewEncoder(w).Encode(map[string]interface{}{"error": "x"})
+		return
+	}
+}
+
+func encodeNobody413(_ context.Context, err error, w http.ResponseWriter) {
+	w.WriteHeader(http.StatusRequestEntityTooLarge)
+}
+
+func codeNil400(err error) int {
+	if err == nil {
+		return http.StatusBadRequest
+	}
+	return http.StatusInternalServerError
+}
+
+func shouldReady() bool {
+	return false
 }
 
 func plainHandler(w http.ResponseWriter, r *http.Request) {

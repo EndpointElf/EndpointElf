@@ -81,7 +81,7 @@ func (p *Program) applyGoKitEndpointResponses(pkg *packages.Package, expr ast.Ex
 	}
 	var errResps []Response
 	for _, srv := range srvs {
-		errResps = mergeResponses(errResps, p.collectGoKitErrorResponses(srv, schemas))
+		errResps = mergeResponses(errResps, p.collectGoKitErrorResponses(srv, schemas), schemas)
 	}
 	attachGoKitErrorResponses(info, errResps)
 }

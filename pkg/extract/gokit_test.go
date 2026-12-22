@@ -394,6 +394,138 @@ func TestExtract_GoKitErrorStatuses(t *testing.T) {
 	require.False(t, hasStatus(metrics, http.StatusRequestEntityTooLarge), "success-path metrics helper must not add mapper statuses")
 }
 
+func TestExtract_GoKitErrorReviewFixes(t *testing.T) {
+	spec := mustExtract(t, "gokit/basic", extract.Options{Engine: "auto"})
+	got := indexRoutes(spec)
+
+	require.Contains(t, got, "GET /crossopt")
+	cross := got["GET /crossopt"]
+	assertItemSchema(t, spec, cross)
+	assertJSONErrorStatus(t, spec, cross, http.StatusForbidden)
+
+	require.Contains(t, got, "GET /enc-split")
+	split := got["GET /enc-split"]
+	msg404 := responseByStatus(split, http.StatusNotFound)
+	require.NotNil(t, msg404)
+	require.NotNil(t, msg404.Body)
+	msgSch := resolveSchema(spec, msg404.Body.Schema)
+	require.True(t, hasProp(msgSch, "message"), "404 body should keep the message schema")
+	require.False(t, hasProp(msgSch, "error"), "404 must not inherit the 500 error schema")
+	err500 := responseByStatus(split, http.StatusInternalServerError)
+	require.NotNil(t, err500)
+	require.NotNil(t, err500.Body)
+	errSch := resolveSchema(spec, err500.Body.Schema)
+	require.True(t, hasProp(errSch, "error"), "500 body should keep the error schema")
+	require.False(t, hasProp(errSch, "message"), "500 must not inherit the 404 message schema")
+
+	require.Contains(t, got, "GET /enc-altbody")
+	alt := responseByStatus(got["GET /enc-altbody"], http.StatusBadGateway)
+	require.NotNil(t, alt)
+	require.NotNil(t, alt.Body)
+	require.NotNil(t, alt.Body.Schema)
+	require.True(t, oneOfHasProp(alt.Body.Schema, "alpha"))
+	require.True(t, oneOfHasProp(alt.Body.Schema, "beta"))
+
+	require.Contains(t, got, "GET /enc-builtin-append")
+	assertJSONErrorStatus(t, spec, got["GET /enc-builtin-append"], http.StatusUnauthorized)
+
+	require.Contains(t, got, "GET /enc-user-append")
+	require.False(t, hasStatus(got["GET /enc-user-append"], http.StatusConflict), "user-defined append must not be treated as builtin")
+
+	require.Contains(t, got, "GET /enc-typedmap")
+	typed := responseByStatus(got["GET /enc-typedmap"], http.StatusUnprocessableEntity)
+	require.NotNil(t, typed)
+	require.NotNil(t, typed.Body)
+	typedSch := resolveSchema(spec, typed.Body.Schema)
+	require.NotNil(t, typedSch)
+	require.Equal(t, "string", propType(typedSch, "error"))
+	require.Equal(t, "boolean", propType(typedSch, "retryable"))
+
+	require.Contains(t, got, "GET /enc-translate")
+	tr := got["GET /enc-translate"]
+	assertJSONErrorStatus(t, spec, tr, http.StatusNotFound)
+	require.False(t, hasStatus(tr, http.StatusBadRequest), "translate(400) must not be unwrapped as 400")
+
+	require.Contains(t, got, "GET /enc-assign-nil")
+	assertJSONErrorStatuses(t, spec, got["GET /enc-assign-nil"], http.StatusBadRequest, http.StatusInternalServerError)
+
+	require.Contains(t, got, "GET /enc-unpaired")
+	assertJSONErrorStatuses(t, spec, got["GET /enc-unpaired"], http.StatusBadRequest, http.StatusInternalServerError)
+
+	require.Contains(t, got, "GET /enc-loop-assign")
+	assertJSONErrorStatuses(t, spec, got["GET /enc-loop-assign"], http.StatusBadRequest, http.StatusInternalServerError)
+
+	require.Contains(t, got, "GET /enc-false-and")
+	assertJSONErrorStatuses(t, spec, got["GET /enc-false-and"], http.StatusBadRequest, http.StatusInternalServerError)
+
+	require.Contains(t, got, "GET /enc-false-or")
+	falseOr := got["GET /enc-false-or"]
+	assertJSONErrorStatus(t, spec, falseOr, http.StatusInternalServerError)
+	require.False(t, hasStatus(falseOr, http.StatusBadRequest), "else of a false || proves both operands non-nil")
+
+	require.Contains(t, got, "GET /enc-shadow")
+	assertJSONErrorStatuses(t, spec, got["GET /enc-shadow"], http.StatusBadRequest, http.StatusInternalServerError)
+
+	require.Contains(t, got, "GET /enc-nobody")
+	nobody := got["GET /enc-nobody"]
+	resp413 := responseByStatus(nobody, http.StatusRequestEntityTooLarge)
+	require.NotNil(t, resp413)
+	require.Nil(t, resp413.Body)
+
+	require.Contains(t, got, "GET /enc-body-then-status")
+	assertAltBody502(t, got["GET /enc-body-then-status"])
+
+	require.Contains(t, got, "GET /enc-status-then-body")
+	assertAltBody502(t, got["GET /enc-status-then-body"])
+
+	require.Contains(t, got, "GET /enc-status-alts-then-body")
+	alts := got["GET /enc-status-alts-then-body"]
+	shared404 := responseByStatus(alts, http.StatusNotFound)
+	require.NotNil(t, shared404)
+	require.NotNil(t, shared404.Body)
+	require.True(t, hasProp(resolveSchema(spec, shared404.Body.Schema), "shared"), "404 must receive the shared body after status alternatives")
+	shared500 := responseByStatus(alts, http.StatusInternalServerError)
+	require.NotNil(t, shared500)
+	require.NotNil(t, shared500.Body)
+	require.True(t, hasProp(resolveSchema(spec, shared500.Body.Schema), "shared"), "500 must receive the shared body after status alternatives")
+
+	require.Contains(t, got, "GET /enc-if-init")
+	assertAltBody502(t, got["GET /enc-if-init"])
+}
+
+func assertAltBody502(t *testing.T, route extract.Route) {
+	t.Helper()
+	alt := responseByStatus(route, http.StatusBadGateway)
+	require.NotNil(t, alt)
+	require.NotNil(t, alt.Body)
+	require.NotNil(t, alt.Body.Schema)
+	require.True(t, oneOfHasProp(alt.Body.Schema, "alpha"))
+	require.True(t, oneOfHasProp(alt.Body.Schema, "beta"))
+}
+
+func oneOfHasProp(s *extract.Schema, name string) bool {
+	if s == nil {
+		return false
+	}
+	if hasProp(s, name) {
+		return true
+	}
+	for _, p := range s.OneOf {
+		if hasProp(p, name) {
+			return true
+		}
+	}
+	return false
+}
+
+func propType(s *extract.Schema, name string) string {
+	ps := propSchema(s, name)
+	if ps == nil {
+		return ""
+	}
+	return ps.Type
+}
+
 func assertJSONErrorStatuses(t *testing.T, spec *extract.Spec, route extract.Route, codes ...int) {
 	t.Helper()
 	for _, code := range codes {
