@@ -15,6 +15,16 @@ import (
 // documentation fields from base: info, servers, tags, security, and per-operation
 // summary/description/tags/operationId/deprecated/examples.
 //
+// Request body and response schemas keep the richer hand-authored base form
+// whenever the generated schema is weaker (empty, untyped, generic object map).
+// Named #/components/schemas $refs count as concrete even when the target is
+// an empty object. Concrete schemas of different kinds (array vs object,
+// primitive vs object) keep the base. New generated status codes, same-family
+// media types, and properties on concrete objects are merged in.
+// Generated-only media types of a different family (JSON vs text, JSON vs XML)
+// are dropped. Equal-specificity conflicts keep the base schema; see
+// mergeSchemaRef. Inputs are not mutated.
+//
 // Paths that exist only in base are kept. Generated paths are added or updated.
 func MergePreserving(base, generated *openapi3.T) *openapi3.T {
 	if generated == nil {
@@ -26,6 +36,8 @@ func MergePreserving(base, generated *openapi3.T) *openapi3.T {
 	if base == nil {
 		return generated
 	}
+
+	ctx := &schemaMergeCtx{base: base.Components, gen: generated.Components}
 
 	out := *generated
 	out.Info = mergeInfo(base.Info, generated.Info)
@@ -62,9 +74,9 @@ func MergePreserving(base, generated *openapi3.T) *openapi3.T {
 			if baseItem != nil && basePath != canonical {
 				baseItem = rewritePathItemTemplateNames(baseItem, basePath, canonical)
 			}
-			merged := mergePathItem(baseItem, genItem)
+			merged := mergePathItem(baseItem, genItem, ctx)
 			if existing := out.Paths.Value(canonical); existing != nil {
-				merged = mergePathItem(existing, merged)
+				merged = mergePathItem(existing, merged, ctx)
 			}
 			out.Paths.Set(canonical, merged)
 			seenShape[templatedPathShape(canonical)] = true
@@ -84,7 +96,7 @@ func MergePreserving(base, generated *openapi3.T) *openapi3.T {
 		}
 	}
 
-	out.Components = mergeComponents(base.Components, generated.Components)
+	out.Components = mergeComponents(base.Components, generated.Components, ctx)
 	if remaps := droppedPathKeyRemaps(base.Paths, generated.Paths, out.Paths); len(remaps) > 0 {
 		retargetLocalPathRefs(&out, remaps)
 	}
@@ -738,7 +750,7 @@ func rewriteOpenAPIParameters(params openapi3.Parameters, fromPath, toPath strin
 	return out
 }
 
-func mergePathItem(base, gen *openapi3.PathItem) *openapi3.PathItem {
+func mergePathItem(base, gen *openapi3.PathItem, ctx *schemaMergeCtx) *openapi3.PathItem {
 	if gen == nil {
 		return base
 	}
@@ -755,7 +767,7 @@ func mergePathItem(base, gen *openapi3.PathItem) *openapi3.PathItem {
 
 	ops := map[string]*openapi3.Operation{}
 	for method, op := range gen.Operations() {
-		ops[method] = mergeOperation(base.GetOperation(method), op, out.Parameters)
+		ops[method] = mergeOperation(base.GetOperation(method), op, out.Parameters, ctx)
 	}
 	// Keep extra methods the user documented that we did not generate.
 	for method, op := range base.Operations() {
@@ -772,7 +784,7 @@ func mergePathItem(base, gen *openapi3.PathItem) *openapi3.PathItem {
 	return &out
 }
 
-func mergeOperation(base, gen *openapi3.Operation, pathParams openapi3.Parameters) *openapi3.Operation {
+func mergeOperation(base, gen *openapi3.Operation, pathParams openapi3.Parameters, ctx *schemaMergeCtx) *openapi3.Operation {
 	if gen == nil {
 		return base
 	}
@@ -799,10 +811,8 @@ func mergeOperation(base, gen *openapi3.Operation, pathParams openapi3.Parameter
 		out.ExternalDocs = base.ExternalDocs
 	}
 	out.Parameters = mergeOperationParameters(base.Parameters, gen.Parameters, pathParams)
-	if gen.RequestBody == nil && base.RequestBody != nil {
-		out.RequestBody = base.RequestBody
-	}
-	out.Responses = mergeResponsesPreserve(base.Responses, gen.Responses)
+	out.RequestBody = mergeRequestBodyRef(base.RequestBody, gen.RequestBody, ctx)
+	out.Responses = mergeResponsesPreserve(base.Responses, gen.Responses, ctx)
 	out.Callbacks = mergeOperationCallbacks(base.Callbacks, gen.Callbacks)
 	return &out
 }
@@ -1289,7 +1299,7 @@ func contentEquivalent(a, b openapi3.Content) bool {
 	return true
 }
 
-func mergeResponsesPreserve(base, gen *openapi3.Responses) *openapi3.Responses {
+func mergeResponsesPreserve(base, gen *openapi3.Responses, ctx *schemaMergeCtx) *openapi3.Responses {
 	if gen == nil {
 		return base
 	}
@@ -1299,7 +1309,7 @@ func mergeResponsesPreserve(base, gen *openapi3.Responses) *openapi3.Responses {
 	out := openapi3.NewResponses()
 	for status, g := range gen.Map() {
 		b := base.Value(status)
-		out.Set(status, mergeResponseRef(b, g))
+		out.Set(status, mergeResponseRef(b, g, ctx))
 	}
 	for status, b := range base.Map() {
 		if out.Value(status) == nil {
@@ -1307,26 +1317,6 @@ func mergeResponsesPreserve(base, gen *openapi3.Responses) *openapi3.Responses {
 		}
 	}
 	return out
-}
-
-func mergeResponseRef(base, gen *openapi3.ResponseRef) *openapi3.ResponseRef {
-	if gen == nil {
-		return base
-	}
-	if base == nil || base.Value == nil || gen.Value == nil {
-		return gen
-	}
-	out := *gen.Value
-	if base.Value.Description != nil && (out.Description == nil || *out.Description == "" || isGenericDescription(*out.Description)) {
-		out.Description = base.Value.Description
-	}
-	if len(base.Value.Headers) > 0 {
-		out.Headers = cloneMapKeepExtra(out.Headers, base.Value.Headers)
-	}
-	if len(base.Value.Links) > 0 {
-		out.Links = cloneMapKeepExtra(out.Links, base.Value.Links)
-	}
-	return &openapi3.ResponseRef{Value: &out}
 }
 
 // cloneMapKeepExtra copies dst and adds keys from extra that dst lacks.
@@ -1354,7 +1344,7 @@ func isGenericDescription(s string) bool {
 	return false
 }
 
-func mergeComponents(base, gen *openapi3.Components) *openapi3.Components {
+func mergeComponents(base, gen *openapi3.Components, ctx *schemaMergeCtx) *openapi3.Components {
 	if gen == nil {
 		return base
 	}
@@ -1362,10 +1352,10 @@ func mergeComponents(base, gen *openapi3.Components) *openapi3.Components {
 		return gen
 	}
 	out := *gen
-	out.Schemas = mergeSchemas(base.Schemas, gen.Schemas)
-	out.Responses = mergeComponentMap(base.Responses, gen.Responses)
+	out.Schemas = mergeSchemas(base.Schemas, gen.Schemas, ctx)
+	out.Responses = mergeResponseBodyMap(base.Responses, gen.Responses, ctx)
 	out.Parameters = mergeComponentMap(base.Parameters, gen.Parameters)
-	out.RequestBodies = mergeComponentMap(base.RequestBodies, gen.RequestBodies)
+	out.RequestBodies = mergeRequestBodyMap(base.RequestBodies, gen.RequestBodies, ctx)
 	out.Headers = mergeComponentMap(base.Headers, gen.Headers)
 	out.SecuritySchemes = mergeComponentMap(base.SecuritySchemes, gen.SecuritySchemes)
 	out.Examples = mergeComponentMap(base.Examples, gen.Examples)
@@ -1375,7 +1365,8 @@ func mergeComponents(base, gen *openapi3.Components) *openapi3.Components {
 }
 
 // mergeComponentMap keeps every base entry and lets generated values win on
-// matching names, matching mergeSchemas' keep-and-overlay rule.
+// matching names. Schemas, request bodies, and responses use richness-aware
+// merges instead of this helper.
 func mergeComponentMap[M ~map[string]V, V any](base, gen M) M {
 	if len(base) == 0 {
 		return gen
@@ -1395,19 +1386,24 @@ func mergeComponentMap[M ~map[string]V, V any](base, gen M) M {
 	return out
 }
 
-func mergeSchemas(base, gen openapi3.Schemas) openapi3.Schemas {
-	out := make(openapi3.Schemas)
-	for k, v := range gen {
-		out[k] = v
-		if b, ok := base[k]; ok && b != nil && b.Value != nil && v != nil && v.Value != nil {
-			if v.Value.Description == "" {
-				v.Value.Description = b.Value.Description
-			}
+func mergeSchemas(base, gen openapi3.Schemas, ctx *schemaMergeCtx) openapi3.Schemas {
+	if len(base) == 0 {
+		return gen
+	}
+	if len(gen) == 0 {
+		return base
+	}
+	out := make(openapi3.Schemas, len(base)+len(gen))
+	for k, g := range gen {
+		if b, ok := base[k]; ok {
+			out[k] = mergeSchemaRef(b, g, ctx)
+		} else {
+			out[k] = g
 		}
 	}
-	for k, v := range base {
+	for k, b := range base {
 		if _, ok := out[k]; !ok {
-			out[k] = v
+			out[k] = b
 		}
 	}
 	return out
