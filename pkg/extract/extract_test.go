@@ -977,6 +977,7 @@ func TestExtract_GinBindings(t *testing.T) {
 	require.Equal(t, "application/octet-stream", dataOK.Body.ContentType)
 
 	require.True(t, hasStatus(got["GET /abort-status"], http.StatusTeapot))
+	require.False(t, hasStatus(got["GET /abort-status"], http.StatusOK), "AbortWithStatus-only must not gain implicit 200")
 	require.True(t, hasStatus(got["GET /abort-json"], http.StatusConflict))
 
 	q := got["GET /query"]
@@ -991,6 +992,123 @@ func TestExtract_GinBindings(t *testing.T) {
 	require.True(t, hasStatus(got["GET /helper/{id}"], http.StatusOK))
 	require.True(t, hasParam(got["GET /alias/{id}"], extract.InPath, "id"))
 	require.True(t, hasParam(got["GET /struct/{id}"], extract.InPath, "id"))
+	assertRouteOrder(t, spec)
+}
+
+func TestExtract_GinIssue37(t *testing.T) {
+	spec := mustExtract(t, "gin/issue37", extract.Options{Engine: "gin"})
+	got := indexRoutes(spec)
+
+	create := got["POST /application"]
+	require.NotNil(t, create.RequestBody, "bind() helper must yield a requestBody")
+	require.Equal(t, "application/json", create.RequestBody.ContentType)
+	require.NotNil(t, create.RequestBody.Schema)
+	require.Equal(t, "CreateAppRequest", create.RequestBody.Schema.Ref)
+	require.Contains(t, spec.Schemas, "CreateAppRequest")
+	require.True(t, hasStatus(create, http.StatusBadRequest), "MustBindWith aborts with 400")
+	require.True(t, hasStatus(create, http.StatusOK))
+
+	del := got["DELETE /application/{id}"]
+	require.True(t, hasParam(del, extract.InPath, "id"))
+	require.True(t, hasStatus(del, http.StatusNotFound), "AbortWithError(404) from handler")
+	require.True(t, hasStatus(del, 400), "AbortWithError(400) from withID helper")
+	require.True(t, hasStatus(del, http.StatusOK), "success path writes nothing; Gin replies 200")
+	notFound := responseByStatus(del, http.StatusNotFound)
+	require.NotNil(t, notFound)
+	require.Nil(t, notFound.Body, "AbortWithError records the status without a body")
+
+	mustJSON := got["POST /must-json"]
+	require.NotNil(t, mustJSON.RequestBody)
+	require.Equal(t, "application/json", mustJSON.RequestBody.ContentType)
+	require.Equal(t, "CreateAppRequest", mustJSON.RequestBody.Schema.Ref)
+	require.True(t, hasStatus(mustJSON, http.StatusBadRequest))
+	require.True(t, hasStatus(mustJSON, http.StatusCreated))
+
+	shouldJSON := got["POST /should-json"]
+	require.NotNil(t, shouldJSON.RequestBody)
+	require.Equal(t, "application/json", shouldJSON.RequestBody.ContentType)
+	require.True(t, hasStatus(shouldJSON, http.StatusOK))
+	require.False(t, hasStatus(shouldJSON, http.StatusBadRequest), "ShouldBindWith does not abort")
+
+	mustForm := got["POST /must-form"]
+	require.NotNil(t, mustForm.RequestBody)
+	require.Equal(t, "application/x-www-form-urlencoded", mustForm.RequestBody.ContentType)
+	require.True(t, hasStatus(mustForm, http.StatusBadRequest))
+
+	for _, key := range []string{"GET /must-query", "GET /should-query", "GET /bind-query", "GET /query-shortcut"} {
+		r := got[key]
+		require.Nil(t, r.RequestBody, "%s Query binding is not a request body", key)
+		require.True(t, hasParam(r, extract.InQuery, "limit"), key)
+		require.True(t, hasParam(r, extract.InQuery, "since"), key)
+	}
+	require.True(t, hasStatus(got["GET /must-query"], http.StatusBadRequest))
+	require.True(t, hasStatus(got["GET /bind-query"], http.StatusBadRequest))
+	require.False(t, hasStatus(got["GET /should-query"], http.StatusBadRequest))
+
+	hdr := got["GET /headers"]
+	require.True(t, hasParam(hdr, extract.InHeader, "X-Token"))
+	require.Nil(t, hdr.RequestBody)
+
+	uri := got["GET /uri/{id}"]
+	require.True(t, hasParam(uri, extract.InPath, "id"))
+	require.True(t, paramRequired(uri, extract.InPath, "id"))
+	require.True(t, hasStatus(uri, http.StatusBadRequest), "BindUri aborts with 400")
+
+	bindWith := got["POST /bind-with"]
+	require.NotNil(t, bindWith.RequestBody)
+	require.Equal(t, "application/json", bindWith.RequestBody.ContentType)
+	require.True(t, hasStatus(bindWith, http.StatusBadRequest))
+
+	abort := got["GET /abort-error"]
+	require.True(t, hasStatus(abort, http.StatusNotFound))
+	require.False(t, hasStatus(abort, http.StatusOK), "abort-only handler must not gain implicit 200")
+	require.Nil(t, responseByStatus(abort, http.StatusNotFound).Body)
+
+	pw := got["POST /password"]
+	require.NotNil(t, pw.RequestBody)
+	require.True(t, hasStatus(pw, http.StatusOK), "ChangePassword-style success writes nothing")
+	require.True(t, hasStatus(pw, http.StatusBadRequest))
+	require.True(t, hasStatus(pw, http.StatusInternalServerError))
+
+	ptr := got["POST /ptr-bind"]
+	require.NotNil(t, ptr.RequestBody)
+	require.Equal(t, "application/json", ptr.RequestBody.ContentType)
+	require.Equal(t, "CreateAppRequest", ptr.RequestBody.Schema.Ref)
+
+	star := got["POST /star-bind"]
+	require.NotNil(t, star.RequestBody)
+	require.Equal(t, "application/json", star.RequestBody.ContentType)
+	require.Equal(t, "CreateAppRequest", star.RequestBody.Schema.Ref)
+
+	leakA := got["POST /leak-a"]
+	require.NotNil(t, leakA.RequestBody)
+	require.Equal(t, "CreateAppRequest", leakA.RequestBody.Schema.Ref)
+	leakB := got["POST /leak-b"]
+	require.NotNil(t, leakB.RequestBody)
+	require.Equal(t, "NoteReq", leakB.RequestBody.Schema.Ref)
+	require.NotEqual(t, leakA.RequestBody.Schema.Ref, leakB.RequestBody.Schema.Ref)
+
+	helper := got["GET /abort-helper"]
+	require.True(t, hasStatus(helper, http.StatusBadRequest), "successOrAbort(ctx, 400, ...)")
+	require.True(t, hasStatus(helper, http.StatusInternalServerError), "successOrAbort(ctx, 500, ...)")
+	require.True(t, hasStatus(helper, http.StatusOK))
+
+	pure := got["GET /abort-pure"]
+	require.True(t, hasStatus(pure, http.StatusConflict))
+	conflict := responseByStatus(pure, http.StatusConflict)
+	require.NotNil(t, conflict.Body)
+	require.Equal(t, "application/json", conflict.Body.ContentType)
+
+	xml := got["POST /bind-xml"]
+	require.NotNil(t, xml.RequestBody)
+	require.Equal(t, "application/xml", xml.RequestBody.ContentType)
+	require.True(t, hasStatus(xml, http.StatusBadRequest))
+
+	yaml := got["POST /should-yaml"]
+	require.NotNil(t, yaml.RequestBody)
+	require.Equal(t, "application/yaml", yaml.RequestBody.ContentType)
+	require.False(t, hasStatus(yaml, http.StatusBadRequest))
+
 	assertRouteOrder(t, spec)
 }
 

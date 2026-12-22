@@ -4,6 +4,7 @@ import (
 	"go/ast"
 	"go/types"
 	"net/http"
+	"strings"
 
 	"golang.org/x/tools/go/packages"
 )
@@ -581,7 +582,7 @@ func (in *inspector) handleGinCall(call *ast.CallExpr, sc staticCall) bool {
 	switch sc.Name {
 	case "Param":
 		if len(sc.Args) >= 1 {
-			if key, ok := in.p.stringValue(in.pkg, sc.Args[0]); ok && key != "" {
+			if key, ok := in.stringValue(sc.Args[0]); ok && key != "" {
 				in.params = mergeParams(in.params, []Param{{
 					Name:     key,
 					In:       InPath,
@@ -593,14 +594,14 @@ func (in *inspector) handleGinCall(call *ast.CallExpr, sc staticCall) bool {
 		return true
 	case "Query", "DefaultQuery", "GetQuery", "QueryArray", "GetQueryArray":
 		if len(sc.Args) >= 1 {
-			if key, ok := in.p.stringValue(in.pkg, sc.Args[0]); ok && key != "" {
+			if key, ok := in.stringValue(sc.Args[0]); ok && key != "" {
 				sch := &Schema{Type: "string"}
 				if sc.Name == "QueryArray" || sc.Name == "GetQueryArray" {
 					sch = &Schema{Type: "array", Items: &Schema{Type: "string"}}
 				}
 				p := Param{Name: key, In: InQuery, Schema: sch}
 				if sc.Name == "DefaultQuery" && len(sc.Args) >= 2 {
-					if def, ok := in.p.stringValue(in.pkg, sc.Args[1]); ok {
+					if def, ok := in.stringValue(sc.Args[1]); ok {
 						p.Example = def
 					}
 				}
@@ -610,7 +611,7 @@ func (in *inspector) handleGinCall(call *ast.CallExpr, sc staticCall) bool {
 		return true
 	case "GetHeader":
 		if len(sc.Args) >= 1 {
-			if key, ok := in.p.stringValue(in.pkg, sc.Args[0]); ok && key != "" {
+			if key, ok := in.stringValue(sc.Args[0]); ok && key != "" {
 				in.params = mergeParams(in.params, []Param{{
 					Name:     http.CanonicalHeaderKey(key),
 					In:       InHeader,
@@ -620,21 +621,25 @@ func (in *inspector) handleGinCall(call *ast.CallExpr, sc staticCall) bool {
 			}
 		}
 		return true
-	case "ShouldBindJSON", "BindJSON":
-		if len(sc.Args) >= 1 {
-			t := in.p.typeOf(in.pkg, sc.Args[0])
-			if ptr, ok := t.(*types.Pointer); ok {
-				t = ptr.Elem()
-			}
-			in.reqBody = &Body{
-				ContentType: "application/json",
-				Schema:      in.p.schemaOf(t, in.schemas),
-				Required:    true,
-			}
+	case "ShouldBindJSON", "BindJSON",
+		"ShouldBindXML", "BindXML",
+		"ShouldBindYAML", "BindYAML",
+		"ShouldBindTOML", "BindTOML",
+		"ShouldBindPlain", "BindPlain",
+		"ShouldBindQuery", "BindQuery",
+		"ShouldBindHeader", "BindHeader",
+		"ShouldBindUri", "BindUri",
+		"ShouldBindBodyWithJSON", "ShouldBindBodyWithXML",
+		"ShouldBindBodyWithYAML", "ShouldBindBodyWithTOML",
+		"ShouldBindBodyWithPlain":
+		in.applyGinBind(sc, ginBindKindFromMethod(sc.Name))
+		return true
+	case "MustBindWith", "ShouldBindWith", "BindWith", "ShouldBindBodyWith":
+		kind := ""
+		if len(sc.Args) >= 2 {
+			kind = in.ginBindingKind(sc.Args[1])
 		}
-		if sc.Name == "BindJSON" {
-			in.addResponse(http.StatusBadRequest, nil)
-		}
+		in.applyGinBind(sc, kind)
 		return true
 	case "ShouldBind", "Bind":
 		// Bind/ShouldBind content-negotiate; GET uses form binding.
@@ -645,9 +650,9 @@ func (in *inspector) handleGinCall(call *ast.CallExpr, sc staticCall) bool {
 		return true
 	case "Header":
 		if len(sc.Args) >= 2 {
-			key, ok := in.p.stringValue(in.pkg, sc.Args[0])
+			key, ok := in.stringValue(sc.Args[0])
 			if ok && key != "" {
-				val, vok := in.p.stringValue(in.pkg, sc.Args[1])
+				val, vok := in.stringValue(sc.Args[1])
 				if vok && val == "" {
 					// Gin deletes the header when the value is empty.
 					return true
@@ -656,9 +661,9 @@ func (in *inspector) handleGinCall(call *ast.CallExpr, sc staticCall) bool {
 			}
 		}
 		return true
-	case "JSON", "IndentedJSON", "PureJSON", "AbortWithStatusJSON":
+	case "JSON", "IndentedJSON", "PureJSON", "AbortWithStatusJSON", "AbortWithStatusPureJSON":
 		if len(sc.Args) >= 1 {
-			code, ok := in.p.intValue(in.pkg, sc.Args[0])
+			code, ok := in.intValue(sc.Args[0])
 			if !ok || code <= 0 {
 				return true
 			}
@@ -667,16 +672,17 @@ func (in *inspector) handleGinCall(call *ast.CallExpr, sc staticCall) bool {
 				arg := in.resolveValue(sc.Args[1])
 				body = in.finishBody(&Body{
 					ContentType: "application/json",
-					Schema:      in.p.schemaOf(in.p.typeOf(in.pkg, sc.Args[1]), in.schemas),
+					Schema:      in.p.schemaOf(in.typeOfArg(sc.Args[1]), in.schemas),
 					Example:     in.p.exampleFromExprTag(in.pkg, arg, "json"),
 				})
 			}
 			in.addResponse(code, body)
+			in.definiteWrite()
 		}
 		return true
 	case "String":
 		if len(sc.Args) >= 1 {
-			code, ok := in.p.intValue(in.pkg, sc.Args[0])
+			code, ok := in.intValue(sc.Args[0])
 			if !ok || code <= 0 {
 				return true
 			}
@@ -689,27 +695,38 @@ func (in *inspector) handleGinCall(call *ast.CallExpr, sc staticCall) bool {
 				Schema:      &Schema{Type: "string"},
 				Example:     ex,
 			}))
+			in.definiteWrite()
 		}
 		return true
 	case "Data":
 		if len(sc.Args) >= 1 {
-			code, ok := in.p.intValue(in.pkg, sc.Args[0])
+			code, ok := in.intValue(sc.Args[0])
 			if !ok || code <= 0 {
 				return true
 			}
 			ct := "application/octet-stream"
 			if len(sc.Args) >= 2 {
-				if s, ok := in.p.stringValue(in.pkg, sc.Args[1]); ok && s != "" {
+				if s, ok := in.stringValue(sc.Args[1]); ok && s != "" {
 					ct = s
 				}
 			}
 			in.addResponse(code, &Body{ContentType: ct, Schema: &Schema{Type: "string"}})
+			in.definiteWrite()
 		}
 		return true
 	case "Status", "AbortWithStatus":
 		if len(sc.Args) >= 1 {
-			if code, ok := in.p.intValue(in.pkg, sc.Args[0]); ok && code > 0 {
+			if code, ok := in.intValue(sc.Args[0]); ok && code > 0 {
 				in.addResponse(code, nil)
+				in.definiteWrite()
+			}
+		}
+		return true
+	case "AbortWithError":
+		if len(sc.Args) >= 1 {
+			if code, ok := in.intValue(sc.Args[0]); ok && code > 0 {
+				in.addResponse(code, nil)
+				in.definiteWrite()
 			}
 		}
 		return true
@@ -782,6 +799,274 @@ func isGinContextTypeExpr(expr ast.Expr) bool {
 		return t.Sel.Name == "Context"
 	case *ast.Ident:
 		return t.Name == "Context"
+	}
+	return false
+}
+
+func ginBindKindFromMethod(name string) string {
+	switch name {
+	case "ShouldBindJSON", "BindJSON", "ShouldBindBodyWithJSON":
+		return "JSON"
+	case "ShouldBindXML", "BindXML", "ShouldBindBodyWithXML":
+		return "XML"
+	case "ShouldBindYAML", "BindYAML", "ShouldBindBodyWithYAML":
+		return "YAML"
+	case "ShouldBindTOML", "BindTOML", "ShouldBindBodyWithTOML":
+		return "TOML"
+	case "ShouldBindPlain", "BindPlain", "ShouldBindBodyWithPlain":
+		return "Plain"
+	case "ShouldBindQuery", "BindQuery":
+		return "Query"
+	case "ShouldBindHeader", "BindHeader":
+		return "Header"
+	case "ShouldBindUri", "BindUri":
+		return "Uri"
+	default:
+		return ""
+	}
+}
+
+func ginBindMustAbort(name string) bool {
+	switch name {
+	case "BindJSON", "BindXML", "BindYAML", "BindTOML", "BindPlain",
+		"BindQuery", "BindHeader", "BindUri", "Bind", "MustBindWith", "BindWith":
+		return true
+	default:
+		return false
+	}
+}
+
+func ginBindingContentType(kind string) string {
+	switch kind {
+	case "JSON", "ProtoJSON":
+		return "application/json"
+	case "XML":
+		return "application/xml"
+	case "YAML":
+		return "application/yaml"
+	case "TOML":
+		return "application/toml"
+	case "ProtoBuf":
+		return "application/x-protobuf"
+	case "Form", "FormPost":
+		return "application/x-www-form-urlencoded"
+	case "FormMultipart":
+		return "multipart/form-data"
+	case "Plain":
+		return "text/plain"
+	case "MsgPack":
+		return "application/msgpack"
+	default:
+		return ""
+	}
+}
+
+func isGinBindingName(name string) bool {
+	switch name {
+	case "JSON", "XML", "YAML", "TOML", "ProtoBuf", "ProtoJSON",
+		"Form", "FormPost", "FormMultipart", "Plain",
+		"Query", "Header", "Uri", "MsgPack":
+		return true
+	default:
+		return false
+	}
+}
+
+func ginBodyRank(ct string) int {
+	switch ct {
+	case "application/json":
+		return 4
+	case "application/xml", "text/xml":
+		return 3
+	case "multipart/form-data":
+		return 2
+	case "application/x-www-form-urlencoded":
+		return 1
+	default:
+		return 0
+	}
+}
+
+func (in *inspector) setGinRequestBody(body *Body) {
+	if body == nil {
+		return
+	}
+	if in.reqBody == nil {
+		in.reqBody = body
+		return
+	}
+	if ginBodyRank(body.ContentType) > ginBodyRank(in.reqBody.ContentType) {
+		in.reqBody = body
+	}
+}
+
+func (in *inspector) applyGinBind(sc staticCall, kind string) {
+	if ginBindMustAbort(sc.Name) {
+		in.addResponse(http.StatusBadRequest, nil)
+	}
+	if len(sc.Args) < 1 {
+		return
+	}
+	t := in.typeOfArg(sc.Args[0])
+	if t != nil {
+		t = types.Unalias(t)
+	}
+	if ptr, ok := t.(*types.Pointer); ok {
+		t = ptr.Elem()
+	}
+	switch kind {
+	case "Query":
+		in.addGinBindParams(t, InQuery, []string{"form", "query", "json"})
+	case "Header":
+		in.addGinBindParams(t, InHeader, []string{"header"})
+	case "Uri":
+		in.addGinBindParams(t, InPath, []string{"uri"})
+	case "":
+		return
+	default:
+		ct := ginBindingContentType(kind)
+		if ct == "" {
+			return
+		}
+		in.setGinRequestBody(&Body{
+			ContentType: ct,
+			Schema:      in.p.schemaOf(t, in.schemas),
+			Required:    true,
+		})
+	}
+}
+
+func (in *inspector) ginBindingKind(expr ast.Expr) string {
+	if expr == nil {
+		return ""
+	}
+	expr = unparen(expr)
+	if ident, ok := expr.(*ast.Ident); ok {
+		if in.argBindKinds != nil && in.pkg != nil && in.pkg.TypesInfo != nil {
+			if obj := in.pkg.TypesInfo.ObjectOf(ident); obj != nil {
+				if k, ok := in.argBindKinds[obj]; ok {
+					return k
+				}
+			}
+		}
+		if name := in.ginBindingNameFromObj(in.p.objectOf(in.pkg, ident)); name != "" {
+			return name
+		}
+		if in.valueVars != nil {
+			if rhs, ok := in.valueVars[ident.Name]; ok && rhs != ident {
+				return in.ginBindingKind(rhs)
+			}
+		}
+		if isGinBindingName(ident.Name) {
+			return ident.Name
+		}
+		return ""
+	}
+	if sel, ok := expr.(*ast.SelectorExpr); ok {
+		if name := in.ginBindingNameFromObj(in.p.objectOf(in.pkg, sel)); name != "" {
+			return name
+		}
+		if isGinBindingName(sel.Sel.Name) {
+			return sel.Sel.Name
+		}
+	}
+	return ""
+}
+
+func (in *inspector) ginBindingNameFromObj(obj types.Object) string {
+	if obj == nil {
+		return ""
+	}
+	name := obj.Name()
+	if !isGinBindingName(name) {
+		return ""
+	}
+	if obj.Pkg() == nil {
+		return name
+	}
+	switch obj.Pkg().Path() {
+	case pkgGinBinding, pkgGin:
+		return name
+	default:
+		return ""
+	}
+}
+
+func (in *inspector) addGinBindParams(t types.Type, loc string, tagKeys []string) {
+	if t == nil {
+		return
+	}
+	t = deref(t)
+	st, ok := t.Underlying().(*types.Struct)
+	if !ok {
+		return
+	}
+	var params []Param
+	for i := 0; i < st.NumFields(); i++ {
+		field := st.Field(i)
+		tag := st.Tag(i)
+		if field.Embedded() && isStructLike(field.Type()) {
+			name, _ := ginParamName(tag, field.Name(), tagKeys)
+			if name == field.Name() || name == "" {
+				in.addGinBindParams(field.Type(), loc, tagKeys)
+				continue
+			}
+		}
+		if !field.Exported() {
+			continue
+		}
+		name, skip := ginParamName(tag, field.Name(), tagKeys)
+		if skip || name == "" {
+			continue
+		}
+		if loc == InHeader {
+			name = http.CanonicalHeaderKey(name)
+		}
+		required := loc == InPath || ginBindingRequired(tag)
+		sch := in.p.schemaOf(field.Type(), in.schemas)
+		if sch == nil {
+			sch = &Schema{Type: "string"}
+		}
+		params = append(params, Param{
+			Name:     name,
+			In:       loc,
+			Required: required,
+			Schema:   sch,
+		})
+	}
+	in.params = mergeParams(in.params, params)
+}
+
+func ginParamName(tag, fieldName string, tagKeys []string) (string, bool) {
+	for _, key := range tagKeys {
+		if name, _, ok := lookupStructTag(tag, key); ok {
+			if name == "-" {
+				return "", true
+			}
+			if name == "" {
+				return fieldName, false
+			}
+			return name, false
+		}
+	}
+	return fieldName, false
+}
+
+func ginBindingRequired(tag string) bool {
+	prefix := `binding:"`
+	i := strings.Index(tag, prefix)
+	if i < 0 {
+		return false
+	}
+	rest := tag[i+len(prefix):]
+	end := strings.IndexByte(rest, '"')
+	if end < 0 {
+		return false
+	}
+	for _, p := range strings.Split(rest[:end], ",") {
+		if p == "required" {
+			return true
+		}
 	}
 	return false
 }
