@@ -423,6 +423,42 @@ func TestOperations_MatchingPathAndExtraBecomesQuery(t *testing.T) {
 	require.NotContains(t, text, "@path userId")
 }
 
+func TestOperations_OperationLevelParamOverrideWins(t *testing.T) {
+	t.Parallel()
+	doc := &openapi3.T{
+		Info:  &openapi3.Info{Title: "API"},
+		Paths: openapi3.NewPaths(),
+	}
+	doc.Paths.Set("/items", &openapi3.PathItem{
+		Parameters: openapi3.Parameters{
+			{Value: &openapi3.Parameter{
+				Name:     "limit",
+				In:       openapi3.ParameterInQuery,
+				Required: false,
+				Schema:   &openapi3.SchemaRef{Value: openapi3.NewIntegerSchema()},
+			}},
+		},
+		Get: &openapi3.Operation{
+			OperationID: "listItems",
+			Parameters: openapi3.Parameters{
+				{Value: &openapi3.Parameter{
+					Name:     "limit",
+					In:       openapi3.ParameterInQuery,
+					Required: true,
+					Schema:   &openapi3.SchemaRef{Value: openapi3.NewStringSchema()},
+				}},
+			},
+			Responses: okResponse(),
+		},
+	})
+	got, err := Marshal(doc)
+	require.NoError(t, err)
+	text := string(got)
+	require.Contains(t, text, "@query limit: string")
+	require.NotContains(t, text, "@query limit?:")
+	require.NotContains(t, text, "@query limit: int32")
+}
+
 func TestOperations_OpCollidesWithModel(t *testing.T) {
 	t.Parallel()
 	doc := &openapi3.T{
