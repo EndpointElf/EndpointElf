@@ -46,8 +46,10 @@ func wrapIndependent(mux *http.ServeMux, path string, h http.HandlerFunc) {
 }
 
 func wrapShadow(mux *http.ServeMux, path string, h http.HandlerFunc) {
-	h := rejected
-	mux.HandleFunc(path, h)
+	{
+		h := rejected
+		mux.HandleFunc(path, h)
+	}
 }
 
 func wrapMount(mux *http.ServeMux, pattern string, h http.Handler) {
