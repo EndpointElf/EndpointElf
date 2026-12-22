@@ -216,7 +216,7 @@ func (p *Program) expandDispatchRoutes(pkg *packages.Package, handler ast.Expr, 
 	for _, arm := range all.arms {
 		add(p.routesFromDispatchArm(host, arm, schemas, opts))
 	}
-	return routes
+	return reconcileSiblingPathParams(routes)
 }
 
 func dispatchVisitKey(h resolvedHandler, methods, neq []string) string {
@@ -1065,7 +1065,7 @@ func (in *inspector) resolveDispatchFollow(call *ast.CallExpr) []resolvedHandler
 
 func (in *inspector) skipDispatchFollow(sc staticCall) bool {
 	switch sc.PkgPath {
-	case pkgNetHTTP, pkgNetURL, pkgEncodingJSON, pkgEncodingXML, pkgFmt, pkgIO, pkgGin, pkgGorillaMux, pkgHttpRouter, pkgStrings:
+	case pkgNetHTTP, pkgNetURL, pkgEncodingJSON, pkgEncodingXML, pkgFmt, pkgIO, pkgGin, pkgGorillaMux, pkgHttpRouter, pkgStrings, pkgRegexp:
 		return true
 	}
 	return isChiPkgPath(sc.PkgPath)
@@ -1297,6 +1297,13 @@ func (in *inspector) dispatchFromIf(s *ast.IfStmt, inherited []string) ([]dispat
 	}
 	alts := in.parseCond(s.Cond)
 	pathAlts := filterPathAlts(alts)
+	if hasUnconvertedRegex(alts) && len(pathAlts) == 0 {
+		elseArms, fb := in.dispatchFromElse(s.Else, inherited)
+		if len(elseArms) == 0 && len(fb) == 0 {
+			return nil, nil, false
+		}
+		return elseArms, fb, true
+	}
 	if len(pathAlts) > 0 {
 		var arms []dispatchArm
 		for _, alt := range pathAlts {
@@ -1578,11 +1585,12 @@ func (in *inspector) singlePathNeqIf(s *ast.IfStmt) (string, bool) {
 }
 
 type condAlt struct {
-	methods []string
-	neq     []string
-	pathEq  string
-	pathNeq string
-	prefix  string
+	methods   []string
+	neq       []string
+	pathEq    string
+	pathNeq   string
+	prefix    string
+	regexFail bool
 }
 
 func (in *inspector) parseCond(expr ast.Expr) []condAlt {
@@ -1618,6 +1626,24 @@ func (in *inspector) parseCond(expr ast.Expr) []condAlt {
 	case *ast.CallExpr:
 		if pfx, ok := in.pathHasPrefix(e); ok {
 			return []condAlt{{prefix: pfx}}
+		}
+		if res := in.pathMatchString(e); res.found {
+			if !res.ok {
+				in.warnRegexDispatch(e, res.reason)
+				return []condAlt{{regexFail: true}}
+			}
+			out := make([]condAlt, 0, len(res.paths))
+			for _, path := range res.paths {
+				if path == "" {
+					continue
+				}
+				out = append(out, condAlt{pathEq: path})
+			}
+			if len(out) == 0 {
+				in.warnRegexDispatch(e, "unsupported regex")
+				return []condAlt{{regexFail: true}}
+			}
+			return out
 		}
 	}
 	return []condAlt{{}}
@@ -1716,6 +1742,7 @@ func mergeAlt(a, b condAlt) (condAlt, bool) {
 	if b.prefix != "" {
 		out.prefix = b.prefix
 	}
+	out.regexFail = a.regexFail || b.regexFail
 	return out, true
 }
 

@@ -94,9 +94,12 @@ func (p *Program) intValue(pkg *packages.Package, expr ast.Expr) (int, bool) {
 	if expr == nil {
 		return 0, false
 	}
-	if tv, ok := pkg.TypesInfo.Types[expr]; ok && tv.Value != nil {
-		if n, ok := constantToInt(tv.Value); ok {
-			return n, true
+	expr = unparen(expr)
+	if pkg != nil && pkg.TypesInfo != nil {
+		if tv, ok := pkg.TypesInfo.Types[expr]; ok && tv.Value != nil {
+			if n, ok := constantToInt(tv.Value); ok {
+				return n, true
+			}
 		}
 	}
 	switch e := expr.(type) {
@@ -105,11 +108,45 @@ func (p *Program) intValue(pkg *packages.Package, expr ast.Expr) (int, bool) {
 			n, err := strconv.Atoi(e.Value)
 			return n, err == nil
 		}
+	case *ast.UnaryExpr:
+		if e.Op == token.SUB {
+			n, ok := p.intValue(pkg, e.X)
+			if !ok {
+				return 0, false
+			}
+			return -n, true
+		}
+	case *ast.BinaryExpr:
+		l, ok1 := p.intValue(pkg, e.X)
+		r, ok2 := p.intValue(pkg, e.Y)
+		if !ok1 || !ok2 {
+			return 0, false
+		}
+		switch {
+		case e.Op == token.ADD:
+			return l + r, true
+		case e.Op == token.SUB:
+			return l - r, true
+		case e.Op == token.MUL:
+			return l * r, true
+		case e.Op == token.QUO:
+			if r == 0 {
+				return 0, false
+			}
+			return l / r, true
+		case e.Op == token.REM:
+			if r == 0 {
+				return 0, false
+			}
+			return l % r, true
+		}
 	case *ast.Ident:
-		if obj := pkg.TypesInfo.ObjectOf(e); obj != nil {
-			if c, ok := obj.(*types.Const); ok {
-				if n, ok := constantToInt(c.Val()); ok {
-					return n, true
+		if pkg != nil && pkg.TypesInfo != nil {
+			if obj := pkg.TypesInfo.ObjectOf(e); obj != nil {
+				if c, ok := obj.(*types.Const); ok {
+					if n, ok := constantToInt(c.Val()); ok {
+						return n, true
+					}
 				}
 			}
 		}
@@ -126,14 +163,22 @@ func (p *Program) intValue(pkg *packages.Package, expr ast.Expr) (int, bool) {
 				return n, true
 			}
 		}
-		if obj := pkg.TypesInfo.ObjectOf(e.Sel); obj != nil {
-			if c, ok := obj.(*types.Const); ok {
-				if n, ok := constantToInt(c.Val()); ok {
-					return n, true
+		if pkg != nil && pkg.TypesInfo != nil {
+			if obj := pkg.TypesInfo.ObjectOf(e.Sel); obj != nil {
+				if c, ok := obj.(*types.Const); ok {
+					if n, ok := constantToInt(c.Val()); ok {
+						return n, true
+					}
 				}
 			}
 		}
 	case *ast.CallExpr:
+		if ident, ok := unparen(e.Fun).(*ast.Ident); ok && ident.Name == "len" && len(e.Args) == 1 {
+			if s, ok := p.stringValue(pkg, e.Args[0]); ok {
+				return len(s), true
+			}
+			return 0, false
+		}
 		// int(http.StatusOK) and similar conversions
 		if len(e.Args) == 1 {
 			return p.intValue(pkg, e.Args[0])

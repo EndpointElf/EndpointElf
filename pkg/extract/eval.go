@@ -185,6 +185,28 @@ func (p *Program) evalKnownStringCall(pkg *packages.Package, call *ast.CallExpr,
 		}
 	case p.callIs(pkg, call, sc, pkgFmt, "Sprintf"):
 		return p.evalSprintf(pkg, call, env, visiting, depth)
+	case p.callIs(pkg, call, sc, pkgStrconv, "Itoa"):
+		if len(call.Args) != 1 {
+			return "", false
+		}
+		n, ok := p.intValue(pkg, call.Args[0])
+		if !ok {
+			return "", false
+		}
+		return strconv.Itoa(n), true
+	case p.callIs(pkg, call, sc, pkgStrconv, "FormatInt"):
+		if len(call.Args) != 2 {
+			return "", false
+		}
+		n, ok := p.intValue(pkg, call.Args[0])
+		if !ok {
+			return "", false
+		}
+		base, ok := p.intValue(pkg, call.Args[1])
+		if !ok || base < 2 || base > 36 {
+			return "", false
+		}
+		return strconv.FormatInt(int64(n), base), true
 	}
 	return "", false
 }
@@ -358,7 +380,7 @@ func (p *Program) evalHelperStringCall(pkg *packages.Package, call *ast.CallExpr
 	}
 	if fn.Pkg() != nil {
 		switch fn.Pkg().Path() {
-		case pkgStdPath, pkgFilepath, pkgStrings, pkgFmt, pkgFlag, pkgPflag:
+		case pkgStdPath, pkgFilepath, pkgStrings, pkgFmt, pkgFlag, pkgPflag, pkgStrconv:
 			return "", false
 		}
 		if isKingpinPkg(fn.Pkg().Path()) {
