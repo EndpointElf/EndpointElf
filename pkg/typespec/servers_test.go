@@ -65,8 +65,8 @@ func TestMarshal_ServerVariables(t *testing.T) {
 	require.Contains(t, text, `@server("https://{region}.example.com", "Regional", {`)
 	require.Contains(t, text, `@doc("AWS region")`)
 	require.Contains(t, text, `region: "us" | "eu" = "us";`)
-	require.Contains(t, text, `@server("https://{env}.example.com", "", { env: string })`)
-	require.Contains(t, text, `@server("https://example.com/{model}", "", { `+"`model`"+`: string })`)
+	require.Contains(t, text, `@server("https://{env}.example.com", "", { env: string = "" })`)
+	require.Contains(t, text, `@server("https://example.com/{model}", "", { `+"`model`"+`: string = "" })`)
 	require.Contains(t, text, "unused: string")
 	compileTSP(t, got)
 }
@@ -88,6 +88,99 @@ func TestMarshal_ServerVariableNotInURL(t *testing.T) {
 	require.NoError(t, err)
 	text := string(got)
 	require.Contains(t, text, `@server("https://example.com", "", { unused: string = "x" })`)
+	compileTSP(t, got)
+}
+
+func TestMarshal_ServerVariableEmptyDefault(t *testing.T) {
+	t.Parallel()
+	doc := &openapi3.T{
+		Info: &openapi3.Info{Title: "API"},
+		Servers: openapi3.Servers{
+			{
+				URL: "https://example.com/{basePath}",
+				Variables: map[string]*openapi3.ServerVariable{
+					"basePath": {Default: ""},
+				},
+			},
+		},
+	}
+	got, err := Marshal(doc)
+	require.NoError(t, err)
+	require.Contains(t, string(got), `basePath: string = ""`)
+	require.NotContains(t, string(got), `basePath: string;`)
+	compileTSP(t, got)
+}
+
+func TestServerVarField_EmptyDefaultVsSynthesized(t *testing.T) {
+	t.Parallel()
+	withDef, _ := serverVarField("basePath", &openapi3.ServerVariable{Default: ""})
+	require.Equal(t, `basePath: string = "";`, withDef)
+
+	synthesized, _ := serverVarField("region", nil)
+	require.Equal(t, "region: string;", synthesized)
+	require.NotContains(t, synthesized, "=")
+}
+
+func TestServerVarField_EnumDefaultAssignable(t *testing.T) {
+	t.Parallel()
+	inEnum, _ := serverVarField("region", &openapi3.ServerVariable{
+		Default: "us",
+		Enum:    []string{"us", "eu"},
+	})
+	require.Equal(t, `region: "us" | "eu" = "us";`, inEnum)
+
+	emptyNotInEnum, _ := serverVarField("region", &openapi3.ServerVariable{
+		Default: "",
+		Enum:    []string{"us", "eu"},
+	})
+	require.Equal(t, `region: "us" | "eu";`, emptyNotInEnum)
+	require.NotContains(t, emptyNotInEnum, "=")
+
+	nonEmptyNotInEnum, _ := serverVarField("region", &openapi3.ServerVariable{
+		Default: "apac",
+		Enum:    []string{"us", "eu"},
+	})
+	require.Equal(t, `region: "us" | "eu";`, nonEmptyNotInEnum)
+	require.NotContains(t, nonEmptyNotInEnum, "=")
+}
+
+func TestMarshal_ServerVariableEnumEmptyDefaultOmitted(t *testing.T) {
+	t.Parallel()
+	doc := &openapi3.T{
+		Info: &openapi3.Info{Title: "API"},
+		Servers: openapi3.Servers{
+			{
+				URL: "https://{region}.example.com",
+				Variables: map[string]*openapi3.ServerVariable{
+					"region": {Default: "", Enum: []string{"us", "eu"}},
+				},
+			},
+		},
+	}
+	got, err := Marshal(doc)
+	require.NoError(t, err)
+	text := string(got)
+	require.Contains(t, text, `region: "us" | "eu"`)
+	require.NotContains(t, text, `= ""`)
+	compileTSP(t, got)
+}
+
+func TestMarshal_ServerVariableEnumDefaultKept(t *testing.T) {
+	t.Parallel()
+	doc := &openapi3.T{
+		Info: &openapi3.Info{Title: "API"},
+		Servers: openapi3.Servers{
+			{
+				URL: "https://{region}.example.com",
+				Variables: map[string]*openapi3.ServerVariable{
+					"region": {Default: "eu", Enum: []string{"us", "eu"}},
+				},
+			},
+		},
+	}
+	got, err := Marshal(doc)
+	require.NoError(t, err)
+	require.Contains(t, string(got), `region: "us" | "eu" = "eu"`)
 	compileTSP(t, got)
 }
 
@@ -155,10 +248,89 @@ func TestMarshal_NestedServersOmitted(t *testing.T) {
 	got, err := Marshal(doc)
 	require.NoError(t, err)
 	text := string(got)
+	require.NotContains(t, text, `@server("https://doc.example.com")`)
+	require.Contains(t, text, `@server("https://path.example.com")`)
+	require.Contains(t, text, `@server("https://op.example.com")`)
+	require.Contains(t, text, "namespace ")
+	require.Contains(t, text, "op getA")
+	require.Contains(t, text, "op postB")
+	require.Contains(t, text, "// operations with distinct path-level or operation-level servers are grouped in nested namespaces by effective server; document-level @server is not applied to the service")
+	nsIdx := strings.Index(text, "namespace API;")
+	require.GreaterOrEqual(t, nsIdx, 0)
+	require.NotContains(t, text[:nsIdx], "@server(")
+	compileTSP(t, got)
+}
+
+func TestMarshal_NestedServerMatchingDocumentKeepsServiceServer(t *testing.T) {
+	t.Parallel()
+	doc := &openapi3.T{
+		Info:    &openapi3.Info{Title: "API"},
+		Servers: openapi3.Servers{{URL: "https://doc.example.com"}},
+		Paths:   openapi3.NewPaths(),
+	}
+	doc.Paths.Set("/a", &openapi3.PathItem{
+		Servers: openapi3.Servers{{URL: "https://doc.example.com"}},
+		Get:     &openapi3.Operation{OperationID: "getA", Responses: okResponse()},
+	})
+	got, err := Marshal(doc)
+	require.NoError(t, err)
+	text := string(got)
 	require.Contains(t, text, `@server("https://doc.example.com")`)
-	require.NotContains(t, text, "path.example.com")
+	require.Equal(t, 1, strings.Count(text, "@server("))
+	require.NotContains(t, text, "grouped in nested namespaces")
+	require.Less(t, strings.Index(text, `@server("https://doc.example.com")`), strings.Index(text, "namespace API;"))
+	compileTSP(t, got)
+}
+
+func TestMarshal_OmittedOpNestedServerDoesNotSplit(t *testing.T) {
+	t.Parallel()
+	doc := &openapi3.T{
+		Info:    &openapi3.Info{Title: "API"},
+		Servers: openapi3.Servers{{URL: "https://doc.example.com"}},
+		Paths:   openapi3.NewPaths(),
+	}
+	opServers := openapi3.Servers{{URL: "https://op.example.com"}}
+	doc.Paths.Set("/a", &openapi3.PathItem{
+		Get: &openapi3.Operation{OperationID: "getA", Responses: okResponse()},
+		Options: &openapi3.Operation{
+			OperationID: "optionsA",
+			Servers:     &opServers,
+			Responses:   okResponse(),
+		},
+	})
+	got, err := Marshal(doc)
+	require.NoError(t, err)
+	text := string(got)
+	require.Contains(t, text, `@server("https://doc.example.com")`)
 	require.NotContains(t, text, "op.example.com")
-	require.Contains(t, text, "// path-level and operation-level OpenAPI servers are omitted; @server only targets namespaces")
+	require.NotContains(t, text, "grouped in nested namespaces")
+	compileTSP(t, got)
+}
+
+func TestMarshal_MixedDocumentAndPathServers(t *testing.T) {
+	t.Parallel()
+	doc := &openapi3.T{
+		Info:    &openapi3.Info{Title: "API"},
+		Servers: openapi3.Servers{{URL: "https://doc.example.com"}},
+		Paths:   openapi3.NewPaths(),
+	}
+	doc.Paths.Set("/kept", &openapi3.PathItem{
+		Get: &openapi3.Operation{OperationID: "getKept", Responses: okResponse()},
+	})
+	doc.Paths.Set("/other", &openapi3.PathItem{
+		Servers: openapi3.Servers{{URL: "https://path.example.com"}},
+		Get:     &openapi3.Operation{OperationID: "getOther", Responses: okResponse()},
+	})
+	got, err := Marshal(doc)
+	require.NoError(t, err)
+	text := string(got)
+	require.Contains(t, text, `@server("https://doc.example.com")`)
+	require.Contains(t, text, `@server("https://path.example.com")`)
+	nsIdx := strings.Index(text, "namespace API;")
+	require.GreaterOrEqual(t, nsIdx, 0)
+	require.NotContains(t, text[:nsIdx], "@server(")
+	require.Contains(t, text, "op getKept")
+	require.Contains(t, text, "op getOther")
 	compileTSP(t, got)
 }
 

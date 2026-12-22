@@ -628,6 +628,7 @@ func TestSchemaAllOfManyUnionsBounded(t *testing.T) {
 	require.NotContains(t, text, "alias Wide = (")
 	require.NotContains(t, text, "} | {")
 	require.Contains(t, text, "// "+approxAllOfComment)
+	require.Contains(t, text, "alias Wide = {")
 	require.True(t, strings.Index(text, "// "+approxAllOfComment) < strings.Index(text, "alias Wide = {"),
 		"approximation comment must sit next to the affected alias")
 	compileTSP(t, got)
@@ -749,8 +750,8 @@ func TestUnionMergeShapes_RecordAndUnconstrainedFallbacks(t *testing.T) {
 		{
 			name: "unconstrained empty object",
 			shapes: []modelShape{
-				{ok: true},
-				{props: []propDecl{{name: "x", required: true, typ: "int32"}}, ok: true},
+				{ok: true, open: true},
+				{props: []propDecl{{name: "x", required: true, typ: "int32"}}, ok: true, open: true},
 			},
 			wantTyp:  "int32 | unknown",
 			required: false,
@@ -768,10 +769,19 @@ func TestUnionMergeShapes_RecordAndUnconstrainedFallbacks(t *testing.T) {
 		{
 			name: "omitted additionalProperties fallback to unknown",
 			shapes: []modelShape{
-				{props: []propDecl{{name: "y", required: true, typ: "string"}}, ok: true},
-				{props: []propDecl{{name: "x", required: true, typ: "int32"}}, ok: true},
+				{props: []propDecl{{name: "y", required: true, typ: "string"}}, ok: true, open: true},
+				{props: []propDecl{{name: "x", required: true, typ: "int32"}}, ok: true, open: true},
 			},
 			wantTyp:  "int32 | unknown",
+			required: false,
+		},
+		{
+			name: "closed alternative omits property",
+			shapes: []modelShape{
+				{props: []propDecl{{name: "y", required: true, typ: "string"}}, ok: true, open: false},
+				{props: []propDecl{{name: "x", required: true, typ: "int32"}}, ok: true, open: false},
+			},
+			wantTyp:  "int32",
 			required: false,
 		},
 	}
@@ -795,11 +805,39 @@ func TestUnionMergeShapes_RecordAndUnconstrainedFallbacks(t *testing.T) {
 	}
 }
 
+func TestCloneModelShape_PreservesApproxAndOpen(t *testing.T) {
+	t.Parallel()
+	src := modelShape{
+		ok:      true,
+		approx:  true,
+		open:    true,
+		props:   []propDecl{{name: "x", required: true, typ: "int32"}},
+		records: []string{"string"},
+	}
+	got := cloneModelShape(src)
+	require.Equal(t, src.ok, got.ok)
+	require.Equal(t, src.approx, got.approx)
+	require.Equal(t, src.open, got.open)
+	require.Equal(t, src.props, got.props)
+	require.Equal(t, src.records, got.records)
+	got.props[0].typ = "string"
+	got.records[0] = "int32"
+	require.Equal(t, "int32", src.props[0].typ)
+	require.Equal(t, "string", src.records[0])
+}
+
 func TestMissingPropFallback_EmptyRecsUnknown(t *testing.T) {
 	t.Parallel()
-	require.Equal(t, unknownType, missingPropFallback(modelShape{ok: true}))
+	require.Equal(t, unknownType, missingPropFallback(modelShape{ok: true, open: true}))
+	require.Equal(t, "", missingPropFallback(modelShape{ok: true, open: false}))
 	require.Equal(t, unknownType, missingPropFallback(modelShape{
 		ok:    true,
+		open:  true,
+		props: []propDecl{{name: "y", required: true, typ: "string"}},
+	}))
+	require.Equal(t, "", missingPropFallback(modelShape{
+		ok:    true,
+		open:  false,
 		props: []propDecl{{name: "y", required: true, typ: "string"}},
 	}))
 	require.Equal(t, "string", missingPropFallback(modelShape{
@@ -872,6 +910,7 @@ func TestSchemaBoundedApproxCommentOnProperty(t *testing.T) {
 	require.Contains(t, text, "// "+approxAllOfComment)
 	holder := text[strings.Index(text, "model Holder {"):]
 	require.Contains(t, holder, "nested?:")
+	require.Contains(t, holder, "// "+approxAllOfComment)
 	require.True(t, strings.Index(holder, "// "+approxAllOfComment) < strings.Index(holder, "nested?:"),
 		"approximation comment must sit on the property, not inside the inline type")
 	line := holder[strings.Index(holder, "nested?:"):]
@@ -893,6 +932,254 @@ func TestSchemaBoundedApproxWarns(t *testing.T) {
 	require.Contains(t, string(got), approxAllOfComment)
 	require.Contains(t, buf.String(), "approximating allOf that exceeded 64 intersection combinations")
 	require.Contains(t, buf.String(), "OpenAlt")
+}
+
+func TestSchemaCachedApproxCommentOnIntersect(t *testing.T) {
+	t.Parallel()
+	doc := &openapi3.T{
+		Info: &openapi3.Info{Title: "S"},
+		Components: &openapi3.Components{
+			Schemas: openapi3.Schemas{
+				"A": {Value: boundedOpenAltSchema()},
+				"B": {Value: &openapi3.Schema{
+					AllOf: openapi3.SchemaRefs{
+						{Ref: "#/components/schemas/A"},
+						{Value: &openapi3.Schema{
+							Type:       &openapi3.Types{openapi3.TypeObject},
+							Properties: openapi3.Schemas{"x": {Value: openapi3.NewIntegerSchema()}},
+						}},
+					},
+				}},
+				"C": {Value: &openapi3.Schema{
+					AllOf: openapi3.SchemaRefs{
+						{Ref: "#/components/schemas/A"},
+						{Value: &openapi3.Schema{
+							Type:       &openapi3.Types{openapi3.TypeObject},
+							Properties: openapi3.Schemas{"x": {Value: openapi3.NewIntegerSchema()}},
+						}},
+					},
+				}},
+			},
+		},
+	}
+	got, err := Marshal(doc)
+	require.NoError(t, err)
+	text := string(got)
+	require.Contains(t, text, "// "+approxAllOfComment)
+	for _, name := range []string{"A", "B", "C"} {
+		idx := strings.Index(text, "alias "+name+" =")
+		require.GreaterOrEqual(t, idx, 0, "missing alias %s", name)
+		prefix := text[:idx]
+		lastComment := strings.LastIndex(prefix, "// "+approxAllOfComment)
+		require.GreaterOrEqual(t, lastComment, 0, "missing approximation comment on %s", name)
+		between := prefix[lastComment:]
+		require.NotContains(t, between, "alias ", "approximation comment for %s must sit next to it", name)
+	}
+	compileTSP(t, got)
+}
+
+func TestSchemaCachedApproxCommentOnProperty(t *testing.T) {
+	t.Parallel()
+	holder := func() *openapi3.Schema {
+		return &openapi3.Schema{
+			Type: &openapi3.Types{openapi3.TypeObject},
+			Properties: openapi3.Schemas{
+				"nested": {Value: &openapi3.Schema{
+					AllOf: openapi3.SchemaRefs{
+						{Ref: "#/components/schemas/A"},
+						{Value: &openapi3.Schema{
+							Type:       &openapi3.Types{openapi3.TypeObject},
+							Properties: openapi3.Schemas{"z": {Value: openapi3.NewStringSchema()}},
+						}},
+					},
+				}},
+			},
+		}
+	}
+	doc := &openapi3.T{
+		Info: &openapi3.Info{Title: "S"},
+		Components: &openapi3.Components{
+			Schemas: openapi3.Schemas{
+				"A":       {Value: boundedOpenAltSchema()},
+				"HolderB": {Value: holder()},
+				"HolderC": {Value: holder()},
+			},
+		},
+	}
+	got, err := Marshal(doc)
+	require.NoError(t, err)
+	text := string(got)
+	for _, name := range []string{"HolderB", "HolderC"} {
+		start := strings.Index(text, "model "+name+" {")
+		require.GreaterOrEqual(t, start, 0, "missing model %s", name)
+		block := text[start:]
+		if end := strings.Index(block, "\n}"); end >= 0 {
+			block = block[:end]
+		}
+		require.Contains(t, block, "// "+approxAllOfComment, "missing approximation comment in %s", name)
+		require.True(t, strings.Index(block, "// "+approxAllOfComment) < strings.Index(block, "nested?:"),
+			"approximation comment must sit on %s.nested", name)
+	}
+	compileTSP(t, got)
+}
+
+func TestSchemaCachedApproxNestedArrayViaModel(t *testing.T) {
+	t.Parallel()
+	doc := &openapi3.T{
+		Info: &openapi3.Info{Title: "S"},
+		Components: &openapi3.Components{
+			Schemas: openapi3.Schemas{
+				"A": {Value: boundedOpenAltSchema()},
+				"M": {Value: &openapi3.Schema{
+					Type: &openapi3.Types{openapi3.TypeObject},
+					Properties: openapi3.Schemas{
+						"list": {Value: &openapi3.Schema{
+							Type: &openapi3.Types{openapi3.TypeArray},
+							Items: &openapi3.SchemaRef{Value: &openapi3.Schema{
+								AllOf: openapi3.SchemaRefs{
+									{Ref: "#/components/schemas/A"},
+									{Value: &openapi3.Schema{
+										Type:       &openapi3.Types{openapi3.TypeObject},
+										Properties: openapi3.Schemas{"z": {Value: openapi3.NewStringSchema()}},
+									}},
+								},
+							}},
+						}},
+					},
+				}},
+				"HolderB": {Value: &openapi3.Schema{
+					Type:       &openapi3.Types{openapi3.TypeObject},
+					Properties: openapi3.Schemas{"m": {Ref: "#/components/schemas/M"}},
+				}},
+				"HolderC": {Value: &openapi3.Schema{
+					Type:       &openapi3.Types{openapi3.TypeObject},
+					Properties: openapi3.Schemas{"m": {Ref: "#/components/schemas/M"}},
+				}},
+			},
+		},
+	}
+	got, err := Marshal(doc)
+	require.NoError(t, err)
+	text := string(got)
+	requireModelPropApproxComment(t, text, "M", "list?:")
+	requireModelPropApproxComment(t, text, "HolderB", "m?:")
+	requireModelPropApproxComment(t, text, "HolderC", "m?:")
+	compileTSP(t, got)
+}
+
+func TestSchemaCachedApproxNestedArrayRefAlias(t *testing.T) {
+	t.Parallel()
+	doc := &openapi3.T{
+		Info: &openapi3.Info{Title: "S"},
+		Components: &openapi3.Components{
+			Schemas: openapi3.Schemas{
+				"A": {Value: boundedOpenAltSchema()},
+				"Nested": {Value: &openapi3.Schema{
+					AllOf: openapi3.SchemaRefs{
+						{Ref: "#/components/schemas/A"},
+						{Value: &openapi3.Schema{
+							Type:       &openapi3.Types{openapi3.TypeObject},
+							Properties: openapi3.Schemas{"z": {Value: openapi3.NewStringSchema()}},
+						}},
+					},
+				}},
+				"M": {Value: &openapi3.Schema{
+					Type: &openapi3.Types{openapi3.TypeObject},
+					Properties: openapi3.Schemas{
+						"list": {Value: &openapi3.Schema{
+							Type:  &openapi3.Types{openapi3.TypeArray},
+							Items: &openapi3.SchemaRef{Ref: "#/components/schemas/Nested"},
+						}},
+					},
+				}},
+				"HolderB": {Value: &openapi3.Schema{
+					Type:       &openapi3.Types{openapi3.TypeObject},
+					Properties: openapi3.Schemas{"m": {Ref: "#/components/schemas/M"}},
+				}},
+				"HolderC": {Value: &openapi3.Schema{
+					Type:       &openapi3.Types{openapi3.TypeObject},
+					Properties: openapi3.Schemas{"m": {Ref: "#/components/schemas/M"}},
+				}},
+			},
+		},
+	}
+	got, err := Marshal(doc)
+	require.NoError(t, err)
+	text := string(got)
+	require.Contains(t, text, "// "+approxAllOfComment)
+	idx := strings.Index(text, "alias Nested =")
+	require.GreaterOrEqual(t, idx, 0)
+	prefix := text[:idx]
+	require.GreaterOrEqual(t, strings.LastIndex(prefix, "// "+approxAllOfComment), 0)
+	requireModelPropApproxComment(t, text, "M", "list?:")
+	requireModelPropApproxComment(t, text, "HolderB", "m?:")
+	requireModelPropApproxComment(t, text, "HolderC", "m?:")
+	compileTSP(t, got)
+}
+
+func TestSchemaApproxRefBeforeApproximatedComponent(t *testing.T) {
+	t.Parallel()
+	// Holder sorts before Wide, so the referencing model is emitted first.
+	doc := &openapi3.T{
+		Info: &openapi3.Info{Title: "S"},
+		Components: &openapi3.Components{
+			Schemas: openapi3.Schemas{
+				"Holder": {Value: &openapi3.Schema{
+					Type: &openapi3.Types{openapi3.TypeObject},
+					Properties: openapi3.Schemas{
+						"list": {Value: &openapi3.Schema{
+							Type:  &openapi3.Types{openapi3.TypeArray},
+							Items: &openapi3.SchemaRef{Ref: "#/components/schemas/Wide"},
+						}},
+						"either": {Value: &openapi3.Schema{
+							AnyOf: openapi3.SchemaRefs{
+								{Ref: "#/components/schemas/Wide"},
+								{Value: openapi3.NewStringSchema()},
+							},
+						}},
+						"mapped": {Value: &openapi3.Schema{
+							Type: &openapi3.Types{openapi3.TypeObject},
+							AdditionalProperties: openapi3.AdditionalProperties{
+								Schema: &openapi3.SchemaRef{Ref: "#/components/schemas/Wide"},
+							},
+						}},
+					},
+				}},
+				"Wide": {Value: boundedOpenAltSchema()},
+			},
+		},
+	}
+	got, err := Marshal(doc)
+	require.NoError(t, err)
+	text := string(got)
+	require.Less(t, strings.Index(text, "model Holder {"), strings.Index(text, "alias Wide ="))
+	requireModelPropApproxComment(t, text, "Holder", "list?:")
+	requireModelPropApproxComment(t, text, "Holder", "either?:")
+	requireModelPropApproxComment(t, text, "Holder", "mapped?:")
+	compileTSP(t, got)
+}
+
+func requireModelPropApproxComment(t *testing.T, text, model, prop string) {
+	t.Helper()
+	start := strings.Index(text, "model "+model+" {")
+	require.GreaterOrEqual(t, start, 0, "missing model %s", model)
+	block := text[start:]
+	if end := strings.Index(block, "\n}"); end >= 0 {
+		block = block[:end]
+	}
+	propIdx := strings.Index(block, prop)
+	require.GreaterOrEqual(t, propIdx, 0, "missing property %s in %s", prop, model)
+	lines := strings.Split(strings.TrimSpace(block[:propIdx]), "\n")
+	found := false
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(lines[i])
+		if line == "" || strings.HasPrefix(line, "@") || strings.HasPrefix(line, "model ") {
+			continue
+		}
+		found = line == "// "+approxAllOfComment
+		break
+	}
+	require.True(t, found, "approximation comment must sit immediately above %s.%s in:\n%s", model, prop, block)
 }
 
 func TestSchemaSmallAllOfNoApproxComment(t *testing.T) {
@@ -979,6 +1266,41 @@ func TestSplitIdent_Unicode(t *testing.T) {
 	require.Equal(t, ": string", rest)
 }
 
+func TestSchemaBoundedClosedAlternativeKeepsDeclaredType(t *testing.T) {
+	t.Parallel()
+	doc := schemaDoc("ClosedAlt", boundedClosedAltSchema())
+	got, err := Marshal(doc)
+	require.NoError(t, err)
+	text := string(got)
+	require.Contains(t, text, "x?: int32")
+	require.NotRegexp(t, `x\?: int32 \| unknown`, text)
+	require.NotRegexp(t, `x\?: unknown \| int32`, text)
+	require.Contains(t, text, "// "+approxAllOfComment)
+	compileTSP(t, got)
+}
+
+func TestSchemaBoundedClosedEmptyAlternativeKeepsDeclaredType(t *testing.T) {
+	t.Parallel()
+	doc := schemaDoc("ClosedEmpty", boundedClosedEmptyAltSchema())
+	got, err := Marshal(doc)
+	require.NoError(t, err)
+	text := string(got)
+	require.Contains(t, text, "x?: int32")
+	require.NotRegexp(t, `x\?: int32 \| unknown`, text)
+	require.NotRegexp(t, `x\?: unknown \| int32`, text)
+	require.Contains(t, text, "// "+approxAllOfComment)
+	compileTSP(t, got)
+}
+
+func TestSchemaBoundedOpenAlternativeStillUnknown(t *testing.T) {
+	t.Parallel()
+	doc := boundedOpenAltDoc()
+	got, err := Marshal(doc)
+	require.NoError(t, err)
+	text := string(got)
+	require.Regexp(t, `x\?: (int32 \| unknown|unknown \| int32)`, text)
+}
+
 func boundedOpenAltSchema() *openapi3.Schema {
 	allOf := openapi3.SchemaRefs{
 		{Value: &openapi3.Schema{
@@ -1007,6 +1329,64 @@ func boundedOpenAltSchema() *openapi3.Schema {
 
 func boundedOpenAltDoc() *openapi3.T {
 	return schemaDoc("OpenAlt", boundedOpenAltSchema())
+}
+
+func additionalPropsFalse() openapi3.AdditionalProperties {
+	f := false
+	return openapi3.AdditionalProperties{Has: &f}
+}
+
+func closedObject(props openapi3.Schemas, required []string) *openapi3.Schema {
+	return &openapi3.Schema{
+		Type:                 &openapi3.Types{openapi3.TypeObject},
+		Properties:           props,
+		Required:             required,
+		AdditionalProperties: additionalPropsFalse(),
+	}
+}
+
+func boundedClosedAltSchema() *openapi3.Schema {
+	allOf := openapi3.SchemaRefs{
+		{Value: &openapi3.Schema{
+			AnyOf: openapi3.SchemaRefs{
+				{Value: closedObject(openapi3.Schemas{"x": {Value: openapi3.NewIntegerSchema()}}, []string{"x"})},
+				{Value: closedObject(openapi3.Schemas{"y": {Value: openapi3.NewStringSchema()}}, []string{"y"})},
+			},
+		}},
+	}
+	for i := 0; i < 6; i++ {
+		a := fmt.Sprintf("a%d", i)
+		b := fmt.Sprintf("b%d", i)
+		allOf = append(allOf, &openapi3.SchemaRef{Value: &openapi3.Schema{
+			AnyOf: openapi3.SchemaRefs{
+				{Value: closedObject(openapi3.Schemas{a: {Value: openapi3.NewStringSchema()}}, []string{a})},
+				{Value: closedObject(openapi3.Schemas{b: {Value: openapi3.NewStringSchema()}}, []string{b})},
+			},
+		}})
+	}
+	return &openapi3.Schema{AllOf: allOf}
+}
+
+func boundedClosedEmptyAltSchema() *openapi3.Schema {
+	allOf := openapi3.SchemaRefs{
+		{Value: &openapi3.Schema{
+			AnyOf: openapi3.SchemaRefs{
+				{Value: closedObject(openapi3.Schemas{"x": {Value: openapi3.NewIntegerSchema()}}, []string{"x"})},
+				{Value: closedObject(nil, nil)},
+			},
+		}},
+	}
+	for i := 0; i < 6; i++ {
+		a := fmt.Sprintf("a%d", i)
+		b := fmt.Sprintf("b%d", i)
+		allOf = append(allOf, &openapi3.SchemaRef{Value: &openapi3.Schema{
+			AnyOf: openapi3.SchemaRefs{
+				{Value: closedObject(openapi3.Schemas{a: {Value: openapi3.NewStringSchema()}}, []string{a})},
+				{Value: closedObject(openapi3.Schemas{b: {Value: openapi3.NewStringSchema()}}, []string{b})},
+			},
+		}})
+	}
+	return &openapi3.Schema{AllOf: allOf}
 }
 
 func recordSpreadUnionBoundedDoc() *openapi3.T {

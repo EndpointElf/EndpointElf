@@ -218,6 +218,56 @@ func TestCompile(t *testing.T) {
 		require.NoError(t, err)
 		compileTSP(t, got)
 	})
+	t.Run("nestedServersMatchingDocument", func(t *testing.T) {
+		doc := &openapi3.T{
+			Info:    &openapi3.Info{Title: "API"},
+			Servers: openapi3.Servers{{URL: "https://doc.example.com"}},
+			Paths:   openapi3.NewPaths(),
+		}
+		doc.Paths.Set("/a", &openapi3.PathItem{
+			Servers: openapi3.Servers{{URL: "https://doc.example.com"}},
+			Get:     &openapi3.Operation{OperationID: "getA", Responses: okResponse()},
+		})
+		got, err := Marshal(doc)
+		require.NoError(t, err)
+		compileTSP(t, got)
+	})
+	t.Run("boundedClosedAlternative", func(t *testing.T) {
+		got, err := Marshal(schemaDoc("ClosedAlt", boundedClosedAltSchema()))
+		require.NoError(t, err)
+		compileTSP(t, got)
+	})
+	t.Run("cachedApproxIntersect", func(t *testing.T) {
+		doc := &openapi3.T{
+			Info: &openapi3.Info{Title: "S"},
+			Components: &openapi3.Components{
+				Schemas: openapi3.Schemas{
+					"A": {Value: boundedOpenAltSchema()},
+					"B": {Value: &openapi3.Schema{
+						AllOf: openapi3.SchemaRefs{
+							{Ref: "#/components/schemas/A"},
+							{Value: &openapi3.Schema{
+								Type:       &openapi3.Types{openapi3.TypeObject},
+								Properties: openapi3.Schemas{"x": {Value: openapi3.NewIntegerSchema()}},
+							}},
+						},
+					}},
+					"C": {Value: &openapi3.Schema{
+						AllOf: openapi3.SchemaRefs{
+							{Ref: "#/components/schemas/A"},
+							{Value: &openapi3.Schema{
+								Type:       &openapi3.Types{openapi3.TypeObject},
+								Properties: openapi3.Schemas{"x": {Value: openapi3.NewIntegerSchema()}},
+							}},
+						},
+					}},
+				},
+			},
+		}
+		got, err := Marshal(doc)
+		require.NoError(t, err)
+		compileTSP(t, got)
+	})
 	t.Run("serversRoundTrip", func(t *testing.T) {
 		got, err := Marshal(serverRoundTripDoc())
 		require.NoError(t, err)

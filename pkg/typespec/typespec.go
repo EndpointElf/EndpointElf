@@ -93,8 +93,12 @@ type generator struct {
 	visitingIdent       map[string]bool
 	visiting            map[*openapi3.Schema]int
 	shapeVisiting       map[string]bool
+	shapeComputing      map[*openapi3.Schema]bool
 	exprShapeCache      map[string]modelShape
 	schemaShapeCache    map[*openapi3.Schema]modelShape
+	exprOpen            map[string]bool
+	exprApprox          map[string]bool
+	approxSink          *bool
 	cycleCuts           int
 	used                map[string]struct{}
 	namespace           string
@@ -104,6 +108,7 @@ type generator struct {
 	defaultModelByOp    map[*openapi3.Operation]string
 	stats               Stats
 	boundedApprox       int
+	splitServers        bool
 }
 
 // Names that must stay free so generated @useAuth expressions and
@@ -136,8 +141,11 @@ func newGenerator(doc *openapi3.T) *generator {
 		visitingIdent:    map[string]bool{},
 		visiting:         map[*openapi3.Schema]int{},
 		shapeVisiting:    map[string]bool{},
+		shapeComputing:   map[*openapi3.Schema]bool{},
 		exprShapeCache:   map[string]modelShape{},
 		schemaShapeCache: map[*openapi3.Schema]modelShape{},
+		exprOpen:         map[string]bool{},
+		exprApprox:       map[string]bool{},
 		used:             used,
 	}
 	g.assignSchemaNames()
@@ -173,6 +181,7 @@ func (g *generator) assignNamespace() {
 
 func (g *generator) marshal() []byte {
 	g.prepareDefaultResponse()
+	g.splitServers = g.operationsNeedServerSplit()
 
 	var b strings.Builder
 	b.WriteString("import \"@typespec/http\";\n\n")
@@ -191,7 +200,9 @@ func (g *generator) marshal() []byte {
 		b.WriteString("@doc(" + quote(desc) + ")\n")
 	}
 	g.writeDocumentAuth(&b)
-	g.writeServers(&b)
+	if !g.splitServers {
+		g.writeServers(&b)
+	}
 	g.writeNestedServerComment(&b)
 	b.WriteString("namespace " + ident(g.namespace) + ";\n")
 

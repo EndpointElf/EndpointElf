@@ -39,31 +39,117 @@ func (g *generator) writeServer(b *strings.Builder, srv *openapi3.Server) {
 }
 
 func (g *generator) writeNestedServerComment(b *strings.Builder) {
-	if !g.hasNestedServers() {
+	if !g.splitServers {
 		return
 	}
-	b.WriteString("// path-level and operation-level OpenAPI servers are omitted; @server only targets namespaces\n")
-	slog.Warn("typespec: omitting path-level and operation-level OpenAPI servers")
+	b.WriteString("// operations with distinct path-level or operation-level servers are grouped in nested namespaces by effective server; document-level @server is not applied to the service\n")
+	slog.Warn("typespec: grouping operations into nested namespaces by effective server; omitting document-level @server on the service")
 }
 
-func (g *generator) hasNestedServers() bool {
-	if g.doc == nil || g.doc.Paths == nil {
+func (g *generator) operationsNeedServerSplit() bool {
+	if g.doc == nil {
 		return false
 	}
-	for _, item := range g.doc.Paths.Map() {
-		if item == nil {
+	docKey := serversKey(g.doc.Servers)
+	for _, po := range g.collectOps() {
+		if !g.opEmitted(po) {
 			continue
 		}
-		if len(item.Servers) > 0 {
+		if serversKey(effectiveOpServers(g.doc.Servers, po)) != docKey {
 			return true
-		}
-		for _, op := range item.Operations() {
-			if op != nil && op.Servers != nil && len(*op.Servers) > 0 {
-				return true
-			}
 		}
 	}
 	return false
+}
+
+func (g *generator) opEmitted(po pathOp) bool {
+	if _, ok := httpVerbDecorator(po.method); !ok {
+		return false
+	}
+	op := po.op
+	if op == nil {
+		return false
+	}
+	if _, _, unrepresentable := g.operationAuthUnrepresentable(op); unrepresentable {
+		return false
+	}
+	if op.Security == nil {
+		if _, _, unrepresentable := g.documentAuthUnrepresentable(); unrepresentable {
+			return false
+		}
+	}
+	return true
+}
+
+func effectiveOpServers(docServers openapi3.Servers, po pathOp) openapi3.Servers {
+	if po.op != nil && po.op.Servers != nil {
+		return usableServers(*po.op.Servers)
+	}
+	if po.item != nil && len(po.item.Servers) > 0 {
+		return usableServers(po.item.Servers)
+	}
+	return usableServers(docServers)
+}
+
+func usableServers(srvs openapi3.Servers) openapi3.Servers {
+	var out openapi3.Servers
+	for _, s := range srvs {
+		if s == nil || strings.TrimSpace(s.URL) == "" {
+			continue
+		}
+		out = append(out, s)
+	}
+	return out
+}
+
+func serversKey(srvs openapi3.Servers) string {
+	srvs = usableServers(srvs)
+	var b strings.Builder
+	for i, s := range srvs {
+		if i > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString(s.URL)
+		b.WriteByte(0)
+		b.WriteString(s.Description)
+		b.WriteByte(0)
+		if len(s.Variables) == 0 {
+			continue
+		}
+		keys := make([]string, 0, len(s.Variables))
+		for k := range s.Variables {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			b.WriteString(k)
+			b.WriteByte(0)
+			v := s.Variables[k]
+			if v == nil {
+				continue
+			}
+			b.WriteString(v.Default)
+			b.WriteByte(0)
+			b.WriteString(v.Description)
+			b.WriteByte(0)
+			for _, e := range v.Enum {
+				b.WriteString(e)
+				b.WriteByte(1)
+			}
+		}
+	}
+	return b.String()
+}
+
+func serverNamespaceName(srvs openapi3.Servers, used map[string]struct{}) string {
+	srvs = usableServers(srvs)
+	base := "Server"
+	if len(srvs) > 0 {
+		if p := toPascal(srvs[0].URL); p != "" {
+			base = p
+		}
+	}
+	return uniqueIdent(base, "Server", used)
 }
 
 func serverParamModel(url string, vars map[string]*openapi3.ServerVariable) string {
@@ -132,11 +218,30 @@ func serverVarField(name string, v *openapi3.ServerVariable) (field string, hasD
 		hasDoc = true
 	}
 	b.WriteString(ident(name) + ": " + typ)
-	if def != "" {
+	// A present ServerVariable always has a default (OpenAPI requires it);
+	// empty string is a valid default. URL placeholders with no variables
+	// entry (v == nil) stay unassigned. A default that is not a member of
+	// the variable's enum is omitted so the TypeSpec still compiles.
+	if v != nil && serverDefaultAssignable(v) {
 		b.WriteString(" = " + quote(def))
 	}
 	b.WriteByte(';')
 	return b.String(), hasDoc
+}
+
+func serverDefaultAssignable(v *openapi3.ServerVariable) bool {
+	if v == nil {
+		return false
+	}
+	if len(v.Enum) == 0 {
+		return true
+	}
+	for _, e := range v.Enum {
+		if e == v.Default {
+			return true
+		}
+	}
+	return false
 }
 
 func serverURLParamNames(url string) []string {
