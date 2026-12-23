@@ -587,6 +587,118 @@ func TestExtract_StdlibQueryParams(t *testing.T) {
 	assertRouteOrder(t, spec)
 }
 
+func TestExtract_StdlibQueryWrapper(t *testing.T) {
+	spec := mustExtract(t, "stdlib/querywrap", extract.Options{Engine: "stdlib"})
+	got := indexRoutes(spec)
+
+	repro := got["GET /repro"]
+	require.True(t, hasParam(repro, extract.InQuery, "wrapped"))
+	require.True(t, hasParam(repro, extract.InQuery, "assigned"))
+	require.True(t, hasParam(repro, extract.InQuery, "direct"))
+	require.True(t, hasParam(repro, extract.InQuery, "inline"))
+
+	embed := got["GET /embed"]
+	require.True(t, hasParam(embed, extract.InQuery, "local"))
+
+	valRecv := got["GET /embed-val"]
+	require.True(t, hasParam(valRecv, extract.InQuery, "valRecv"))
+
+	ptr := got["GET /embed-ptr"]
+	require.True(t, hasParam(ptr, extract.InQuery, "ptrGet"))
+	require.True(t, hasParam(ptr, extract.InQuery, "ptrValuesGet"))
+	require.True(t, hasParam(ptr, extract.InQuery, "ptrIndex"))
+
+	defined := got["GET /defined"]
+	require.True(t, hasParam(defined, extract.InQuery, "definedGet"))
+	require.True(t, hasParam(defined, extract.InQuery, "definedHas"))
+	require.True(t, hasParam(defined, extract.InQuery, "definedIndex"))
+	require.True(t, hasParam(defined, extract.InQuery, "definedConv"))
+
+	helpers := got["GET /helpers"]
+	require.True(t, hasParam(helpers, extract.InQuery, "titles"))
+	require.True(t, hasParam(helpers, extract.InQuery, "limit"))
+	require.True(t, hasParam(helpers, extract.InQuery, "custom"))
+
+	passed := got["GET /passed"]
+	require.True(t, hasParam(passed, extract.InQuery, "name"))
+	require.True(t, hasParam(passed, extract.InQuery, "altNames"))
+
+	composite := got["GET /composite"]
+	require.True(t, hasParam(composite, extract.InQuery, "composite"))
+	require.True(t, hasParam(composite, extract.InQuery, "compositeIndex"))
+
+	litReads := got["GET /lit-reads"]
+	require.True(t, hasParam(litReads, extract.InQuery, "requestID"))
+	require.True(t, hasParam(litReads, extract.InQuery, "debugSourceIDs"))
+	require.True(t, hasParam(litReads, extract.InQuery, "altNames"))
+	require.True(t, hasParam(litReads, extract.InQuery, "gender"))
+	require.True(t, hasParam(litReads, extract.InQuery, "titles"))
+	require.True(t, hasParam(litReads, extract.InQuery, "birthDate"))
+
+	chain := got["GET /chain"]
+	require.True(t, hasParam(chain, extract.InQuery, "chain"))
+
+	mixed := got["GET /mixed-str"]
+	require.True(t, hasParam(mixed, extract.InQuery, "mixedReal"))
+	require.False(t, hasParam(mixed, extract.InQuery, "X-Not-Query"))
+	require.False(t, hasParam(mixed, extract.InHeader, "X-Not-Query"))
+
+	litFunc := got["GET /lit-func"]
+	require.True(t, hasParam(litFunc, extract.InQuery, "litHookQuery"))
+	require.True(t, hasStatus(litFunc, http.StatusOK))
+	require.False(t, hasStatus(litFunc, http.StatusCreated))
+
+	ctorErr := got["GET /ctor-err"]
+	require.True(t, hasParam(ctorErr, extract.InQuery, "fromErr"))
+
+	ctorReq := got["GET /ctor-req"]
+	require.True(t, hasParam(ctorReq, extract.InQuery, "fromReq"))
+
+	ctorMethod := got["GET /ctor-method"]
+	require.True(t, hasParam(ctorMethod, extract.InQuery, "fromMethod"))
+
+	valuesField := got["GET /values-field"]
+	require.True(t, hasParam(valuesField, extract.InQuery, "viaValues"))
+	require.True(t, hasParam(valuesField, extract.InQuery, "viaValuesIndex"))
+
+	alias := got["GET /alias"]
+	require.True(t, hasParam(alias, extract.InQuery, "aliased"))
+
+	overwrite := got["GET /overwrite"]
+	require.True(t, hasParam(overwrite, extract.InQuery, "kept"))
+	require.False(t, hasParam(overwrite, extract.InQuery, "dropped"))
+
+	mapQuery := got["GET /map-query"]
+	require.True(t, hasParam(mapQuery, extract.InQuery, "mapDefined"))
+	require.True(t, hasParam(mapQuery, extract.InQuery, "mapGet"))
+	require.True(t, hasParam(mapQuery, extract.InQuery, "mapHas"))
+	require.True(t, hasParam(mapQuery, extract.InQuery, "mapConv"))
+	require.True(t, hasParam(mapQuery, extract.InQuery, "mapConvGet"))
+	require.True(t, hasParam(mapQuery, extract.InQuery, "plain"))
+
+	negMap := got["GET /neg-map"]
+	require.False(t, hasParam(negMap, extract.InQuery, "nope"))
+
+	negMapQuery := got["GET /neg-map-query"]
+	require.False(t, hasParam(negMapQuery, extract.InQuery, "ghost"))
+	require.False(t, hasParam(negMapQuery, extract.InQuery, "ghostGet"))
+	require.False(t, hasParam(negMapQuery, extract.InQuery, "ghostHas"))
+
+	negStruct := got["GET /neg-struct"]
+	require.False(t, hasParam(negStruct, extract.InQuery, "fake"))
+	require.False(t, hasParam(negStruct, extract.InQuery, "alsoFake"))
+
+	negHeader := got["GET /neg-header"]
+	require.True(t, hasParam(negHeader, extract.InHeader, "X-Request-Id"))
+	require.False(t, hasParam(negHeader, extract.InQuery, "X-Request-Id"))
+	require.True(t, hasParam(negHeader, extract.InQuery, "realQuery"))
+
+	negConfig := got["GET /neg-config"]
+	require.False(t, hasParam(negConfig, extract.InQuery, "ghost"))
+
+	assertRouteOrder(t, spec)
+}
+
 func TestExtract_StdlibMethodBranching(t *testing.T) {
 	spec := mustExtract(t, "stdlib/methodbranch", extract.Options{Engine: "stdlib"})
 	got := indexRoutes(spec)
