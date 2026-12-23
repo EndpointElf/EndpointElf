@@ -61,6 +61,11 @@ type Program struct {
 	// inspected so recursive factories cannot overflow the stack.
 	inspectingFactories map[types.Object]bool
 
+	// statusBindStack holds integer parameter bindings for the helper currently
+	// being inspected. intValue reads the top map so every status sink sees
+	// call-site constants passed into response helpers.
+	statusBindStack []map[types.Object]int
+
 	opts         Options
 	skipped      map[*packages.Package]bool
 	warnings     []string
