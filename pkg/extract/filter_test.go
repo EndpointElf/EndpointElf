@@ -219,6 +219,7 @@ func TestSkipSecondaryMains_RootMainIsTop(t *testing.T) {
 	root := synthPkg("main", "example.com/app", mod, "/mod/main.go")
 	cli := synthPkg("main", "example.com/app/cmd/cli", mod, "/mod/cmd/cli/main.go")
 	root.Imports = map[string]*packages.Package{"example.com/app/server": srv}
+	cli.Imports = map[string]*packages.Package{"example.com/app/server": srv}
 
 	p := &Program{
 		pkgs:  []*packages.Package{root, srv, cli},
@@ -291,23 +292,131 @@ func TestSkipSecondaryMains_FailedImportIgnored(t *testing.T) {
 	t.Parallel()
 	mod := filepath.FromSlash("/mod")
 	api := synthPkg("api", "example.com/app/pkg/api", mod, "/mod/pkg/api/api.go")
+	helper := synthPkg("helper", "example.com/app/pkg/helper", mod, "/mod/pkg/helper/helper.go")
 	server := synthPkg("main", "example.com/app/cmd/server", mod, "/mod/cmd/server/main.go")
 	aux := synthPkg("main", "example.com/app/cmd/aux", mod, "/mod/cmd/aux/main.go")
 	server.Imports = map[string]*packages.Package{
-		"example.com/app/pkg/api": api,
-		"broken":                  nil,
-		"failed":                  &packages.Package{},
+		"example.com/app/pkg/api":    api,
+		"example.com/app/pkg/helper": helper,
+		"broken":                     nil,
+		"failed":                     &packages.Package{},
 	}
-	aux.Imports = nil
+	aux.Imports = map[string]*packages.Package{
+		"example.com/app/pkg/helper": helper,
+	}
 
 	p := &Program{
-		pkgs:  []*packages.Package{server, aux, api},
+		pkgs:  []*packages.Package{server, aux, api, helper},
 		roots: []string{mod},
 	}
 	skipped := p.computeSkipped()
 	require.False(t, skipped[server])
 	require.True(t, skipped[aux])
 	require.False(t, skipped[api])
+	require.False(t, skipped[helper])
+}
+
+func TestSkipSecondaryMains_EmptyReachMainStays(t *testing.T) {
+	t.Parallel()
+	mod := filepath.FromSlash("/mod")
+	api := synthPkg("api", "example.com/app/pkg/api", mod, "/mod/pkg/api/api.go")
+	server := synthPkg("main", "example.com/app/cmd/server", mod, "/mod/cmd/server/main.go")
+	health := synthPkg("main", "example.com/app/cmd/health", mod, "/mod/cmd/health/main.go")
+	server.Imports = map[string]*packages.Package{"example.com/app/pkg/api": api}
+
+	p := &Program{
+		pkgs:  []*packages.Package{server, health, api},
+		roots: []string{mod},
+	}
+	skipped := p.computeSkipped()
+	require.False(t, skipped[server])
+	require.False(t, skipped[health], "stdlib-only main is never secondary")
+	require.False(t, skipped[api])
+}
+
+func TestSkipSecondaryMains_StdlibOnlyMainsInDifferentModulesBothStay(t *testing.T) {
+	t.Parallel()
+	modA := filepath.FromSlash("/modA")
+	modB := filepath.FromSlash("/modB")
+	aMain := synthPkg("main", "example.com/a", modA, "/modA/main.go")
+	aMain.Module.Path = "example.com/a"
+	bMain := synthPkg("main", "example.com/b", modB, "/modB/main.go")
+	bMain.Module.Path = "example.com/b"
+
+	p := &Program{
+		pkgs:  []*packages.Package{aMain, bMain},
+		roots: []string{modA, modB},
+	}
+	skipped := p.computeSkipped()
+	require.False(t, skipped[aMain], "stdlib-only main in module A stays")
+	require.False(t, skipped[bMain], "stdlib-only main in module B stays")
+}
+
+func TestSkipSecondaryMains_DoesNotSuppressMainInOtherModule(t *testing.T) {
+	t.Parallel()
+	modA := filepath.FromSlash("/modA")
+	modB := filepath.FromSlash("/modB")
+	libA := synthPkg("alib", "example.com/a/lib", modA, "/modA/lib/lib.go")
+	libA.Module.Path = "example.com/a"
+	libB := synthPkg("blib", "example.com/b/lib", modB, "/modB/lib/lib.go")
+	libB.Module.Path = "example.com/b"
+	aMain := synthPkg("main", "example.com/a", modA, "/modA/main.go")
+	aMain.Module.Path = "example.com/a"
+	bMain := synthPkg("main", "example.com/b", modB, "/modB/main.go")
+	bMain.Module.Path = "example.com/b"
+	aMain.Imports = map[string]*packages.Package{"example.com/a/lib": libA}
+	bMain.Imports = map[string]*packages.Package{
+		"example.com/a/lib": libA,
+		"example.com/b/lib": libB,
+	}
+
+	p := &Program{
+		pkgs:  []*packages.Package{aMain, bMain, libA, libB},
+		roots: []string{modA, modB},
+	}
+	skipped := p.computeSkipped()
+	require.False(t, skipped[aMain], "main in module A is not secondary to a superset main in module B")
+	require.False(t, skipped[bMain])
+	require.False(t, skipped[libA])
+	require.False(t, skipped[libB])
+}
+
+func TestSkipSecondaryMains_TestVariantDoesNotChangeSelection(t *testing.T) {
+	t.Parallel()
+	mod := filepath.FromSlash("/mod")
+	aLib := synthPkg("alib", "example.com/app/pkg/a", mod, "/mod/pkg/a/a.go")
+	bLib := synthPkg("blib", "example.com/app/pkg/b", mod, "/mod/pkg/b/b.go")
+	aLibTest := synthPkg("alib", "example.com/app/pkg/a", mod, "/mod/pkg/a/a_test.go")
+	aLibTest.ID = "example.com/app/pkg/a [example.com/app/pkg/a.test]"
+	aLibTest.Imports = map[string]*packages.Package{"example.com/app/pkg/b": bLib}
+
+	aMain := synthPkg("main", "example.com/app/cmd/a", mod, "/mod/cmd/a/main.go")
+	bMain := synthPkg("main", "example.com/app/cmd/b", mod, "/mod/cmd/b/main.go")
+	aMain.Imports = map[string]*packages.Package{"example.com/app/pkg/a": aLib}
+	bMain.Imports = map[string]*packages.Package{"example.com/app/pkg/b": bLib}
+
+	orders := []struct {
+		name string
+		pkgs []*packages.Package
+	}{
+		{"lib-then-test", []*packages.Package{aMain, bMain, aLib, aLibTest, bLib}},
+		{"test-then-lib", []*packages.Package{aMain, bMain, aLibTest, aLib, bLib}},
+		{"test-last", []*packages.Package{aMain, bMain, aLib, bLib, aLibTest}},
+	}
+	for _, tc := range orders {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &Program{
+				pkgs:  tc.pkgs,
+				roots: []string{mod},
+				opts:  Options{IncludeTests: true},
+			}
+			skipped := p.computeSkipped()
+			require.False(t, skipped[aMain], "independent main a stays")
+			require.False(t, skipped[bMain], "independent main b stays")
+			require.False(t, skipped[aLib])
+			require.False(t, skipped[bLib])
+		})
+	}
 }
 
 func TestSkipSecondaryMains_IncludePathsKeepsAuxMain(t *testing.T) {
@@ -384,6 +493,36 @@ func TestAnalyzingModuleRoot(t *testing.T) {
 	p.pkgs[0].Module = nil
 	p.roots = []string{mod}
 	require.False(t, p.analyzingModuleRoot())
+}
+
+func TestSameModule(t *testing.T) {
+	t.Parallel()
+	mod := filepath.FromSlash("/mod")
+	a := synthPkg("main", "example.com/a", mod, "/mod/a.go")
+	b := synthPkg("main", "example.com/b", mod, "/mod/b.go")
+	require.True(t, sameModule(a, b))
+
+	other := synthPkg("main", "example.com/c", "/other", "/other/c.go")
+	require.False(t, sameModule(a, other))
+
+	pathA := synthPkg("main", "example.com/x", "", "/x/main.go")
+	pathA.Module.Dir = ""
+	pathA.Module.Path = "example.com/x"
+	pathB := synthPkg("main", "example.com/x/cmd", "", "/x/cmd/main.go")
+	pathB.Module.Dir = ""
+	pathB.Module.Path = "example.com/x"
+	pathC := synthPkg("main", "example.com/y", "", "/y/main.go")
+	pathC.Module.Dir = ""
+	pathC.Module.Path = "example.com/y"
+	require.True(t, sameModule(pathA, pathB), "same Module.Path groups together when Dir is empty")
+	require.False(t, sameModule(pathA, pathC))
+
+	noMod := synthPkg("main", "example.com/z", mod, "/z/main.go")
+	noMod.Module = nil
+	alsoNo := synthPkg("main", "example.com/w", mod, "/w/main.go")
+	alsoNo.Module = nil
+	require.True(t, sameModule(noMod, alsoNo), "packages with no module group together")
+	require.False(t, sameModule(noMod, a), "no-module packages are not grouped with a module")
 }
 
 func TestPreferredMain(t *testing.T) {

@@ -402,8 +402,14 @@ import "net/http"
 func Register() { http.HandleFunc("/health", func(http.ResponseWriter, *http.Request) {}) }
 `,
 		"cmd/cli/main.go": `package main
-import "net/http"
-func main() { http.HandleFunc("/cli", h) }
+import (
+	"net/http"
+	"example.com/app/server"
+)
+func main() {
+	http.HandleFunc("/cli", h)
+	server.Register()
+}
 func h(http.ResponseWriter, *http.Request) {}
 `,
 	})
@@ -413,6 +419,37 @@ func h(http.ResponseWriter, *http.Request) {}
 	require.Contains(t, got, "GET /root")
 	require.Contains(t, got, "GET /health")
 	require.NotContains(t, got, "GET /cli")
+}
+
+func TestExtract_StdlibOnlyMainStays(t *testing.T) {
+	dir := writeTempModule(t, map[string]string{
+		"main.go": `package main
+import (
+	"net/http"
+	"example.com/app/server"
+)
+func main() {
+	http.HandleFunc("/root", h)
+	server.Register()
+}
+func h(http.ResponseWriter, *http.Request) {}
+`,
+		"server/server.go": `package server
+import "net/http"
+func Register() { http.HandleFunc("/health", func(http.ResponseWriter, *http.Request) {}) }
+`,
+		"cmd/health/main.go": `package main
+import "net/http"
+func main() { http.HandleFunc("/ready", h) }
+func h(http.ResponseWriter, *http.Request) {}
+`,
+	})
+	spec, err := extract.Extract([]string{dir}, extract.Options{Engine: "stdlib"})
+	require.NoError(t, err)
+	got := indexRoutes(spec)
+	require.Contains(t, got, "GET /root")
+	require.Contains(t, got, "GET /health")
+	require.Contains(t, got, "GET /ready")
 }
 
 func TestExtract_ExplicitSecondaryBinaryStillAnalyzed(t *testing.T) {

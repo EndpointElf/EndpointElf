@@ -305,13 +305,12 @@ func componentName(pkgPath, name string, schemas map[string]*Schema) string {
 	if _, exists := schemas[base]; !exists {
 		return base
 	}
-	for i := 2; i < 10000; i++ {
+	for i := 2; ; i++ {
 		n := base + strconv.Itoa(i)
 		if _, exists := schemas[n]; !exists {
 			return n
 		}
 	}
-	return base
 }
 
 func exportName(s string) string {

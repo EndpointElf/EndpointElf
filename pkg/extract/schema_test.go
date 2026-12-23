@@ -1,6 +1,7 @@
 package extract
 
 import (
+	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -69,6 +70,24 @@ func TestComponentName_LastResortNumericSuffix(t *testing.T) {
 	}
 	got := componentName("github.com/app/pkg/foo", "Bar", schemas)
 	require.Equal(t, full+"2", got)
+}
+
+func TestComponentName_NumericSuffixExhaustion(t *testing.T) {
+	t.Parallel()
+	base := "ExampleComAppFooBar"
+	schemas := map[string]*Schema{
+		"Bar":    {},
+		"FooBar": {},
+		base:     {},
+	}
+	for i := 2; i < 10000; i++ {
+		schemas[base+strconv.Itoa(i)] = &Schema{}
+	}
+	got := componentName("example.com/app/foo", "Bar", schemas)
+	require.NotContains(t, schemas, got)
+	require.Equal(t, base+"10000", got)
+	got2 := componentName("example.com/app/foo", "Bar", schemas)
+	require.Equal(t, got, got2)
 }
 
 func TestPascalIdent(t *testing.T) {

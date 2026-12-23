@@ -88,14 +88,17 @@ func (p *Program) computeSkipped() map[*packages.Package]bool {
 
 // skipSecondaryMains drops auxiliary binaries when analyzing a module root.
 //
-// Only when every load root is a module directory and the module contains two
-// or more non-skipped package main packages, a main S is secondary if some
-// other main P has a reachable set that covers S's, either strictly or as an
-// equal set with P preferred by tie-break (module-root main, then cmd/server,
-// then lexicographically smaller package path). Secondary mains are skipped,
-// plus non-main packages reachable only from secondary mains. Library packages
-// that no main imports stay. Independent mains (none secondary) are unchanged.
-// Explicit subpackage targets never apply this.
+// Only when every load root is a module directory, a main S is secondary if
+// some other non-skipped main P in the same module has a reachable user-package
+// set that covers S's: either a strict subset, or a non-empty equal set with P
+// preferred by tie-break (module-root main, then cmd/server, then
+// lexicographically smaller package path). A main whose reachable user-package
+// set is empty is never secondary. Comparison is per module (Module.Dir,
+// falling back to Module.Path); a main in one requested module never suppresses
+// a main in another. Packages with no module form one group among themselves
+// and are not compared to packages that have a module. Secondary mains are
+// skipped. Library packages that no main imports stay. Independent mains (none
+// secondary) are unchanged. Explicit subpackage targets never apply this.
 func (p *Program) skipSecondaryMains(skipped map[*packages.Package]bool, rootDirs map[string]bool) {
 	if !p.analyzingModuleRoot() {
 		return
@@ -112,7 +115,7 @@ func (p *Program) skipSecondaryMains(skipped map[*packages.Package]bool, rootDir
 		return
 	}
 
-	user := userPkgByPath(p.pkgs)
+	user := userPkgSet(p.pkgs)
 	reach := make([]map[string]bool, len(mains))
 	for i, m := range mains {
 		reach[i] = reachableUserPkgs(m, user, skipped)
@@ -135,37 +138,18 @@ func (p *Program) skipSecondaryMains(skipped map[*packages.Package]bool, rootDir
 			p.markSkipped(skipped, rootDirs, m)
 		}
 	}
-
-	keptReach := map[string]bool{}
-	for i, m := range mains {
-		if skipped[m] {
-			continue
-		}
-		for path := range reach[i] {
-			keptReach[path] = true
-		}
-	}
-	for i, m := range mains {
-		if !skipped[m] {
-			continue
-		}
-		for path := range reach[i] {
-			if keptReach[path] {
-				continue
-			}
-			if pkg := user[path]; pkg != nil && pkg.Name != "main" {
-				p.markSkipped(skipped, rootDirs, pkg)
-			}
-		}
-	}
 }
 
-// isSecondaryMain reports whether mains[i] is covered by some other main:
-// its reach is a subset of that main's, and either a strict subset or the
-// other main wins the equal-set tie-break.
+// isSecondaryMain reports whether mains[i] is covered by some other main in
+// the same module: its non-empty reach is a subset of that main's, and either
+// a strict subset or the other main wins the equal-set tie-break. An empty
+// reach is never secondary.
 func isSecondaryMain(i int, mains []*packages.Package, reach []map[string]bool, rootDirs map[string]bool) bool {
+	if len(reach[i]) == 0 {
+		return false
+	}
 	for j := range mains {
-		if i == j {
+		if i == j || !sameModule(mains[i], mains[j]) {
 			continue
 		}
 		if !isSubset(reach[i], reach[j]) {
@@ -180,6 +164,26 @@ func isSecondaryMain(i int, mains []*packages.Package, reach []map[string]bool, 
 		return true
 	}
 	return false
+}
+
+// sameModule reports whether a and b belong to the same secondary-main group.
+// Packages are grouped by module directory, then module path. Packages with
+// no module (or an empty dir and path) group only with each other.
+func sameModule(a, b *packages.Package) bool {
+	return moduleGroupKey(a) == moduleGroupKey(b)
+}
+
+func moduleGroupKey(pkg *packages.Package) string {
+	if pkg == nil || pkg.Module == nil {
+		return ""
+	}
+	if pkg.Module.Dir != "" {
+		return "dir:" + filepath.Clean(pkg.Module.Dir)
+	}
+	if pkg.Module.Path != "" {
+		return "path:" + pkg.Module.Path
+	}
+	return ""
 }
 
 // preferredMain reports whether p is preferred over s when their reachable
@@ -270,46 +274,48 @@ func (p *Program) analyzingModuleRoot() bool {
 	return true
 }
 
-func userPkgByPath(pkgs []*packages.Package) map[string]*packages.Package {
-	out := make(map[string]*packages.Package, len(pkgs))
+func userPkgSet(pkgs []*packages.Package) map[*packages.Package]bool {
+	out := make(map[*packages.Package]bool, len(pkgs))
 	for _, pkg := range pkgs {
-		if pkg == nil || pkg.PkgPath == "" {
+		if pkg == nil {
 			continue
 		}
-		out[pkg.PkgPath] = pkg
+		out[pkg] = true
 	}
 	return out
 }
 
 // reachableUserPkgs is the set of user packages transitively imported by start
-// via pkg.Imports. start itself and other package main packages are omitted
-// from the result (they are still walked). Already-skipped packages are walked
-// but omitted so they do not affect secondary-main selection. Nil or failed
-// imports are ignored.
-func reachableUserPkgs(start *packages.Package, user map[string]*packages.Package, skipped map[*packages.Package]bool) map[string]bool {
+// via pkg.Imports. Membership in user is by package pointer (p.pkgs), not
+// PkgPath, so a package and its IncludeTests variant are distinct even when
+// they share a path. The result is still keyed by PkgPath for set comparison.
+// start itself and other package main packages are omitted from the result
+// (they are still walked). Already-skipped packages are walked but omitted so
+// they do not affect secondary-main selection. Nil or failed imports are
+// ignored. Traversal follows the imported *packages.Package itself.
+func reachableUserPkgs(start *packages.Package, user map[*packages.Package]bool, skipped map[*packages.Package]bool) map[string]bool {
 	out := map[string]bool{}
 	if start == nil {
 		return out
 	}
-	seen := map[string]bool{}
+	seen := map[*packages.Package]bool{}
 	var walk func(*packages.Package)
 	walk = func(pkg *packages.Package) {
 		if pkg == nil {
 			return
 		}
 		for _, imp := range pkg.Imports {
-			if imp == nil || imp.PkgPath == "" || seen[imp.PkgPath] {
+			if imp == nil || seen[imp] {
 				continue
 			}
-			seen[imp.PkgPath] = true
-			u, ok := user[imp.PkgPath]
-			if !ok {
+			seen[imp] = true
+			if imp.PkgPath == "" || !user[imp] {
 				continue
 			}
-			if !skipped[u] && u.Name != "main" {
+			if !skipped[imp] && imp.Name != "main" {
 				out[imp.PkgPath] = true
 			}
-			walk(u)
+			walk(imp)
 		}
 	}
 	walk(start)
