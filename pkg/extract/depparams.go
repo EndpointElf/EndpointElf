@@ -1049,15 +1049,13 @@ func (d *depPackage) helperFunc(recv ast.Expr, name string) *ast.FuncDecl {
 	if name == "" {
 		return nil
 	}
-	recv = unparen(recv)
-	if lit, ok := recv.(*ast.CompositeLit); ok {
-		if fd := d.findFunc(depTypeName(lit.Type), name); fd != nil {
-			return fd
-		}
+	if typeName := d.recvTypeName(recv); typeName != "" {
+		// The receiver type is known: look up that type's method only.
+		// Do not fall back to another type's method of the same name.
+		return d.findFunc(typeName, name)
 	}
-	if fd := d.findFunc("", name); fd != nil && fd.Recv != nil {
-		return fd
-	}
+	// Unknown receiver: follow a method only when the name cannot be
+	// confused with another method in this package.
 	return d.findUniqueMethod(name)
 }
 
@@ -1073,6 +1071,179 @@ func (d *depPackage) findUniqueMethod(name string) *ast.FuncDecl {
 		found = fd
 	}
 	return found
+}
+
+// recvTypeName returns the dependency type name of a method receiver
+// expression when it can be determined from the AST: a composite literal,
+// a constructor call whose result type is known, a variable whose
+// declaration records a type, or a method/function parameter (including
+// the enclosing method's receiver). Parser-resolved objects are used
+// within a file; unresolved identifiers are left unknown.
+func (d *depPackage) recvTypeName(recv ast.Expr) string {
+	return d.recvTypeNameSeen(recv, map[*ast.Object]bool{})
+}
+
+func (d *depPackage) recvTypeNameSeen(recv ast.Expr, seen map[*ast.Object]bool) string {
+	recv = unparen(recv)
+	if recv == nil {
+		return ""
+	}
+	switch e := recv.(type) {
+	case *ast.CompositeLit:
+		return depTypeName(e.Type)
+	case *ast.UnaryExpr:
+		if e.Op == token.AND || e.Op == token.MUL {
+			return d.recvTypeNameSeen(e.X, seen)
+		}
+	case *ast.StarExpr:
+		return d.recvTypeNameSeen(e.X, seen)
+	case *ast.CallExpr:
+		return d.callResultTypeName(e, 0, seen)
+	case *ast.Ident:
+		return d.identTypeName(e, seen)
+	case *ast.TypeAssertExpr:
+		return depTypeName(e.Type)
+	}
+	return ""
+}
+
+func (d *depPackage) identTypeName(id *ast.Ident, seen map[*ast.Object]bool) string {
+	if id == nil || id.Obj == nil || id.Obj.Decl == nil {
+		return ""
+	}
+	if seen[id.Obj] {
+		return ""
+	}
+	seen[id.Obj] = true
+	switch decl := id.Obj.Decl.(type) {
+	case *ast.ValueSpec:
+		if decl.Type != nil {
+			return depTypeName(decl.Type)
+		}
+		idx := specNameIndex(decl.Names, id)
+		if idx < 0 {
+			return ""
+		}
+		if len(decl.Values) == 1 && len(decl.Names) > 1 {
+			return d.exprResultTypeName(decl.Values[0], idx, seen)
+		}
+		var rhs ast.Expr
+		if len(decl.Values) == 1 {
+			rhs = decl.Values[0]
+		} else if idx < len(decl.Values) {
+			rhs = decl.Values[idx]
+		} else {
+			return ""
+		}
+		return d.recvTypeNameSeen(rhs, seen)
+	case *ast.AssignStmt:
+		idx := lhsIdentIndex(decl.Lhs, id)
+		if idx < 0 {
+			return ""
+		}
+		if len(decl.Rhs) == 1 && len(decl.Lhs) > 1 {
+			return d.exprResultTypeName(decl.Rhs[0], idx, seen)
+		}
+		var rhs ast.Expr
+		if len(decl.Rhs) == 1 {
+			rhs = decl.Rhs[0]
+		} else if idx < len(decl.Rhs) {
+			rhs = decl.Rhs[idx]
+		} else {
+			return ""
+		}
+		return d.recvTypeNameSeen(rhs, seen)
+	case *ast.Field:
+		return depTypeName(decl.Type)
+	}
+	return ""
+}
+
+func specNameIndex(names []*ast.Ident, id *ast.Ident) int {
+	if id == nil {
+		return -1
+	}
+	for i, n := range names {
+		if n == id || (n != nil && n.Obj != nil && n.Obj == id.Obj) {
+			return i
+		}
+	}
+	return -1
+}
+
+func lhsIdentIndex(lhs []ast.Expr, id *ast.Ident) int {
+	if id == nil {
+		return -1
+	}
+	for i, e := range lhs {
+		lid, ok := unparen(e).(*ast.Ident)
+		if !ok {
+			continue
+		}
+		if lid == id || (lid.Obj != nil && lid.Obj == id.Obj) {
+			return i
+		}
+	}
+	return -1
+}
+
+func (d *depPackage) exprResultTypeName(expr ast.Expr, i int, seen map[*ast.Object]bool) string {
+	call, ok := unparen(expr).(*ast.CallExpr)
+	if !ok {
+		if i == 0 {
+			return d.recvTypeNameSeen(expr, seen)
+		}
+		return ""
+	}
+	return d.callResultTypeName(call, i, seen)
+}
+
+func (d *depPackage) callResultTypeName(call *ast.CallExpr, i int, seen map[*ast.Object]bool) string {
+	if call == nil {
+		return ""
+	}
+	fun := unparen(call.Fun)
+	switch f := fun.(type) {
+	case *ast.Ident:
+		if f.Obj != nil {
+			if ts, ok := f.Obj.Decl.(*ast.TypeSpec); ok && ts.Name != nil {
+				if i == 0 {
+					return ts.Name.Name
+				}
+				return ""
+			}
+		}
+		return d.funcResultTypeName(d.depCalleeFunc(f), i)
+	case *ast.SelectorExpr:
+		recvName := d.recvTypeNameSeen(f.X, seen)
+		if recvName == "" {
+			return ""
+		}
+		return d.funcResultTypeName(d.findFunc(recvName, f.Sel.Name), i)
+	case *ast.StarExpr:
+		if i == 0 {
+			return depTypeName(f)
+		}
+	}
+	return ""
+}
+
+func (d *depPackage) funcResultTypeName(fd *ast.FuncDecl, i int) string {
+	if fd == nil || fd.Type == nil || fd.Type.Results == nil || i < 0 {
+		return ""
+	}
+	n := 0
+	for _, field := range fd.Type.Results.List {
+		count := len(field.Names)
+		if count == 0 {
+			count = 1
+		}
+		if i < n+count {
+			return depTypeName(field.Type)
+		}
+		n += count
+	}
+	return ""
 }
 
 func (d *depPackage) isPkgIdent(id *ast.Ident) bool {
@@ -1228,14 +1399,14 @@ func (d *depPackage) evalString(expr ast.Expr, tr *depTrack) (string, bool) {
 		}
 	case *ast.CallExpr:
 		sel, ok := unparen(e.Fun).(*ast.SelectorExpr)
-		if ok && sel.Sel.Name == "CanonicalHeaderKey" && len(e.Args) >= 1 && d.selectorPkgUnshadowed(sel) {
+		if ok && sel.Sel.Name == "CanonicalHeaderKey" && len(e.Args) >= 1 && d.isNetHTTPCanonicalSelector(sel) {
 			s, ok := d.evalString(e.Args[0], tr)
 			if ok {
 				return http.CanonicalHeaderKey(s), true
 			}
 		}
 		id, ok := unparen(e.Fun).(*ast.Ident)
-		if ok && id.Name == "CanonicalHeaderKey" && len(e.Args) >= 1 && !depLocalBinding(id) {
+		if ok && id.Name == "CanonicalHeaderKey" && len(e.Args) >= 1 && d.isNetHTTPCanonicalIdent(id) {
 			s, ok := d.evalString(e.Args[0], tr)
 			if ok {
 				return http.CanonicalHeaderKey(s), true
@@ -1269,10 +1440,104 @@ func depLocalBinding(id *ast.Ident) bool {
 	return false
 }
 
-func (d *depPackage) selectorPkgUnshadowed(sel *ast.SelectorExpr) bool {
+// isNetHTTPCanonicalSelector reports whether sel is net/http.CanonicalHeaderKey:
+// sel.X is the import name of "net/http" in the file containing the call
+// (including aliases) and is not a local binding that shadows that import.
+func (d *depPackage) isNetHTTPCanonicalSelector(sel *ast.SelectorExpr) bool {
+	if sel == nil {
+		return false
+	}
 	id, ok := unparen(sel.X).(*ast.Ident)
-	if !ok {
+	if !ok || depLocalBinding(id) {
+		return false
+	}
+	return d.identIsNetHTTPImport(id, d.fileContaining(sel))
+}
+
+// isNetHTTPCanonicalIdent reports whether a bare CanonicalHeaderKey identifier
+// is net/http.CanonicalHeaderKey: a dot-import of net/http in this file, or
+// the dependency itself being net/http. A package-level FuncDecl of this name
+// is a different function.
+func (d *depPackage) isNetHTTPCanonicalIdent(id *ast.Ident) bool {
+	if id == nil || depLocalBinding(id) {
+		return false
+	}
+	if id.Obj != nil {
+		if _, ok := id.Obj.Decl.(*ast.FuncDecl); ok {
+			return false
+		}
+		if id.Obj.Kind == ast.Fun || id.Obj.Kind == ast.Var {
+			return false
+		}
+	}
+	if d.path == "net/http" {
 		return true
 	}
-	return !depLocalBinding(id)
+	return d.fileHasDotImport(d.fileContaining(id), "net/http")
+}
+
+func (d *depPackage) identIsNetHTTPImport(id *ast.Ident, file *ast.File) bool {
+	if id == nil || id.Name == "" || file == nil {
+		return false
+	}
+	for _, spec := range file.Imports {
+		path, ok := importPath(spec)
+		if !ok || path != "net/http" {
+			continue
+		}
+		name := importBoundName(spec)
+		if name == "" || name == "." || name == "_" {
+			continue
+		}
+		if id.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+func (d *depPackage) fileHasDotImport(file *ast.File, path string) bool {
+	if file == nil || path == "" {
+		return false
+	}
+	for _, spec := range file.Imports {
+		imp, ok := importPath(spec)
+		if ok && spec.Name != nil && spec.Name.Name == "." && imp == path {
+			return true
+		}
+	}
+	return false
+}
+
+func (d *depPackage) fileContaining(n ast.Node) *ast.File {
+	if n == nil {
+		return nil
+	}
+	pos := n.Pos()
+	if !pos.IsValid() {
+		return nil
+	}
+	for _, f := range d.files {
+		if f == nil {
+			continue
+		}
+		if pos >= f.Pos() && pos < f.End() {
+			return f
+		}
+	}
+	return nil
+}
+
+func importBoundName(spec *ast.ImportSpec) string {
+	if spec == nil {
+		return ""
+	}
+	if spec.Name != nil {
+		return spec.Name.Name
+	}
+	path, ok := importPath(spec)
+	if !ok {
+		return ""
+	}
+	return pkgLastElem(path)
 }

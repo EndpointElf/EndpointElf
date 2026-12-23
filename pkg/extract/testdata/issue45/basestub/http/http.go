@@ -43,6 +43,36 @@ func (Reader) ID(r *http.Request) string {
 	return r.Header.Get("X-Method")
 }
 
+type Ghost struct{}
+
+func (Ghost) ID(r *http.Request) string {
+	return r.Header.Get("X-Method-Ghost")
+}
+
+func NewGhost() Ghost {
+	return Ghost{}
+}
+
+func CallGhostID(r *http.Request) string {
+	g := Ghost{}
+	_ = g.ID(r)
+	_ = NewGhost().ID(r)
+	return Ghost{}.callID(r)
+}
+
+func (g Ghost) callID(r *http.Request) string {
+	return g.ID(r)
+}
+
+func CanonicalHeaderKey(s string) string {
+	return "X-Dep-Not-Canonical"
+}
+
+func GetLocalCanonical(r *http.Request) string {
+	_ = r.Header.Get(CanonicalHeaderKey("x-canonical"))
+	return r.Header.Get("X-Dep-Local-Canon")
+}
+
 func Deep1(r *http.Request) string {
 	_ = r.Header.Get("X-Shallow")
 	return Deep2(r)

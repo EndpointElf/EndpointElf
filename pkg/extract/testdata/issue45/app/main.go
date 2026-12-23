@@ -78,6 +78,9 @@ func main() {
 	mux.HandleFunc("GET /range-nested-resolved", rangeNestedResolved)
 	mux.HandleFunc("GET /range-after-assign", rangeAfterAssign)
 	mux.HandleFunc("GET /list-alias-branch", listAliasBranch)
+	mux.HandleFunc("GET /dep-method-ident", depMethodIdent)
+	mux.HandleFunc("GET /dep-local-canonical", depLocalCanonical)
+	mux.HandleFunc("GET /list-alias-join-write", listAliasJoinWrite)
 	http.ListenAndServe(":8080", mux)
 }
 
@@ -443,5 +446,33 @@ func listAliasBranch(w http.ResponseWriter, r *http.Request) {
 		alias[0] = "branchLive"
 	}
 	_ = q.Get(names[0])
+	w.WriteHeader(http.StatusOK)
+}
+
+func depMethodIdent(w http.ResponseWriter, r *http.Request) {
+	_ = moovhttp.CallGhostID(r)
+	w.WriteHeader(http.StatusOK)
+}
+
+func depLocalCanonical(w http.ResponseWriter, r *http.Request) {
+	_ = moovhttp.GetLocalCanonical(r)
+	w.WriteHeader(http.StatusOK)
+}
+
+func listAliasJoinWrite(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	names := []string{"joinStale"}
+	other := []string{"joinOther"}
+	alias := names
+	switchOn := r.Header.Get("X-Switch") != ""
+	if switchOn {
+		alias = other
+	}
+	alias[0] = "joinLive"
+	if !switchOn {
+		for _, name := range names {
+			_ = q.Get(name)
+		}
+	}
 	w.WriteHeader(http.StatusOK)
 }

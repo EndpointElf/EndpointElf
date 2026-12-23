@@ -74,4 +74,24 @@ func TestExtract_Issue45ReviewFixes(t *testing.T) {
 	nested := got["GET /range-nested-assign"]
 	require.False(t, hasParam(nested, extract.InQuery, "nestedOuterA"))
 	require.False(t, hasParam(nested, extract.InQuery, "nestedOuterB"))
+
+	// depparams: method calls follow the receiver's type, not another type's
+	// method of the same name.
+	ident := got["GET /dep-method-ident"]
+	require.True(t, hasParam(ident, extract.InHeader, "X-Method-Ghost"))
+	require.False(t, hasParam(ident, extract.InHeader, "X-Method"))
+	require.True(t, hasParam(got["GET /dep-method"], extract.InHeader, "X-Method"))
+
+	// depparams: a package-level CanonicalHeaderKey is not net/http's.
+	localCanon := got["GET /dep-local-canonical"]
+	require.True(t, hasParam(localCanon, extract.InHeader, "X-Dep-Local-Canon"))
+	require.False(t, hasParam(localCanon, extract.InHeader, "X-Canonical"))
+	require.False(t, hasParam(localCanon, extract.InHeader, "X-Dep-Not-Canonical"))
+
+	// stringlist: a write through an alias after a join invalidates every
+	// variable that may share storage, so stale names are not emitted.
+	joinWrite := got["GET /list-alias-join-write"]
+	require.False(t, hasParam(joinWrite, extract.InQuery, "joinStale"))
+	require.False(t, hasParam(joinWrite, extract.InQuery, "joinOther"))
+	require.False(t, hasParam(joinWrite, extract.InQuery, "joinLive"))
 }

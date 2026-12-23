@@ -148,8 +148,8 @@ type stringListValue struct {
 	ok   bool
 	// alias is the slice variable whose storage the RHS shares, if any.
 	alias types.Object
-	// store is the storage identity of alias before the assignment.
-	store types.Object
+	// stores are the possible backing identities of alias before the assignment.
+	stores []types.Object
 }
 
 func (in *inspector) evalStringListValue(rhs ast.Expr) stringListValue {
@@ -161,7 +161,7 @@ func (in *inspector) evalStringListValue(rhs ast.Expr) stringListValue {
 	}
 	v.alias = in.sliceAliasSource(rhs)
 	if v.alias != nil {
-		v.store = storeOf(in.stringListStores, v.alias)
+		v.stores = storeListOf(in.stringListStores, v.alias)
 	}
 	return v
 }
@@ -208,9 +208,9 @@ func (in *inspector) applyStringListUpdateResolved(lhs, rhs ast.Expr, v stringLi
 		} else {
 			in.stringLists[obj] = v.list
 		}
-		shares := !multi && v.alias != nil && v.store != nil && in.isStringSliceObject(obj) && in.isStringSliceObject(v.alias)
+		shares := !multi && v.alias != nil && len(v.stores) > 0 && in.isStringSliceObject(obj) && in.isStringSliceObject(v.alias)
 		if shares {
-			in.setStringListStore(obj, v.store)
+			in.setStringListStoreList(obj, v.stores)
 			// A slice expression (names[a:b]) shares storage but shifts
 			// indexes, so only a plain identifier alias keeps contents
 			// that indexed reads can use. Both still share invalidation.
@@ -494,13 +494,15 @@ func (in *inspector) emitPathKeys(expr ast.Expr) {
 	in.emitParamKeys(expr, InPath, false, true)
 }
 
-// stringListStores maps a slice variable to the identity of the backing
-// storage it currently references. A variable without an entry uses itself.
+// stringListStores maps a slice variable to the possible identities of the
+// backing storage it may reference. A variable without an entry uses itself.
 // Aliases (alias := names) share a store, so a write through one of them
-// invalidates the tracked contents of every variable with the same store.
-// Parallel assignment (a, b = b, a) moves stores according to the
-// pre-assignment state. Arrays are copied on assignment and never share.
-type stringListStores = map[types.Object]types.Object
+// invalidates the tracked contents of every variable that may share storage.
+// After a branch join a variable can retain several possible stores, the
+// union of both sides. Parallel assignment (a, b = b, a) moves stores
+// according to the pre-assignment state. Arrays are copied on assignment
+// and never share.
+type stringListStores = map[types.Object][]types.Object
 
 func cloneStringListAliases(m stringListStores) stringListStores {
 	if m == nil {
@@ -508,24 +510,109 @@ func cloneStringListAliases(m stringListStores) stringListStores {
 	}
 	out := make(stringListStores, len(m))
 	for k, v := range m {
-		out[k] = v
+		out[k] = copyStoreList(v)
 	}
 	return out
 }
 
-func storeOf(m stringListStores, obj types.Object) types.Object {
+func copyStoreList(s []types.Object) []types.Object {
+	if s == nil {
+		return nil
+	}
+	return append([]types.Object(nil), s...)
+}
+
+func storeListOf(m stringListStores, obj types.Object) []types.Object {
 	if obj == nil {
 		return nil
 	}
-	if s, ok := m[obj]; ok && s != nil {
-		return s
+	if s, ok := m[obj]; ok && len(s) > 0 {
+		return copyStoreList(s)
 	}
-	return obj
+	return []types.Object{obj}
+}
+
+func storeSetOf(m stringListStores, obj types.Object) map[types.Object]bool {
+	out := map[types.Object]bool{}
+	if obj == nil {
+		return out
+	}
+	if s, ok := m[obj]; ok && len(s) > 0 {
+		for _, x := range s {
+			if x != nil {
+				out[x] = true
+			}
+		}
+	}
+	if len(out) == 0 {
+		out[obj] = true
+	}
+	return out
+}
+
+func storeSetsEqual(a, b map[types.Object]bool) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k := range a {
+		if !b[k] {
+			return false
+		}
+	}
+	return true
+}
+
+func unionStoreSets(a, b map[types.Object]bool) map[types.Object]bool {
+	out := make(map[types.Object]bool, len(a)+len(b))
+	for k := range a {
+		out[k] = true
+	}
+	for k := range b {
+		out[k] = true
+	}
+	return out
+}
+
+func storeSetsIntersect(a, b map[types.Object]bool) bool {
+	if len(a) > len(b) {
+		a, b = b, a
+	}
+	for k := range a {
+		if b[k] {
+			return true
+		}
+	}
+	return false
+}
+
+func storeSetList(s map[types.Object]bool) []types.Object {
+	if len(s) == 0 {
+		return nil
+	}
+	out := make([]types.Object, 0, len(s))
+	for o := range s {
+		out = append(out, o)
+	}
+	return out
+}
+
+func uniqStoreList(stores []types.Object) []types.Object {
+	seen := map[types.Object]bool{}
+	var out []types.Object
+	for _, s := range stores {
+		if s == nil || seen[s] {
+			continue
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	return out
 }
 
 // joinStringListState joins tracked lists and store identities at a branch
-// join. A variable whose store differs between branches is invalidated,
-// because a write through an alias on one path may have changed it.
+// join. Each variable keeps the union of possible stores from both branches
+// so a later write through an alias invalidates every variable that may
+// share storage. Conflicting store identities also drop the list binding.
 func joinStringListState(la, lb map[types.Object][]string, aa, ab stringListStores) (map[types.Object][]string, stringListStores) {
 	lists := joinStringListMap(la, lb)
 	stores := stringListStores{}
@@ -536,17 +623,18 @@ func joinStringListState(la, lb map[types.Object][]string, aa, ab stringListStor
 		}
 	}
 	for obj := range seen {
-		sa, sb := storeOf(aa, obj), storeOf(ab, obj)
-		if sa == sb {
-			if sa != obj {
-				stores[obj] = sa
+		sa, sb := storeSetOf(aa, obj), storeSetOf(ab, obj)
+		if !storeSetsEqual(sa, sb) {
+			if lists == nil {
+				lists = map[types.Object][]string{}
 			}
+			lists[obj] = nil
+		}
+		union := storeSetList(unionStoreSets(sa, sb))
+		if len(union) == 0 || (len(union) == 1 && union[0] == obj) {
 			continue
 		}
-		if lists == nil {
-			lists = map[types.Object][]string{}
-		}
-		lists[obj] = nil
+		stores[obj] = union
 	}
 	if len(stores) == 0 {
 		stores = nil
@@ -555,35 +643,52 @@ func joinStringListState(la, lb map[types.Object][]string, aa, ab stringListStor
 }
 
 func (in *inspector) setStringListStore(obj, store types.Object) {
+	if store == nil {
+		in.setStringListStoreList(obj, nil)
+		return
+	}
+	in.setStringListStoreList(obj, []types.Object{store})
+}
+
+func (in *inspector) setStringListStoreList(obj types.Object, stores []types.Object) {
 	if obj == nil {
 		return
 	}
-	if store == nil || store == obj {
+	cleaned := uniqStoreList(stores)
+	if len(cleaned) == 0 || (len(cleaned) == 1 && cleaned[0] == obj) {
 		delete(in.stringListStores, obj)
 		return
 	}
 	if in.stringListStores == nil {
 		in.stringListStores = stringListStores{}
 	}
-	in.stringListStores[obj] = store
+	in.stringListStores[obj] = cleaned
 }
 
-// stringListStoresOf returns the other variables sharing obj's storage.
+// stringListStoresOf returns the other variables that may share obj's storage.
 func (in *inspector) stringListStoresOf(obj types.Object) []types.Object {
 	if obj == nil {
 		return nil
 	}
-	store := storeOf(in.stringListStores, obj)
+	want := storeSetOf(in.stringListStores, obj)
+	if len(want) == 0 {
+		return nil
+	}
 	seen := map[types.Object]bool{obj: true}
 	var out []types.Object
 	add := func(o types.Object) {
-		if o == nil || seen[o] || storeOf(in.stringListStores, o) != store {
+		if o == nil || seen[o] {
+			return
+		}
+		if !storeSetsIntersect(storeSetOf(in.stringListStores, o), want) {
 			return
 		}
 		seen[o] = true
 		out = append(out, o)
 	}
-	add(store)
+	for s := range want {
+		add(s)
+	}
 	for o := range in.stringListStores {
 		add(o)
 	}
