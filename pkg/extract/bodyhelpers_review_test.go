@@ -45,6 +45,45 @@ func main() {
 	mux.HandleFunc("POST /xml-and-dual", xmlAndDual)
 	mux.HandleFunc("POST /with-context", withContext)
 	mux.HandleFunc("POST /with-context-direct", withContextDirect)
+	mux.HandleFunc("POST /parallel-rebind", parallelRebind)
+	mux.HandleFunc("POST /incomplete-types", incompleteTypes)
+	mux.HandleFunc("POST /incomplete-local-json", incompleteLocalJSON)
+}
+
+func decodeParallel(body io.Reader, v any, other any) error {
+	bs, err := io.ReadAll(body)
+	if err != nil {
+		return err
+	}
+	v, other = &Other{}, v
+	return encjson.Unmarshal(bs, other)
+}
+
+func parallelRebind(w http.ResponseWriter, r *http.Request) {
+	var it Item
+	var o Item
+	_ = decodeParallel(r.Body, &it, &o)
+	_, _ = w.Write(nil)
+}
+
+// incompleteTypes calls the real encoding/json.Unmarshal in a package whose
+// type information is incomplete because of an unrelated undefined identifier.
+func incompleteTypes(w http.ResponseWriter, r *http.Request) {
+	bs, _ := io.ReadAll(r.Body)
+	var it Item
+	_ = encjson.Unmarshal(bs, &it)
+	_ = undefinedThing
+	_, _ = w.Write(nil)
+}
+
+// incompleteLocalJSON declares a local value named json from an undefined
+// identifier, so type information for json.Unmarshal is incomplete.
+func incompleteLocalJSON(w http.ResponseWriter, r *http.Request) {
+	var json missingCodec
+	bs, _ := io.ReadAll(r.Body)
+	var it Item
+	_ = json.Unmarshal(bs, &it)
+	_, _ = w.Write(nil)
 }
 
 func fakeUnmarshal(w http.ResponseWriter, r *http.Request) {
@@ -232,6 +271,18 @@ func TestExtract_BodyHelpersReview(t *testing.T) {
 	require.True(t, hasBodyContentType(dual.RequestBody, "application/xml"), "xml media type retained")
 	require.True(t, hasBodyContentType(dual.RequestBody, "application/json"))
 	require.True(t, hasBodyContentType(dual.RequestBody, "text/plain"))
+
+	parallel := got["POST /parallel-rebind"]
+	require.NotNil(t, parallel.RequestBody)
+	require.Equal(t, "Item", parallel.RequestBody.Schema.Ref, "parallel assignment resolves all RHS types before rebinding")
+
+	incomplete := got["POST /incomplete-types"]
+	require.NotNil(t, incomplete.RequestBody, "types.Info-resolved encoding/json.Unmarshal still counts with incomplete type info")
+	require.Equal(t, "application/json", incomplete.RequestBody.ContentType)
+	require.Equal(t, "Item", incomplete.RequestBody.Schema.Ref)
+
+	localJSON := got["POST /incomplete-local-json"]
+	require.Nil(t, localJSON.RequestBody, "unresolved json.Unmarshal on a local value must not count as encoding/json")
 
 	for _, key := range []string{"POST /with-context", "POST /with-context-direct"} {
 		wc := got[key]

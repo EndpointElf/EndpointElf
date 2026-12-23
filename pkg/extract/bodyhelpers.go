@@ -46,28 +46,30 @@ func (in *inspector) bodyFromUnmarshal(call *ast.CallExpr, sc staticCall) *Body 
 }
 
 // unmarshalCodecContentType resolves the codec package for json.Unmarshal /
-// xml.Unmarshal through types.Info (including import aliases). Unlike
-// codecContentType it never falls back to a receiver spelled "json" or "xml",
-// so a user-defined method on a local value with that name is not treated as a
-// codec call.
-func (in *inspector) unmarshalCodecContentType(sc staticCall, call *ast.CallExpr) string {
-	switch sc.PkgPath {
-	case pkgEncodingJSON:
-		return "application/json"
-	case pkgEncodingXML:
-		return "application/xml"
-	}
-	if sc.PkgPath != "" || call == nil {
+// xml.Unmarshal strictly through types.Info (including import aliases). It
+// never consults sc.PkgPath, which resolveCall may fill from an import-name
+// fallback, and never falls back to a receiver spelled "json" or "xml", so a
+// call whose codec function types.Info did not resolve (for example when type
+// information is incomplete) is not treated as a codec call.
+func (in *inspector) unmarshalCodecContentType(_ staticCall, call *ast.CallExpr) string {
+	if call == nil || in.pkg == nil || in.pkg.TypesInfo == nil {
 		return ""
 	}
 	sel, ok := unparen(call.Fun).(*ast.SelectorExpr)
 	if !ok {
 		return ""
 	}
-	if in.p.isPkgName(in.pkg, sel.X, pkgEncodingJSON) {
-		return "application/json"
+	fn, ok := in.pkg.TypesInfo.ObjectOf(sel.Sel).(*types.Func)
+	if !ok || fn.Pkg() == nil || fn.Name() != "Unmarshal" {
+		return ""
 	}
-	if in.p.isPkgName(in.pkg, sel.X, pkgEncodingXML) {
+	if sig, ok := fn.Type().(*types.Signature); !ok || sig.Recv() != nil {
+		return ""
+	}
+	switch fn.Pkg().Path() {
+	case pkgEncodingJSON:
+		return "application/json"
+	case pkgEncodingXML:
 		return "application/xml"
 	}
 	return ""
@@ -511,22 +513,36 @@ func (in *inspector) recordBodyTracking(lhs, rhs []ast.Expr) {
 		}
 		updates = append(updates, pending{obj: obj, kind: k, idx: i})
 	}
+	// Resolve every reassigned parameter's new type before updating
+	// paramTypes, so a parallel assignment such as v, other = &Other{}, v
+	// reads v's previous binding for other.
+	rebinds := make([]paramRebind, 0, len(updates))
+	for _, u := range updates {
+		if rb, ok := in.resolveParamRebind(u.obj, lhs, rhs, u.idx); ok {
+			rebinds = append(rebinds, rb)
+		}
+	}
 	for _, u := range updates {
 		in.applyBodyTrack(u.obj, u.kind)
-		in.rebindParamType(u.obj, lhs, rhs, u.idx)
+	}
+	for _, rb := range rebinds {
+		in.applyParamRebind(rb)
 	}
 }
 
-// rebindParamType updates the caller-bound concrete type of an any-typed
-// helper parameter when the helper reassigns that parameter. The binding is
-// replaced with the assigned value's concrete type, or cleared when that type
-// is unknown or still an empty interface.
-func (in *inspector) rebindParamType(obj types.Object, lhs, rhs []ast.Expr, i int) {
+type paramRebind struct {
+	obj types.Object
+	t   types.Type
+}
+
+// resolveParamRebind computes the new binding for obj, if obj currently has a
+// caller-bound concrete type, without modifying paramTypes.
+func (in *inspector) resolveParamRebind(obj types.Object, lhs, rhs []ast.Expr, i int) (paramRebind, bool) {
 	if obj == nil || len(in.paramTypes) == 0 {
-		return
+		return paramRebind{}, false
 	}
 	if _, bound := in.paramTypes[obj]; !bound {
-		return
+		return paramRebind{}, false
 	}
 	var t types.Type
 	switch {
@@ -540,11 +556,17 @@ func (in *inspector) rebindParamType(obj types.Object, lhs, rhs []ast.Expr, i in
 		}
 	}
 	t = stripLeadingPointers(t)
-	if t == nil || isEmptyInterface(t) {
-		delete(in.paramTypes, obj)
+	return paramRebind{obj: obj, t: t}, true
+}
+
+// applyParamRebind stores a resolved rebinding, or clears the binding when the
+// assigned type is unknown or still an empty interface.
+func (in *inspector) applyParamRebind(rb paramRebind) {
+	if rb.t == nil || isEmptyInterface(rb.t) {
+		delete(in.paramTypes, rb.obj)
 		return
 	}
-	in.paramTypes[obj] = t
+	in.paramTypes[rb.obj] = rb.t
 }
 
 func (in *inspector) rhsBodyKinds(lhs, rhs []ast.Expr) []bodyKind {
