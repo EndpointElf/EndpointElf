@@ -64,6 +64,23 @@ func (g Ghost) callID(r *http.Request) string {
 	return g.ID(r)
 }
 
+func (Ghost) Read(r *http.Request) string {
+	return r.Header.Get("X-Field-Ghost")
+}
+
+type Holder struct {
+	Read func(*http.Request)
+}
+
+type Box struct {
+	Holder Holder
+}
+
+func CallFieldRead(r *http.Request) {
+	b := Box{Holder: Holder{Read: func(*http.Request) {}}}
+	b.Holder.Read(r)
+}
+
 func CanonicalHeaderKey(s string) string {
 	return "X-Dep-Not-Canonical"
 }

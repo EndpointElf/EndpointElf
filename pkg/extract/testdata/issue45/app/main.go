@@ -79,6 +79,7 @@ func main() {
 	mux.HandleFunc("GET /range-after-assign", rangeAfterAssign)
 	mux.HandleFunc("GET /list-alias-branch", listAliasBranch)
 	mux.HandleFunc("GET /dep-method-ident", depMethodIdent)
+	mux.HandleFunc("GET /dep-field-read", depFieldRead)
 	mux.HandleFunc("GET /dep-local-canonical", depLocalCanonical)
 	mux.HandleFunc("GET /list-alias-join-write", listAliasJoinWrite)
 	http.ListenAndServe(":8080", mux)
@@ -451,6 +452,11 @@ func listAliasBranch(w http.ResponseWriter, r *http.Request) {
 
 func depMethodIdent(w http.ResponseWriter, r *http.Request) {
 	_ = moovhttp.CallGhostID(r)
+	w.WriteHeader(http.StatusOK)
+}
+
+func depFieldRead(w http.ResponseWriter, r *http.Request) {
+	moovhttp.CallFieldRead(r)
 	w.WriteHeader(http.StatusOK)
 }
 

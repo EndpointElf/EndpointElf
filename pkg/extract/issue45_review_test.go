@@ -82,6 +82,10 @@ func TestExtract_Issue45ReviewFixes(t *testing.T) {
 	require.False(t, hasParam(ident, extract.InHeader, "X-Method"))
 	require.True(t, hasParam(got["GET /dep-method"], extract.InHeader, "X-Method"))
 
+	// depparams: an unresolved receiver is not followed via a unique method
+	// name (the call may be a function field).
+	require.False(t, hasParam(got["GET /dep-field-read"], extract.InHeader, "X-Field-Ghost"))
+
 	// depparams: a package-level CanonicalHeaderKey is not net/http's.
 	localCanon := got["GET /dep-local-canonical"]
 	require.True(t, hasParam(localCanon, extract.InHeader, "X-Dep-Local-Canon"))

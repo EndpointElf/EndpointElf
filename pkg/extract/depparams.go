@@ -1049,28 +1049,15 @@ func (d *depPackage) helperFunc(recv ast.Expr, name string) *ast.FuncDecl {
 	if name == "" {
 		return nil
 	}
-	if typeName := d.recvTypeName(recv); typeName != "" {
-		// The receiver type is known: look up that type's method only.
-		// Do not fall back to another type's method of the same name.
-		return d.findFunc(typeName, name)
+	typeName := d.recvTypeName(recv)
+	if typeName == "" {
+		// Unknown receiver: a unique method name does not establish the
+		// receiver's type. The call may be a function field.
+		return nil
 	}
-	// Unknown receiver: follow a method only when the name cannot be
-	// confused with another method in this package.
-	return d.findUniqueMethod(name)
-}
-
-func (d *depPackage) findUniqueMethod(name string) *ast.FuncDecl {
-	var found *ast.FuncDecl
-	for _, fd := range d.funcs {
-		if fd == nil || fd.Name == nil || fd.Recv == nil || fd.Name.Name != name {
-			continue
-		}
-		if found != nil {
-			return nil
-		}
-		found = fd
-	}
-	return found
+	// The receiver type is known: look up that type's method only.
+	// Do not fall back to another type's method of the same name.
+	return d.findFunc(typeName, name)
 }
 
 // recvTypeName returns the dependency type name of a method receiver
