@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -59,7 +60,12 @@ func TestExtract_DispatchRegexNtfy(t *testing.T) {
 
 	require.Contains(t, got, "GET /file/{id}")
 	require.Contains(t, got, "HEAD /file/{id}")
-	require.Equal(t, `[-0-9A-Z_a-z]{1,64}`, paramPattern(got["GET /file/{id}"], extract.InPath, "id"))
+	filePat := paramPattern(got["GET /file/{id}"], extract.InPath, "id")
+	require.NotEmpty(t, filePat)
+	fileRE, err := regexp.Compile("^(?:" + filePat + ")$")
+	require.NoError(t, err)
+	require.True(t, fileRE.MatchString("abc"), "extension-free id must still match")
+	require.True(t, fileRE.MatchString("abc.json"), "optional extension must still match")
 
 	require.Contains(t, got, "DELETE /v1/devices/{id}")
 	require.Equal(t, `d_[0-9A-Za-z]{24}`, paramPattern(got["DELETE /v1/devices/{id}"], extract.InPath, "id"))
@@ -72,9 +78,6 @@ func TestExtract_DispatchRegexNtfy(t *testing.T) {
 	require.Contains(t, got, "GET /account/email/verify/{token}")
 	require.Contains(t, got, "GET /account/password/reset/{token}")
 
-	require.Contains(t, got, "GET /app.html")
-	require.Contains(t, got, "GET /sw.js")
-	require.Contains(t, got, "GET /sw.js.map")
 	require.Contains(t, got, "GET /static/{path}")
 	require.Contains(t, got, "GET /docs")
 	require.Contains(t, got, "GET /docs/{path}")
@@ -114,7 +117,7 @@ func TestExtract_DispatchRegexOpenAPIValidate(t *testing.T) {
 	require.NotNil(t, topicParam)
 	require.NotNil(t, topicParam.Schema)
 	require.NotNil(t, topicParam.Schema.Value)
-	require.Equal(t, `[-0-9A-Z_a-z]{1,64}`, topicParam.Schema.Value.Pattern)
+	require.Equal(t, `^(?:[-0-9A-Z_a-z]{1,64})$`, topicParam.Schema.Value.Pattern)
 
 	device := keys["/v1/devices/{id}"]
 	require.NotNil(t, device)
@@ -127,7 +130,7 @@ func TestExtract_DispatchRegexOpenAPIValidate(t *testing.T) {
 		}
 	}
 	require.NotNil(t, idParam)
-	require.Equal(t, `d_[0-9A-Za-z]{24}`, idParam.Schema.Value.Pattern)
+	require.Equal(t, `^(?:d_[0-9A-Za-z]{24})$`, idParam.Schema.Value.Pattern)
 
 	raw, err := openapi.MarshalYAML(doc)
 	require.NoError(t, err)

@@ -1297,13 +1297,20 @@ func (in *inspector) dispatchFromIf(s *ast.IfStmt, inherited []string) ([]dispat
 	alts := in.parseCond(s.Cond)
 	pathAlts := filterPathAlts(alts)
 	if hasUnconvertedRegex(alts) && len(pathAlts) == 0 {
+		methods := methodsFromAlts(alts)
+		if len(methods) == 0 {
+			methods = inherited
+		}
+		nested, bodyFb, _ := in.collectDispatchFromBody(s.Body, methods)
 		elseArms, fb := in.dispatchFromElse(s.Else, inherited)
-		if len(elseArms) == 0 && len(fb) == 0 {
+		arms := append(nested, elseArms...)
+		if len(arms) == 0 && len(bodyFb)+len(fb) == 0 {
 			return nil, nil, false
 		}
-		return elseArms, fb, true
+		return arms, append(bodyFb, fb...), true
 	}
 	if len(pathAlts) > 0 {
+		extraMethods := methodsFromMethodOnlyAlts(alts)
 		var arms []dispatchArm
 		for _, alt := range pathAlts {
 			path := dispatchPath(alt)
@@ -1311,6 +1318,7 @@ func (in *inspector) dispatchFromIf(s *ast.IfStmt, inherited []string) ([]dispat
 				continue
 			}
 			methods := mergeMethodLists(alt.methods, inherited)
+			methods = unionMethods(methods, extraMethods)
 			if isImpossibleMethods(methods) {
 				continue
 			}
@@ -1590,6 +1598,7 @@ type condAlt struct {
 	pathNeq   string
 	prefix    string
 	regexFail bool
+	fromRegex bool
 }
 
 func (in *inspector) parseCond(expr ast.Expr) []condAlt {
@@ -1601,7 +1610,7 @@ func (in *inspector) parseCond(expr ast.Expr) []condAlt {
 	case *ast.BinaryExpr:
 		switch {
 		case e.Op == token.LAND:
-			return condAnd(in.parseCond(e.X), in.parseCond(e.Y))
+			return in.condAnd(in.parseCond(e.X), in.parseCond(e.Y), e)
 		case e.Op == token.LOR:
 			return append(in.parseCond(e.X), in.parseCond(e.Y)...)
 		case e.Op == token.EQL || e.Op == token.NEQ:
@@ -1620,7 +1629,12 @@ func (in *inspector) parseCond(expr ast.Expr) []condAlt {
 		}
 	case *ast.UnaryExpr:
 		if e.Op == token.NOT {
-			return condNegate(in.parseCond(e.X))
+			inner := in.parseCond(e.X)
+			if regexMultiPath(inner) {
+				in.warnRegexDispatch(e, "negated regex expands to several paths")
+				return []condAlt{{regexFail: true}}
+			}
+			return condNegate(inner)
 		}
 	case *ast.CallExpr:
 		if pfx, ok := in.pathHasPrefix(e); ok {
@@ -1631,12 +1645,15 @@ func (in *inspector) parseCond(expr ast.Expr) []condAlt {
 				in.warnRegexDispatch(e, res.reason)
 				return []condAlt{{regexFail: true}}
 			}
+			if res.warn != "" {
+				in.warnRegexDispatch(e, res.warn)
+			}
 			out := make([]condAlt, 0, len(res.paths))
 			for _, path := range res.paths {
 				if path == "" {
 					continue
 				}
-				out = append(out, condAlt{pathEq: path})
+				out = append(out, condAlt{pathEq: path, fromRegex: true})
 			}
 			if len(out) == 0 {
 				in.warnRegexDispatch(e, "unsupported regex")
@@ -1694,7 +1711,7 @@ func (in *inspector) pathHasPrefix(expr ast.Expr) (string, bool) {
 	return s, true
 }
 
-func condAnd(a, b []condAlt) []condAlt {
+func (in *inspector) condAnd(a, b []condAlt, expr ast.Expr) []condAlt {
 	if len(a) == 0 {
 		return b
 	}
@@ -1704,7 +1721,10 @@ func condAnd(a, b []condAlt) []condAlt {
 	out := make([]condAlt, 0, len(a)*len(b))
 	for _, x := range a {
 		for _, y := range b {
-			m, ok := mergeAlt(x, y)
+			m, ok, warn := mergeAlt(x, y)
+			if warn != "" {
+				in.warnRegexDispatch(expr, warn)
+			}
 			if ok {
 				out = append(out, m)
 			}
@@ -1713,7 +1733,7 @@ func condAnd(a, b []condAlt) []condAlt {
 	return out
 }
 
-func mergeAlt(a, b condAlt) (condAlt, bool) {
+func mergeAlt(a, b condAlt) (condAlt, bool, string) {
 	out := a
 	if len(a.methods) > 0 && len(b.methods) > 0 {
 		out.methods = intersectMethods(a.methods, b.methods)
@@ -1724,10 +1744,27 @@ func mergeAlt(a, b condAlt) (condAlt, bool) {
 		out.methods = append([]string(nil), b.methods...)
 	}
 	out.neq = append(append([]string(nil), a.neq...), b.neq...)
+	fromRegex := a.fromRegex || b.fromRegex
 	if a.pathEq != "" && b.pathEq != "" && a.pathEq != b.pathEq {
-		return condAlt{}, false
-	}
-	if b.pathEq != "" {
+		kept, warn, ok, unconverted := intersectPathEq(a, b)
+		if unconverted {
+			out.pathEq = ""
+			out.fromRegex = true
+			out.regexFail = true
+			if a.prefix != "" && b.prefix != "" && a.prefix != b.prefix {
+				return condAlt{}, false, warn
+			}
+			if b.prefix != "" {
+				out.prefix = b.prefix
+			}
+			return out, true, warn
+		}
+		if !ok {
+			return condAlt{}, false, warn
+		}
+		out.pathEq = kept
+		fromRegex = false
+	} else if b.pathEq != "" {
 		out.pathEq = b.pathEq
 	}
 	if a.pathNeq != "" && b.pathNeq != "" && a.pathNeq != b.pathNeq {
@@ -1736,13 +1773,88 @@ func mergeAlt(a, b condAlt) (condAlt, bool) {
 		out.pathNeq = b.pathNeq
 	}
 	if a.prefix != "" && b.prefix != "" && a.prefix != b.prefix {
-		return condAlt{}, false
+		return condAlt{}, false, ""
 	}
 	if b.prefix != "" {
 		out.prefix = b.prefix
 	}
 	out.regexFail = a.regexFail || b.regexFail
-	return out, true
+	out.fromRegex = fromRegex
+	return out, true, ""
+}
+
+func intersectPathEq(a, b condAlt) (kept string, warn string, ok bool, unconverted bool) {
+	aTmpl := isPathTemplate(a.pathEq)
+	bTmpl := isPathTemplate(b.pathEq)
+	switch {
+	case aTmpl && bTmpl:
+		return "", "could not represent regex conjunction", false, true
+	case aTmpl && !bTmpl:
+		if gorillaTemplateMatchesPath(a.pathEq, b.pathEq) {
+			return b.pathEq, "", true, false
+		}
+		return "", "unsatisfiable path and regex conjunction", false, false
+	case !aTmpl && bTmpl:
+		if gorillaTemplateMatchesPath(b.pathEq, a.pathEq) {
+			return a.pathEq, "", true, false
+		}
+		return "", "unsatisfiable path and regex conjunction", false, false
+	default:
+		return "", "", false, false
+	}
+}
+
+func isPathTemplate(path string) bool {
+	return strings.Contains(path, "{")
+}
+
+func gorillaTemplateMatchesPath(tmpl, lit string) bool {
+	if tmpl == "" || lit == "" {
+		return false
+	}
+	var b strings.Builder
+	b.WriteByte('^')
+	i := 0
+	for i < len(tmpl) {
+		if tmpl[i] == '{' {
+			end := scanParamEnd(tmpl, i)
+			if end < 0 {
+				return false
+			}
+			_, pat := splitWildcardRaw(tmpl[i+1 : end])
+			if pat == "" {
+				pat = "[^/]+"
+			}
+			b.WriteString("(?:")
+			b.WriteString(pat)
+			b.WriteString(")")
+			i = end + 1
+			continue
+		}
+		if strings.ContainsRune(`\.+*?()|[]{}^$`, rune(tmpl[i])) {
+			b.WriteByte('\\')
+		}
+		b.WriteByte(tmpl[i])
+		i++
+	}
+	b.WriteByte('$')
+	re, err := regexp.Compile(b.String())
+	if err != nil {
+		return false
+	}
+	return re.MatchString(lit)
+}
+
+func regexMultiPath(alts []condAlt) bool {
+	if len(alts) <= 1 {
+		return false
+	}
+	for _, a := range alts {
+		if a.fromRegex && a.pathEq != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func condNegate(alts []condAlt) []condAlt {
@@ -1785,6 +1897,36 @@ func dispatchPath(alt condAlt) string {
 		return prefixToOpenAPI(alt.prefix)
 	}
 	return ""
+}
+
+func methodsFromMethodOnlyAlts(alts []condAlt) []string {
+	var methods []string
+	for _, a := range alts {
+		if a.pathEq != "" || a.prefix != "" || a.pathNeq != "" || a.regexFail {
+			continue
+		}
+		if len(a.methods) == 0 || isImpossibleMethods(a.methods) {
+			continue
+		}
+		methods = append(methods, a.methods...)
+	}
+	return sortMethods(methods)
+}
+
+func unionMethods(a, b []string) []string {
+	if isImpossibleMethods(a) {
+		return append([]string(nil), b...)
+	}
+	if isImpossibleMethods(b) {
+		return a
+	}
+	if len(a) == 0 {
+		return append([]string(nil), b...)
+	}
+	if len(b) == 0 {
+		return a
+	}
+	return sortMethods(append(append([]string(nil), a...), b...))
 }
 
 func methodsFromAlts(alts []condAlt) []string {

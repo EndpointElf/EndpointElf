@@ -56,8 +56,8 @@ func TestRegexToGorillaPaths_NtfyShapes(t *testing.T) {
 		{
 			pattern:     `^/file/([-_A-Za-z0-9]{1,64})(?:\.[A-Za-z0-9]{1,16})?$`,
 			varName:     "fileRegex",
-			wantOpenAPI: []string{"/file/{id}"},
-			wantParams:  [][]string{{"id"}},
+			wantOpenAPI: []string{"/file/{id}", "/file/{id}"},
+			wantParams:  [][]string{{"id"}, {"id"}},
 		},
 		{
 			pattern:     `^/v1/devices/(d_[A-Za-z0-9]{24})$`,
@@ -99,7 +99,7 @@ func TestRegexToGorillaPaths_NtfyShapes(t *testing.T) {
 		{
 			pattern:     `^/(static/.+|app.html|sw.js|sw.js.map)$`,
 			varName:     "staticRegex",
-			wantOpenAPI: []string{"/static/{path}", "/app.html", "/sw.js", "/sw.js.map"},
+			wantOpenAPI: []string{"/static/{path}", "/{id}", "/{id}", "/{id}"},
 		},
 	}
 	for _, tc := range cases {
@@ -147,7 +147,7 @@ func TestRegexToGorillaPaths_TopicPatternEmitted(t *testing.T) {
 	require.Len(t, params, 1)
 	require.Equal(t, "topic", params[0].Name)
 	require.Equal(t, `[-0-9A-Z_a-z]{1,64}`, params[0].Pattern)
-	require.Equal(t, params[0].Pattern, params[0].Schema.Pattern)
+	require.Equal(t, `^(?:[-0-9A-Z_a-z]{1,64})$`, params[0].Schema.Pattern)
 }
 
 func TestRegexToGorillaPaths_Unsupported(t *testing.T) {

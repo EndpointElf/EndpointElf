@@ -102,7 +102,7 @@ func openAPIPathNames(path string, sanitize bool) (string, []Param) {
 
 		sch := &Schema{Type: "string"}
 		if pattern != "" {
-			sch.Pattern = pattern
+			sch.Pattern = anchorSegmentPattern(pattern)
 		}
 		p := Param{
 			Name:     name,
@@ -271,11 +271,22 @@ func mergeParams(dst, src []Param) []Param {
 	for _, p := range src {
 		key := p.In + "\x00" + p.Name
 		if i, ok := seen[key]; ok {
-			if dst[i].Pattern == "" && p.Pattern != "" {
+			if dst[i].Pattern != "" && p.Pattern != "" && dst[i].Pattern != p.Pattern {
+				dst[i].Pattern = combineRegexPatterns(dst[i].Pattern, p.Pattern)
+				if dst[i].Schema != nil {
+					sch := *dst[i].Schema
+					sch.Pattern = anchorSegmentPattern(dst[i].Pattern)
+					dst[i].Schema = &sch
+				}
+			} else if dst[i].Pattern == "" && p.Pattern != "" {
 				dst[i].Pattern = p.Pattern
 			}
 			if dst[i].Schema == nil {
 				dst[i].Schema = p.Schema
+			} else if dst[i].Schema.Pattern == "" && p.Schema != nil && p.Schema.Pattern != "" {
+				sch := *dst[i].Schema
+				sch.Pattern = p.Schema.Pattern
+				dst[i].Schema = &sch
 			}
 			dst[i].Required = dst[i].Required || p.Required
 			continue
@@ -284,4 +295,27 @@ func mergeParams(dst, src []Param) []Param {
 		dst = append(dst, p)
 	}
 	return dst
+}
+
+func combineRegexPatterns(a, b string) string {
+	if a == b {
+		return a
+	}
+	if a == "" {
+		return b
+	}
+	if b == "" {
+		return a
+	}
+	return "(?:" + a + ")|(?:" + b + ")"
+}
+
+func anchorSegmentPattern(pattern string) string {
+	if pattern == "" {
+		return ""
+	}
+	if strings.HasPrefix(pattern, "^") && strings.HasSuffix(pattern, "$") {
+		return pattern
+	}
+	return "^(?:" + pattern + ")$"
 }

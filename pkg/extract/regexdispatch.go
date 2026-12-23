@@ -15,6 +15,7 @@ type regexMatchResult struct {
 	ok     bool
 	paths  []string
 	reason string
+	warn   string
 }
 
 func (in *inspector) pathMatchString(expr ast.Expr) regexMatchResult {
@@ -33,19 +34,25 @@ func (in *inspector) pathMatchString(expr ast.Expr) regexMatchResult {
 		return regexMatchResult{}
 	}
 	res := regexMatchResult{found: true}
-	pattern, pok := in.p.regexpPattern(in.pkg, sel.X)
+	pattern, pok, approx := in.p.regexpPattern(in.pkg, sel.X)
 	if !pok || pattern == "" {
 		res.reason = "unresolved pattern"
 		return res
 	}
 	varName := regexpVarName(sel.X)
-	paths, cok := regexToGorillaPaths(pattern, varName)
+	paths, cok, partial := regexToGorillaPathsDetail(pattern, varName)
 	if !cok || len(paths) == 0 {
 		res.reason = "unsupported regex " + strconvQuote(pattern)
 		return res
 	}
 	res.ok = true
 	res.paths = paths
+	switch {
+	case approx:
+		res.warn = "unresolved regex operand replaced with .+"
+	case partial:
+		res.warn = "skipped regex alternative"
+	}
 	return res
 }
 
@@ -116,13 +123,13 @@ func (p *Program) regexpCompileArg(pkg *packages.Package, expr ast.Expr) (ast.Ex
 	return call.Args[0], true
 }
 
-func (p *Program) regexpPattern(pkg *packages.Package, expr ast.Expr) (string, bool) {
+func (p *Program) regexpPattern(pkg *packages.Package, expr ast.Expr) (string, bool, bool) {
 	return p.evalRegexpPattern(pkg, expr, nil, 0)
 }
 
-func (p *Program) evalRegexpPattern(pkg *packages.Package, expr ast.Expr, visiting map[types.Object]bool, depth int) (string, bool) {
+func (p *Program) evalRegexpPattern(pkg *packages.Package, expr ast.Expr, visiting map[types.Object]bool, depth int) (string, bool, bool) {
 	if expr == nil || pkg == nil || depth > maxStringDepth {
-		return "", false
+		return "", false, false
 	}
 	expr = unparen(expr)
 	if arg, ok := p.regexpCompileArg(pkg, expr); ok {
@@ -136,11 +143,11 @@ func (p *Program) evalRegexpPattern(pkg *packages.Package, expr ast.Expr, visiti
 		visiting = make(map[types.Object]bool)
 	}
 	if visiting[obj] {
-		return "", false
+		return "", false, false
 	}
 	rhs, ok := p.varInitAt(obj, expr.Pos())
 	if !ok {
-		return "", false
+		return "", false, false
 	}
 	visiting[obj] = true
 	defer delete(visiting, obj)
@@ -151,43 +158,46 @@ func (p *Program) evalRegexpPattern(pkg *packages.Package, expr ast.Expr, visiti
 	return p.evalRegexpPattern(initPkg, rhs, visiting, depth+1)
 }
 
-func (p *Program) evalRegexPatternString(pkg *packages.Package, expr ast.Expr, visiting map[types.Object]bool, depth int) (string, bool) {
+func (p *Program) evalRegexPatternString(pkg *packages.Package, expr ast.Expr, visiting map[types.Object]bool, depth int) (string, bool, bool) {
 	if s, ok := p.evalString(pkg, expr, nil, visiting, depth); ok {
-		return s, true
+		return s, true, false
 	}
 	return p.evalRegexPatternLoose(pkg, expr, visiting, depth)
 }
 
-func (p *Program) evalRegexPatternLoose(pkg *packages.Package, expr ast.Expr, visiting map[types.Object]bool, depth int) (string, bool) {
+func (p *Program) evalRegexPatternLoose(pkg *packages.Package, expr ast.Expr, visiting map[types.Object]bool, depth int) (string, bool, bool) {
 	if expr == nil || depth > maxStringDepth {
-		return "", false
+		return "", false, false
 	}
 	expr = unparen(expr)
 	bin, ok := expr.(*ast.BinaryExpr)
 	if !ok || bin.Op != token.ADD {
-		return "", false
+		return "", false, false
 	}
-	left, ok1 := p.evalRegexPatternString(pkg, bin.X, visiting, depth+1)
-	right, ok2 := p.evalRegexPatternString(pkg, bin.Y, visiting, depth+1)
+	left, ok1, approx1 := p.evalRegexPatternString(pkg, bin.X, visiting, depth+1)
+	right, ok2, approx2 := p.evalRegexPatternString(pkg, bin.Y, visiting, depth+1)
+	approx := approx1 || approx2
 	if ok1 && ok2 {
-		return left + right, true
+		return left + right, true, approx
 	}
 	if !ok1 && !ok2 {
-		return "", false
+		return "", false, false
 	}
 	if !ok1 {
 		if !looksLikeRegexFragment(right) {
-			return "", false
+			return "", false, false
 		}
 		left = ".+"
+		approx = true
 	}
 	if !ok2 {
 		if !looksLikeRegexFragment(left) {
-			return "", false
+			return "", false, false
 		}
 		right = ".+"
+		approx = true
 	}
-	return left + right, true
+	return left + right, true, approx
 }
 
 func looksLikeRegexFragment(s string) bool {

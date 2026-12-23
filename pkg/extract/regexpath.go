@@ -19,6 +19,7 @@ const (
 	reTokSlash
 	reTokParam
 	reTokAlt
+	reTokEnd
 )
 
 type reTok struct {
@@ -33,38 +34,49 @@ type reTok struct {
 // varName is the regexp variable (topicPathRegex, fileRegex, …) used to
 // infer path parameter names.
 func regexToGorillaPaths(pattern, varName string) ([]string, bool) {
+	paths, ok, _ := regexToGorillaPathsDetail(pattern, varName)
+	return paths, ok
+}
+
+func regexToGorillaPathsDetail(pattern, varName string) (paths []string, ok bool, partial bool) {
 	if pattern == "" {
-		return nil, false
+		return nil, false, false
 	}
 	re, err := syntax.Parse(pattern, syntax.Perl)
 	if err != nil {
-		return nil, false
+		return nil, false, false
 	}
-	toks, ok := tokenizeRegexp(re)
-	if !ok {
-		return nil, false
+	toks, tokOK := tokenizeRegexp(re)
+	if !tokOK {
+		return nil, false, false
 	}
-	expanded, ok := expandRegexpToks(toks, maxRegexPathExpand)
-	if !ok {
-		return nil, false
+	expanded, expOK := expandRegexpToks(toks, maxRegexPathExpand)
+	if !expOK {
+		return nil, false, false
 	}
 	out := make([]string, 0, len(expanded))
 	seen := make(map[string]bool, len(expanded))
+	skipped := false
 	for _, seq := range expanded {
-		p, ok := toksToGorillaPath(seq, varName)
-		if !ok || p == "" || seen[p] {
+		p, pok := toksToGorillaPath(seq, varName)
+		if !pok || p == "" {
+			skipped = true
 			continue
 		}
 		if !validRegexPathTemplate(p) {
+			skipped = true
+			continue
+		}
+		if seen[p] {
 			continue
 		}
 		seen[p] = true
 		out = append(out, p)
 	}
 	if len(out) == 0 {
-		return nil, false
+		return nil, false, skipped
 	}
-	return out, true
+	return out, true, skipped
 }
 
 func tokenizeRegexp(re *syntax.Regexp) ([]reTok, bool) {
@@ -74,10 +86,12 @@ func tokenizeRegexp(re *syntax.Regexp) ([]reTok, bool) {
 	switch re.Op {
 	case syntax.OpNoMatch:
 		return nil, false
-	case syntax.OpEmptyMatch, syntax.OpBeginLine, syntax.OpEndLine,
-		syntax.OpBeginText, syntax.OpEndText, syntax.OpWordBoundary,
+	case syntax.OpEmptyMatch, syntax.OpBeginLine,
+		syntax.OpBeginText, syntax.OpWordBoundary,
 		syntax.OpNoWordBoundary:
 		return nil, true
+	case syntax.OpEndLine, syntax.OpEndText:
+		return []reTok{{kind: reTokEnd}}, true
 	case syntax.OpConcat:
 		var out []reTok
 		for _, sub := range re.Sub {
@@ -94,12 +108,19 @@ func tokenizeRegexp(re *syntax.Regexp) ([]reTok, bool) {
 		}
 		return tokenizeRegexp(re.Sub[0])
 	case syntax.OpLiteral:
+		if re.Flags&syntax.FoldCase != 0 {
+			return nil, false
+		}
 		return splitRegexpLiteral(re.Rune), true
 	case syntax.OpAnyCharNotNL, syntax.OpAnyChar:
-		// Unquantified "." is almost always a literal dot in path regexes
-		// (app.html, sw.js). Quantified forms are handled by Star/Plus/Repeat.
-		return []reTok{{kind: reTokLit, lit: "."}}, true
+		return []reTok{{kind: reTokParam, pattern: "."}}, true
 	case syntax.OpCharClass:
+		if alts, ok := expandSmallCharClass(re); ok {
+			if len(alts) == 1 {
+				return alts[0], true
+			}
+			return []reTok{{kind: reTokAlt, alts: alts}}, true
+		}
 		pat, ok := ecmaPattern(re)
 		if !ok || pat == "" {
 			return nil, false
@@ -125,15 +146,11 @@ func tokenizeRegexp(re *syntax.Regexp) ([]reTok, bool) {
 		if len(re.Sub) == 0 {
 			return nil, true
 		}
-		if regexpHasSlash(re.Sub[0]) {
-			inner, ok := tokenizeRegexp(re.Sub[0])
-			if !ok {
-				return nil, false
-			}
-			return []reTok{{kind: reTokAlt, alts: [][]reTok{nil, inner}}}, true
+		inner, ok := tokenizeRegexp(re.Sub[0])
+		if !ok {
+			return nil, false
 		}
-		// Optional same-segment suffix (file extension, trailing "s"): drop it.
-		return nil, true
+		return []reTok{{kind: reTokAlt, alts: [][]reTok{nil, inner}}}, true
 	case syntax.OpStar, syntax.OpPlus, syntax.OpRepeat:
 		if len(re.Sub) == 0 {
 			return nil, false
@@ -259,18 +276,28 @@ func toksToGorillaPath(toks []reTok, varName string) (string, bool) {
 		cur = nil
 	}
 	sawSlash := false
+	lastWasSlash := false
+	hasEnd := false
 	for _, t := range toks {
+		if t.kind == reTokEnd {
+			hasEnd = true
+			continue
+		}
 		if t.kind == reTokAlt {
 			return "", false
 		}
 		if t.kind == reTokSlash {
 			sawSlash = true
+			lastWasSlash = true
 			flush()
 			continue
 		}
+		lastWasSlash = false
 		cur = append(cur, t)
 	}
 	if len(cur) > 0 {
+		flush()
+	} else if lastWasSlash {
 		flush()
 	}
 	if !sawSlash {
@@ -305,9 +332,11 @@ func toksToGorillaPath(toks []reTok, varName string) (string, bool) {
 			continue
 		}
 		if s.lit == "" {
+			parts = append(parts, "")
+			prefix += "/"
 			continue
 		}
-		if strings.ContainsRune(s.lit, '/') || strings.ContainsRune(s.lit, ':') {
+		if strings.ContainsAny(s.lit, "/:{}") {
 			return "", false
 		}
 		parts = append(parts, s.lit)
@@ -315,11 +344,41 @@ func toksToGorillaPath(toks []reTok, varName string) (string, bool) {
 	}
 	if len(parts) == 0 {
 		if sawSlash {
-			return "/", true
+			parts = []string{""}
+		} else {
+			return "", false
 		}
-		return "", false
 	}
-	return "/" + strings.Join(parts, "/"), true
+	out := strings.Join(parts, "/")
+	if !strings.HasPrefix(out, "/") {
+		out = "/" + out
+	}
+	if !hasEnd {
+		out = appendUnanchoredTail(out, varName, used, paramIdx, nparam)
+	}
+	return out, true
+}
+
+func appendUnanchoredTail(path, varName string, used map[string]bool, paramIdx, nparam int) string {
+	if path == "" {
+		path = "/"
+	}
+	if i := strings.LastIndex(path, "/"); i >= 0 {
+		last := path[i+1:]
+		if last != "" && strings.HasPrefix(last, "{") {
+			if end := scanParamEnd(last, 0); end == len(last)-1 {
+				_, pat := splitWildcardRaw(last[1:end])
+				if looksLikeRestPattern(pat) {
+					return path
+				}
+			}
+		}
+	}
+	name := inferRegexParamName(varName, path, ".+", paramIdx, nparam+1, used)
+	if strings.HasSuffix(path, "/") {
+		return path + "{" + name + "}"
+	}
+	return path + "/{" + name + "}"
 }
 
 func segmentFromToks(toks []reTok) (struct {
@@ -350,7 +409,7 @@ func segmentFromToks(toks []reTok) (struct {
 		case reTokParam:
 			dynamic = true
 			pat.WriteString(t.pattern)
-		case reTokSlash, reTokAlt:
+		case reTokSlash, reTokAlt, reTokEnd:
 			return out, false
 		default:
 			return out, false
@@ -600,7 +659,7 @@ func ecmaPattern(re *syntax.Regexp) (string, bool) {
 	case syntax.OpLiteral:
 		return ecmaQuoteMeta(string(re.Rune)), true
 	case syntax.OpCharClass:
-		return classToECMA(re.Rune), true
+		return classToECMA(re.Rune)
 	case syntax.OpAnyCharNotNL, syntax.OpAnyChar:
 		return ".", true
 	case syntax.OpEmptyMatch:
@@ -769,9 +828,9 @@ func repeatSuffix(min, max int) string {
 	}
 }
 
-func classToECMA(runes []rune) string {
+func classToECMA(runes []rune) (string, bool) {
 	if s, ok := asNegatedClass(runes); ok {
-		return s
+		return s, true
 	}
 	var dash bool
 	var parts [][2]rune
@@ -789,14 +848,55 @@ func classToECMA(runes []rune) string {
 		b.WriteByte('-')
 	}
 	for _, p := range parts {
-		b.WriteString(escapeClassRune(p[0]))
+		esc, ok := escapeClassRuneOK(p[0])
+		if !ok {
+			return "", false
+		}
+		b.WriteString(esc)
 		if p[0] != p[1] {
 			b.WriteByte('-')
-			b.WriteString(escapeClassRune(p[1]))
+			esc, ok = escapeClassRuneOK(p[1])
+			if !ok {
+				return "", false
+			}
+			b.WriteString(esc)
 		}
 	}
 	b.WriteByte(']')
-	return b.String()
+	return b.String(), true
+}
+
+func expandSmallCharClass(re *syntax.Regexp) ([][]reTok, bool) {
+	if re == nil || re.Op != syntax.OpCharClass || re.Flags&syntax.FoldCase != 0 {
+		return nil, false
+	}
+	var runes []rune
+	for i := 0; i+1 < len(re.Rune); i += 2 {
+		lo, hi := re.Rune[i], re.Rune[i+1]
+		if hi < lo {
+			continue
+		}
+		if int(hi-lo)+1 > maxRegexPathExpand {
+			return nil, false
+		}
+		for r := lo; r <= hi; r++ {
+			if strings.ContainsRune("/:{}", r) {
+				return nil, false
+			}
+			runes = append(runes, r)
+			if len(runes) > maxRegexPathExpand {
+				return nil, false
+			}
+		}
+	}
+	if len(runes) == 0 {
+		return nil, false
+	}
+	alts := make([][]reTok, 0, len(runes))
+	for _, r := range runes {
+		alts = append(alts, []reTok{{kind: reTokLit, lit: string(r)}})
+	}
+	return alts, true
 }
 
 func asNegatedClass(runes []rune) (string, bool) {
@@ -834,27 +934,31 @@ func asNegatedClass(runes []rune) (string, bool) {
 	var b strings.Builder
 	b.WriteString("[^")
 	for _, r := range excluded {
-		b.WriteString(escapeClassRune(r))
+		esc, ok := escapeClassRuneOK(r)
+		if !ok {
+			return "", false
+		}
+		b.WriteString(esc)
 	}
 	b.WriteByte(']')
 	return b.String(), true
 }
 
-func escapeClassRune(r rune) string {
+func escapeClassRuneOK(r rune) (string, bool) {
+	if r > 0xffff {
+		return "", false
+	}
 	switch r {
-	case '\\', ']', '^', '-':
-		return `\` + string(r)
+	case '\\', ']', '^', '-', '{', '}':
+		return `\` + string(r), true
 	}
 	if r < 0x20 || r == 0x7f {
-		return `\x` + hex2(int(r))
+		return `\x` + hex2(int(r)), true
 	}
 	if r > 0x7e {
-		if r <= 0xffff {
-			return `\u` + hex4(r)
-		}
-		return `\u{` + hexRune(r) + `}`
+		return `\u` + hex4(r), true
 	}
-	return string(r)
+	return string(r), true
 }
 
 func hex2(n int) string {
@@ -870,21 +974,6 @@ func hex4(r rune) string {
 		hex[(r>>4)&0xf],
 		hex[r&0xf],
 	})
-}
-
-func hexRune(r rune) string {
-	if r <= 0xffff {
-		return hex4(r)
-	}
-	const hex = "0123456789abcdef"
-	var buf [6]byte
-	i := len(buf)
-	for r > 0 {
-		i--
-		buf[i] = hex[r&0xf]
-		r >>= 4
-	}
-	return string(buf[i:])
 }
 
 func ecmaQuoteMeta(s string) string {

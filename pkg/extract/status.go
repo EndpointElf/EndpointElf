@@ -91,7 +91,11 @@ var httpMethodByName = map[string]string{
 }
 
 func (p *Program) intValue(pkg *packages.Package, expr ast.Expr) (int, bool) {
-	if expr == nil || pkg == nil {
+	return p.evalInt(pkg, expr, nil, nil, 0)
+}
+
+func (p *Program) evalInt(pkg *packages.Package, expr ast.Expr, env map[string]string, visiting map[types.Object]bool, depth int) (int, bool) {
+	if expr == nil || pkg == nil || depth > maxStringDepth {
 		return 0, false
 	}
 	expr = unparen(expr)
@@ -114,36 +118,40 @@ func (p *Program) intValue(pkg *packages.Package, expr ast.Expr) (int, bool) {
 		}
 	case *ast.UnaryExpr:
 		if e.Op == token.SUB {
-			n, ok := p.intValue(pkg, e.X)
+			n, ok := p.evalInt(pkg, e.X, env, visiting, depth+1)
 			if !ok {
 				return 0, false
 			}
-			return -n, true
+			return applyExprIntType(pkg, e, -n), true
 		}
 	case *ast.BinaryExpr:
-		l, ok1 := p.intValue(pkg, e.X)
-		r, ok2 := p.intValue(pkg, e.Y)
+		l, ok1 := p.evalInt(pkg, e.X, env, visiting, depth+1)
+		r, ok2 := p.evalInt(pkg, e.Y, env, visiting, depth+1)
 		if !ok1 || !ok2 {
 			return 0, false
 		}
+		var n int
 		switch {
 		case e.Op == token.ADD:
-			return l + r, true
+			n = l + r
 		case e.Op == token.SUB:
-			return l - r, true
+			n = l - r
 		case e.Op == token.MUL:
-			return l * r, true
+			n = l * r
 		case e.Op == token.QUO:
 			if r == 0 {
 				return 0, false
 			}
-			return l / r, true
+			n = l / r
 		case e.Op == token.REM:
 			if r == 0 {
 				return 0, false
 			}
-			return l % r, true
+			n = l % r
+		default:
+			return 0, false
 		}
+		return applyExprIntType(pkg, e, n), true
 	case *ast.Ident:
 		if pkg.TypesInfo != nil {
 			if obj := pkg.TypesInfo.ObjectOf(e); obj != nil {
@@ -177,18 +185,57 @@ func (p *Program) intValue(pkg *packages.Package, expr ast.Expr) (int, bool) {
 			}
 		}
 	case *ast.CallExpr:
-		if ident, ok := unparen(e.Fun).(*ast.Ident); ok && ident.Name == "len" && len(e.Args) == 1 {
-			if s, ok := p.stringValue(pkg, e.Args[0]); ok {
-				return len(s), true
+		if ident, ok := unparen(e.Fun).(*ast.Ident); ok && len(e.Args) == 1 && isPredeclaredLen(pkg, ident) {
+			s, ok := p.evalString(pkg, e.Args[0], env, visiting, depth+1)
+			if !ok {
+				return 0, false
 			}
-			return 0, false
+			return len(s), true
 		}
 		// int(http.StatusOK) and similar conversions (with integer
 		// narrowing). Ordinary function calls are left to status
 		// resolution so their returned codes win.
-		return p.convertedIntValue(pkg, e)
+		return p.evalConvertedInt(pkg, e, env, visiting, depth)
 	}
 	return 0, false
+}
+
+func isPredeclaredLen(pkg *packages.Package, ident *ast.Ident) bool {
+	if pkg == nil || pkg.TypesInfo == nil || ident == nil {
+		return false
+	}
+	return pkg.TypesInfo.ObjectOf(ident) == types.Universe.Lookup("len")
+}
+
+func applyExprIntType(pkg *packages.Package, e ast.Expr, n int) int {
+	if pkg == nil || pkg.TypesInfo == nil || e == nil {
+		return n
+	}
+	if tv, ok := pkg.TypesInfo.Types[e]; ok && tv.Type != nil {
+		if conv, ok := convertToIntegerType(n, tv.Type); ok {
+			return conv
+		}
+	}
+	switch x := unparen(e).(type) {
+	case *ast.UnaryExpr:
+		if tv, ok := pkg.TypesInfo.Types[unparen(x.X)]; ok && tv.Type != nil {
+			if conv, ok := convertToIntegerType(n, tv.Type); ok {
+				return conv
+			}
+		}
+	case *ast.BinaryExpr:
+		if tv, ok := pkg.TypesInfo.Types[unparen(x.X)]; ok && tv.Type != nil {
+			if conv, ok := convertToIntegerType(n, tv.Type); ok {
+				return conv
+			}
+		}
+		if tv, ok := pkg.TypesInfo.Types[unparen(x.Y)]; ok && tv.Type != nil {
+			if conv, ok := convertToIntegerType(n, tv.Type); ok {
+				return conv
+			}
+		}
+	}
+	return n
 }
 
 func (p *Program) methodValue(pkg *packages.Package, expr ast.Expr) (string, bool) {
@@ -234,10 +281,14 @@ func (p *Program) assignedMethodString(pkg *packages.Package, expr ast.Expr) (st
 }
 
 func (p *Program) convertedIntValue(pkg *packages.Package, call *ast.CallExpr) (int, bool) {
+	return p.evalConvertedInt(pkg, call, nil, nil, 0)
+}
+
+func (p *Program) evalConvertedInt(pkg *packages.Package, call *ast.CallExpr, env map[string]string, visiting map[types.Object]bool, depth int) (int, bool) {
 	if !isTypeConversion(pkg, call) {
 		return 0, false
 	}
-	n, ok := p.intValue(pkg, call.Args[0])
+	n, ok := p.evalInt(pkg, call.Args[0], env, visiting, depth+1)
 	if !ok {
 		return 0, false
 	}

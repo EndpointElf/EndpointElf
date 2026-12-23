@@ -189,7 +189,7 @@ func (p *Program) evalKnownStringCall(pkg *packages.Package, call *ast.CallExpr,
 		if len(call.Args) != 1 {
 			return "", false
 		}
-		n, ok := p.intValue(pkg, call.Args[0])
+		n, ok := p.evalInt(pkg, call.Args[0], env, visiting, depth+1)
 		if !ok {
 			return "", false
 		}
@@ -198,11 +198,11 @@ func (p *Program) evalKnownStringCall(pkg *packages.Package, call *ast.CallExpr,
 		if len(call.Args) != 2 {
 			return "", false
 		}
-		n, ok := p.intValue(pkg, call.Args[0])
+		n, ok := p.evalInt(pkg, call.Args[0], env, visiting, depth+1)
 		if !ok {
 			return "", false
 		}
-		base, ok := p.intValue(pkg, call.Args[1])
+		base, ok := p.evalInt(pkg, call.Args[1], env, visiting, depth+1)
 		if !ok || base < 2 || base > 36 {
 			return "", false
 		}
@@ -231,7 +231,7 @@ func (p *Program) evalSprintf(pkg *packages.Package, call *ast.CallExpr, env map
 			args = append(args, s)
 			continue
 		}
-		if n, ok := p.intValue(pkg, a); ok {
+		if n, ok := p.evalInt(pkg, a, env, visiting, depth+1); ok {
 			args = append(args, n)
 			continue
 		}
