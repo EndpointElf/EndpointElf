@@ -1,6 +1,7 @@
 package extract
 
 import (
+	"math"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -23,6 +24,31 @@ func TestParseFieldTag(t *testing.T) {
 	require.Equal(t, "-", name)
 }
 
+func TestFieldNameForSchemaTagXML(t *testing.T) {
+	t.Parallel()
+	name, opts, skip := fieldNameForSchemaTag(`json:"json_name"`, "Name", "xml")
+	require.Equal(t, "Name", name)
+	require.False(t, opts.omitempty)
+	require.False(t, skip)
+
+	name, opts, skip = fieldNameForSchemaTag(`json:"json_name,omitempty" xml:"xml_title,omitempty"`, "Name", "xml")
+	require.Equal(t, "xml_title", name)
+	require.True(t, opts.omitempty)
+	require.False(t, skip)
+
+	name, opts, skip = fieldNameForSchemaTag(`xml:",omitempty"`, "Note", "xml")
+	require.Equal(t, "Note", name)
+	require.True(t, opts.omitempty)
+	require.False(t, skip)
+
+	_, _, skip = fieldNameForSchemaTag(`xml:"-"`, "Secret", "xml")
+	require.True(t, skip)
+
+	name, _, skip = fieldNameForSchemaTag(`json:"json_name"`, "Name", "json")
+	require.Equal(t, "json_name", name)
+	require.False(t, skip)
+}
+
 func TestExampleMatchesDropsPartialObjects(t *testing.T) {
 	t.Parallel()
 	book := &Schema{
@@ -41,6 +67,202 @@ func TestExampleMatchesDropsPartialObjects(t *testing.T) {
 	require.True(t, exampleMatches(map[string]any{"isbn": "978-0", "title": "Go"}, ref, schemas))
 	require.False(t, exampleMatches(map[string]any{"title": "Go"}, ref, schemas))
 	require.True(t, exampleMatches("pong", &Schema{Type: "string"}, nil))
+}
+
+func TestExampleMatchesTypes(t *testing.T) {
+	t.Parallel()
+	book := &Schema{
+		Type: "object",
+		Properties: []Prop{
+			{Name: "isbn", Schema: &Schema{Type: "string"}},
+			{Name: "title", Schema: &Schema{Type: "string"}},
+			{Name: "pages", Schema: &Schema{Type: "integer"}},
+		},
+		Required: []string{"isbn", "title"},
+	}
+	alias := &Schema{Ref: "Book"}
+	schemas := map[string]*Schema{
+		"Book":  book,
+		"Alias": alias,
+	}
+
+	tests := []struct {
+		name    string
+		ex      any
+		schema  *Schema
+		schemas map[string]*Schema
+		want    bool
+	}{
+		{name: "nil example", ex: nil, schema: book, want: true},
+		{name: "nil schema", ex: "x", schema: nil, want: true},
+		{name: "string on string", ex: "pong", schema: &Schema{Type: "string"}, want: true},
+		{name: "empty string on string", ex: "", schema: &Schema{Type: "string"}, want: true},
+		{name: "newline on string", ex: "\n", schema: &Schema{Type: "string"}, want: true},
+		{name: "string on object", ex: "bad request", schema: &Schema{Type: "object"}, want: false},
+		{name: "empty string on object", ex: "", schema: &Schema{Type: "object"}, want: false},
+		{name: "newline on object", ex: "\n", schema: &Schema{Type: "object"}, want: false},
+		{name: "whitespace on object", ex: "  \n", schema: &Schema{Type: "object"}, want: false},
+		{name: "string on $ref object", ex: "bad request", schema: &Schema{Ref: "Book"}, schemas: schemas, want: false},
+		{name: "newline on $ref object", ex: "\n", schema: &Schema{Ref: "Book"}, schemas: schemas, want: false},
+		{name: "string on $ref chain", ex: "x", schema: &Schema{Ref: "Alias"}, schemas: schemas, want: false},
+		{name: "object on $ref chain", ex: map[string]any{"isbn": "1", "title": "Go"}, schema: &Schema{Ref: "Alias"}, schemas: schemas, want: true},
+		{name: "string on unresolved $ref", ex: "bad request", schema: &Schema{Ref: "Missing"}, want: false},
+		{name: "object on unresolved $ref", ex: map[string]any{"ok": true}, schema: &Schema{Ref: "Missing"}, want: true},
+		{name: "int on integer", ex: 3, schema: &Schema{Type: "integer"}, want: true},
+		{name: "int on number", ex: 3, schema: &Schema{Type: "number"}, want: true},
+		{name: "int64 on integer", ex: int64(3), schema: &Schema{Type: "integer"}, want: true},
+		{name: "float on number", ex: 1.5, schema: &Schema{Type: "number"}, want: true},
+		{name: "float on integer", ex: 1.5, schema: &Schema{Type: "integer"}, want: false},
+		{name: "number on string", ex: 3, schema: &Schema{Type: "string"}, want: false},
+		{name: "string on integer", ex: "3", schema: &Schema{Type: "integer"}, want: false},
+		{name: "bool on boolean", ex: true, schema: &Schema{Type: "boolean"}, want: true},
+		{name: "bool on object", ex: false, schema: &Schema{Type: "object"}, want: false},
+		{name: "bool on string", ex: true, schema: &Schema{Type: "string"}, want: false},
+		{name: "object on object", ex: map[string]any{"isbn": "1", "title": "Go"}, schema: book, schemas: schemas, want: true},
+		{name: "partial object", ex: map[string]any{"title": "Go"}, schema: book, schemas: schemas, want: false},
+		{name: "object on array", ex: map[string]any{"isbn": "1"}, schema: &Schema{Type: "array", Items: &Schema{Type: "string"}}, want: false},
+		{name: "array on array", ex: []any{"a", "b"}, schema: &Schema{Type: "array", Items: &Schema{Type: "string"}}, want: true},
+		{name: "array of ints on integer items", ex: []any{1, 2}, schema: &Schema{Type: "array", Items: &Schema{Type: "integer"}}, want: true},
+		{name: "array of strings on integer items", ex: []any{"1"}, schema: &Schema{Type: "array", Items: &Schema{Type: "integer"}}, want: false},
+		{name: "array on object", ex: []any{"a"}, schema: &Schema{Type: "object"}, want: false},
+		{name: "array on string", ex: []any{"a"}, schema: &Schema{Type: "string"}, want: false},
+		{name: "string on array", ex: "a", schema: &Schema{Type: "array", Items: &Schema{Type: "string"}}, want: false},
+		{name: "unconstrained schema keeps string", ex: "x", schema: &Schema{}, want: true},
+		{name: "unconstrained schema keeps object", ex: map[string]any{"a": 1}, schema: &Schema{}, want: true},
+		{name: "properties imply object", ex: "x", schema: &Schema{Properties: []Prop{{Name: "a", Schema: &Schema{Type: "string"}}}}, want: false},
+		{name: "items imply array", ex: "x", schema: &Schema{Items: &Schema{Type: "string"}}, want: false},
+		{name: "cyclic $ref string", ex: "x", schema: &Schema{Ref: "Loop"}, schemas: map[string]*Schema{"Loop": {Ref: "Loop"}}, want: false},
+		{name: "property type mismatch", ex: map[string]any{"isbn": 1, "title": "Go"}, schema: book, schemas: schemas, want: false},
+		{name: "float64 whole on integer", ex: float64(3), schema: &Schema{Type: "integer"}, want: true},
+		{name: "float32 whole on integer", ex: float32(3), schema: &Schema{Type: "integer"}, want: true},
+		{name: "NaN on integer", ex: math.NaN(), schema: &Schema{Type: "integer"}, want: false},
+		{name: "+Inf on integer", ex: math.Inf(1), schema: &Schema{Type: "integer"}, want: false},
+		{name: "-Inf on integer", ex: math.Inf(-1), schema: &Schema{Type: "integer"}, want: false},
+		{name: "NaN on number", ex: math.NaN(), schema: &Schema{Type: "number"}, want: false},
+		{name: "+Inf on number", ex: math.Inf(1), schema: &Schema{Type: "number"}, want: false},
+		{name: "-Inf on number", ex: math.Inf(-1), schema: &Schema{Type: "number"}, want: false},
+		{name: "float64 whole on integer property", ex: map[string]any{"isbn": "1", "title": "Go", "pages": float64(3)}, schema: book, schemas: schemas, want: true},
+		{name: "float32 whole on integer property", ex: map[string]any{"isbn": "1", "title": "Go", "pages": float32(3)}, schema: book, schemas: schemas, want: true},
+		{name: "fraction on integer property", ex: map[string]any{"isbn": "1", "title": "Go", "pages": 1.5}, schema: book, schemas: schemas, want: false},
+		{name: "NaN on integer property", ex: map[string]any{"isbn": "1", "title": "Go", "pages": math.NaN()}, schema: book, schemas: schemas, want: false},
+		{name: "+Inf on integer property", ex: map[string]any{"isbn": "1", "title": "Go", "pages": math.Inf(1)}, schema: book, schemas: schemas, want: false},
+		{name: "-Inf on integer property", ex: map[string]any{"isbn": "1", "title": "Go", "pages": math.Inf(-1)}, schema: book, schemas: schemas, want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			require.Equal(t, tt.want, exampleMatches(tt.ex, tt.schema, tt.schemas))
+		})
+	}
+}
+
+func TestExampleMatchesRecursiveSchema(t *testing.T) {
+	t.Parallel()
+	node := &Schema{
+		Type: "object",
+		Properties: []Prop{
+			{Name: "value", Schema: &Schema{Type: "integer"}},
+			{Name: "next", Schema: &Schema{Ref: "Node"}},
+		},
+		Required: []string{"value"},
+	}
+	schemas := map[string]*Schema{"Node": node}
+	ref := &Schema{Ref: "Node"}
+
+	valid := map[string]any{
+		"value": 1,
+		"next": map[string]any{
+			"value": 2,
+			"next": map[string]any{
+				"value": 3,
+			},
+		},
+	}
+	require.True(t, exampleMatches(valid, ref, schemas))
+
+	invalidNestedType := map[string]any{
+		"value": 1,
+		"next": map[string]any{
+			"value": "bad",
+		},
+	}
+	require.False(t, exampleMatches(invalidNestedType, ref, schemas))
+
+	missingNestedRequired := map[string]any{
+		"value": 1,
+		"next": map[string]any{
+			"next": map[string]any{"value": 3},
+		},
+	}
+	require.False(t, exampleMatches(missingNestedRequired, ref, schemas))
+
+	// Each object level increments match depth by one. Nesting past
+	// maxExampleMatchDepth must fail closed: both an incompatible deep
+	// leaf and a fully valid deep tree are rejected rather than accepted
+	// without checking the nested value.
+	deep := func(levels int, leafValue any) map[string]any {
+		n := map[string]any{"value": leafValue}
+		for i := 1; i < levels; i++ {
+			n = map[string]any{"value": 1, "next": n}
+		}
+		return n
+	}
+	overLimit := maxExampleMatchDepth + 1
+	require.False(t, exampleMatches(deep(overLimit, "bad"), ref, schemas))
+	require.False(t, exampleMatches(deep(overLimit, 1), ref, schemas))
+}
+
+func TestMergeBodyRechecksExample(t *testing.T) {
+	t.Parallel()
+	book := &Schema{
+		Type:     "object",
+		Required: []string{"isbn", "title"},
+		Properties: []Prop{
+			{Name: "isbn", Schema: &Schema{Type: "string"}},
+			{Name: "title", Schema: &Schema{Type: "string"}},
+		},
+	}
+	schemas := map[string]*Schema{"Book": book}
+	objEx := map[string]any{"isbn": "1", "title": "Go"}
+
+	t.Run("string dst adopts object schema and drops string example", func(t *testing.T) {
+		t.Parallel()
+		dst := &Body{ContentType: "text/plain", Schema: &Schema{Type: "string"}, Example: "bad request"}
+		src := &Body{ContentType: "application/json", Schema: &Schema{Ref: "Book"}, Example: objEx}
+		got := mergeBody(dst, src, schemas)
+		require.Equal(t, "Book", got.Schema.Ref)
+		require.Equal(t, objEx, got.Example)
+	})
+	t.Run("object dst adopts src string example then drops it", func(t *testing.T) {
+		t.Parallel()
+		dst := &Body{ContentType: "application/json", Schema: &Schema{Ref: "Book"}}
+		src := &Body{ContentType: "text/plain", Schema: &Schema{Type: "string"}, Example: "\n"}
+		got := mergeBody(dst, src, schemas)
+		require.Equal(t, "Book", got.Schema.Ref)
+		require.Nil(t, got.Example)
+	})
+	t.Run("keeps matching string example", func(t *testing.T) {
+		t.Parallel()
+		dst := &Body{ContentType: "text/plain", Schema: &Schema{Type: "string"}, Example: "pong"}
+		src := &Body{ContentType: "text/plain", Schema: &Schema{Type: "string"}}
+		got := mergeBody(dst, src, schemas)
+		require.Equal(t, "pong", got.Example)
+	})
+	t.Run("keeps matching object example", func(t *testing.T) {
+		t.Parallel()
+		dst := &Body{ContentType: "application/json", Schema: &Schema{Ref: "Book"}, Example: objEx}
+		src := &Body{ContentType: "text/plain", Schema: &Schema{Type: "string"}, Example: "\n"}
+		got := mergeBody(dst, src, schemas)
+		require.Equal(t, objEx, got.Example)
+	})
+	t.Run("nil dst copies src then drops mismatch", func(t *testing.T) {
+		t.Parallel()
+		src := &Body{ContentType: "application/json", Schema: &Schema{Type: "object"}, Example: "bad request"}
+		got := mergeBody(nil, src, schemas)
+		require.NotNil(t, got)
+		require.Equal(t, "object", got.Schema.Type)
+		require.Nil(t, got.Example)
+	})
 }
 
 func TestGuessContentType(t *testing.T) {

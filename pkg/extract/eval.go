@@ -535,11 +535,36 @@ func commentBefore(file *ast.File, pos token.Pos, fset *token.FileSet) string {
 	if file == nil || fset == nil || !pos.IsValid() {
 		return ""
 	}
-	line := fset.Position(pos).Line
+	tf := fset.File(pos)
+	if tf == nil || !fileContainsPos(tf, pos) {
+		return ""
+	}
+	stmtPos := enclosingRegistrationStmtPos(file, pos)
+	if !stmtPos.IsValid() || !fileContainsPos(tf, stmtPos) {
+		stmtPos = pos
+	}
+	line := tf.Line(stmtPos)
+	if line < 1 {
+		return ""
+	}
 	var best string
 	var bestLine int
 	for _, cg := range file.Comments {
-		end := fset.Position(cg.End()).Line
+		if cg == nil || len(cg.List) == 0 {
+			continue
+		}
+		// Same-file and end-line proximity on the raw group, before
+		// leadingDocComments (which may walk the file per comment). Dropping
+		// leading trailing-inline comments never changes a group's end.
+		endPos := cg.End()
+		if !endPos.IsValid() {
+			continue
+		}
+		endFile := fset.File(endPos)
+		if endFile == nil || endFile != tf || !fileContainsPos(tf, endPos) {
+			continue
+		}
+		end := tf.Line(endPos)
 		if end >= line {
 			continue
 		}
@@ -547,12 +572,185 @@ func commentBefore(file *ast.File, pos token.Pos, fset *token.FileSet) string {
 		if line-end > 2 {
 			continue
 		}
+		docs := leadingDocComments(file, cg, fset)
+		if docs == nil {
+			continue
+		}
+		docEnd := docs.End()
+		if !docEnd.IsValid() {
+			continue
+		}
+		if hasCodeBetween(file, docEnd, stmtPos, fset) {
+			continue
+		}
 		if end >= bestLine {
 			bestLine = end
-			best = strings.TrimSpace(cg.Text())
+			best = strings.TrimSpace(docs.Text())
 		}
 	}
 	return firstSentence(best)
+}
+
+// enclosingRegistrationStmtPos is the start of the statement that contains
+// pos (AssignStmt, DeclStmt, ReturnStmt, ExprStmt). Callers pass a nested
+// call position; comments sit above the statement, not the inner call.
+func enclosingRegistrationStmtPos(file *ast.File, pos token.Pos) token.Pos {
+	if file == nil || !pos.IsValid() {
+		return pos
+	}
+	var found ast.Node
+	ast.Inspect(file, func(n ast.Node) bool {
+		if n == nil {
+			return false
+		}
+		if n.Pos() > pos || pos > n.End() {
+			return false
+		}
+		switch n.(type) {
+		case *ast.AssignStmt, *ast.ExprStmt, *ast.ReturnStmt, *ast.DeclStmt:
+			found = n
+		}
+		return true
+	})
+	if found != nil {
+		return found.Pos()
+	}
+	return pos
+}
+
+// leadingDocComments returns the comments in cg that can document a following
+// statement. Trailing inline comments (// or /* */ that share a line with
+// preceding code) are dropped. Go groups a trailing comment with an own-line
+// comment on the next line when there is no blank line; the own-line part may
+// still document the next statement.
+func leadingDocComments(file *ast.File, cg *ast.CommentGroup, fset *token.FileSet) *ast.CommentGroup {
+	if cg == nil || len(cg.List) == 0 {
+		return nil
+	}
+	start := 0
+	for start < len(cg.List) {
+		c := cg.List[start]
+		if c == nil || !c.Pos().IsValid() {
+			start++
+			continue
+		}
+		if trailingInlineComment(file, c.Pos(), fset) {
+			start++
+			continue
+		}
+		break
+	}
+	if start >= len(cg.List) {
+		return nil
+	}
+	if start == 0 {
+		return cg
+	}
+	return &ast.CommentGroup{List: cg.List[start:]}
+}
+
+// trailingInlineComment reports whether pos is a comment that starts on a line
+// that already has non-comment code before it (a trailing // or /* */).
+func trailingInlineComment(file *ast.File, pos token.Pos, fset *token.FileSet) bool {
+	if file == nil || fset == nil || !pos.IsValid() {
+		return false
+	}
+	tf := fset.File(pos)
+	if tf == nil || !fileContainsPos(tf, pos) {
+		return false
+	}
+	line := tf.Line(pos)
+	if line < 1 || line > tf.LineCount() {
+		return false
+	}
+	lineStart := tf.LineStart(line)
+	if !fileContainsPos(tf, lineStart) {
+		return false
+	}
+	lineStartOff := tf.Offset(lineStart)
+	commentOff := tf.Offset(pos)
+	if lineStartOff < 0 || commentOff < lineStartOff || commentOff > tf.Size() {
+		return false
+	}
+	found := false
+	ast.Inspect(file, func(n ast.Node) bool {
+		if found || n == nil {
+			return false
+		}
+		switch n.(type) {
+		case *ast.File, *ast.CommentGroup, *ast.Comment:
+			return true
+		}
+		end := n.End()
+		if end.IsValid() && fileContainsPos(tf, end) {
+			endOff := tf.Offset(end)
+			if endOff > 0 {
+				lastOff := endOff - 1
+				if lastOff >= lineStartOff && lastOff < commentOff {
+					found = true
+					return false
+				}
+			}
+		}
+		// default: in switch/select has no node ending on that line; the
+		// keyword and colon are not themselves nodes.
+		var colon token.Pos
+		switch c := n.(type) {
+		case *ast.CaseClause:
+			colon = c.Colon
+		case *ast.CommClause:
+			colon = c.Colon
+		}
+		if colon.IsValid() && fileContainsPos(tf, colon) {
+			off := tf.Offset(colon)
+			if off >= lineStartOff && off < commentOff {
+				found = true
+				return false
+			}
+		}
+		return true
+	})
+	return found
+}
+
+func fileContainsPos(tf *token.File, pos token.Pos) bool {
+	if tf == nil || !pos.IsValid() {
+		return false
+	}
+	off := int(pos) - tf.Base()
+	return off >= 0 && off <= tf.Size()
+}
+
+// hasCodeBetween reports whether any AST node starts after afterPos and before
+// beforePos, i.e. a statement sits between a comment and the documented node.
+func hasCodeBetween(file *ast.File, afterPos, beforePos token.Pos, fset *token.FileSet) bool {
+	if file == nil || fset == nil || !afterPos.IsValid() || !beforePos.IsValid() || afterPos >= beforePos {
+		return false
+	}
+	tf := fset.File(beforePos)
+	if tf == nil {
+		return false
+	}
+	found := false
+	ast.Inspect(file, func(n ast.Node) bool {
+		if found || n == nil {
+			return false
+		}
+		switch n.(type) {
+		case *ast.File, *ast.CommentGroup, *ast.Comment:
+			return true
+		}
+		p := n.Pos()
+		if !p.IsValid() || !fileContainsPos(tf, p) {
+			return true
+		}
+		if p > afterPos && p < beforePos {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
 }
 
 func firstSentence(s string) string {

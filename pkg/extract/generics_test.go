@@ -259,12 +259,20 @@ func TestExtract_GenericResponseHelpers_UnknownStatusKeepsBody(t *testing.T) {
 	spec := mustExtract(t, "stdlib/generics", extract.Options{Engine: "stdlib"})
 	got := indexRoutes(spec)
 
+	// refresh passes constant statuses into writeStatusResponse(w, code, status).
+	// Before helper status arguments were bound (#36), code was unresolved and
+	// the encoded Status body landed on an implicit 200. Now each body attaches
+	// to the bound status (202 / 409) and no spurious 200 is emitted; the body
+	// must still be kept on those responses.
 	r := got["GET /refresh"]
-	ok := responseByStatus(r, http.StatusOK)
-	require.NotNil(t, ok)
-	require.NotNil(t, ok.Body)
-	require.NotNil(t, ok.Body.Schema)
-	require.Equal(t, "Status", ok.Body.Schema.Ref)
+	require.False(t, hasStatus(r, http.StatusOK), "helper status args are bound; 200 must not be emitted")
+	for _, code := range []int{http.StatusAccepted, http.StatusConflict} {
+		resp := responseByStatus(r, code)
+		require.NotNil(t, resp, "status %d", code)
+		require.NotNil(t, resp.Body, "status %d", code)
+		require.NotNil(t, resp.Body.Schema, "status %d", code)
+		require.Equal(t, "Status", resp.Body.Schema.Ref, "status %d", code)
+	}
 }
 
 func TestExtract_GenericResponseHelpers_ReturnInsideSwitch(t *testing.T) {
