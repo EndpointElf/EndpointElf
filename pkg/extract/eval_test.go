@@ -2,8 +2,11 @@ package extract
 
 import (
 	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -107,6 +110,220 @@ func keys(m map[string]bool) []string {
 		out = append(out, k)
 	}
 	return out
+}
+
+func TestCommentBefore(t *testing.T) {
+	src := `package p
+
+import "net/http"
+
+func h(http.ResponseWriter, *http.Request) {}
+
+func f() {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/prev", h) // trailing inline
+	mux.HandleFunc("/next", h)
+
+	// standalone doc
+	mux.HandleFunc("/docs", h)
+
+	// first line of group
+	// second line
+	mux.HandleFunc("/multiline", h)
+
+	mux.HandleFunc("/bprev", h) /* trailing block */
+	mux.HandleFunc("/bnext", h)
+
+	/* standalone block */
+	mux.HandleFunc("/bdocs", h)
+
+	mux.HandleFunc("/mprev", h) // trailing grouped
+	// own-line documents mixed
+	mux.HandleFunc("/mixed", h)
+
+	// blank line allowed
+
+	mux.HandleFunc("/blank", h)
+
+	// too far
+
+
+	mux.HandleFunc("/toofar", h)
+
+	mux.HandleFunc("/same", h) /* block starts here
+and continues */
+	mux.HandleFunc("/afterblock", h)
+
+	// section header
+	mux.HandleFunc("/mid", h) // trailing of mid
+	mux.HandleFunc("/after-section", h)
+}
+`
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "comments.go", src, parser.ParseComments)
+	require.NoError(t, err)
+
+	summary := func(path string) string {
+		t.Helper()
+		var pos token.Pos
+		ast.Inspect(file, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok || len(call.Args) < 1 {
+				return true
+			}
+			lit, ok := call.Args[0].(*ast.BasicLit)
+			if !ok || lit.Kind != token.STRING {
+				return true
+			}
+			s, err := strconv.Unquote(lit.Value)
+			if err != nil || s != path {
+				return true
+			}
+			pos = call.Pos()
+			return true
+		})
+		require.True(t, pos.IsValid(), "missing HandleFunc(%q)", path)
+		return commentBefore(file, pos, fset)
+	}
+
+	require.Equal(t, "", summary("/next"))
+	require.Equal(t, "standalone doc", summary("/docs"))
+	require.Equal(t, "first line of group", summary("/multiline"))
+	require.Equal(t, "", summary("/bnext"))
+	require.Equal(t, "standalone block", summary("/bdocs"))
+	require.Equal(t, "own-line documents mixed", summary("/mixed"))
+	require.Equal(t, "blank line allowed", summary("/blank"))
+	require.Equal(t, "", summary("/toofar"))
+	require.Equal(t, "", summary("/afterblock"))
+	require.Equal(t, "", summary("/after-section"))
+
+	require.Equal(t, "", commentBefore(nil, token.NoPos, fset))
+	require.Equal(t, "", commentBefore(file, token.NoPos, fset))
+	require.Equal(t, "", commentBefore(file, file.Pos(), nil))
+}
+
+func TestCommentBefore_EnclosingStatement(t *testing.T) {
+	src := `package p
+
+import "net/http"
+
+func h(http.ResponseWriter, *http.Request) {}
+
+func f() http.Handler {
+	mux := http.NewServeMux()
+
+	// assign define doc
+	rt := mux.HandleFunc("/assign-def", h)
+	_ = rt
+
+	var rv func(string, http.HandlerFunc)
+	// assign eq doc
+	rv = mux.HandleFunc("/assign-eq", h)
+	_ = rv
+
+	// var init doc
+	var rt3 = mux.HandleFunc("/assign-var", h)
+	_ = rt3
+
+	// return doc
+	return mux.HandleFunc("/ret", h)
+}
+
+func g() {
+	mux := http.NewServeMux()
+	// separated doc
+	mux.HandleFunc("/sep-other", h)
+	mux.HandleFunc("/sep", h)
+}
+`
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "enclosing.go", src, parser.ParseComments)
+	require.NoError(t, err)
+
+	summary := func(path string) string {
+		t.Helper()
+		var pos token.Pos
+		ast.Inspect(file, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok || len(call.Args) < 1 {
+				return true
+			}
+			lit, ok := call.Args[0].(*ast.BasicLit)
+			if !ok || lit.Kind != token.STRING {
+				return true
+			}
+			s, err := strconv.Unquote(lit.Value)
+			if err != nil || s != path {
+				return true
+			}
+			pos = call.Pos()
+			return true
+		})
+		require.True(t, pos.IsValid(), "missing HandleFunc(%q)", path)
+		return commentBefore(file, pos, fset)
+	}
+
+	require.Equal(t, "assign define doc", summary("/assign-def"))
+	require.Equal(t, "assign eq doc", summary("/assign-eq"))
+	require.Equal(t, "var init doc", summary("/assign-var"))
+	require.Equal(t, "return doc", summary("/ret"))
+	require.Equal(t, "separated doc", summary("/sep-other"))
+	require.Equal(t, "", summary("/sep"))
+}
+
+func TestTrailingInlineComment_DefaultClauses(t *testing.T) {
+	src := `package p
+
+import "net/http"
+
+func h(http.ResponseWriter, *http.Request) {}
+
+func f() {
+	mux := http.NewServeMux()
+	switch {
+	default: // switch default trailing
+		mux.HandleFunc("/sw-def", h)
+	}
+	select {
+	default: // select default trailing
+		mux.HandleFunc("/sel-def", h)
+	}
+	switch {
+	case true: // case trailing
+		mux.HandleFunc("/case", h)
+	}
+}
+`
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "defaults.go", src, parser.ParseComments)
+	require.NoError(t, err)
+
+	summary := func(path string) string {
+		t.Helper()
+		var pos token.Pos
+		ast.Inspect(file, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok || len(call.Args) < 1 {
+				return true
+			}
+			lit, ok := call.Args[0].(*ast.BasicLit)
+			if !ok || lit.Kind != token.STRING {
+				return true
+			}
+			s, err := strconv.Unquote(lit.Value)
+			if err != nil || s != path {
+				return true
+			}
+			pos = call.Pos()
+			return true
+		})
+		require.True(t, pos.IsValid(), "missing HandleFunc(%q)", path)
+		return commentBefore(file, pos, fset)
+	}
+
+	require.Equal(t, "", summary("/sw-def"))
+	require.Equal(t, "", summary("/sel-def"))
+	require.Equal(t, "", summary("/case"))
 }
 
 func TestEvalString_Unresolved(t *testing.T) {
