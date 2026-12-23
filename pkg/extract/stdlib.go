@@ -794,7 +794,7 @@ func (p *Program) detectPathCheckedHandlers(schemas map[string]*Schema) []Route 
 					fn:   fn,
 					name: "pathcheck",
 				}
-				in := p.newInspector(h, schemas, make(map[string]bool), 0, "")
+				in := p.newInspector(h, schemas, newVisitSet(), 0, "")
 				in.seedIncomingRequest(h.fn)
 				if got := in.collectDispatch(body.List); len(got.arms) > 0 {
 					opts := expandOpts{
@@ -812,7 +812,7 @@ func (p *Program) detectPathCheckedHandlers(schemas map[string]*Schema) []Route 
 				if len(paths) == 0 {
 					return true
 				}
-				info := p.inspectResolved(h, schemas, make(map[string]bool), 0, "")
+				info := p.inspectResolved(h, schemas, newVisitSet(), 0, "")
 				if len(info.responses) == 0 {
 					info.responses = []Response{{Status: http.StatusOK, Description: statusText(http.StatusOK)}}
 				}

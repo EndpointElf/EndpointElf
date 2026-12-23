@@ -228,3 +228,57 @@ func (in *inspector) invalidateAddrTaken(expr ast.Expr) {
 		return true
 	})
 }
+
+// invalidateArgIntExpr drops PR #67 call-site integer bindings for the
+// identifier in expr, mirroring invalidateStatusExpr for statusBinds, so an
+// address-taken, incremented, or ranged-over bound parameter is not resolved
+// from a stale argInts entry.
+func (in *inspector) invalidateArgIntExpr(expr ast.Expr) {
+	if in.pkg == nil || in.pkg.TypesInfo == nil || expr == nil {
+		return
+	}
+	ident, ok := unparen(expr).(*ast.Ident)
+	if !ok {
+		return
+	}
+	obj := in.pkg.TypesInfo.ObjectOf(ident)
+	if obj == nil {
+		return
+	}
+	delete(in.argInts, obj)
+	delete(in.argIntChoices, obj)
+}
+
+// invalidateArgIntAddrTaken drops PR #67 integer bindings for identifiers whose
+// address is taken anywhere in expr (including composite literals), mirroring
+// invalidateAddrTaken.
+func (in *inspector) invalidateArgIntAddrTaken(expr ast.Expr) {
+	if expr == nil {
+		return
+	}
+	ast.Inspect(expr, func(n ast.Node) bool {
+		switch e := n.(type) {
+		case *ast.FuncLit:
+			return false
+		case *ast.UnaryExpr:
+			if e.Op == token.AND {
+				in.invalidateArgIntExpr(e.X)
+			}
+		}
+		return true
+	})
+}
+
+// dropArgIntsInvalidatedIn removes PR #67 integer bindings for objects that
+// were bound in the shared status-bind map before a directly invoked closure
+// ran and are no longer bound afterwards (the closure assigned or took the
+// address of a captured helper parameter).
+func (in *inspector) dropArgIntsInvalidatedIn(before map[types.Object]int) {
+	for obj := range before {
+		if _, ok := in.statusBinds[obj]; ok {
+			continue
+		}
+		delete(in.argInts, obj)
+		delete(in.argIntChoices, obj)
+	}
+}

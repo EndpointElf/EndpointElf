@@ -21,6 +21,13 @@ type handlerInfo struct {
 	responses     []Response
 	methods       []string
 	unknownStatus bool
+	// fallOpen is true when a Gin handler or followed helper/closure can
+	// finish without writing a response (Gin then replies 200). Abort-only
+	// functions leave this false so they do not pick up an implicit 200.
+	fallOpen bool
+	// alwaysWrites is true when every path through a Gin function writes or
+	// aborts. Callers treat that callee as a definite write.
+	alwaysWrites bool
 	// wroteAll is true when every path that returns to the caller wrote a
 	// status. mergeChild uses it to decide whether the caller has written.
 	wroteAll bool
@@ -61,10 +68,10 @@ func (p *Program) inspectHandlerRawFilter(pkg *packages.Package, expr ast.Expr, 
 func (p *Program) inspectHandlerRawFilterIn(pkg *packages.Package, expr ast.Expr, schemas map[string]*Schema, filterMethod string, incoming methodKnow) handlerInfo {
 	var info handlerInfo
 	info.methodOut = incoming
-	visited := make(map[string]bool)
+	visited := newVisitSet()
 	hadMethod := false
 	for _, h := range p.resolveHandler(pkg, expr, 0) {
-		got := p.inspectResolvedIn(h, schemas, visited, 0, filterMethod, incoming, nil)
+		got := p.inspectResolvedIn(h, schemas, visited, 0, filterMethod, incoming)
 		info.params = mergeParams(info.params, got.params)
 		info.body = mergeRequestBody(info.body, got.body)
 		info.responses = mergeResponses(info.responses, got.responses, schemas)
@@ -72,12 +79,21 @@ func (p *Program) inspectHandlerRawFilterIn(pkg *packages.Package, expr ast.Expr
 		if got.unknownStatus {
 			info.unknownStatus = true
 		}
+		if got.fallOpen {
+			info.fallOpen = true
+		}
+		if got.alwaysWrites && !got.fallOpen {
+			info.alwaysWrites = true
+		}
 		if !hadMethod {
 			info.methodOut = got.methodOut
 			hadMethod = true
 		} else {
 			info.methodOut = joinMethodKnow(info.methodOut, got.methodOut)
 		}
+	}
+	if info.fallOpen {
+		info.alwaysWrites = false
 	}
 	p.applyGoKitEndpointResponses(pkg, expr, &info, schemas)
 	return info
@@ -94,33 +110,116 @@ func (p *Program) infoForMethod(pkg *packages.Package, expr ast.Expr, schemas ma
 }
 
 func finalizeHandlerInfo(info handlerInfo) handlerInfo {
+	if hasSuccessOrRedirect(info.responses) {
+		return info
+	}
 	if len(info.responses) == 0 {
 		info.responses = []Response{{
 			Status:      http.StatusOK,
 			Description: statusText(http.StatusOK),
 		}}
+		return info
+	}
+	// Gin replies 200 when a handler returns without writing. Record that
+	// only when some path can complete without a write or abort; abort-only
+	// handlers (AbortWithError/AbortWithStatus) stay as recorded 4xx/5xx.
+	if info.fallOpen {
+		info.responses = mergeResponses(info.responses, []Response{{
+			Status:      http.StatusOK,
+			Description: statusText(http.StatusOK),
+		}}, nil)
 	}
 	return info
 }
 
-func (p *Program) inspectResolved(h resolvedHandler, schemas map[string]*Schema, visited map[string]bool, depth int, filterMethod string) handlerInfo {
-	return p.inspectResolvedIn(h, schemas, visited, depth, filterMethod, methodKnow{}, nil)
+func hasSuccessOrRedirect(resps []Response) bool {
+	for _, r := range resps {
+		if r.Status >= 200 && r.Status < 400 {
+			return true
+		}
+	}
+	return false
 }
 
-func (p *Program) inspectResolvedIn(h resolvedHandler, schemas map[string]*Schema, visited map[string]bool, depth int, filterMethod string, incoming methodKnow, binds map[types.Object]int) handlerInfo {
+type visitSet struct {
+	inProgress map[string]bool
+	done       map[string]handlerInfo
+}
+
+func newVisitSet() *visitSet {
+	return &visitSet{
+		inProgress: map[string]bool{},
+		done:       map[string]handlerInfo{},
+	}
+}
+
+func (v *visitSet) start(key string) (handlerInfo, bool) {
+	if v == nil {
+		return handlerInfo{}, false
+	}
+	if info, ok := v.done[key]; ok {
+		return info, true
+	}
+	if v.inProgress[key] {
+		return handlerInfo{}, true
+	}
+	if v.inProgress == nil {
+		v.inProgress = map[string]bool{}
+	}
+	v.inProgress[key] = true
+	return handlerInfo{}, false
+}
+
+func (v *visitSet) finish(key string, info handlerInfo) {
+	if v == nil {
+		return
+	}
+	delete(v.inProgress, key)
+	if v.done == nil {
+		v.done = map[string]handlerInfo{}
+	}
+	v.done[key] = info
+}
+
+func (v *visitSet) markInProgress(key string) {
+	if v == nil || key == "" {
+		return
+	}
+	if v.inProgress == nil {
+		v.inProgress = map[string]bool{}
+	}
+	v.inProgress[key] = true
+}
+
+func (p *Program) inspectResolved(h resolvedHandler, schemas map[string]*Schema, visited *visitSet, depth int, filterMethod string) handlerInfo {
+	return p.inspectResolvedBoundIn(h, schemas, visited, depth, filterMethod, nil, methodKnow{})
+}
+
+func (p *Program) inspectResolvedBound(h resolvedHandler, schemas map[string]*Schema, visited *visitSet, depth int, filterMethod string, bind *argBindings) handlerInfo {
+	return p.inspectResolvedBoundIn(h, schemas, visited, depth, filterMethod, bind, methodKnow{})
+}
+
+func (p *Program) inspectResolvedIn(h resolvedHandler, schemas map[string]*Schema, visited *visitSet, depth int, filterMethod string, incoming methodKnow) handlerInfo {
+	return p.inspectResolvedBoundIn(h, schemas, visited, depth, filterMethod, nil, incoming)
+}
+
+func (p *Program) inspectResolvedBoundIn(h resolvedHandler, schemas map[string]*Schema, visited *visitSet, depth int, filterMethod string, bind *argBindings, incoming methodKnow) handlerInfo {
 	var info handlerInfo
 	info.methodOut = incoming
 	if h.body == nil || depth > maxHandlerDepth {
 		return info
 	}
-	key := h.pkg.PkgPath + ":" + h.name + ":" + strconv.Itoa(int(h.body.Pos()))
+	var binds map[types.Object]int
+	if bind != nil {
+		binds = bind.statusBinds
+	}
+	key := inspectVisitKey(h, bind, incoming, filterMethod)
 	if fp := statusBindFingerprint(binds); fp != "" {
 		key += ":" + fp
 	}
-	if visited[key] {
-		return info
+	if cached, skip := visited.start(key); skip {
+		return cached
 	}
-	visited[key] = true
 
 	if binds == nil {
 		binds = map[types.Object]int{}
@@ -129,6 +228,7 @@ func (p *Program) inspectResolvedIn(h resolvedHandler, schemas map[string]*Schem
 	defer p.popStatusBinds()
 
 	in := p.newInspector(h, schemas, visited, depth, filterMethod)
+	in.applyArgBindings(bind)
 	in.statusBinds = binds
 	in.seedIncomingRequest(h.fn)
 	in.restoreMethodKnow(incoming)
@@ -139,12 +239,69 @@ func (p *Program) inspectResolvedIn(h resolvedHandler, schemas map[string]*Schem
 	info.responses = in.responses
 	info.methods = sortMethods(in.methods)
 	info.unknownStatus = in.unknownStatus
+	in.finishOpen()
+	info.fallOpen = in.fallOpen
+	info.alwaysWrites = in.wroteDefinite && !in.fallOpen
 	info.wroteAll = in.mustWrite
 	info.methodOut = in.snapshotMethodKnow()
+	visited.finish(key, info)
 	return info
 }
 
-func (p *Program) newInspector(h resolvedHandler, schemas map[string]*Schema, visited map[string]bool, depth int, filterMethod string) *inspector {
+func methodKnowKey(k methodKnow) string {
+	if k.invalid {
+		return "I"
+	}
+	if k.known {
+		return "K" + k.value
+	}
+	return "U"
+}
+
+// inspectVisitKey identifies a completed inspection. The result depends on
+// argument bindings, filterMethod, and incoming r.Method state. Depth is
+// omitted: this set also guards recursion, and maxHandlerDepth already caps
+// nested walks. Keying on depth would re-enter the same helper at every depth.
+func inspectVisitKey(h resolvedHandler, bind *argBindings, incoming methodKnow, filterMethod string) string {
+	key := h.pkg.PkgPath + ":" + h.name + ":" + strconv.Itoa(int(h.body.Pos()))
+	key += "\x00f:" + filterMethod + "\x00m:" + methodKnowKey(incoming)
+	if bind == nil {
+		return key
+	}
+	objs := funcParamObjects(h.pkg, h.fn)
+	if len(objs) == 0 {
+		return key
+	}
+	var b strings.Builder
+	b.WriteString(key)
+	for _, obj := range objs {
+		b.WriteByte('|')
+		if obj == nil {
+			continue
+		}
+		if t, ok := bind.types[obj]; ok && t != nil {
+			b.WriteString(t.String())
+		}
+		b.WriteByte('@')
+		if n, ok := bind.ints[obj]; ok {
+			b.WriteString(strconv.Itoa(n))
+		}
+		if bind.intUnknown != nil && bind.intUnknown[obj] {
+			b.WriteByte('?')
+		}
+		b.WriteByte('@')
+		if s, ok := bind.strs[obj]; ok {
+			b.WriteString(s)
+		}
+		b.WriteByte('@')
+		if k, ok := bind.bindKinds[obj]; ok {
+			b.WriteString(k)
+		}
+	}
+	return b.String()
+}
+
+func (p *Program) newInspector(h resolvedHandler, schemas map[string]*Schema, visited *visitSet, depth int, filterMethod string) *inspector {
 	wName, rName, cName := handlerParamNames(h.pkg, h.fn)
 	return &inspector{
 		p:               p,
@@ -174,6 +331,14 @@ func (p *Program) newInspector(h resolvedHandler, schemas map[string]*Schema, vi
 		paramTypes:      map[types.Object]types.Type{},
 		bodyInProgress:  map[string]bool{},
 		bodyHelperCache: map[string]bodyHelperResult{},
+		argTypes:        map[types.Object]types.Type{},
+		argInts:         map[types.Object]int{},
+		argStrs:         map[types.Object]string{},
+		argBindKinds:    map[types.Object]string{},
+		argIntChoices:   map[types.Object][]int{},
+		intUnknown:      map[types.Object]bool{},
+		open:            true,
+		ginRelated:      cName != "",
 	}
 }
 
@@ -283,7 +448,7 @@ type inspector struct {
 	pkg     *packages.Package
 	file    *ast.File
 	schemas map[string]*Schema
-	visited map[string]bool
+	visited *visitSet
 	wName   string
 	rName   string
 	cName   string
@@ -347,8 +512,73 @@ type inspector struct {
 	bodyRawReader  bool
 	bodyRawParser  bool
 	bodyDecoded    bool
+	// argTypes/argInts/argStrs/argBindKinds map callee parameters to
+	// concrete values from the call site, so helpers like
+	// bind(ctx, &req) and successOrAbort(ctx, 404, err) resolve the
+	// caller's type and constants inside the followed function.
+	argTypes     map[types.Object]types.Type
+	argInts      map[types.Object]int
+	argStrs      map[types.Object]string
+	argBindKinds map[types.Object]string
+	// argIntChoices holds every integer a bound parameter may have after a
+	// branch join. intValue is unresolved when this is set; status recording
+	// emits every choice.
+	argIntChoices map[types.Object][]int
+	// intUnknown is true when a bound integer may also take a value that
+	// was not resolved statically (for example a = b after joining a path
+	// where b is unknown). Status recording keeps known codes and sets
+	// unknownStatus.
+	intUnknown map[types.Object]bool
+
+	// open is true when the current path has not definitely written or aborted.
+	open bool
+	// returned is true when the current path has returned.
+	returned bool
+	// fallOpen is true when some path completed without writing (Gin 200).
+	fallOpen bool
+	// wroteDefinite is true when some path executed a definite write/abort.
+	wroteDefinite bool
+	// ginRelated is true for gin.Context handlers and functions that write
+	// via Gin, so implicit-200 tracking does not change other engines.
+	ginRelated bool
+
 	// statusBinds maps helper parameter objects to call-site integer constants.
 	// Mutated in place so Program.intValue (via the bind stack) stays in sync.
+	statusBinds map[types.Object]int
+}
+
+func (in *inspector) definiteWrite() {
+	in.open = false
+	in.wroteDefinite = true
+	in.ginRelated = true
+}
+
+func (in *inspector) ginHTTPWrite() {
+	if in.ginRelated {
+		in.open = false
+		in.wroteDefinite = true
+	}
+}
+
+func (in *inspector) finishOpen() {
+	if !in.ginRelated {
+		return
+	}
+	if in.open && !in.returned {
+		in.fallOpen = true
+	}
+}
+
+// argBindings is the call-site mapping passed into a followed callee.
+type argBindings struct {
+	types      map[types.Object]types.Type
+	ints       map[types.Object]int
+	strs       map[types.Object]string
+	bindKinds  map[types.Object]string
+	intUnknown map[types.Object]bool
+	// statusBinds is the integer-parameter map pushed on Program.statusBindStack
+	// while the callee is inspected. Directly invoked closures share the
+	// enclosing inspector's map so captured-param invalidation is visible.
 	statusBinds map[types.Object]int
 }
 
@@ -384,12 +614,18 @@ func (in *inspector) walkStmt(stmt ast.Stmt) {
 		in.recordAssign(s)
 	case *ast.IncDecStmt:
 		in.invalidateStatusExpr(s.X)
+		in.invalidateArgIntExpr(s.X)
 	case *ast.DeclStmt:
 		in.walkDeclStmt(s)
 	case *ast.ReturnStmt:
 		for _, r := range s.Results {
 			in.walkExpr(r)
 		}
+		if in.ginRelated && in.open {
+			in.fallOpen = true
+		}
+		in.returned = true
+		in.open = false
 		if in.filterMethod != "" {
 			in.unreachable = true
 		}
@@ -561,26 +797,38 @@ func (in *inspector) walkIfStmt(s *ast.IfStmt) {
 	in.walkCondEffects(s.Cond)
 	snap := in.snapshotTrack()
 	methodBefore := in.snapshotMethodKnow()
+	argBefore := in.snapshotArgs()
 	unreachBefore := in.unreachable
 	sawBefore := in.sawWrite
 	mustBefore := in.mustWrite
+	openBefore := in.open
+	retBefore := in.returned
 	in.walkBlock(s.Body)
 	body := in.snapshotTrack()
 	bodyMethod := in.snapshotMethodKnow()
+	bodyArgs := in.snapshotArgs()
 	bodyUnreach := in.unreachable
 	bodySaw := in.sawWrite
 	bodyMust := in.mustWrite
+	bodyOpen := in.open
+	bodyRet := in.returned
 	in.unreachable = unreachBefore
 	in.sawWrite = sawBefore
 	in.mustWrite = mustBefore
+	in.open = openBefore
+	in.returned = retBefore
 	in.restoreTrack(snap)
 	in.restoreMethodKnow(methodBefore)
+	in.restoreArgs(argBefore)
 	if s.Else != nil {
 		in.walkStmt(s.Else)
 	}
 	elseUnreach := in.unreachable
 	elseSaw := in.sawWrite
 	elseMust := in.mustWrite
+	elseOpen := in.open
+	elseRet := in.returned
+	elseArgs := in.snapshotArgs()
 	in.restoreTrack(joinTrack(body, in.snapshotTrack()))
 	in.restoreMethodKnow(joinMethodKnow(bodyMethod, in.snapshotMethodKnow()))
 	if s.Else == nil {
@@ -592,6 +840,9 @@ func (in *inspector) walkIfStmt(s *ast.IfStmt) {
 			in.sawWrite = bodySaw
 			in.mustWrite = bodyMust && mustBefore
 		}
+		in.open = (bodyOpen && !bodyRet) || openBefore
+		in.returned = retBefore
+		in.restoreArgs(joinArgs(bodyArgs, argBefore))
 	} else {
 		in.sawWrite = (bodySaw && !bodyUnreach) || elseSaw
 		thenCont := !bodyUnreach
@@ -606,6 +857,9 @@ func (in *inspector) walkIfStmt(s *ast.IfStmt) {
 		default:
 			in.mustWrite = bodyMust && elseMust
 		}
+		in.open = (bodyOpen && !bodyRet) || (elseOpen && !elseRet)
+		in.returned = bodyRet && elseRet
+		in.restoreArgs(joinArgs(bodyArgs, elseArgs))
 	}
 	if in.filterMethod != "" {
 		in.unreachable = unreachBefore || (bodyUnreach && elseUnreach)
@@ -641,12 +895,19 @@ func (in *inspector) walkSwitchStmt(s *ast.SwitchStmt) {
 	var defaultBody []ast.Stmt
 	snap := in.snapshotTrack()
 	methodBefore := in.snapshotMethodKnow()
+	argBefore := in.snapshotArgs()
 	unreachBefore := in.unreachable
 	sawBefore := in.sawWrite
 	mustBefore := in.mustWrite
+	openBefore := in.open
+	retBefore := in.returned
 	acc := emptyTrack()
 	accValid := false
 	methodAcc := methodBefore
+	argAcc := argBefore
+	openAcc := false
+	retAcc := true
+	flowValid := false
 	allUnreach := true
 	hasCase := false
 	hasDefault := false
@@ -663,9 +924,12 @@ func (in *inspector) walkSwitchStmt(s *ast.SwitchStmt) {
 			}
 			in.restoreTrack(snap)
 			in.restoreMethodKnow(methodBefore)
+			in.restoreArgs(argBefore)
 			in.unreachable = unreachBefore
 			in.sawWrite = sawBefore
 			in.mustWrite = mustBefore
+			in.open = openBefore
+			in.returned = retBefore
 			for _, e := range cc.List {
 				if methodSwitch {
 					if m, ok := in.p.methodValue(in.pkg, e); ok && isHTTPMethod(m) {
@@ -682,10 +946,20 @@ func (in *inspector) walkSwitchStmt(s *ast.SwitchStmt) {
 			if accValid {
 				acc = joinTrack(acc, in.snapshotTrack())
 				methodAcc = joinMethodKnow(methodAcc, in.snapshotMethodKnow())
+				argAcc = joinArgs(argAcc, in.snapshotArgs())
 			} else {
 				acc = in.snapshotTrack()
 				methodAcc = in.snapshotMethodKnow()
+				argAcc = in.snapshotArgs()
 				accValid = true
+			}
+			if flowValid {
+				openAcc = openAcc || (in.open && !in.returned)
+				retAcc = retAcc && in.returned
+			} else {
+				openAcc = in.open && !in.returned
+				retAcc = in.returned
+				flowValid = true
 			}
 			allUnreach = allUnreach && in.unreachable
 			mustAcc = mustAcc && in.mustWrite
@@ -696,9 +970,19 @@ func (in *inspector) walkSwitchStmt(s *ast.SwitchStmt) {
 		if accValid {
 			acc = joinTrack(acc, snap)
 			methodAcc = joinMethodKnow(methodAcc, methodBefore)
+			argAcc = joinArgs(argAcc, argBefore)
 		} else {
 			acc = snap
 			methodAcc = methodBefore
+			argAcc = argBefore
+		}
+		if flowValid {
+			openAcc = openAcc || (openBefore && !retBefore)
+			retAcc = retAcc && retBefore
+		} else {
+			openAcc = openBefore && !retBefore
+			retAcc = retBefore
+			flowValid = true
 		}
 		allUnreach = false
 		mustAcc = mustAcc && mustBefore
@@ -706,11 +990,20 @@ func (in *inspector) walkSwitchStmt(s *ast.SwitchStmt) {
 	if hasCase || hasDefault {
 		in.restoreTrack(acc)
 		in.restoreMethodKnow(methodAcc)
+		in.restoreArgs(argAcc)
 		in.mustWrite = mustAcc
 	} else {
 		in.restoreTrack(snap)
 		in.restoreMethodKnow(methodBefore)
+		in.restoreArgs(argBefore)
 		in.mustWrite = mustBefore
+	}
+	if flowValid {
+		in.open = openAcc
+		in.returned = retAcc
+	} else {
+		in.open = openBefore
+		in.returned = retBefore
 	}
 	if in.filterMethod != "" && (hasCase || hasDefault) {
 		if hasDefault {
@@ -808,11 +1101,20 @@ func (in *inspector) walkTaglessSwitchFiltered(s *ast.SwitchStmt) {
 	}
 	snap := in.snapshotTrack()
 	methodBefore := in.snapshotMethodKnow()
+	argBefore := in.snapshotArgs()
 	unreachBefore := in.unreachable
+	sawBefore := in.sawWrite
 	mustBefore := in.mustWrite
+	openBefore := in.open
+	retBefore := in.returned
 	acc := emptyTrack()
 	accValid := false
 	methodAcc := methodBefore
+	argAcc := argBefore
+	openAcc := false
+	retAcc := true
+	sawAcc := sawBefore
+	flowValid := false
 	hasCase := false
 	matchedTrue := false
 	hasDefault := false
@@ -821,8 +1123,12 @@ func (in *inspector) walkTaglessSwitchFiltered(s *ast.SwitchStmt) {
 	for i, cc := range cases {
 		in.restoreTrack(snap)
 		in.restoreMethodKnow(methodBefore)
+		in.restoreArgs(argBefore)
 		in.unreachable = unreachBefore
+		in.sawWrite = sawBefore
 		in.mustWrite = mustBefore
+		in.open = openBefore
+		in.returned = retBefore
 		if cc.List == nil {
 			hasDefault = true
 			continue
@@ -841,10 +1147,22 @@ func (in *inspector) walkTaglessSwitchFiltered(s *ast.SwitchStmt) {
 		if accValid {
 			acc = joinTrack(acc, in.snapshotTrack())
 			methodAcc = joinMethodKnow(methodAcc, in.snapshotMethodKnow())
+			argAcc = joinArgs(argAcc, in.snapshotArgs())
 		} else {
 			acc = in.snapshotTrack()
 			methodAcc = in.snapshotMethodKnow()
+			argAcc = in.snapshotArgs()
 			accValid = true
+		}
+		if flowValid {
+			openAcc = openAcc || (in.open && !in.returned)
+			retAcc = retAcc && in.returned
+			sawAcc = sawAcc || in.sawWrite
+		} else {
+			openAcc = in.open && !in.returned
+			retAcc = in.returned
+			sawAcc = in.sawWrite
+			flowValid = true
 		}
 		if !hasCase {
 			caseUnreach = in.unreachable
@@ -861,16 +1179,32 @@ func (in *inspector) walkTaglessSwitchFiltered(s *ast.SwitchStmt) {
 			}
 			in.restoreTrack(snap)
 			in.restoreMethodKnow(methodBefore)
+			in.restoreArgs(argBefore)
 			in.unreachable = unreachBefore
+			in.sawWrite = sawBefore
 			in.mustWrite = mustBefore
+			in.open = openBefore
+			in.returned = retBefore
 			in.walkSwitchCasesFrom(cases, i)
 			if accValid {
 				acc = joinTrack(acc, in.snapshotTrack())
 				methodAcc = joinMethodKnow(methodAcc, in.snapshotMethodKnow())
+				argAcc = joinArgs(argAcc, in.snapshotArgs())
 			} else {
 				acc = in.snapshotTrack()
 				methodAcc = in.snapshotMethodKnow()
+				argAcc = in.snapshotArgs()
 				accValid = true
+			}
+			if flowValid {
+				openAcc = openAcc || (in.open && !in.returned)
+				retAcc = retAcc && in.returned
+				sawAcc = sawAcc || in.sawWrite
+			} else {
+				openAcc = in.open && !in.returned
+				retAcc = in.returned
+				sawAcc = in.sawWrite
+				flowValid = true
 			}
 			if !hasCase {
 				caseUnreach = in.unreachable
@@ -886,9 +1220,21 @@ func (in *inspector) walkTaglessSwitchFiltered(s *ast.SwitchStmt) {
 		if accValid {
 			acc = joinTrack(acc, snap)
 			methodAcc = joinMethodKnow(methodAcc, methodBefore)
+			argAcc = joinArgs(argAcc, argBefore)
 		} else {
 			acc = snap
 			methodAcc = methodBefore
+			argAcc = argBefore
+		}
+		if flowValid {
+			openAcc = openAcc || (openBefore && !retBefore)
+			retAcc = retAcc && retBefore
+			sawAcc = sawAcc || sawBefore
+		} else {
+			openAcc = openBefore && !retBefore
+			retAcc = retBefore
+			sawAcc = sawBefore
+			flowValid = true
 		}
 		if hasCase {
 			caseUnreach = caseUnreach && unreachBefore
@@ -901,13 +1247,24 @@ func (in *inspector) walkTaglessSwitchFiltered(s *ast.SwitchStmt) {
 	if hasCase {
 		in.restoreTrack(acc)
 		in.restoreMethodKnow(methodAcc)
+		in.restoreArgs(argAcc)
 		in.unreachable = caseUnreach
 		in.mustWrite = mustAcc
 	} else {
 		in.restoreTrack(snap)
 		in.restoreMethodKnow(methodBefore)
+		in.restoreArgs(argBefore)
 		in.unreachable = unreachBefore
 		in.mustWrite = mustBefore
+	}
+	if flowValid {
+		in.open = openAcc
+		in.returned = retAcc
+		in.sawWrite = sawAcc
+	} else {
+		in.open = openBefore
+		in.returned = retBefore
+		in.sawWrite = sawBefore
 	}
 }
 
@@ -962,12 +1319,19 @@ func (in *inspector) walkSelectStmt(s *ast.SelectStmt) {
 	defer in.popBreakTarget()
 	snap := in.snapshotTrack()
 	methodBefore := in.snapshotMethodKnow()
+	argBefore := in.snapshotArgs()
 	unreachBefore := in.unreachable
 	sawBefore := in.sawWrite
 	mustBefore := in.mustWrite
+	openBefore := in.open
+	retBefore := in.returned
 	acc := emptyTrack()
 	accValid := false
 	methodAcc := methodBefore
+	argAcc := argBefore
+	openAcc := false
+	retAcc := true
+	flowValid := false
 	allUnreach := true
 	hasDefault := false
 	hasCase := false
@@ -982,9 +1346,12 @@ func (in *inspector) walkSelectStmt(s *ast.SelectStmt) {
 		}
 		in.restoreTrack(snap)
 		in.restoreMethodKnow(methodBefore)
+		in.restoreArgs(argBefore)
 		in.unreachable = unreachBefore
 		in.sawWrite = sawBefore
 		in.mustWrite = mustBefore
+		in.open = openBefore
+		in.returned = retBefore
 		if cc.Comm != nil {
 			in.walkStmt(cc.Comm)
 		}
@@ -994,10 +1361,20 @@ func (in *inspector) walkSelectStmt(s *ast.SelectStmt) {
 		if accValid {
 			acc = joinTrack(acc, in.snapshotTrack())
 			methodAcc = joinMethodKnow(methodAcc, in.snapshotMethodKnow())
+			argAcc = joinArgs(argAcc, in.snapshotArgs())
 		} else {
 			acc = in.snapshotTrack()
 			methodAcc = in.snapshotMethodKnow()
+			argAcc = in.snapshotArgs()
 			accValid = true
+		}
+		if flowValid {
+			openAcc = openAcc || (in.open && !in.returned)
+			retAcc = retAcc && in.returned
+		} else {
+			openAcc = in.open && !in.returned
+			retAcc = in.returned
+			flowValid = true
 		}
 		allUnreach = allUnreach && in.unreachable
 		mustAcc = mustAcc && in.mustWrite
@@ -1007,9 +1384,19 @@ func (in *inspector) walkSelectStmt(s *ast.SelectStmt) {
 		if accValid {
 			acc = joinTrack(acc, snap)
 			methodAcc = joinMethodKnow(methodAcc, methodBefore)
+			argAcc = joinArgs(argAcc, argBefore)
 		} else {
 			acc = snap
 			methodAcc = methodBefore
+			argAcc = argBefore
+		}
+		if flowValid {
+			openAcc = openAcc || (openBefore && !retBefore)
+			retAcc = retAcc && retBefore
+		} else {
+			openAcc = openBefore && !retBefore
+			retAcc = retBefore
+			flowValid = true
 		}
 		allUnreach = false
 		mustAcc = mustAcc && mustBefore
@@ -1017,11 +1404,20 @@ func (in *inspector) walkSelectStmt(s *ast.SelectStmt) {
 	if hasCase {
 		in.restoreTrack(acc)
 		in.restoreMethodKnow(methodAcc)
+		in.restoreArgs(argAcc)
 		in.mustWrite = mustAcc
 	} else {
 		in.restoreTrack(snap)
 		in.restoreMethodKnow(methodBefore)
+		in.restoreArgs(argBefore)
 		in.mustWrite = mustBefore
+	}
+	if flowValid {
+		in.open = openAcc
+		in.returned = retAcc
+	} else {
+		in.open = openBefore
+		in.returned = retBefore
 	}
 	if in.filterMethod != "" && hasCase {
 		if hasDefault {
@@ -1051,12 +1447,19 @@ func (in *inspector) walkTypeSwitchStmt(s *ast.TypeSwitchStmt) {
 	defer in.popBreakTarget()
 	snap := in.snapshotTrack()
 	methodBefore := in.snapshotMethodKnow()
+	argBefore := in.snapshotArgs()
 	unreachBefore := in.unreachable
 	sawBefore := in.sawWrite
 	mustBefore := in.mustWrite
+	openBefore := in.open
+	retBefore := in.returned
 	acc := emptyTrack()
 	accValid := false
 	methodAcc := methodBefore
+	argAcc := argBefore
+	openAcc := false
+	retAcc := true
+	flowValid := false
 	allUnreach := true
 	hasDefault := false
 	hasCase := false
@@ -1071,19 +1474,32 @@ func (in *inspector) walkTypeSwitchStmt(s *ast.TypeSwitchStmt) {
 		}
 		in.restoreTrack(snap)
 		in.restoreMethodKnow(methodBefore)
+		in.restoreArgs(argBefore)
 		in.unreachable = unreachBefore
 		in.sawWrite = sawBefore
 		in.mustWrite = mustBefore
+		in.open = openBefore
+		in.returned = retBefore
 		for _, b := range cc.Body {
 			in.walkStmt(b)
 		}
 		if accValid {
 			acc = joinTrack(acc, in.snapshotTrack())
 			methodAcc = joinMethodKnow(methodAcc, in.snapshotMethodKnow())
+			argAcc = joinArgs(argAcc, in.snapshotArgs())
 		} else {
 			acc = in.snapshotTrack()
 			methodAcc = in.snapshotMethodKnow()
+			argAcc = in.snapshotArgs()
 			accValid = true
+		}
+		if flowValid {
+			openAcc = openAcc || (in.open && !in.returned)
+			retAcc = retAcc && in.returned
+		} else {
+			openAcc = in.open && !in.returned
+			retAcc = in.returned
+			flowValid = true
 		}
 		allUnreach = allUnreach && in.unreachable
 		mustAcc = mustAcc && in.mustWrite
@@ -1093,9 +1509,19 @@ func (in *inspector) walkTypeSwitchStmt(s *ast.TypeSwitchStmt) {
 		if accValid {
 			acc = joinTrack(acc, snap)
 			methodAcc = joinMethodKnow(methodAcc, methodBefore)
+			argAcc = joinArgs(argAcc, argBefore)
 		} else {
 			acc = snap
 			methodAcc = methodBefore
+			argAcc = argBefore
+		}
+		if flowValid {
+			openAcc = openAcc || (openBefore && !retBefore)
+			retAcc = retAcc && retBefore
+		} else {
+			openAcc = openBefore && !retBefore
+			retAcc = retBefore
+			flowValid = true
 		}
 		allUnreach = false
 		mustAcc = mustAcc && mustBefore
@@ -1103,11 +1529,20 @@ func (in *inspector) walkTypeSwitchStmt(s *ast.TypeSwitchStmt) {
 	if hasCase {
 		in.restoreTrack(acc)
 		in.restoreMethodKnow(methodAcc)
+		in.restoreArgs(argAcc)
 		in.mustWrite = mustAcc
 	} else {
 		in.restoreTrack(snap)
 		in.restoreMethodKnow(methodBefore)
+		in.restoreArgs(argBefore)
 		in.mustWrite = mustBefore
+	}
+	if flowValid {
+		in.open = openAcc
+		in.returned = retAcc
+	} else {
+		in.open = openBefore
+		in.returned = retBefore
 	}
 	if in.filterMethod != "" && hasCase {
 		if hasDefault {
@@ -1128,19 +1563,30 @@ func (in *inspector) walkRangeStmt(s *ast.RangeStmt) {
 	if s.Tok == token.ASSIGN {
 		in.invalidateStatusExpr(s.Key)
 		in.invalidateStatusExpr(s.Value)
+		in.invalidateArgIntExpr(s.Key)
+		in.invalidateArgIntExpr(s.Value)
 	}
 	unreachBefore := in.unreachable
 	snap := in.snapshotTrack()
 	methodBefore := in.snapshotMethodKnow()
+	argBefore := in.snapshotArgs()
 	sawBefore := in.sawWrite
 	mustBefore := in.mustWrite
+	openBefore := in.open
+	retBefore := in.returned
 	in.pushBreakTarget(breakKindLoop)
 	in.walkBlock(s.Body)
 	in.popBreakTarget()
 	body := in.snapshotTrack()
 	bodyMethod := in.snapshotMethodKnow()
+	bodyArgs := in.snapshotArgs()
+	bodyOpen := in.open
+	bodyRet := in.returned
 	in.restoreTrack(joinTrack(body, snap))
 	in.restoreMethodKnow(joinMethodKnow(bodyMethod, methodBefore))
+	in.restoreArgs(joinArgs(bodyArgs, argBefore))
+	in.open = (bodyOpen && !bodyRet) || (openBefore && !retBefore)
+	in.returned = retBefore
 	in.unreachable = unreachBefore
 	in.sawWrite = sawBefore || in.sawWrite
 	in.mustWrite = mustBefore
@@ -1159,8 +1605,11 @@ func (in *inspector) walkForStmt(s *ast.ForStmt) {
 	unreachBefore := in.unreachable
 	snap := in.snapshotTrack()
 	methodBefore := in.snapshotMethodKnow()
+	argBefore := in.snapshotArgs()
 	sawBefore := in.sawWrite
 	mustBefore := in.mustWrite
+	openBefore := in.open
+	retBefore := in.returned
 	in.pushBreakTarget(breakKindLoop)
 	in.walkBlock(s.Body)
 	if s.Post != nil && !in.unreachable {
@@ -1170,13 +1619,24 @@ func (in *inspector) walkForStmt(s *ast.ForStmt) {
 	bodyUnreach := in.unreachable
 	body := in.snapshotTrack()
 	bodyMethod := in.snapshotMethodKnow()
+	bodyArgs := in.snapshotArgs()
+	bodyOpen := in.open
+	bodyRet := in.returned
 	if s.Cond != nil {
 		in.restoreTrack(joinTrack(body, snap))
 		in.restoreMethodKnow(joinMethodKnow(bodyMethod, methodBefore))
+		in.restoreArgs(joinArgs(bodyArgs, argBefore))
+		in.open = (bodyOpen && !bodyRet) || (openBefore && !retBefore)
+		in.returned = retBefore
 		in.unreachable = unreachBefore
 		in.sawWrite = sawBefore || in.sawWrite
 		in.mustWrite = mustBefore
 		return
+	}
+	if exited {
+		in.open = (bodyOpen && !bodyRet) || (openBefore && !retBefore)
+		in.returned = retBefore
+		in.restoreArgs(joinArgs(bodyArgs, argBefore))
 	}
 	if !bodyUnreach || (in.filterMethod != "" && exited) {
 		in.unreachable = unreachBefore
@@ -1191,20 +1651,29 @@ func (in *inspector) walkExpr(expr ast.Expr) {
 	case *ast.CallExpr:
 		in.handleCall(e)
 	case *ast.FuncLit:
-		// Nested handler / middleware callback.
-		child := in.p.inspectResolvedIn(resolvedHandler{
+		// Nested handler / middleware callback. Discover responses and
+		// params, but do not treat the literal as an unconditional write:
+		// the callee may skip the callback.
+		// Share the enclosing status-bind map so captured helper params
+		// invalidated inside the literal stay invalidated (PR #71).
+		var litBind *argBindings
+		if in.statusBinds != nil {
+			litBind = &argBindings{statusBinds: in.statusBinds}
+		}
+		child := in.p.inspectResolvedBoundIn(resolvedHandler{
 			pkg:  in.pkg,
 			file: in.file,
 			body: e.Body,
 			fn:   e,
 			name: "funcLit",
-		}, in.schemas, in.visited, in.depth+1, in.filterMethod, in.snapshotMethodKnow(), in.statusBinds)
-		in.mergeChild(child)
+		}, in.schemas, in.visited, in.depth+1, in.filterMethod, litBind, in.snapshotMethodKnow())
+		in.mergeChildKeep(child, false)
 	case *ast.ParenExpr:
 		in.walkExpr(e.X)
 	case *ast.UnaryExpr:
 		if e.Op == token.AND {
 			in.invalidateStatusExpr(e.X)
+			in.invalidateArgIntExpr(e.X)
 		}
 		in.walkExpr(e.X)
 	case *ast.BinaryExpr:
@@ -1221,16 +1690,37 @@ func (in *inspector) walkExpr(expr ast.Expr) {
 }
 
 func (in *inspector) mergeChild(child handlerInfo) {
+	in.mergeChildKeep(child, true)
+}
+
+func (in *inspector) mergeChildKeep(child handlerInfo, applyWrite bool) {
 	in.params = mergeParams(in.params, child.params)
-	in.reqBody = mergeRequestBody(in.reqBody, child.body)
+	if in.ginRelated {
+		in.setGinRequestBody(child.body)
+	} else {
+		in.reqBody = mergeRequestBody(in.reqBody, child.body)
+	}
 	in.responses = mergeResponses(in.responses, child.responses, in.schemas)
 	in.methods = sortMethods(append(in.methods, child.methods...))
 	if child.unknownStatus {
 		in.unknownStatus = true
 	}
-	if child.wroteAll {
+	if applyWrite {
+		// A followed helper marks this path as written only when every path
+		// through the helper wrote a status (PR #71 wroteAll).
+		if child.wroteAll {
+			in.sawWrite = true
+			in.mustWrite = true
+		}
+	} else if len(child.responses) > 0 {
 		in.sawWrite = true
-		in.mustWrite = true
+	}
+	if child.fallOpen {
+		in.ginRelated = true
+		return
+	}
+	if applyWrite && child.alwaysWrites {
+		in.definiteWrite()
 	}
 }
 
@@ -1239,6 +1729,7 @@ func (in *inspector) handleCall(call *ast.CallExpr) {
 	// Set/…). Ordinary pass-by-value arguments are left bound.
 	for _, a := range call.Args {
 		in.invalidateAddrTaken(a)
+		in.invalidateArgIntAddrTaken(a)
 	}
 
 	sc := in.p.resolveCall(in.pkg, call)
@@ -1259,12 +1750,21 @@ func (in *inspector) handleCall(call *ast.CallExpr) {
 
 	// w.WriteHeader(code)
 	if sc.Name == "WriteHeader" && in.isWriterRecv(sc.RecvExpr) && len(sc.Args) == 1 {
-		if code, ok := in.p.intValue(in.pkg, sc.Args[0]); ok && code > 0 {
-			in.addResponse(code, nil)
-		} else {
+		codes := in.intValues(sc.Args[0])
+		unknown := in.intUnknownOf(sc.Args[0]) || len(codes) == 0
+		if len(codes) > 0 {
+			for _, code := range codes {
+				if code > 0 {
+					in.addResponse(code, nil)
+				}
+			}
+			in.ginHTTPWrite()
+		}
+		if unknown {
 			in.unknownStatus = true
 			in.sawWrite = true
 			in.mustWrite = true
+			in.ginHTTPWrite()
 		}
 		return
 	}
@@ -1280,22 +1780,33 @@ func (in *inspector) handleCall(call *ast.CallExpr) {
 		} else if body != nil {
 			in.attachBody(body)
 		}
+		in.ginHTTPWrite()
 		return
 	}
 
 	// http.Error(w, msg, code)
 	if sc.Name == "Error" && (sc.PkgPath == pkgNetHTTP || sc.PkgPath == "") && len(sc.Args) >= 3 {
-		if code, ok := in.p.intValue(in.pkg, sc.Args[2]); ok {
-			msg, _ := in.p.stringValue(in.pkg, sc.Args[1])
-			in.addResponse(code, in.finishBody(&Body{
+		codes := in.intValues(sc.Args[2])
+		unknown := in.intUnknownOf(sc.Args[2]) || len(codes) == 0
+		if len(codes) > 0 {
+			msg, _ := in.stringValue(sc.Args[1])
+			body := in.finishBody(&Body{
 				ContentType: "text/plain",
 				Schema:      &Schema{Type: "string"},
 				Example:     nonempty(msg),
-			}))
-		} else {
+			})
+			for _, code := range codes {
+				if code > 0 {
+					in.addResponse(code, body)
+				}
+			}
+			in.ginHTTPWrite()
+		}
+		if unknown {
 			in.unknownStatus = true
 			in.sawWrite = true
 			in.mustWrite = true
+			in.ginHTTPWrite()
 		}
 		return
 	}
@@ -1303,17 +1814,24 @@ func (in *inspector) handleCall(call *ast.CallExpr) {
 	// http.NotFound(w, r)
 	if sc.Name == "NotFound" && (sc.PkgPath == pkgNetHTTP || sc.PkgPath == "") {
 		in.addResponse(http.StatusNotFound, &Body{ContentType: "text/plain", Schema: &Schema{Type: "string"}})
+		in.ginHTTPWrite()
 		return
 	}
 
 	// http.Redirect(w, r, url, code)
 	if sc.Name == "Redirect" && (sc.PkgPath == pkgNetHTTP || sc.PkgPath == "") && len(sc.Args) >= 4 {
-		if code, ok := in.p.intValue(in.pkg, sc.Args[3]); ok {
-			loc, _ := in.p.stringValue(in.pkg, sc.Args[2])
+		codes := in.intValues(sc.Args[3])
+		if len(codes) > 0 {
+			loc, _ := in.stringValue(sc.Args[2])
 			if loc != "" {
 				in.addHeader("Location", loc)
 			}
-			in.addResponse(code, nil)
+			for _, code := range codes {
+				if code > 0 {
+					in.addResponse(code, nil)
+				}
+			}
+			in.ginHTTPWrite()
 		}
 		return
 	}
@@ -1329,6 +1847,7 @@ func (in *inspector) handleCall(call *ast.CallExpr) {
 			if body.ContentType != "" {
 				in.addHeader("Content-Type", body.ContentType)
 			}
+			in.ginHTTPWrite()
 		}
 		for _, a := range call.Args {
 			in.walkExpr(a)
@@ -1428,6 +1947,7 @@ func (in *inspector) handleCall(call *ast.CallExpr) {
 			} else {
 				in.attachBody(body)
 			}
+			in.ginHTTPWrite()
 		}
 		return
 	}
@@ -1445,6 +1965,7 @@ func (in *inspector) handleCall(call *ast.CallExpr) {
 			} else {
 				in.attachBody(body)
 			}
+			in.ginHTTPWrite()
 		}
 		return
 	}
@@ -1468,29 +1989,75 @@ func (in *inspector) inspectCallee(call *ast.CallExpr, sc staticCall) {
 		return
 	}
 	targets := in.calleeTargets(call, sc)
-	// factory(inner)(w, r, …) — inspect the innermost user handler and any
-	// wrapper factory bodies already collected via resolveHandler.
-	if inner, ok := unparen(call.Fun).(*ast.CallExpr); ok {
-		targets = append(targets, in.p.unwrapHandlerFactories(in.pkg, inner, in.depth+1)...)
-	}
+	// Dedup by body position so a factory unwrap of the same function as a
+	// direct target is skipped. inspectResolvedBound still keys visited by
+	// inspectVisitKey (bindings included) so the same helper is re-walked
+	// with different concrete argument types.
 	seen := map[token.Pos]bool{}
 	var out methodKnow
 	hadMethod := false
 	for _, h := range targets {
-		if h.body == nil || seen[h.body.Pos()] {
+		if h.body == nil {
+			continue
+		}
+		if seen[h.body.Pos()] {
 			continue
 		}
 		seen[h.body.Pos()] = true
-		binds := in.bindStatusArgs(h, call)
-		if _, directLit := unparen(call.Fun).(*ast.FuncLit); directLit && in.statusBinds != nil {
+		bind := in.bindingsForCallee(call, h)
+		statusBinds := in.bindStatusArgs(h, call)
+		_, directLit := unparen(call.Fun).(*ast.FuncLit)
+		shared := directLit && in.statusBinds != nil
+		if shared {
 			// Share the enclosing map so captured-param invalidation is visible
 			// after the IIFE. Named helpers keep an isolated bind map.
-			for k, v := range binds {
+			for k, v := range statusBinds {
 				in.statusBinds[k] = v
 			}
-			binds = in.statusBinds
+			statusBinds = in.statusBinds
 		}
-		child := in.p.inspectResolvedIn(h, in.schemas, in.visited, in.depth+1, in.filterMethod, in.snapshotMethodKnow(), binds)
+		if statusBinds != nil {
+			if bind == nil {
+				bind = &argBindings{}
+			}
+			bind.statusBinds = statusBinds
+		}
+		var sharedBefore map[types.Object]int
+		if shared {
+			sharedBefore = cloneStatusBinds(in.statusBinds)
+		}
+		child := in.p.inspectResolvedBoundIn(h, in.schemas, in.visited, in.depth+1, in.filterMethod, bind, in.snapshotMethodKnow())
+		if shared {
+			in.dropArgIntsInvalidatedIn(sharedBefore)
+		}
+		in.mergeChild(child)
+		if in.filterMethod != "" {
+			if !hadMethod {
+				out = child.methodOut
+				hadMethod = true
+			} else {
+				out = joinMethodKnow(out, child.methodOut)
+			}
+		}
+	}
+	// factory(inner)(w, r, …) — inspect the innermost user handler and any
+	// wrapper factory bodies already collected via resolveHandler.
+	inner, ok := unparen(call.Fun).(*ast.CallExpr)
+	if !ok {
+		if hadMethod {
+			in.restoreMethodKnow(out)
+		}
+		return
+	}
+	for _, h := range in.p.unwrapHandlerFactories(in.pkg, inner, in.depth+1) {
+		if h.body == nil {
+			continue
+		}
+		if seen[h.body.Pos()] {
+			continue
+		}
+		seen[h.body.Pos()] = true
+		child := in.p.inspectResolvedIn(h, in.schemas, in.visited, in.depth+1, in.filterMethod, in.snapshotMethodKnow())
 		in.mergeChild(child)
 		if in.filterMethod != "" {
 			if !hadMethod {
@@ -1504,6 +2071,218 @@ func (in *inspector) inspectCallee(call *ast.CallExpr, sc staticCall) {
 	if hadMethod {
 		in.restoreMethodKnow(out)
 	}
+}
+
+func (in *inspector) bindingsForCallee(call *ast.CallExpr, h resolvedHandler) *argBindings {
+	if call == nil || h.fn == nil {
+		return nil
+	}
+	objs := funcParamObjects(h.pkg, h.fn)
+	if len(objs) == 0 {
+		return nil
+	}
+	args := call.Args
+	offset := in.methodExprArgOffset(call)
+	if offset > 0 && offset <= len(args) {
+		args = args[offset:]
+	}
+	b := &argBindings{
+		types:      map[types.Object]types.Type{},
+		ints:       map[types.Object]int{},
+		strs:       map[types.Object]string{},
+		bindKinds:  map[types.Object]string{},
+		intUnknown: map[types.Object]bool{},
+	}
+	n := len(objs)
+	if len(args) < n {
+		n = len(args)
+	}
+	empty := true
+	for i := 0; i < n; i++ {
+		obj := objs[i]
+		if obj == nil {
+			continue
+		}
+		arg := args[i]
+		if t := in.typeOfArg(arg); t != nil {
+			b.types[obj] = t
+			empty = false
+		}
+		if n, ok := in.intValue(arg); ok {
+			b.ints[obj] = n
+			empty = false
+		}
+		if in.intUnknownOf(arg) || (isIntType(obj.Type()) && len(in.intValues(arg)) == 0) {
+			b.intUnknown[obj] = true
+			empty = false
+		}
+		if s, ok := in.stringValue(arg); ok && s != "" {
+			b.strs[obj] = s
+			empty = false
+		}
+		if kind := in.ginBindingKind(arg); kind != "" {
+			b.bindKinds[obj] = kind
+			empty = false
+		}
+	}
+	if empty {
+		return nil
+	}
+	return b
+}
+
+func (in *inspector) applyArgBindings(b *argBindings) {
+	if b == nil {
+		return
+	}
+	for k, v := range b.types {
+		if in.argTypes == nil {
+			in.argTypes = map[types.Object]types.Type{}
+		}
+		in.argTypes[k] = v
+	}
+	for k, v := range b.ints {
+		if in.argInts == nil {
+			in.argInts = map[types.Object]int{}
+		}
+		in.argInts[k] = v
+	}
+	for k, v := range b.strs {
+		if in.argStrs == nil {
+			in.argStrs = map[types.Object]string{}
+		}
+		in.argStrs[k] = v
+	}
+	for k, v := range b.bindKinds {
+		if in.argBindKinds == nil {
+			in.argBindKinds = map[types.Object]string{}
+		}
+		in.argBindKinds[k] = v
+	}
+	for k, v := range b.intUnknown {
+		if !v {
+			continue
+		}
+		if in.intUnknown == nil {
+			in.intUnknown = map[types.Object]bool{}
+		}
+		in.intUnknown[k] = true
+	}
+}
+
+func (in *inspector) typeOfArg(expr ast.Expr) types.Type {
+	if expr == nil {
+		return nil
+	}
+	expr = unparen(expr)
+	if ident, ok := expr.(*ast.Ident); ok {
+		if t := in.boundArgType(ident); t != nil {
+			return t
+		}
+	}
+	if star, ok := expr.(*ast.StarExpr); ok {
+		if t := in.typeOfArg(star.X); t != nil {
+			if ptr, ok := types.Unalias(t).(*types.Pointer); ok {
+				return ptr.Elem()
+			}
+			return t
+		}
+	}
+	if unary, ok := expr.(*ast.UnaryExpr); ok && unary.Op == token.AND {
+		if t := in.typeOfArg(unary.X); t != nil {
+			return types.NewPointer(t)
+		}
+	}
+	return in.p.typeOf(in.pkg, expr)
+}
+
+func (in *inspector) boundArgType(ident *ast.Ident) types.Type {
+	if ident == nil || in.argTypes == nil || in.pkg == nil || in.pkg.TypesInfo == nil {
+		return nil
+	}
+	obj := in.pkg.TypesInfo.ObjectOf(ident)
+	if obj == nil {
+		return nil
+	}
+	return in.argTypes[obj]
+}
+
+func (in *inspector) intValue(expr ast.Expr) (int, bool) {
+	ns := in.intValues(expr)
+	if len(ns) == 1 {
+		return ns[0], true
+	}
+	return 0, false
+}
+
+func (in *inspector) intValues(expr ast.Expr) []int {
+	if expr == nil {
+		return nil
+	}
+	expr = unparen(expr)
+	if ident, ok := expr.(*ast.Ident); ok && in.pkg != nil && in.pkg.TypesInfo != nil {
+		if obj := in.pkg.TypesInfo.ObjectOf(ident); obj != nil {
+			if in.argIntChoices != nil {
+				if ns, ok := in.argIntChoices[obj]; ok && len(ns) > 0 {
+					return uniqueInts(ns)
+				}
+			}
+			if in.argInts != nil {
+				if n, ok := in.argInts[obj]; ok {
+					return []int{n}
+				}
+			}
+		}
+	}
+	if n, ok := in.p.intValue(in.pkg, expr); ok {
+		return []int{n}
+	}
+	return nil
+}
+
+func (in *inspector) intUnknownOf(expr ast.Expr) bool {
+	if expr == nil || in.intUnknown == nil || in.pkg == nil || in.pkg.TypesInfo == nil {
+		return false
+	}
+	ident, ok := unparen(expr).(*ast.Ident)
+	if !ok {
+		return false
+	}
+	obj := in.pkg.TypesInfo.ObjectOf(ident)
+	return obj != nil && in.intUnknown[obj]
+}
+
+func (in *inspector) intRHSUnknown(expr ast.Expr) bool {
+	if in.intUnknownOf(expr) {
+		return true
+	}
+	if len(in.intValues(expr)) > 0 {
+		return false
+	}
+	return isIntType(in.typeOfArg(expr))
+}
+
+func isIntType(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	b, ok := types.Unalias(t).Underlying().(*types.Basic)
+	return ok && b.Info()&types.IsInteger != 0
+}
+
+func (in *inspector) stringValue(expr ast.Expr) (string, bool) {
+	if expr == nil {
+		return "", false
+	}
+	expr = unparen(expr)
+	if ident, ok := expr.(*ast.Ident); ok && in.argStrs != nil && in.pkg != nil && in.pkg.TypesInfo != nil {
+		if obj := in.pkg.TypesInfo.ObjectOf(ident); obj != nil {
+			if s, ok := in.argStrs[obj]; ok {
+				return s, true
+			}
+		}
+	}
+	return in.p.stringValue(in.pkg, expr)
 }
 
 func (in *inspector) calleeTargets(call *ast.CallExpr, sc staticCall) []resolvedHandler {
@@ -1571,6 +2350,131 @@ func (in *inspector) recordAssign(stmt *ast.AssignStmt) {
 	in.recordQueryAssign(stmt)
 	in.recordMethodMutation(stmt)
 	in.recordBodyAssign(stmt)
+	in.recordArgBindingAssign(stmt)
+}
+
+func (in *inspector) recordArgBindingAssign(stmt *ast.AssignStmt) {
+	if in.pkg == nil || in.pkg.TypesInfo == nil || stmt == nil {
+		return
+	}
+	type rhsBind struct {
+		typ     types.Type
+		hasTyp  bool
+		n       int
+		hasN    bool
+		ns      []int
+		s       string
+		hasS    bool
+		kind    string
+		hasKind bool
+		unknown bool
+	}
+	n := len(stmt.Lhs)
+	vals := make([]rhsBind, n)
+	tuple := len(stmt.Rhs) == 1 && n > 1
+	for i := 0; i < n; i++ {
+		if tuple {
+			continue
+		}
+		var rhs ast.Expr
+		if len(stmt.Rhs) == 1 {
+			rhs = stmt.Rhs[0]
+		} else if i < len(stmt.Rhs) {
+			rhs = stmt.Rhs[i]
+		} else {
+			continue
+		}
+		rhs = unparen(rhs)
+		if u, ok := rhs.(*ast.UnaryExpr); ok && u.Op == token.AND {
+			rhs = unparen(u.X)
+		}
+		if t := in.typeOfArg(rhs); t != nil {
+			vals[i].typ = t
+			vals[i].hasTyp = true
+		}
+		if ns := in.intValues(rhs); len(ns) == 1 {
+			vals[i].n = ns[0]
+			vals[i].hasN = true
+		} else if len(ns) > 1 {
+			vals[i].ns = uniqueInts(ns)
+		}
+		vals[i].unknown = in.intRHSUnknown(rhs)
+		if s, ok := in.stringValue(rhs); ok && s != "" {
+			vals[i].s = s
+			vals[i].hasS = true
+		}
+		if k := in.ginBindingKind(rhs); k != "" {
+			vals[i].kind = k
+			vals[i].hasKind = true
+		}
+	}
+	for i, lhs := range stmt.Lhs {
+		ident, ok := lhs.(*ast.Ident)
+		if !ok || ident.Name == "_" {
+			continue
+		}
+		obj := in.pkg.TypesInfo.ObjectOf(ident)
+		if obj == nil {
+			continue
+		}
+		if in.argTypes != nil {
+			delete(in.argTypes, obj)
+		}
+		if in.argInts != nil {
+			delete(in.argInts, obj)
+		}
+		if in.argStrs != nil {
+			delete(in.argStrs, obj)
+		}
+		if in.argBindKinds != nil {
+			delete(in.argBindKinds, obj)
+		}
+		if in.argIntChoices != nil {
+			delete(in.argIntChoices, obj)
+		}
+		if in.intUnknown != nil {
+			delete(in.intUnknown, obj)
+		}
+		if tuple {
+			continue
+		}
+		v := vals[i]
+		if v.hasTyp {
+			if in.argTypes == nil {
+				in.argTypes = map[types.Object]types.Type{}
+			}
+			in.argTypes[obj] = v.typ
+		}
+		if v.hasN {
+			if in.argInts == nil {
+				in.argInts = map[types.Object]int{}
+			}
+			in.argInts[obj] = v.n
+		} else if len(v.ns) > 0 {
+			if in.argIntChoices == nil {
+				in.argIntChoices = map[types.Object][]int{}
+			}
+			in.argIntChoices[obj] = v.ns
+		}
+		if v.unknown {
+			if in.intUnknown == nil {
+				in.intUnknown = map[types.Object]bool{}
+			}
+			in.intUnknown[obj] = true
+		}
+		if v.hasS {
+			if in.argStrs == nil {
+				in.argStrs = map[types.Object]string{}
+			}
+			in.argStrs[obj] = v.s
+		}
+		if v.hasKind {
+			if in.argBindKinds == nil {
+				in.argBindKinds = map[types.Object]string{}
+			}
+			in.argBindKinds[obj] = v.kind
+		}
+	}
 }
 
 type queryTrackKind int
@@ -1640,6 +2544,215 @@ func (in *inspector) snapshotTrack() objTrack {
 		bodyBytes:   cloneObjBoolMap(in.bodyBytesVars),
 		statusBinds: cloneStatusBinds(in.statusBinds),
 	}
+}
+
+type argSnap struct {
+	types      map[types.Object]types.Type
+	ints       map[types.Object]int
+	strs       map[types.Object]string
+	bindKinds  map[types.Object]string
+	intChoices map[types.Object][]int
+	intUnknown map[types.Object]bool
+}
+
+func (in *inspector) snapshotArgs() argSnap {
+	return argSnap{
+		types:      cloneObjTypeMap(in.argTypes),
+		ints:       cloneObjIntMap(in.argInts),
+		strs:       cloneObjStrMap(in.argStrs),
+		bindKinds:  cloneObjStrMap(in.argBindKinds),
+		intChoices: cloneObjIntSliceMap(in.argIntChoices),
+		intUnknown: cloneObjBoolMap(in.intUnknown),
+	}
+}
+
+func (in *inspector) restoreArgs(s argSnap) {
+	in.argTypes = cloneObjTypeMap(s.types)
+	in.argInts = cloneObjIntMap(s.ints)
+	in.argStrs = cloneObjStrMap(s.strs)
+	in.argBindKinds = cloneObjStrMap(s.bindKinds)
+	in.argIntChoices = cloneObjIntSliceMap(s.intChoices)
+	in.intUnknown = cloneObjBoolMap(s.intUnknown)
+}
+
+func joinArgs(a, b argSnap) argSnap {
+	ints, choices, unknown := joinIntBinds(a.ints, a.intChoices, a.intUnknown, b.ints, b.intChoices, b.intUnknown)
+	return argSnap{
+		types:      joinObjTypeMap(a.types, b.types),
+		ints:       ints,
+		strs:       joinObjStrMap(a.strs, b.strs),
+		bindKinds:  joinObjStrMap(a.bindKinds, b.bindKinds),
+		intChoices: choices,
+		intUnknown: unknown,
+	}
+}
+
+func cloneObjTypeMap(m map[types.Object]types.Type) map[types.Object]types.Type {
+	if m == nil {
+		return nil
+	}
+	out := make(map[types.Object]types.Type, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
+}
+
+func cloneObjIntMap(m map[types.Object]int) map[types.Object]int {
+	if m == nil {
+		return nil
+	}
+	out := make(map[types.Object]int, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
+}
+
+func cloneObjStrMap(m map[types.Object]string) map[types.Object]string {
+	if m == nil {
+		return nil
+	}
+	out := make(map[types.Object]string, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
+}
+
+func cloneObjIntSliceMap(m map[types.Object][]int) map[types.Object][]int {
+	if m == nil {
+		return nil
+	}
+	out := make(map[types.Object][]int, len(m))
+	for k, v := range m {
+		out[k] = append([]int(nil), v...)
+	}
+	return out
+}
+
+func joinObjTypeMap(a, b map[types.Object]types.Type) map[types.Object]types.Type {
+	if a == nil || b == nil {
+		return nil
+	}
+	var out map[types.Object]types.Type
+	for k, va := range a {
+		vb, ok := b[k]
+		if !ok || va == nil || vb == nil || !types.Identical(va, vb) {
+			continue
+		}
+		if out == nil {
+			out = map[types.Object]types.Type{}
+		}
+		out[k] = va
+	}
+	return out
+}
+
+func joinObjStrMap(a, b map[types.Object]string) map[types.Object]string {
+	if a == nil || b == nil {
+		return nil
+	}
+	var out map[types.Object]string
+	for k, va := range a {
+		vb, ok := b[k]
+		if !ok || va != vb {
+			continue
+		}
+		if out == nil {
+			out = map[types.Object]string{}
+		}
+		out[k] = va
+	}
+	return out
+}
+
+func bindIntSet(single map[types.Object]int, multi map[types.Object][]int, obj types.Object) []int {
+	if multi != nil {
+		if ns, ok := multi[obj]; ok && len(ns) > 0 {
+			return ns
+		}
+	}
+	if single != nil {
+		if n, ok := single[obj]; ok {
+			return []int{n}
+		}
+	}
+	return nil
+}
+
+func joinIntBinds(ai map[types.Object]int, ac map[types.Object][]int, au map[types.Object]bool, bi map[types.Object]int, bc map[types.Object][]int, bu map[types.Object]bool) (map[types.Object]int, map[types.Object][]int, map[types.Object]bool) {
+	objs := map[types.Object]bool{}
+	for k := range ai {
+		objs[k] = true
+	}
+	for k := range ac {
+		objs[k] = true
+	}
+	for k := range au {
+		if au[k] {
+			objs[k] = true
+		}
+	}
+	for k := range bi {
+		objs[k] = true
+	}
+	for k := range bc {
+		objs[k] = true
+	}
+	for k := range bu {
+		if bu[k] {
+			objs[k] = true
+		}
+	}
+	var ints map[types.Object]int
+	var choices map[types.Object][]int
+	var unknown map[types.Object]bool
+	for obj := range objs {
+		as := bindIntSet(ai, ac, obj)
+		bs := bindIntSet(bi, bc, obj)
+		merged := uniqueInts(append(append([]int(nil), as...), bs...))
+		unk := (au != nil && au[obj]) || (bu != nil && bu[obj])
+		// A reachable join arm with no known integer means the value may be
+		// something we could not resolve. Keep known choices from the other arm.
+		if (len(as) > 0 && len(bs) == 0) || (len(bs) > 0 && len(as) == 0) {
+			unk = true
+		}
+		if len(merged) == 1 {
+			if ints == nil {
+				ints = map[types.Object]int{}
+			}
+			ints[obj] = merged[0]
+		} else if len(merged) > 1 {
+			if choices == nil {
+				choices = map[types.Object][]int{}
+			}
+			choices[obj] = merged
+		}
+		if unk {
+			if unknown == nil {
+				unknown = map[types.Object]bool{}
+			}
+			unknown[obj] = true
+		}
+	}
+	return ints, choices, unknown
+}
+
+func uniqueInts(in []int) []int {
+	if len(in) == 0 {
+		return nil
+	}
+	seen := make(map[int]bool, len(in))
+	var out []int
+	for _, n := range in {
+		if seen[n] {
+			continue
+		}
+		seen[n] = true
+		out = append(out, n)
+	}
+	return out
 }
 
 func (in *inspector) restoreTrack(t objTrack) {
