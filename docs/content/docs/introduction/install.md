@@ -21,6 +21,8 @@ The listed v0.3.7 archives are older pre-release builds of the previous CLI. `go
 
 Download the [v0.3.7 archive](https://endpointelf-releases.nyc3.cdn.digitaloceanspaces.com/dl/EndpointElf_darwin_arm64_v0.3.7.zip) and unzip.
 
+This legacy archive does not support the `update -o` form used in "Running EndpointElf" below and in the CLI Reference. Install with `go install` (above) to follow those commands.
+
 ```
 wget https://endpointelf-releases.nyc3.cdn.digitaloceanspaces.com/dl/EndpointElf_darwin_arm64_v0.3.7.zip
 ```
@@ -34,6 +36,8 @@ unzip EndpointElf_darwin_arm64_v0.3.7.zip
 ### Download
 
 Download the [v0.3.7 archive](https://endpointelf-releases.nyc3.cdn.digitaloceanspaces.com/dl/EndpointElf_darwin_amd64_v0.3.7.zip) and unzip.
+
+This legacy archive does not support the `update -o` form used in "Running EndpointElf" below and in the CLI Reference. Install with `go install` (above) to follow those commands.
 
 ```
 wget https://endpointelf-releases.nyc3.cdn.digitaloceanspaces.com/dl/EndpointElf_darwin_amd64_v0.3.7.zip
@@ -49,6 +53,8 @@ unzip EndpointElf_darwin_amd64_v0.3.7.zip
 
 Download the [v0.3.7 archive](https://endpointelf-releases.nyc3.cdn.digitaloceanspaces.com/dl/EndpointElf_linux_amd64_v0.3.7.zip) and unzip.
 
+This legacy archive does not support the `update -o` form used in "Running EndpointElf" below and in the CLI Reference. Install with `go install` (above) to follow those commands.
+
 ```
 wget https://endpointelf-releases.nyc3.cdn.digitaloceanspaces.com/dl/EndpointElf_linux_amd64_v0.3.7.zip
 ```
@@ -62,6 +68,8 @@ unzip EndpointElf_linux_amd64_v0.3.7.zip
 ### Download
 
 Download the [v0.3.7 archive](https://endpointelf-releases.nyc3.cdn.digitaloceanspaces.com/dl/EndpointElf_windows_amd64_v0.3.7.zip) and unzip.
+
+This legacy archive does not support the `update -o` form used in "Running EndpointElf" below and in the CLI Reference. Install with `go install` (above) to follow those commands.
 
 ```
 wget https://endpointelf-releases.nyc3.cdn.digitaloceanspaces.com/dl/EndpointElf_windows_amd64_v0.3.7.zip
@@ -79,6 +87,13 @@ unzip EndpointElf_windows_amd64_v0.3.7.zip
 
 Once you have EndpointElf on your system you can generate an OpenAPI document from Go code.
 Run EndpointElf on a directory with HTTP routes.
+
+The example lives in the EndpointElf repository. Clone it so the path exists:
+
+```
+git clone https://github.com/EndpointElf/EndpointElf.git
+cd EndpointElf
+```
 
 ```
 endpointelf update -o api.yaml ./docs/examples/gorilla/basic

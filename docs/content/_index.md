@@ -14,7 +14,7 @@ keeping your docs in sync with your implementation.
 EndpointElf **does not require additional configuration** to extract routes. We believe that source code is the source
 of truth for what software does and docs are an artifact of source code, so when the code changes the docs should follow.
 
-EndpointElf analyzes source code offline with AST parsing and type information (`go/packages`, `go/types`). No source code leaves your machine. Opt-in AI handoffs are planned but not available today.
+EndpointElf analyzes source code locally on your machine with AST parsing and type information (`go/packages`, `go/types`). Dependency resolution may use the network (the Go toolchain can download modules that are missing from the module cache). No source code leaves your machine. Opt-in AI handoffs are planned but not available today.
 
 <--->
 

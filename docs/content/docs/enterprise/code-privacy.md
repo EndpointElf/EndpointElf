@@ -4,7 +4,7 @@ weight: 10
 
 ## Code Privacy
 
-EndpointElf is currently 100% offline and AST-only. Analysis runs locally with `go/packages` and `go/types`, and no source code is sent anywhere.
+EndpointElf is currently AST-only. Analysis runs locally on your machine with `go/packages` and `go/types`, and no source code is sent anywhere. Dependency resolution may use the network (the Go toolchain can download modules that are missing from the module cache).
 
 Opt-in AI handoffs are planned ([issue #8](https://github.com/EndpointElf/EndpointElf/issues/8) and [issue #9](https://github.com/EndpointElf/EndpointElf/issues/9)) and are not part of the current CLI.
 

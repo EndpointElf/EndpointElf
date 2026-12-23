@@ -49,9 +49,9 @@ coding style it may be harder for EndpointElf to find routes.
    **Cause**: EndpointElf skips some directories by default while walking source: `e2e/`, `test/`, `tests/`, `testing/`, `testutil/`, `testutils/`, `testhelper/`, `testhelpers/`, `examples/`, and `example/`, plus `vendor/` and hidden or underscore-prefixed directories. Packages named `testutil`, `testutils`, `testhelper`, `testhelpers`, or `testing`, `*_test` packages, and packages imported only by `_test.go` files are also skipped.
 
    **Solution**:
-   - **Re-include skipped directories**: Set `includePaths` in the config file to re-include directories skipped by the default rules.
+   - **Re-include skipped directories**: Set `includePaths` in the config file to re-include directories skipped by EndpointElf's default skip rules (such as `e2e/`, `examples/`, `testutil/`). `includePaths` cannot restore hidden or underscore-prefixed directories, which Go package discovery leaves out when scanning a parent directory.
    - **Skip additional paths**: Set `excludePaths` to skip prefixes or globs relative to the analyzed directory.
-   - **Pass the directory on the command line**: Directories passed explicitly on the command line are always analyzed, even if default skip rules or `excludePaths` would skip them.
+   - **Pass the directory on the command line**: Directories passed explicitly are analyzed even if default skip rules or `excludePaths` would skip them (for example `./examples`), except hidden or underscore-prefixed directories, which fail with "no Go packages found" even when passed explicitly.
    - **See configuration**: Details are in the [configuration](/docs/usage/configuration/) page.
    - **Open an Issue**: Report the issue (with sample code) to [EndpointElf's development team](https://github.com/EndpointElf/EndpointElf/issues).
 

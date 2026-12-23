@@ -18,6 +18,6 @@ ADDITIONS
 
 ### Earlier pre-rewrite builds
 
-Earlier pre-rewrite beta builds (v0.3.x) existed before the project was re-imported under GNU GPL v3 on 2026-12-18. Those builds are not the current CLI. The current CLI is offline and AST-only. Development of the offline AST CLI resumed 2026-12-18.
+Earlier pre-rewrite beta builds (v0.3.x) existed before the project was re-imported under GNU GPL v3 on 2026-12-18. Those builds are not the current CLI. The current CLI analyzes source locally on your machine with AST parsing; dependency resolution may use the network (the Go toolchain can download modules that are missing from the module cache). Development of the offline AST CLI resumed 2026-12-18.
 
 We are actively developing EndpointElf. If you'd like to help test, reach out to [`support@endpointelf.com`](mailto:support@endpointelf.com).
