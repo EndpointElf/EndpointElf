@@ -1,6 +1,7 @@
 package extract
 
 import (
+	"fmt"
 	"go/types"
 	"strings"
 	"unicode"
@@ -8,10 +9,17 @@ import (
 )
 
 func (p *Program) schemaOf(t types.Type, schemas map[string]*Schema) *Schema {
-	return p.schemaOfVisited(t, schemas, make(map[string]bool))
+	return p.schemaOfTag(t, schemas, "json")
 }
 
-func (p *Program) schemaOfVisited(t types.Type, schemas map[string]*Schema, visiting map[string]bool) *Schema {
+func (p *Program) schemaOfTag(t types.Type, schemas map[string]*Schema, tagKey string) *Schema {
+	if tagKey == "" {
+		tagKey = "json"
+	}
+	return p.schemaOfVisited(t, schemas, make(map[string]bool), tagKey)
+}
+
+func (p *Program) schemaOfVisited(t types.Type, schemas map[string]*Schema, visiting map[string]bool, tagKey string) *Schema {
 	if t == nil {
 		return &Schema{Type: "object"}
 	}
@@ -19,7 +27,7 @@ func (p *Program) schemaOfVisited(t types.Type, schemas map[string]*Schema, visi
 
 	switch t := t.(type) {
 	case *types.Pointer:
-		s := p.schemaOfVisited(t.Elem(), schemas, visiting)
+		s := p.schemaOfVisited(t.Elem(), schemas, visiting, tagKey)
 		if s != nil {
 			cp := *s
 			cp.Nullable = true
@@ -30,14 +38,14 @@ func (p *Program) schemaOfVisited(t types.Type, schemas map[string]*Schema, visi
 		if b, ok := t.Elem().(*types.Basic); ok && b.Kind() == types.Byte {
 			return &Schema{Type: "string", Format: "byte"}
 		}
-		return &Schema{Type: "array", Items: p.schemaOfVisited(t.Elem(), schemas, visiting)}
+		return &Schema{Type: "array", Items: p.schemaOfVisited(t.Elem(), schemas, visiting, tagKey)}
 	case *types.Array:
 		if b, ok := t.Elem().(*types.Basic); ok && b.Kind() == types.Byte {
 			return &Schema{Type: "string", Format: "byte"}
 		}
-		return &Schema{Type: "array", Items: p.schemaOfVisited(t.Elem(), schemas, visiting)}
+		return &Schema{Type: "array", Items: p.schemaOfVisited(t.Elem(), schemas, visiting, tagKey)}
 	case *types.Map:
-		return &Schema{Type: "object", Additional: p.schemaOfVisited(t.Elem(), schemas, visiting)}
+		return &Schema{Type: "object", Additional: p.schemaOfVisited(t.Elem(), schemas, visiting, tagKey)}
 	case *types.Basic:
 		return schemaFromBasic(t)
 	case *types.Interface:
@@ -46,11 +54,11 @@ func (p *Program) schemaOfVisited(t types.Type, schemas map[string]*Schema, visi
 		}
 		return &Schema{Type: "object"}
 	case *types.Named:
-		return p.schemaNamed(t, schemas, visiting)
+		return p.schemaNamed(t, schemas, visiting, tagKey)
 	case *types.Struct:
-		return p.schemaStruct(t, "", schemas, visiting)
+		return p.schemaStruct(t, "", schemas, visiting, tagKey)
 	case *types.Alias:
-		return p.schemaOfVisited(t.Rhs(), schemas, visiting)
+		return p.schemaOfVisited(t.Rhs(), schemas, visiting, tagKey)
 	case *types.TypeParam:
 		return &Schema{Type: "object"}
 	case *types.Chan, *types.Signature, *types.Tuple:
@@ -59,9 +67,9 @@ func (p *Program) schemaOfVisited(t types.Type, schemas map[string]*Schema, visi
 	return &Schema{Type: "object"}
 }
 
-func (p *Program) schemaNamed(named *types.Named, schemas map[string]*Schema, visiting map[string]bool) *Schema {
+func (p *Program) schemaNamed(named *types.Named, schemas map[string]*Schema, visiting map[string]bool, tagKey string) *Schema {
 	if named.Obj() == nil {
-		return p.schemaOfVisited(named.Underlying(), schemas, visiting)
+		return p.schemaOfVisited(named.Underlying(), schemas, visiting, tagKey)
 	}
 	pkgPath := ""
 	if named.Obj().Pkg() != nil {
@@ -81,7 +89,23 @@ func (p *Program) schemaNamed(named *types.Named, schemas map[string]*Schema, vi
 		s.Name = name
 		return s
 	case *types.Slice, *types.Array, *types.Map, *types.Pointer:
-		return p.schemaOfVisited(u, schemas, visiting)
+		return p.schemaOfVisited(u, schemas, visiting, tagKey)
+	}
+
+	// Form/xml field names can differ from json; keep those representations
+	// out of the JSON component set so correcting one cannot change the other.
+	if tagKey != "" && tagKey != "json" {
+		visitKey := key + "#" + tagKey
+		if visiting[visitKey] {
+			return &Schema{Type: "object"}
+		}
+		visiting[visitKey] = true
+		s := p.schemaOfVisited(named.Underlying(), schemas, visiting, tagKey)
+		delete(visiting, visitKey)
+		if s == nil {
+			return &Schema{Type: "object"}
+		}
+		return s
 	}
 
 	if p.schemaKeys == nil {
@@ -103,7 +127,7 @@ func (p *Program) schemaNamed(named *types.Named, schemas map[string]*Schema, vi
 	// Placeholder so recursive fields can ref this type.
 	schemas[comp] = &Schema{Name: comp, Type: "object"}
 
-	s := p.schemaOfVisited(named.Underlying(), schemas, visiting)
+	s := p.schemaOfVisited(named.Underlying(), schemas, visiting, tagKey)
 	if s == nil {
 		s = &Schema{Type: "object"}
 	}
@@ -123,7 +147,15 @@ func (p *Program) namedDoc(named *types.Named) string {
 	return ""
 }
 
-func (p *Program) schemaStruct(st *types.Struct, name string, schemas map[string]*Schema, visiting map[string]bool) *Schema {
+func (p *Program) schemaStruct(st *types.Struct, name string, schemas map[string]*Schema, visiting map[string]bool, tagKey string) *Schema {
+	if tagKey != "" && tagKey != "json" {
+		structKey := tagKey + "\x00struct:" + fmt.Sprintf("%p", st)
+		if visiting[structKey] {
+			return &Schema{Type: "object"}
+		}
+		visiting[structKey] = true
+		defer delete(visiting, structKey)
+	}
 	s := &Schema{Name: name, Type: "object"}
 	var required []string
 	for i := 0; i < st.NumFields(); i++ {
@@ -135,12 +167,12 @@ func (p *Program) schemaStruct(st *types.Struct, name string, schemas map[string
 			continue
 		}
 		tag := st.Tag(i)
-		jsonName, opts := parseFieldTag(tag, field.Name(), "json")
-		if jsonName == "-" {
+		jsonName, opts, skip := fieldNameForSchemaTag(tag, field.Name(), tagKey)
+		if skip || jsonName == "-" {
 			continue
 		}
 		if field.Embedded() && jsonName == field.Name() && isStructLike(field.Type()) {
-			emb := p.schemaOfVisited(deref(field.Type()), schemas, visiting)
+			emb := p.schemaOfVisited(deref(field.Type()), schemas, visiting, tagKey)
 			if emb != nil && emb.Ref != "" {
 				if ref, ok := schemas[emb.Ref]; ok {
 					emb = ref
@@ -152,7 +184,7 @@ func (p *Program) schemaStruct(st *types.Struct, name string, schemas map[string
 				continue
 			}
 		}
-		fs := p.schemaOfVisited(field.Type(), schemas, visiting)
+		fs := p.schemaOfVisited(field.Type(), schemas, visiting, tagKey)
 		if fs == nil {
 			continue
 		}
@@ -163,6 +195,32 @@ func (p *Program) schemaStruct(st *types.Struct, name string, schemas map[string
 	}
 	s.Required = unique(required)
 	return s
+}
+
+func fieldNameForSchemaTag(tag, fieldName, tagKey string) (string, jsonOpts, bool) {
+	// encoding/xml and gin form binding use only their own tag (or the Go
+	// field name). Do not fall back to json, which parseFieldTag would do.
+	if tagKey == "form" || tagKey == "xml" {
+		name, opts, ok := lookupStructTag(tag, tagKey)
+		if ok {
+			if name == "-" {
+				return "", opts, true
+			}
+			if name == "" {
+				return fieldName, opts, false
+			}
+			return name, opts, false
+		}
+		return fieldName, jsonOpts{}, false
+	}
+	if tagKey == "" {
+		tagKey = "json"
+	}
+	name, opts := parseFieldTag(tag, fieldName, tagKey)
+	if name == "-" {
+		return "", opts, true
+	}
+	return name, opts, false
 }
 
 func isStructLike(t types.Type) bool {

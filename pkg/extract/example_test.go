@@ -24,6 +24,31 @@ func TestParseFieldTag(t *testing.T) {
 	require.Equal(t, "-", name)
 }
 
+func TestFieldNameForSchemaTagXML(t *testing.T) {
+	t.Parallel()
+	name, opts, skip := fieldNameForSchemaTag(`json:"json_name"`, "Name", "xml")
+	require.Equal(t, "Name", name)
+	require.False(t, opts.omitempty)
+	require.False(t, skip)
+
+	name, opts, skip = fieldNameForSchemaTag(`json:"json_name,omitempty" xml:"xml_title,omitempty"`, "Name", "xml")
+	require.Equal(t, "xml_title", name)
+	require.True(t, opts.omitempty)
+	require.False(t, skip)
+
+	name, opts, skip = fieldNameForSchemaTag(`xml:",omitempty"`, "Note", "xml")
+	require.Equal(t, "Note", name)
+	require.True(t, opts.omitempty)
+	require.False(t, skip)
+
+	_, _, skip = fieldNameForSchemaTag(`xml:"-"`, "Secret", "xml")
+	require.True(t, skip)
+
+	name, _, skip = fieldNameForSchemaTag(`json:"json_name"`, "Name", "json")
+	require.Equal(t, "json_name", name)
+	require.False(t, skip)
+}
+
 func TestExampleMatchesDropsPartialObjects(t *testing.T) {
 	t.Parallel()
 	book := &Schema{

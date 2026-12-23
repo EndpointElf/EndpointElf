@@ -1205,6 +1205,7 @@ func TestExtract_GinBindings(t *testing.T) {
 	require.Equal(t, "application/octet-stream", dataOK.Body.ContentType)
 
 	require.True(t, hasStatus(got["GET /abort-status"], http.StatusTeapot))
+	require.False(t, hasStatus(got["GET /abort-status"], http.StatusOK), "AbortWithStatus-only must not gain implicit 200")
 	require.True(t, hasStatus(got["GET /abort-json"], http.StatusConflict))
 
 	q := got["GET /query"]
@@ -1219,6 +1220,274 @@ func TestExtract_GinBindings(t *testing.T) {
 	require.True(t, hasStatus(got["GET /helper/{id}"], http.StatusOK))
 	require.True(t, hasParam(got["GET /alias/{id}"], extract.InPath, "id"))
 	require.True(t, hasParam(got["GET /struct/{id}"], extract.InPath, "id"))
+	assertRouteOrder(t, spec)
+}
+
+func TestExtract_GinIssue37(t *testing.T) {
+	spec := mustExtract(t, "gin/issue37", extract.Options{Engine: "gin"})
+	got := indexRoutes(spec)
+
+	create := got["POST /application"]
+	require.NotNil(t, create.RequestBody, "bind() helper must yield a requestBody")
+	require.Equal(t, "application/json", create.RequestBody.ContentType)
+	require.NotNil(t, create.RequestBody.Schema)
+	require.Equal(t, "CreateAppRequest", create.RequestBody.Schema.Ref)
+	require.Contains(t, spec.Schemas, "CreateAppRequest")
+	require.True(t, hasStatus(create, http.StatusBadRequest), "MustBindWith aborts with 400")
+	require.True(t, hasStatus(create, http.StatusOK))
+
+	del := got["DELETE /application/{id}"]
+	require.True(t, hasParam(del, extract.InPath, "id"))
+	require.True(t, hasStatus(del, http.StatusNotFound), "AbortWithError(404) from handler")
+	require.True(t, hasStatus(del, 400), "AbortWithError(400) from withID helper")
+	require.True(t, hasStatus(del, http.StatusOK), "success path writes nothing; Gin replies 200")
+	notFound := responseByStatus(del, http.StatusNotFound)
+	require.NotNil(t, notFound)
+	require.Nil(t, notFound.Body, "AbortWithError records the status without a body")
+
+	mustJSON := got["POST /must-json"]
+	require.NotNil(t, mustJSON.RequestBody)
+	require.Equal(t, "application/json", mustJSON.RequestBody.ContentType)
+	require.Equal(t, "CreateAppRequest", mustJSON.RequestBody.Schema.Ref)
+	require.True(t, hasStatus(mustJSON, http.StatusBadRequest))
+	require.True(t, hasStatus(mustJSON, http.StatusCreated))
+
+	shouldJSON := got["POST /should-json"]
+	require.NotNil(t, shouldJSON.RequestBody)
+	require.Equal(t, "application/json", shouldJSON.RequestBody.ContentType)
+	require.True(t, hasStatus(shouldJSON, http.StatusOK))
+	require.False(t, hasStatus(shouldJSON, http.StatusBadRequest), "ShouldBindWith does not abort")
+
+	mustForm := got["POST /must-form"]
+	require.NotNil(t, mustForm.RequestBody)
+	require.Equal(t, "application/x-www-form-urlencoded", mustForm.RequestBody.ContentType)
+	require.True(t, hasStatus(mustForm, http.StatusBadRequest))
+
+	for _, key := range []string{"GET /must-query", "GET /should-query", "GET /bind-query", "GET /query-shortcut"} {
+		r := got[key]
+		require.Nil(t, r.RequestBody, "%s Query binding is not a request body", key)
+		require.True(t, hasParam(r, extract.InQuery, "limit"), key)
+		require.True(t, hasParam(r, extract.InQuery, "since"), key)
+	}
+	require.True(t, hasStatus(got["GET /must-query"], http.StatusBadRequest))
+	require.True(t, hasStatus(got["GET /bind-query"], http.StatusBadRequest))
+	require.False(t, hasStatus(got["GET /should-query"], http.StatusBadRequest))
+
+	hdr := got["GET /headers"]
+	require.True(t, hasParam(hdr, extract.InHeader, "X-Token"))
+	require.Nil(t, hdr.RequestBody)
+
+	uri := got["GET /uri/{id}"]
+	require.True(t, hasParam(uri, extract.InPath, "id"))
+	require.True(t, paramRequired(uri, extract.InPath, "id"))
+	require.True(t, hasStatus(uri, http.StatusBadRequest), "BindUri aborts with 400")
+
+	bindWith := got["POST /bind-with"]
+	require.NotNil(t, bindWith.RequestBody)
+	require.Equal(t, "application/json", bindWith.RequestBody.ContentType)
+	require.True(t, hasStatus(bindWith, http.StatusBadRequest))
+
+	abort := got["GET /abort-error"]
+	require.True(t, hasStatus(abort, http.StatusNotFound))
+	require.False(t, hasStatus(abort, http.StatusOK), "abort-only handler must not gain implicit 200")
+	require.Nil(t, responseByStatus(abort, http.StatusNotFound).Body)
+
+	pw := got["POST /password"]
+	require.NotNil(t, pw.RequestBody)
+	require.True(t, hasStatus(pw, http.StatusOK), "ChangePassword-style success writes nothing")
+	require.True(t, hasStatus(pw, http.StatusBadRequest))
+	require.True(t, hasStatus(pw, http.StatusInternalServerError))
+
+	ptr := got["POST /ptr-bind"]
+	require.NotNil(t, ptr.RequestBody)
+	require.Equal(t, "application/json", ptr.RequestBody.ContentType)
+	require.Equal(t, "CreateAppRequest", ptr.RequestBody.Schema.Ref)
+
+	star := got["POST /star-bind"]
+	require.NotNil(t, star.RequestBody)
+	require.Equal(t, "application/json", star.RequestBody.ContentType)
+	require.Equal(t, "CreateAppRequest", star.RequestBody.Schema.Ref)
+
+	leakA := got["POST /leak-a"]
+	require.NotNil(t, leakA.RequestBody)
+	require.Equal(t, "CreateAppRequest", leakA.RequestBody.Schema.Ref)
+	leakB := got["POST /leak-b"]
+	require.NotNil(t, leakB.RequestBody)
+	require.Equal(t, "NoteReq", leakB.RequestBody.Schema.Ref)
+	require.NotEqual(t, leakA.RequestBody.Schema.Ref, leakB.RequestBody.Schema.Ref)
+
+	helper := got["GET /abort-helper"]
+	require.True(t, hasStatus(helper, http.StatusBadRequest), "successOrAbort(ctx, 400, ...)")
+	require.True(t, hasStatus(helper, http.StatusInternalServerError), "successOrAbort(ctx, 500, ...)")
+	require.True(t, hasStatus(helper, http.StatusOK))
+
+	pure := got["GET /abort-pure"]
+	require.True(t, hasStatus(pure, http.StatusConflict))
+	conflict := responseByStatus(pure, http.StatusConflict)
+	require.NotNil(t, conflict.Body)
+	require.Equal(t, "application/json", conflict.Body.ContentType)
+
+	xml := got["POST /bind-xml"]
+	require.NotNil(t, xml.RequestBody)
+	require.Equal(t, "application/xml", xml.RequestBody.ContentType)
+	require.True(t, hasStatus(xml, http.StatusBadRequest))
+
+	yaml := got["POST /should-yaml"]
+	require.NotNil(t, yaml.RequestBody)
+	require.Equal(t, "application/yaml", yaml.RequestBody.ContentType)
+	require.False(t, hasStatus(yaml, http.StatusBadRequest))
+
+	assertRouteOrder(t, spec)
+}
+
+func TestExtract_GinIssue37Review(t *testing.T) {
+	start := time.Now()
+	spec := mustExtract(t, "gin/issue37review", extract.Options{Engine: "gin"})
+	require.Less(t, time.Since(start), 10*time.Second, "alias cycles and recursive embeds must terminate")
+	got := indexRoutes(spec)
+
+	query := got["GET /query-json-tag"]
+	require.True(t, hasExactParam(query, extract.InQuery, "Name"), "query binding uses the Go field name when form tag is absent")
+	require.False(t, hasExactParam(query, extract.InQuery, "name"), "query binding must not fall back to the json tag")
+
+	form := got["POST /must-form-title"]
+	require.NotNil(t, form.RequestBody)
+	require.Equal(t, "application/x-www-form-urlencoded", form.RequestBody.ContentType)
+	formSch := bodySchema(spec, form.RequestBody)
+	require.NotNil(t, formSch)
+	require.True(t, hasProp(formSch, "title"), "form-encoded body uses the form tag")
+	require.False(t, hasProp(formSch, "Title"))
+
+	dualJSON := got["POST /dual-json"]
+	require.NotNil(t, dualJSON.RequestBody)
+	require.Equal(t, "application/json", dualJSON.RequestBody.ContentType)
+	jsonSch := bodySchema(spec, dualJSON.RequestBody)
+	require.NotNil(t, jsonSch)
+	require.True(t, hasProp(jsonSch, "json_name"))
+	require.False(t, hasProp(jsonSch, "form_name"))
+
+	dualForm := got["POST /dual-form"]
+	require.NotNil(t, dualForm.RequestBody)
+	require.Equal(t, "application/x-www-form-urlencoded", dualForm.RequestBody.ContentType)
+	dualFormSch := bodySchema(spec, dualForm.RequestBody)
+	require.NotNil(t, dualFormSch)
+	require.True(t, hasProp(dualFormSch, "form_name"))
+	require.False(t, hasProp(dualFormSch, "json_name"))
+	if dualJSON.RequestBody.Schema != nil && dualForm.RequestBody.Schema != nil {
+		require.NotEqual(t, dualJSON.RequestBody.Schema.Ref, dualForm.RequestBody.Schema.Ref,
+			"JSON and form representations of the same Go type must stay distinct")
+	}
+
+	require.Contains(t, got, "POST /bind-cycle")
+
+	local := got["POST /local-json-name"]
+	if local.RequestBody != nil {
+		require.NotEqual(t, "application/json", local.RequestBody.ContentType,
+			"a local object named JSON must not be treated as binding.JSON")
+		require.Equal(t, "application/xml", local.RequestBody.ContentType)
+	}
+
+	ignored := got["GET /ignored-embed"]
+	require.True(t, hasParam(ignored, extract.InQuery, "limit"))
+	require.Contains(t, got, "GET /recurse-embed")
+	require.True(t, hasParam(got["GET /recurse-embed"], extract.InQuery, "limit"))
+
+	repeat := got["GET /repeat-helper"]
+	require.True(t, hasStatus(repeat, http.StatusNotFound))
+	require.False(t, hasStatus(repeat, http.StatusOK), "repeated helper abort must keep the write and not gain implicit 200")
+
+	sw := got["GET /switch-abort"]
+	require.True(t, hasStatus(sw, http.StatusNotFound))
+	require.True(t, hasStatus(sw, http.StatusOK), "switch case that may not run keeps implicit 200")
+
+	tagless := got["GET /tagless-switch-abort"]
+	require.True(t, hasStatus(tagless, http.StatusNotFound))
+	require.True(t, hasStatus(tagless, http.StatusOK), "tagless switch case that may not run keeps implicit 200")
+
+	taglessDef := got["GET /tagless-switch-default"]
+	require.True(t, hasStatus(taglessDef, http.StatusNotFound))
+	require.True(t, hasStatus(taglessDef, http.StatusInternalServerError), "tagless switch default is a reachable write")
+	require.False(t, hasStatus(taglessDef, http.StatusOK), "tagless switch with default always writes")
+
+	rg := got["GET /range-abort"]
+	require.True(t, hasStatus(rg, http.StatusNotFound))
+	require.True(t, hasStatus(rg, http.StatusOK), "range that may be empty keeps implicit 200")
+
+	loop := got["GET /for-abort"]
+	require.True(t, hasStatus(loop, http.StatusNotFound))
+	require.True(t, hasStatus(loop, http.StatusOK), "conditional for that may not run keeps implicit 200")
+
+	httpErr := got["GET /http-error"]
+	require.True(t, hasStatus(httpErr, http.StatusInternalServerError))
+	require.False(t, hasStatus(httpErr, http.StatusOK), "http.Error in a Gin handler is a write")
+
+	cb := got["GET /maybe-callback"]
+	require.True(t, hasStatus(cb, http.StatusNotFound))
+	require.True(t, hasStatus(cb, http.StatusOK), "conditional callback argument is not an unconditional write")
+
+	helperBody := got["POST /helper-body-order"]
+	require.NotNil(t, helperBody.RequestBody)
+	require.Equal(t, "application/json", helperBody.RequestBody.ContentType, "JSON preference applies across helper merges")
+
+	reassign := got["GET /reassign-code"]
+	require.True(t, hasStatus(reassign, http.StatusInternalServerError), "helper reassignment of a bound code is 500")
+	require.False(t, hasStatus(reassign, http.StatusNotFound), "stale call-site 404 must not survive reassignment")
+
+	swap := got["GET /swap-code"]
+	require.True(t, hasStatus(swap, http.StatusInternalServerError), "simultaneous assignment a, b = b, a updates the binding")
+	require.False(t, hasStatus(swap, http.StatusNotFound))
+
+	branch := got["GET /branch-rebind"]
+	require.True(t, hasStatus(branch, http.StatusBadRequest), "false path keeps a=400")
+	require.True(t, hasStatus(branch, http.StatusInternalServerError), "true path rebinds a=500")
+
+	branchUnk := got["GET /branch-rebind-unknown"]
+	require.True(t, hasStatus(branchUnk, http.StatusBadRequest), "false path keeps a=400 when the true path is unresolved")
+	require.False(t, hasStatus(branchUnk, http.StatusOK), "AbortWithStatus is a write even when one branch is unresolved")
+
+	formRec := got["POST /form-recursive"]
+	require.NotNil(t, formRec.RequestBody)
+	require.Equal(t, "application/x-www-form-urlencoded", formRec.RequestBody.ContentType)
+	formRecSch := bodySchema(spec, formRec.RequestBody)
+	require.NotNil(t, formRecSch)
+	require.True(t, hasProp(formRecSch, "name"))
+	require.True(t, hasProp(formRecSch, "child"))
+	require.True(t, hasProp(formRecSch, "kids"))
+
+	formAnon := got["POST /form-anon-recursive"]
+	require.NotNil(t, formAnon.RequestBody)
+	formAnonSch := bodySchema(spec, formAnon.RequestBody)
+	require.NotNil(t, formAnonSch)
+	require.True(t, hasProp(formAnonSch, "title"))
+	require.True(t, hasProp(formAnonSch, "Nested") || hasProp(formAnonSch, "nested"))
+
+	formInline := got["POST /form-anon-inline"]
+	require.NotNil(t, formInline.RequestBody)
+	formInlineSch := bodySchema(spec, formInline.RequestBody)
+	require.NotNil(t, formInlineSch)
+	require.True(t, hasProp(formInlineSch, "title"))
+	require.True(t, hasProp(formInlineSch, "child"))
+
+	xmlRec := got["POST /xml-recursive"]
+	require.NotNil(t, xmlRec.RequestBody)
+	require.Equal(t, "application/xml", xmlRec.RequestBody.ContentType)
+	xmlRecSch := bodySchema(spec, xmlRec.RequestBody)
+	require.NotNil(t, xmlRecSch)
+	require.True(t, hasProp(xmlRecSch, "name") || hasProp(xmlRecSch, "Name"))
+
+	xmlJSON := got["POST /xml-json-tag"]
+	require.NotNil(t, xmlJSON.RequestBody)
+	require.Equal(t, "application/xml", xmlJSON.RequestBody.ContentType)
+	xmlJSONSch := bodySchema(spec, xmlJSON.RequestBody)
+	require.NotNil(t, xmlJSONSch)
+	require.True(t, hasProp(xmlJSONSch, "Name"), "XML schema uses the Go field name when the xml tag is absent")
+	require.False(t, hasProp(xmlJSONSch, "json_name"), "XML schema must not fall back to the json tag")
+	require.True(t, hasProp(xmlJSONSch, "xml_title"), "explicit xml tag still names the property")
+
+	reentry := got["GET /method-helper-reentry"]
+	require.True(t, hasStatus(reentry, http.StatusOK), "first helper call sees GET")
+	require.True(t, hasStatus(reentry, http.StatusTeapot), "second helper call after method rewrite must not reuse the GET cache entry")
+
 	assertRouteOrder(t, spec)
 }
 
@@ -1575,6 +1844,27 @@ func hasProp(s *extract.Schema, name string) bool {
 	}
 	for _, p := range s.Properties {
 		if p.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+func bodySchema(spec *extract.Spec, body *extract.Body) *extract.Schema {
+	if body == nil || body.Schema == nil {
+		return nil
+	}
+	if body.Schema.Ref != "" && spec != nil {
+		if s, ok := spec.Schemas[body.Schema.Ref]; ok {
+			return s
+		}
+	}
+	return body.Schema
+}
+
+func hasExactParam(r extract.Route, in, name string) bool {
+	for _, p := range r.Params {
+		if p.In == in && p.Name == name {
 			return true
 		}
 	}
