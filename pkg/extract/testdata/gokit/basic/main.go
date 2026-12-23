@@ -942,6 +942,10 @@ func registerSwitchGaps(mux *http.ServeMux) {
 	mux.Handle("GET /enc-switch-break", httptransport.NewServer(itemEndpoint, decodeNop, encodeJSON, httptransport.ServerErrorEncoder(encodeSwitchBreak)))
 	mux.Handle("GET /enc-switch-labeled-break", httptransport.NewServer(itemEndpoint, decodeNop, encodeJSON, httptransport.ServerErrorEncoder(encodeSwitchLabeledBreak)))
 	mux.Handle("GET /enc-switch-inner-break", httptransport.NewServer(itemEndpoint, decodeNop, encodeJSON, httptransport.ServerErrorEncoder(encodeSwitchInnerBreak)))
+	mux.Handle("GET /enc-switch-nested-if-break", httptransport.NewServer(itemEndpoint, decodeNop, encodeJSON, httptransport.ServerErrorEncoder(encodeSwitchNestedIfBreak)))
+	mux.Handle("GET /enc-switch-nested-if-labeled-break", httptransport.NewServer(itemEndpoint, decodeNop, encodeJSON, httptransport.ServerErrorEncoder(encodeSwitchNestedIfLabeledBreak)))
+	mux.Handle("GET /enc-switch-nested-switch-outer-break", httptransport.NewServer(itemEndpoint, decodeNop, encodeJSON, httptransport.ServerErrorEncoder(encodeSwitchNestedSwitchOuterBreak)))
+	mux.Handle("GET /enc-switch-select-outer-break", httptransport.NewServer(itemEndpoint, decodeNop, encodeJSON, httptransport.ServerErrorEncoder(encodeSwitchSelectOuterBreak)))
 }
 
 func encodeSwitchGapReturn(_ context.Context, err error, w http.ResponseWriter) {
@@ -1039,6 +1043,111 @@ func mapperSwitchInnerBreak(err error, clear bool) int {
 		switch {
 		case true:
 			break
+		}
+		return http.StatusInternalServerError
+	}
+	if err == nil {
+		return http.StatusBadRequest
+	}
+	return http.StatusInternalServerError
+}
+
+func encodeSwitchNestedIfBreak(_ context.Context, err error, w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(mapperSwitchNestedIfBreak(errBug, shouldReady(), shouldReady(), shouldReady()))
+	json.NewEncoder(w).Encode(map[string]interface{}{"error": err.Error()})
+}
+
+func mapperSwitchNestedIfBreak(err error, clear, nested, stop bool) int {
+	switch {
+	case clear:
+		if nested {
+			err = nil
+			if stop {
+				break
+			}
+			return http.StatusInternalServerError
+		}
+		return http.StatusInternalServerError
+	}
+	if err == nil {
+		return http.StatusBadRequest
+	}
+	return http.StatusInternalServerError
+}
+
+func encodeSwitchNestedIfLabeledBreak(_ context.Context, err error, w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(mapperSwitchNestedIfLabeledBreak(errBug, shouldReady(), shouldReady(), shouldReady()))
+	json.NewEncoder(w).Encode(map[string]interface{}{"error": err.Error()})
+}
+
+func mapperSwitchNestedIfLabeledBreak(err error, clear, nested, stop bool) int {
+outer:
+	switch {
+	case clear:
+		if nested {
+			err = nil
+			for i := 0; i < 1; i++ {
+				if stop {
+					break outer
+				}
+			}
+			return http.StatusInternalServerError
+		}
+		return http.StatusInternalServerError
+	}
+	if err == nil {
+		return http.StatusBadRequest
+	}
+	return http.StatusInternalServerError
+}
+
+func encodeSwitchNestedSwitchOuterBreak(_ context.Context, err error, w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(mapperSwitchNestedSwitchOuterBreak(errBug, shouldReady(), shouldReady(), shouldReady()))
+	json.NewEncoder(w).Encode(map[string]interface{}{"error": err.Error()})
+}
+
+func mapperSwitchNestedSwitchOuterBreak(err error, clear, nested, stop bool) int {
+outer:
+	switch {
+	case clear:
+		switch {
+		case nested:
+			err = nil
+			if stop {
+				break outer
+			}
+			return http.StatusInternalServerError
+		}
+		return http.StatusInternalServerError
+	}
+	if err == nil {
+		return http.StatusBadRequest
+	}
+	return http.StatusInternalServerError
+}
+
+func encodeSwitchSelectOuterBreak(_ context.Context, err error, w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(mapperSwitchSelectOuterBreak(errBug, shouldReady(), shouldReady(), shouldReady()))
+	json.NewEncoder(w).Encode(map[string]interface{}{"error": err.Error()})
+}
+
+func mapperSwitchSelectOuterBreak(err error, clear, nested, stop bool) int {
+outer:
+	switch {
+	case clear:
+		if nested {
+			err = nil
+			select {
+			default:
+				if stop {
+					break outer
+				}
+			}
+			return http.StatusInternalServerError
 		}
 		return http.StatusInternalServerError
 	}

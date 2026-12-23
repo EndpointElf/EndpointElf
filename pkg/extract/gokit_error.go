@@ -985,7 +985,7 @@ func (p *Program) walkStatusFunc(pkg *packages.Package, fn ast.Node, body *ast.B
 		seen = map[token.Pos]bool{}
 	}
 	col := &statusCollector{codes: map[int]bool{}, complete: true}
-	p.walkStatusStmts(pkg, body.List, facts, depth, seen, col)
+	p.walkStatusStmts(pkg, body.List, facts, depth, seen, col, switchBreak{})
 	return col.result()
 }
 
@@ -1017,13 +1017,13 @@ func (c *statusCollector) result() statusResolve {
 	return statusResolve{codes: codes, complete: c.complete && c.hasRet && len(codes) > 0}
 }
 
-func (p *Program) walkStatusStmts(pkg *packages.Package, stmts []ast.Stmt, facts map[types.Object]nilFact, depth int, seen map[token.Pos]bool, col *statusCollector) {
+func (p *Program) walkStatusStmts(pkg *packages.Package, stmts []ast.Stmt, facts map[types.Object]nilFact, depth int, seen map[token.Pos]bool, col *statusCollector, br switchBreak) {
 	for _, stmt := range stmts {
-		p.walkStatusStmt(pkg, stmt, facts, depth, seen, col)
+		p.walkStatusStmt(pkg, stmt, facts, depth, seen, col, br)
 	}
 }
 
-func (p *Program) walkStatusStmt(pkg *packages.Package, stmt ast.Stmt, facts map[types.Object]nilFact, depth int, seen map[token.Pos]bool, col *statusCollector) {
+func (p *Program) walkStatusStmt(pkg *packages.Package, stmt ast.Stmt, facts map[types.Object]nilFact, depth int, seen map[token.Pos]bool, col *statusCollector, br switchBreak) {
 	stmt, labels := unwrapLabeledStmt(stmt)
 	if stmt == nil {
 		return
@@ -1038,26 +1038,26 @@ func (p *Program) walkStatusStmt(pkg *packages.Package, stmt ast.Stmt, facts map
 	case *ast.AssignStmt:
 		p.clearAssignedNilFacts(pkg, s, facts)
 	case *ast.IfStmt:
-		p.walkStatusIf(pkg, s, facts, depth, seen, col)
+		p.walkStatusIf(pkg, s, facts, depth, seen, col, br)
 	case *ast.BlockStmt:
-		p.walkStatusStmts(pkg, s.List, facts, depth, seen, col)
+		p.walkStatusStmts(pkg, s.List, facts, depth, seen, col, br)
 	case *ast.SwitchStmt:
 		if s.Init != nil {
-			p.walkStatusStmt(pkg, s.Init, facts, depth, seen, col)
+			p.walkStatusStmt(pkg, s.Init, facts, depth, seen, col, br)
 		}
-		p.walkStatusSwitch(pkg, s.Body, facts, depth, seen, col, labels)
+		p.walkStatusSwitch(pkg, s.Body, facts, depth, seen, col, labels, br)
 	case *ast.TypeSwitchStmt:
 		if s.Init != nil {
-			p.walkStatusStmt(pkg, s.Init, facts, depth, seen, col)
+			p.walkStatusStmt(pkg, s.Init, facts, depth, seen, col, br)
 		}
-		p.walkStatusSwitch(pkg, s.Body, facts, depth, seen, col, labels)
+		p.walkStatusSwitch(pkg, s.Body, facts, depth, seen, col, labels, br)
 	case *ast.ForStmt:
 		if s.Body != nil {
-			p.walkStatusStmts(pkg, s.Body.List, facts, depth, seen, col)
+			p.walkStatusStmts(pkg, s.Body.List, facts, depth, seen, col, br.shadowUnlabeled())
 		}
 	case *ast.RangeStmt:
 		if s.Body != nil {
-			p.walkStatusStmts(pkg, s.Body.List, facts, depth, seen, col)
+			p.walkStatusStmts(pkg, s.Body.List, facts, depth, seen, col, br.shadowUnlabeled())
 		}
 	}
 }
@@ -1083,46 +1083,47 @@ func (p *Program) clearLHSNilFact(pkg *packages.Package, lhs ast.Expr, facts map
 	}
 }
 
-func (p *Program) walkStatusIf(pkg *packages.Package, s *ast.IfStmt, facts map[types.Object]nilFact, depth int, seen map[token.Pos]bool, col *statusCollector) {
+func (p *Program) walkStatusIf(pkg *packages.Package, s *ast.IfStmt, facts map[types.Object]nilFact, depth int, seen map[token.Pos]bool, col *statusCollector, br switchBreak) {
 	if s == nil {
 		return
 	}
 	if s.Init != nil {
-		p.walkStatusStmt(pkg, s.Init, facts, depth, seen, col)
+		p.walkStatusStmt(pkg, s.Init, facts, depth, seen, col, br)
 	}
 	skipBody, skipElse := p.condNilSkip(pkg, s.Cond, facts)
 	if !skipBody && s.Body != nil {
-		p.walkStatusStmts(pkg, s.Body.List, copyNilFacts(facts), depth, seen, col)
+		p.walkStatusStmts(pkg, s.Body.List, copyNilFacts(facts), depth, seen, col, br)
 	}
 	if !skipElse {
 		switch el := s.Else.(type) {
 		case *ast.BlockStmt:
-			p.walkStatusStmts(pkg, el.List, copyNilFacts(facts), depth, seen, col)
+			p.walkStatusStmts(pkg, el.List, copyNilFacts(facts), depth, seen, col, br)
 		case *ast.IfStmt:
-			p.walkStatusIf(pkg, el, copyNilFacts(facts), depth, seen, col)
+			p.walkStatusIf(pkg, el, copyNilFacts(facts), depth, seen, col, br)
 		}
 	}
 	// After a continuing branch, assignments on that path (and nested
 	// statements that can fall through) make prior nil facts stale.
 	// Returning branches do not affect the fall-through; unchanged facts
 	// still prune later conditions.
-	if !skipBody && s.Body != nil && !stmtAlwaysReturn(s.Body) {
-		p.invalidateContinuingAssigns(pkg, s.Body.List, facts)
+	if !skipBody && s.Body != nil && !stmtAlwaysReturn(s.Body, br) {
+		p.invalidateContinuingAssigns(pkg, s.Body.List, facts, br)
 	}
-	if !skipElse && s.Else != nil && !stmtAlwaysReturn(s.Else) {
-		p.invalidateContinuingAssignsNode(pkg, s.Else, facts)
+	if !skipElse && s.Else != nil && !stmtAlwaysReturn(s.Else, br) {
+		p.invalidateContinuingAssignsNode(pkg, s.Else, facts, br)
 	}
 }
 
-func (p *Program) walkStatusSwitch(pkg *packages.Package, body *ast.BlockStmt, facts map[types.Object]nilFact, depth int, seen map[token.Pos]bool, col *statusCollector, labels []string) {
+func (p *Program) walkStatusSwitch(pkg *packages.Package, body *ast.BlockStmt, facts map[types.Object]nilFact, depth int, seen map[token.Pos]bool, col *statusCollector, labels []string, outer switchBreak) {
 	if body == nil {
 		return
 	}
 	cases := caseClauses(body)
+	br := enterSwitchBreak(outer, labels)
 	for i, cc := range cases {
-		p.walkStatusStmts(pkg, cc.Body, copyNilFacts(facts), depth, seen, col)
-		if !switchCaseAlwaysReturn(cases, i, labels) {
-			p.invalidateContinuingAssigns(pkg, cc.Body, facts)
+		p.walkStatusStmts(pkg, cc.Body, copyNilFacts(facts), depth, seen, col, br)
+		if !switchCaseSkipsInvalidation(cases, i, labels, outer) {
+			p.invalidateContinuingAssigns(pkg, cc.Body, facts, br)
 		}
 	}
 }
@@ -1627,6 +1628,26 @@ type switchBreak struct {
 	labels    []string
 }
 
+func (br switchBreak) shadowUnlabeled() switchBreak {
+	return switchBreak{unlabeled: false, labels: br.labels}
+}
+
+// enterSwitchBreak is the break context inside cases of a switch labeled
+// with labels. Unlabeled break leaves that switch. Labeled breaks that
+// name an enclosing watched switch still leave the outer switch.
+func enterSwitchBreak(outer switchBreak, labels []string) switchBreak {
+	if len(labels) == 0 {
+		return switchBreak{unlabeled: true, labels: outer.labels}
+	}
+	if len(outer.labels) == 0 {
+		return switchBreak{unlabeled: true, labels: labels}
+	}
+	merged := make([]string, 0, len(labels)+len(outer.labels))
+	merged = append(merged, labels...)
+	merged = append(merged, outer.labels...)
+	return switchBreak{unlabeled: true, labels: merged}
+}
+
 func unwrapLabeledStmt(stmt ast.Stmt) (ast.Stmt, []string) {
 	var labels []string
 	for {
@@ -1654,9 +1675,9 @@ func caseClauses(body *ast.BlockStmt) []*ast.CaseClause {
 	return out
 }
 
-func stmtAlwaysReturn(stmt ast.Stmt) bool {
+func stmtAlwaysReturn(stmt ast.Stmt, br switchBreak) bool {
 	inner, labels := unwrapLabeledStmt(stmt)
-	return stmtAlwaysReturns(inner, labels, switchBreak{})
+	return stmtAlwaysReturns(inner, labels, br)
 }
 
 // stmtsAlwaysReturnIn reports whether every path through stmts returns from
@@ -1694,9 +1715,9 @@ func stmtAlwaysReturns(stmt ast.Stmt, labels []string, br switchBreak) bool {
 		}
 		return stmtAlwaysReturns(s.Body, nil, br) && stmtAlwaysReturns(s.Else, nil, br)
 	case *ast.SwitchStmt:
-		return switchAlwaysReturnIn(s.Body, labels)
+		return switchAlwaysReturnIn(s.Body, labels) && !stmtCanBreakSwitch(s, br)
 	case *ast.TypeSwitchStmt:
-		return switchAlwaysReturnIn(s.Body, labels)
+		return switchAlwaysReturnIn(s.Body, labels) && !stmtCanBreakSwitch(s, br)
 	}
 	return false
 }
@@ -1736,6 +1757,27 @@ func switchCaseAlwaysReturn(cases []*ast.CaseClause, i int, labels []string) boo
 		return switchCaseAlwaysReturn(cases, i+1, labels)
 	}
 	return stmtsAlwaysReturnIn(body, br)
+}
+
+// switchCaseSkipsInvalidation reports whether case i's assignments cannot
+// continue after the watched switch. A case that always returns under this
+// switch's own labels is skipped unless it (or a fallthrough target) can
+// labeled-break to an enclosing watched switch. Unlabeled break is
+// classified only for this switch.
+func switchCaseSkipsInvalidation(cases []*ast.CaseClause, i int, labels []string, outer switchBreak) bool {
+	if !switchCaseAlwaysReturn(cases, i, labels) {
+		return false
+	}
+	enclosing := outer.shadowUnlabeled()
+	for j := i; j < len(cases); j++ {
+		if stmtsCanBreakSwitch(cases[j].Body, enclosing) {
+			return false
+		}
+		if !caseEndsWithFallthrough(cases[j].Body) {
+			return true
+		}
+	}
+	return true
 }
 
 func stmtsContainGoto(stmts []ast.Stmt) bool {
@@ -1843,83 +1885,90 @@ func breakableClausesCanBreak(body *ast.BlockStmt, br switchBreak) bool {
 	return false
 }
 
-func (p *Program) invalidateContinuingAssignsNode(pkg *packages.Package, n ast.Node, facts map[types.Object]nilFact) {
+func (p *Program) invalidateContinuingAssignsNode(pkg *packages.Package, n ast.Node, facts map[types.Object]nilFact, br switchBreak) {
 	if n == nil {
 		return
 	}
 	switch s := n.(type) {
 	case *ast.BlockStmt:
-		p.invalidateContinuingAssigns(pkg, s.List, facts)
+		p.invalidateContinuingAssigns(pkg, s.List, facts, br)
 	case *ast.IfStmt:
-		p.invalidateContinuingAssignsIf(pkg, s, facts)
+		p.invalidateContinuingAssignsIf(pkg, s, facts, br)
 	case ast.Stmt:
-		p.invalidateContinuingAssigns(pkg, []ast.Stmt{s}, facts)
+		p.invalidateContinuingAssigns(pkg, []ast.Stmt{s}, facts, br)
 	}
 }
 
-func (p *Program) invalidateContinuingAssignsIf(pkg *packages.Package, s *ast.IfStmt, facts map[types.Object]nilFact) {
+func (p *Program) invalidateContinuingAssignsIf(pkg *packages.Package, s *ast.IfStmt, facts map[types.Object]nilFact, br switchBreak) {
 	if s == nil {
 		return
 	}
 	if s.Init != nil {
-		p.invalidateContinuingAssigns(pkg, []ast.Stmt{s.Init}, facts)
+		p.invalidateContinuingAssigns(pkg, []ast.Stmt{s.Init}, facts, br)
 	}
-	if s.Body != nil && !stmtAlwaysReturn(s.Body) {
-		p.invalidateContinuingAssigns(pkg, s.Body.List, facts)
+	if s.Body != nil && !stmtAlwaysReturn(s.Body, br) {
+		p.invalidateContinuingAssigns(pkg, s.Body.List, facts, br)
 	}
-	if s.Else != nil && !stmtAlwaysReturn(s.Else) {
-		p.invalidateContinuingAssignsNode(pkg, s.Else, facts)
+	if s.Else != nil && !stmtAlwaysReturn(s.Else, br) {
+		p.invalidateContinuingAssignsNode(pkg, s.Else, facts, br)
 	}
 }
 
-func (p *Program) invalidateContinuingAssigns(pkg *packages.Package, stmts []ast.Stmt, facts map[types.Object]nilFact) {
+func (p *Program) invalidateContinuingAssigns(pkg *packages.Package, stmts []ast.Stmt, facts map[types.Object]nilFact, br switchBreak) {
 	for _, stmt := range stmts {
 		if stmt == nil {
 			continue
 		}
 		inner, labels := unwrapLabeledStmt(stmt)
-		if stmtAlwaysReturns(inner, labels, switchBreak{}) {
+		if stmtAlwaysReturns(inner, labels, br) {
 			return
 		}
 		switch s := inner.(type) {
 		case *ast.AssignStmt:
 			p.clearAssignedNilFacts(pkg, s, facts)
 		case *ast.BlockStmt:
-			p.invalidateContinuingAssigns(pkg, s.List, facts)
+			p.invalidateContinuingAssigns(pkg, s.List, facts, br)
 		case *ast.IfStmt:
-			p.invalidateContinuingAssignsIf(pkg, s, facts)
+			p.invalidateContinuingAssignsIf(pkg, s, facts, br)
 		case *ast.SwitchStmt:
 			if s.Init != nil {
-				p.invalidateContinuingAssigns(pkg, []ast.Stmt{s.Init}, facts)
+				p.invalidateContinuingAssigns(pkg, []ast.Stmt{s.Init}, facts, br)
 			}
-			p.invalidateContinuingAssignsSwitch(pkg, s.Body, facts, labels)
+			p.invalidateContinuingAssignsSwitch(pkg, s.Body, facts, labels, br)
 		case *ast.TypeSwitchStmt:
 			if s.Init != nil {
-				p.invalidateContinuingAssigns(pkg, []ast.Stmt{s.Init}, facts)
+				p.invalidateContinuingAssigns(pkg, []ast.Stmt{s.Init}, facts, br)
 			}
-			p.invalidateContinuingAssignsSwitch(pkg, s.Body, facts, labels)
+			p.invalidateContinuingAssignsSwitch(pkg, s.Body, facts, labels, br)
 		case *ast.ForStmt:
 			if s.Body != nil {
-				p.invalidateContinuingAssigns(pkg, s.Body.List, facts)
+				p.invalidateContinuingAssigns(pkg, s.Body.List, facts, br.shadowUnlabeled())
 			}
 		case *ast.RangeStmt:
 			if s.Body != nil {
-				p.invalidateContinuingAssigns(pkg, s.Body.List, facts)
+				p.invalidateContinuingAssigns(pkg, s.Body.List, facts, br.shadowUnlabeled())
 			}
+		case *ast.SelectStmt:
+			if s.Body != nil {
+				p.invalidateContinuingAssigns(pkg, s.Body.List, facts, br.shadowUnlabeled())
+			}
+		case *ast.CommClause:
+			p.invalidateContinuingAssigns(pkg, s.Body, facts, br)
 		}
 	}
 }
 
-func (p *Program) invalidateContinuingAssignsSwitch(pkg *packages.Package, body *ast.BlockStmt, facts map[types.Object]nilFact, labels []string) {
+func (p *Program) invalidateContinuingAssignsSwitch(pkg *packages.Package, body *ast.BlockStmt, facts map[types.Object]nilFact, labels []string, outer switchBreak) {
 	if body == nil {
 		return
 	}
 	cases := caseClauses(body)
+	br := enterSwitchBreak(outer, labels)
 	for i, cc := range cases {
-		if switchCaseAlwaysReturn(cases, i, labels) {
+		if switchCaseSkipsInvalidation(cases, i, labels, outer) {
 			continue
 		}
-		p.invalidateContinuingAssigns(pkg, cc.Body, facts)
+		p.invalidateContinuingAssigns(pkg, cc.Body, facts, br)
 	}
 }
 

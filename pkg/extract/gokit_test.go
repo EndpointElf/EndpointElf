@@ -550,6 +550,34 @@ func TestExtract_GoKitSwitchCaseFollowups(t *testing.T) {
 		assertJSONErrorStatuses(t, spec, innerBreak, http.StatusInternalServerError)
 		require.False(t, hasStatus(innerBreak, http.StatusBadRequest), "unlabeled break inside inner loop/switch does not leave the outer switch")
 	})
+
+	t.Run("switch-nested-if-break", func(t *testing.T) {
+		require.Contains(t, got, "GET /enc-switch-nested-if-break")
+		nestedIfBreak := got["GET /enc-switch-nested-if-break"]
+		assertItemSchema(t, spec, nestedIfBreak)
+		assertJSONErrorStatuses(t, spec, nestedIfBreak, http.StatusBadRequest, http.StatusInternalServerError)
+	})
+
+	t.Run("switch-nested-if-labeled-break", func(t *testing.T) {
+		require.Contains(t, got, "GET /enc-switch-nested-if-labeled-break")
+		nestedIfLabeled := got["GET /enc-switch-nested-if-labeled-break"]
+		assertItemSchema(t, spec, nestedIfLabeled)
+		assertJSONErrorStatuses(t, spec, nestedIfLabeled, http.StatusBadRequest, http.StatusInternalServerError)
+	})
+
+	t.Run("switch-nested-switch-outer-break", func(t *testing.T) {
+		require.Contains(t, got, "GET /enc-switch-nested-switch-outer-break")
+		nestedSwitch := got["GET /enc-switch-nested-switch-outer-break"]
+		assertItemSchema(t, spec, nestedSwitch)
+		assertJSONErrorStatuses(t, spec, nestedSwitch, http.StatusBadRequest, http.StatusInternalServerError)
+	})
+
+	t.Run("switch-select-outer-break", func(t *testing.T) {
+		require.Contains(t, got, "GET /enc-switch-select-outer-break")
+		selectOuter := got["GET /enc-switch-select-outer-break"]
+		assertItemSchema(t, spec, selectOuter)
+		assertJSONErrorStatuses(t, spec, selectOuter, http.StatusBadRequest, http.StatusInternalServerError)
+	})
 }
 
 func assertGapBodies(t *testing.T, spec *extract.Spec, route extract.Route) {
