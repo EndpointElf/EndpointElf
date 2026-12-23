@@ -161,15 +161,16 @@ func (p *Program) looksLikeMuxRecv(pkg *packages.Package, expr ast.Expr) bool {
 }
 
 type gorillaChain struct {
-	methods  []string
-	path     string
-	pathOK   bool
-	pathExpr ast.Expr
-	headers  []Param
-	queries  []Param
-	name     string
-	handler  ast.Expr
-	isPrefix bool
+	methods        []string
+	path           string
+	pathOK         bool
+	pathExpr       ast.Expr
+	headers        []Param
+	queries        []Param
+	name           string
+	handler        ast.Expr
+	isPrefix       bool
+	hasPathMatcher bool
 }
 
 func (p *Program) routesFromGorillaCall(pkg *packages.Package, file *ast.File, call *ast.CallExpr, schemas map[string]*Schema) []Route {
@@ -178,7 +179,14 @@ func (p *Program) routesFromGorillaCall(pkg *packages.Package, file *ast.File, c
 	if chain.handler == nil {
 		return nil
 	}
-	if !chain.pathOK {
+	// Path-less gorilla routes (Methods/Handler without Path, PathPrefix, or
+	// Handle(path, ...)) match every path on that router. Emitting them as
+	// METHOD / invents a bogus root endpoint. Inherited subrouter prefixes
+	// do not count: sub.Methods("OPTIONS").Handler(h) is still a catch-all
+	// under /api. A helper parameter bound to a *mux.Route that already has
+	// st.path is handled per-ref below. Unresolved Path arguments still warn
+	// and skip, including split registrations whose Path is not on this chain.
+	if chain.hasPathMatcher && !chain.pathOK {
 		if !p.skipUnresolvedWrapperPath(pkg, call.Pos(), chain.pathExpr) {
 			p.warnUnresolvedPath(call.Pos(), chain.pathExpr)
 		}
@@ -189,13 +197,32 @@ func (p *Program) routesFromGorillaCall(pkg *packages.Package, file *ast.File, c
 	summary := commentBefore(file, call.Pos(), p.fset)
 	src := p.position(call.Pos())
 
+	// When a Path/PathPrefix in this chain mutated the root ident, join the
+	// pre-mutation receiver template so that call's segment is not applied
+	// both from the stored ident and from the chain.
+	recvBefore, hasRecvBefore := p.gorillaRecvBeforeInChainPath(pkg, call)
+
 	var routes []Route
 	for _, ref := range p.routerRefsOf(pkg, p.muxChainRoot(pkg, call)) {
-		if ref.unresolved {
-			p.warnUnresolvedPath(call.Pos(), chain.pathExpr)
+		// Helper parameters have no Path/PathPrefix in this chain, but
+		// extraRouters may bind several *mux.Route objects, some with their
+		// own path and some without. Keep a ref only when this chain set a
+		// matcher or the tracked *mux.Route already has st.path (or is an
+		// unresolved Path/PathPrefix, which still warns below).
+		if !chain.hasPathMatcher && !gorillaRouteHasOwnPath(ref) {
 			continue
 		}
-		full := joinPaths(templateOfState(ref), chain.path)
+		if ref.unresolved {
+			if !p.skipUnresolvedWrapperPath(pkg, call.Pos(), chain.pathExpr) {
+				p.warnUnresolvedPath(call.Pos(), chain.pathExpr)
+			}
+			continue
+		}
+		parent := templateOfState(ref)
+		if hasRecvBefore {
+			parent = templateOfState(recvBefore)
+		}
+		full := joinPaths(parent, chain.path)
 		if full == "" {
 			full = "/"
 		}
@@ -273,8 +300,11 @@ func (p *Program) fillGorillaChain(pkg *packages.Package, expr ast.Expr, chain *
 	}
 	call, ok := expr.(*ast.CallExpr)
 	if !ok {
-		// Inherited prefix/path is applied in routesFromGorillaCall so a
-		// helper parameter bound to multiple subrouters can emit each prefix.
+		// Inherited prefix/path is applied in routesFromGorillaCall via
+		// routerRefsOf so a helper parameter bound to multiple routes can
+		// emit each template. A *mux.Route ident with st.path is treated as
+		// having a matcher there; do not copy the path onto the chain or it
+		// would be joined twice with templateOfState of the ident.
 		return
 	}
 	sc := p.resolveCall(pkg, call)
@@ -326,6 +356,7 @@ func (p *Program) fillGorillaChain(pkg *packages.Package, expr ast.Expr, chain *
 		}
 		// Both append. mux.Route.Path/PathPrefix concatenate onto the template
 		// already stored on the route (subrouter prefix or an earlier segment).
+		chain.hasPathMatcher = true
 		if sc.Name == "PathPrefix" {
 			chain.isPrefix = true
 		}
@@ -342,6 +373,7 @@ func (p *Program) fillGorillaChain(pkg *packages.Package, expr ast.Expr, chain *
 		// Router.HandleFunc(path, handler) / Router.Handle(path, handler).
 		// The path is appended to any inherited subrouter template.
 		if len(sc.Args) >= 2 {
+			chain.hasPathMatcher = true
 			if s, ok := strArg(0); ok {
 				chain.path = joinPaths(chain.path, s)
 			} else {
@@ -422,10 +454,23 @@ func (p *Program) fillGorillaChain(pkg *packages.Package, expr ast.Expr, chain *
 		if s, ok := strArg(0); ok {
 			chain.name = s
 		}
-	case "Subrouter", "StrictSlash", "UseEncodedPath", "SkipClean", "Host", "Schemes", "MatcherFunc", "NewRoute":
+	case "Subrouter":
+		// Path/PathPrefix before Subrouter is an inherited prefix on the new
+		// router, not a matcher on routes registered on that subrouter.
+		chain.hasPathMatcher = false
+	case "StrictSlash", "UseEncodedPath", "SkipClean", "Host", "Schemes", "MatcherFunc", "NewRoute":
 		// Matchers that do not contribute OpenAPI path/params. Prefix is
 		// accumulated from Path/PathPrefix; identity is tracked in objectState.
 	}
+}
+
+// gorillaRouteHasOwnPath reports whether st is a *mux.Route that itself
+// received Path or PathPrefix. Those calls store the accumulated template in
+// st.path, or leave path empty and set unresolved when the argument cannot be
+// resolved. Subrouter stores an inherited prefix in st.prefix and leaves
+// st.path empty; a path-less NewRoute is kindRoute with an empty path.
+func gorillaRouteHasOwnPath(st objectState) bool {
+	return st.kind == kindRoute && (st.path != "" || st.unresolved)
 }
 
 func (p *Program) muxChainRoot(pkg *packages.Package, expr ast.Expr) ast.Expr {
@@ -548,7 +593,7 @@ func (p *Program) applyRouterMiddleware(routerID string, info handlerInfo, schem
 
 func (p *Program) applyRouterMiddlewareAt(routerID string, info handlerInfo, schemas map[string]*Schema, routePos token.Pos, filterMethod string) handlerInfo {
 	mwInfo := p.inspectRouterMiddlewareAt(routerID, schemas, routePos, filterMethod, methodKnow{})
-	return overlayHandlerInfo(mwInfo, info)
+	return overlayHandlerInfo(mwInfo, info, schemas)
 }
 
 func (p *Program) routerMiddlewareChain(routerID string) []gorillaMW {
@@ -593,7 +638,7 @@ func (p *Program) applyChiMiddleware(ids []string, info handlerInfo, schemas map
 
 func (p *Program) applyMiddlewareChain(chain []gorillaMW, info handlerInfo, schemas map[string]*Schema, routePos token.Pos, filterMethod string) handlerInfo {
 	mwInfo := p.inspectMiddlewareChain(chain, schemas, routePos, filterMethod, methodKnow{})
-	return overlayHandlerInfo(mwInfo, info)
+	return overlayHandlerInfo(mwInfo, info, schemas)
 }
 
 func (p *Program) inspectMiddlewareChain(chain []gorillaMW, schemas map[string]*Schema, routePos token.Pos, filterMethod string, incoming methodKnow) handlerInfo {
@@ -616,7 +661,7 @@ func (p *Program) inspectMiddlewareChain(chain []gorillaMW, schemas map[string]*
 		seenMW[key] = true
 		got := p.inspectHandlerRawFilterIn(mw.pkg, mw.expr, schemas, filterMethod, method)
 		mwInfo.params = mergeParams(mwInfo.params, got.params)
-		mwInfo.responses = mergeResponses(mwInfo.responses, got.responses)
+		mwInfo.responses = mergeResponses(mwInfo.responses, got.responses, schemas)
 		if mwInfo.body == nil {
 			mwInfo.body = got.body
 		}
@@ -628,9 +673,9 @@ func (p *Program) inspectMiddlewareChain(chain []gorillaMW, schemas map[string]*
 	return mwInfo
 }
 
-func overlayHandlerInfo(mw, info handlerInfo) handlerInfo {
+func overlayHandlerInfo(mw, info handlerInfo, schemas map[string]*Schema) handlerInfo {
 	info.params = mergeParams(mw.params, info.params)
-	info.responses = mergeResponses(mw.responses, info.responses)
+	info.responses = mergeResponses(mw.responses, info.responses, schemas)
 	if info.body == nil {
 		info.body = mw.body
 	}

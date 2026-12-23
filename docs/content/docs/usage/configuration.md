@@ -4,8 +4,7 @@ weight: 40
 
 ## Configuration
 
-EndpointElf reads flags first, then `ENDPOINTELF_CONFIG`, then `endpointelf.yaml`
-or `endpointelf.yml` in the current directory.
+The config file is chosen from the `ENDPOINTELF_CONFIG` environment variable if it is set; otherwise from `-c`/`--config`; otherwise EndpointElf looks for `endpointelf.yaml` and then `endpointelf.yml` in the current directory. `ENDPOINTELF_CONFIG` therefore takes precedence over `-c`/`--config`. Values set by command-line flags override the corresponding values in the loaded config file.
 
 ```yaml
 # Existing document to merge extracted routes into

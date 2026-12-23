@@ -5,20 +5,18 @@ weight: 75
 ## Troubleshoot
 
 We appreciate you trying out EndpointElf on your projects and are working hard on improving its detection and extraction.
-Reach out to [`support@endpointelf.com`](mailto:support@endpointelf.com) anytime for help running EndpontElf.
+Reach out to [`support@endpointelf.com`](mailto:support@endpointelf.com) anytime for help running EndpointElf.
 
-### **Didn’t Route was not extracted**
+### **Route was not extracted**
    **Cause**: EndpointElf tries several strategies to find and extract HTTP routes, but not all possible paths are covered yet.
 
    **Solution**:
    - **Check Syntax**: Make sure the route is defined in a recognizable syntax, such as using `mux.HandleFunc` or `http.HandleFunc`.
-   - **Open an Issue**: Report the issue (with sample code) to [EndpointElf's development team](mailto:support@endpointelf.com).
+   - **Open an Issue**: Report the issue (with sample code) to [EndpointElf's development team](https://github.com/EndpointElf/EndpointElf/issues).
 
 {{< hint warning >}}
 **Supported Code**
-Currently EndpointElf only supports [`gorilla/mux`](https://github.com/gorilla/mux) for route detection and extraction.
-We are working to add Go's standard library [`net/http`](https://pkg.go.dev/net/http#hdr-Servers) and
-[`ServeMux`](https://pkg.go.dev/net/http#ServeMux) support next.
+Currently EndpointElf supports Go standard library [`net/http`](https://pkg.go.dev/net/http#hdr-Servers) (including [`ServeMux`](https://pkg.go.dev/net/http#ServeMux)), [`gorilla/mux`](https://github.com/gorilla/mux), [`gin`](https://github.com/gin-gonic/gin), [`go-chi/chi`](https://github.com/go-chi/chi), and [`julienschmidt/httprouter`](https://github.com/julienschmidt/httprouter).
 {{< /hint >}}
 
 -------
@@ -28,7 +26,7 @@ We are working to add Go's standard library [`net/http`](https://pkg.go.dev/net/
 
    **Solution**:
    - **Check Syntax**: Make sure the route is defined in a recognizable syntax, such as using `mux.HandleFunc` or `http.HandleFunc`.
-   - **Open an Issue**: Report the issue (with sample code) to [EndpointElf's development team](mailto:support@endpointelf.com).
+   - **Open an Issue**: Report the issue (with sample code) to [EndpointElf's development team](https://github.com/EndpointElf/EndpointElf/issues).
 
 {{< hint info >}}
 **Code Patterns**
@@ -43,16 +41,18 @@ coding style it may be harder for EndpointElf to find routes.
 
    **Solution**:
    - **Specify Data Types Directly**: If possible, make the data types in your structs explicit (e.g., `string`, `int`) and avoid type aliases that might be confusing.
-   - **Open an Issue**: Report the issue (with sample code) to [EndpointElf's development team](mailto:support@endpointelf.com).
+   - **Open an Issue**: Report the issue (with sample code) to [EndpointElf's development team](https://github.com/EndpointElf/EndpointElf/issues).
 
 -------
 
 ### **EndpointElf ignores certain files or directories**
-   **Cause**: EndpointElf may ignore files or directories that aren't included in its scanning configuration or are located outside the specified project path.
+   **Cause**: EndpointElf skips some directories by default while walking source: `e2e/`, `test/`, `tests/`, `testing/`, `testutil/`, `testutils/`, `testhelper/`, `testhelpers/`, `examples/`, and `example/`, plus `vendor/` and hidden or underscore-prefixed directories. Packages named `testutil`, `testutils`, `testhelper`, `testhelpers`, or `testing`, `*_test` packages, and packages imported only by `_test.go` files are also skipped.
 
    **Solution**:
-   - **Verify Scanning Configuration**: Ensure that all relevant files are within the paths specified for EndpointElf scanning. Update the config if files were accidentally excluded.
-   - **Check Ignored Patterns**: Review EndpointElf's settings for ignored files and patterns, and adjust them if necessary.
-   - **Open an Issue**: Report the issue (with sample code) to [EndpointElf's development team](mailto:support@endpointelf.com).
+   - **Re-include skipped directories**: Set `includePaths` in the config file to re-include directories skipped by EndpointElf's default skip rules (such as `e2e/`, `examples/`, `testutil/`). `includePaths` cannot restore hidden or underscore-prefixed directories, which Go package discovery leaves out when scanning a parent directory.
+   - **Skip additional paths**: Set `excludePaths` to skip prefixes or globs relative to the analyzed directory.
+   - **Pass the directory on the command line**: Directories passed explicitly are analyzed even if default skip rules or `excludePaths` would skip them (for example `./examples`), except hidden or underscore-prefixed directories, which fail with "no Go packages found" even when passed explicitly.
+   - **See configuration**: Details are in the [configuration](/docs/usage/configuration/) page.
+   - **Open an Issue**: Report the issue (with sample code) to [EndpointElf's development team](https://github.com/EndpointElf/EndpointElf/issues).
 
 -------
