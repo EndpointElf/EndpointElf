@@ -363,22 +363,95 @@ func appendUnanchoredTail(path, varName string, used map[string]bool, paramIdx, 
 	if path == "" {
 		path = "/"
 	}
-	if i := strings.LastIndex(path, "/"); i >= 0 {
-		last := path[i+1:]
-		if last != "" && strings.HasPrefix(last, "{") {
-			if end := scanParamEnd(last, 0); end == len(last)-1 {
-				_, pat := splitWildcardRaw(last[1:end])
-				if looksLikeRestPattern(pat) {
-					return path
-				}
-			}
-		}
+	if folded, ok := foldUnanchoredIntoLastParam(path); ok {
+		return folded
 	}
-	name := inferRegexParamName(varName, path, ".+", paramIdx, nparam+1, used)
+	name := inferRegexParamName(varName, path, ".*", paramIdx, nparam+1, used)
+	tail := "{" + name + ":.*}"
 	if strings.HasSuffix(path, "/") {
-		return path + "{" + name + "}"
+		// A trailing slash means the unanchored suffix starts a new segment.
+		return path + tail
 	}
-	return path + "/{" + name + "}"
+	// Literal last segment: ^/foo matches /foo and /foobar, so do not
+	// insert a slash before the optional rest parameter.
+	return path + tail
+}
+
+// foldUnanchoredIntoLastParam widens a last-segment parameter so the
+// unanchored suffix stays in that parameter instead of appending {name:.*}
+// beside it (/files/{id}{path} is ambiguous).
+func foldUnanchoredIntoLastParam(path string) (string, bool) {
+	prefix, last := lastPathSegment(path)
+	if last == "" {
+		return "", false
+	}
+	start, end, ok := lastParamAtEnd(last)
+	if !ok {
+		return "", false
+	}
+	name, pat := splitWildcardRaw(last[start+1 : end])
+	if name == "" {
+		return "", false
+	}
+	if coversTrailingPathSegments(pat) {
+		return path, true
+	}
+	if pat == "" {
+		pat = ".*"
+	} else {
+		pat = "(?:" + pat + ")(?:.*)"
+	}
+	return prefix + last[:start] + "{" + name + ":" + pat + "}", true
+}
+
+func lastPathSegment(path string) (prefix, last string) {
+	lastSlash := -1
+	for i := 0; i < len(path); {
+		if path[i] == '{' {
+			end := scanParamEnd(path, i)
+			if end < 0 {
+				break
+			}
+			i = end + 1
+			continue
+		}
+		if path[i] == '/' {
+			lastSlash = i
+		}
+		i++
+	}
+	if lastSlash < 0 {
+		return "", path
+	}
+	return path[:lastSlash+1], path[lastSlash+1:]
+}
+
+func lastParamAtEnd(seg string) (start, end int, ok bool) {
+	start, end = -1, -1
+	for i := 0; i < len(seg); {
+		if seg[i] != '{' {
+			i++
+			continue
+		}
+		e := scanParamEnd(seg, i)
+		if e < 0 {
+			return 0, 0, false
+		}
+		start, end = i, e
+		i = e + 1
+	}
+	if start >= 0 && end == len(seg)-1 {
+		return start, end, true
+	}
+	return 0, 0, false
+}
+
+func coversTrailingPathSegments(pattern string) bool {
+	switch pattern {
+	case ".+", ".*":
+		return true
+	}
+	return false
 }
 
 func segmentFromToks(toks []reTok) (struct {

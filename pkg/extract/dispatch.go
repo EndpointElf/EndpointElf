@@ -1301,9 +1301,23 @@ func (in *inspector) dispatchFromIf(s *ast.IfStmt, inherited []string) ([]dispat
 		if len(methods) == 0 {
 			methods = inherited
 		}
-		nested, bodyFb, _ := in.collectDispatchFromBody(s.Body, methods)
+		var nested []dispatchArm
+		var bodyFb []ast.Stmt
+		if s.Body != nil {
+			got := in.collectDispatchStmts(s.Body.List, methods)
+			nested, bodyFb = got.arms, got.fallback
+		}
 		elseArms, fb := in.dispatchFromElse(s.Else, inherited)
 		arms := append(nested, elseArms...)
+		if len(arms) == 0 && len(bodyFb) > 0 && !isImpossibleMethods(methods) {
+			// No nested dispatch: keep the body as a catch-all so a
+			// fallback-only result is not dropped by collectDispatchDeep.
+			return []dispatchArm{{
+				methods: append([]string(nil), methods...),
+				stmts:   s.Body.List,
+				pos:     s.Pos(),
+			}}, fb, true
+		}
 		if len(arms) == 0 && len(bodyFb)+len(fb) == 0 {
 			return nil, nil, false
 		}
@@ -1311,25 +1325,7 @@ func (in *inspector) dispatchFromIf(s *ast.IfStmt, inherited []string) ([]dispat
 	}
 	if len(pathAlts) > 0 {
 		extraMethods := methodsFromMethodOnlyAlts(alts)
-		var arms []dispatchArm
-		for _, alt := range pathAlts {
-			path := dispatchPath(alt)
-			if path == "" {
-				continue
-			}
-			methods := mergeMethodLists(alt.methods, inherited)
-			methods = unionMethods(methods, extraMethods)
-			if isImpossibleMethods(methods) {
-				continue
-			}
-			arms = append(arms, dispatchArm{
-				path:    path,
-				methods: methods,
-				neq:     append([]string(nil), alt.neq...),
-				stmts:   s.Body.List,
-				pos:     s.Pos(),
-			})
-		}
+		arms := pathDispatchArms(s, pathAlts, extraMethods, inherited)
 		elseArms, fb := in.dispatchFromElse(s.Else, inherited)
 		if len(arms)+len(elseArms) == 0 {
 			return nil, nil, false
@@ -1370,6 +1366,44 @@ func (in *inspector) dispatchFromIf(s *ast.IfStmt, inherited []string) ([]dispat
 		}}
 	}
 	return append(nested, elseArms...), append(fb, elseFb...), true
+}
+
+func pathDispatchArms(s *ast.IfStmt, pathAlts []condAlt, extraMethods, inherited []string) []dispatchArm {
+	var arms []dispatchArm
+	extra := extraMethods
+	if len(extra) > 0 {
+		extra = mergeMethodLists(extra, inherited)
+	}
+	hasExtra := len(extra) > 0 && !isImpossibleMethods(extra)
+	for _, alt := range pathAlts {
+		path := dispatchPath(alt)
+		if path == "" {
+			continue
+		}
+		pathMethods := mergeMethodLists(alt.methods, inherited)
+		if isImpossibleMethods(pathMethods) {
+			continue
+		}
+		if hasExtra {
+			// Method-only disjuncts are a separate arm so their methods are
+			// combined after default-method resolution. Do not carry this
+			// path disjunct's exclusions onto that union.
+			arms = append(arms, dispatchArm{
+				path:    path,
+				methods: extra,
+				stmts:   s.Body.List,
+				pos:     s.Pos(),
+			})
+		}
+		arms = append(arms, dispatchArm{
+			path:    path,
+			methods: pathMethods,
+			neq:     append([]string(nil), alt.neq...),
+			stmts:   s.Body.List,
+			pos:     s.Pos(),
+		})
+	}
+	return arms
 }
 
 func (in *inspector) collectDispatchFromBody(body *ast.BlockStmt, inherited []string) ([]dispatchArm, []ast.Stmt, bool) {
@@ -1632,6 +1666,10 @@ func (in *inspector) parseCond(expr ast.Expr) []condAlt {
 			inner := in.parseCond(e.X)
 			if regexMultiPath(inner) {
 				in.warnRegexDispatch(e, "negated regex expands to several paths")
+				return []condAlt{{regexFail: true}}
+			}
+			if regexNegationUnsupported(inner) {
+				in.warnRegexDispatch(e, "could not negate compound regex condition")
 				return []condAlt{{regexFail: true}}
 			}
 			return condNegate(inner)
@@ -1899,6 +1937,25 @@ func dispatchPath(alt condAlt) string {
 	return ""
 }
 
+func regexNegationUnsupported(alts []condAlt) bool {
+	hasRegex := false
+	for _, a := range alts {
+		if a.fromRegex {
+			hasRegex = true
+			break
+		}
+	}
+	if !hasRegex {
+		return false
+	}
+	if len(alts) != 1 {
+		return true
+	}
+	a := alts[0]
+	simplePath := a.pathEq != "" && len(a.methods) == 0 && len(a.neq) == 0 && a.prefix == "" && a.pathNeq == ""
+	return !simplePath
+}
+
 func methodsFromMethodOnlyAlts(alts []condAlt) []string {
 	var methods []string
 	for _, a := range alts {
@@ -1908,25 +1965,13 @@ func methodsFromMethodOnlyAlts(alts []condAlt) []string {
 		if len(a.methods) == 0 || isImpossibleMethods(a.methods) {
 			continue
 		}
-		methods = append(methods, a.methods...)
+		kept := subtractMethods(a.methods, a.neq)
+		if len(kept) == 0 || isImpossibleMethods(kept) {
+			continue
+		}
+		methods = append(methods, kept...)
 	}
 	return sortMethods(methods)
-}
-
-func unionMethods(a, b []string) []string {
-	if isImpossibleMethods(a) {
-		return append([]string(nil), b...)
-	}
-	if isImpossibleMethods(b) {
-		return a
-	}
-	if len(a) == 0 {
-		return append([]string(nil), b...)
-	}
-	if len(b) == 0 {
-		return a
-	}
-	return sortMethods(append(append([]string(nil), a...), b...))
 }
 
 func methodsFromAlts(alts []condAlt) []string {

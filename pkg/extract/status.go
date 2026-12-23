@@ -110,6 +110,13 @@ func (p *Program) evalInt(pkg *packages.Package, expr ast.Expr, env map[string]s
 	if n, ok := p.boundIntValue(pkg, expr); ok {
 		return n, true
 	}
+	if isUnsignedIntExpr(pkg, expr) {
+		u, ok := p.evalUint64(pkg, expr, env, visiting, depth)
+		if !ok {
+			return 0, false
+		}
+		return intFromUint64(u), true
+	}
 	switch e := expr.(type) {
 	case *ast.BasicLit:
 		if e.Kind == token.INT {
@@ -372,6 +379,180 @@ func truncateInt(n int, bits uint, signed bool) int {
 	}
 	mask := int(^uint(0) >> shift)
 	return n & mask
+}
+
+func isUnsignedIntExpr(pkg *packages.Package, e ast.Expr) bool {
+	if pkg == nil || pkg.TypesInfo == nil || e == nil {
+		return false
+	}
+	tv, ok := pkg.TypesInfo.Types[e]
+	if !ok || tv.Type == nil {
+		return false
+	}
+	b, ok := types.Unalias(tv.Type).Underlying().(*types.Basic)
+	return ok && b.Info()&types.IsInteger != 0 && b.Info()&types.IsUnsigned != 0
+}
+
+func exprIntBits(pkg *packages.Package, e ast.Expr) uint {
+	if pkg == nil || pkg.TypesInfo == nil || e == nil {
+		return 0
+	}
+	tv, ok := pkg.TypesInfo.Types[e]
+	if !ok || tv.Type == nil {
+		return 0
+	}
+	b, ok := types.Unalias(tv.Type).Underlying().(*types.Basic)
+	if !ok {
+		return 0
+	}
+	return integerBitSize(b.Kind())
+}
+
+func truncateUint(n uint64, bits uint) uint64 {
+	if bits == 0 || bits >= 64 {
+		return n
+	}
+	return n & ((uint64(1) << bits) - 1)
+}
+
+func constantToUint64(v constant.Value) (uint64, bool) {
+	if v == nil || v.Kind() != constant.Int {
+		return 0, false
+	}
+	return constant.Uint64Val(v)
+}
+
+func uint64Const(pkg *packages.Package, expr ast.Expr) (uint64, bool) {
+	if pkg == nil || pkg.TypesInfo == nil || expr == nil {
+		return 0, false
+	}
+	tv, ok := pkg.TypesInfo.Types[expr]
+	if !ok || tv.Value == nil {
+		return 0, false
+	}
+	return constantToUint64(tv.Value)
+}
+
+func intFromUint64(u uint64) int {
+	return int(u) //nolint:gosec // G115: matches Go's int(uint64) conversion
+}
+
+func uint64FromInt(n int) uint64 {
+	return uint64(n) //nolint:gosec // G115: two's-complement wrap matches Go conversion
+}
+
+func uint64BinOp(l, r uint64, op token.Token) (uint64, bool) {
+	switch {
+	case op == token.ADD:
+		return l + r, true
+	case op == token.SUB:
+		return l - r, true
+	case op == token.MUL:
+		return l * r, true
+	case op == token.QUO:
+		if r == 0 {
+			return 0, false
+		}
+		return l / r, true
+	case op == token.REM:
+		if r == 0 {
+			return 0, false
+		}
+		return l % r, true
+	case op == token.AND:
+		return l & r, true
+	case op == token.OR:
+		return l | r, true
+	case op == token.XOR:
+		return l ^ r, true
+	case op == token.AND_NOT:
+		return l &^ r, true
+	case op == token.SHL:
+		if r >= 64 {
+			return 0, true
+		}
+		return l << r, true
+	case op == token.SHR:
+		if r >= 64 {
+			return 0, true
+		}
+		return l >> r, true
+	default:
+		return 0, false
+	}
+}
+
+func (p *Program) evalUint64(pkg *packages.Package, expr ast.Expr, env map[string]string, visiting map[types.Object]bool, depth int) (uint64, bool) {
+	if expr == nil || pkg == nil || depth > maxStringDepth {
+		return 0, false
+	}
+	expr = unparen(expr)
+	if u, ok := uint64Const(pkg, expr); ok {
+		return truncateUint(u, exprIntBits(pkg, expr)), true
+	}
+	if n, ok := p.boundIntValue(pkg, expr); ok {
+		return truncateUint(uint64FromInt(n), exprIntBits(pkg, expr)), true
+	}
+	switch e := expr.(type) {
+	case *ast.BasicLit:
+		if e.Kind != token.INT {
+			return 0, false
+		}
+		u, err := strconv.ParseUint(e.Value, 0, 64)
+		if err != nil {
+			return 0, false
+		}
+		return truncateUint(u, exprIntBits(pkg, e)), true
+	case *ast.UnaryExpr:
+		u, ok := p.evalUnsignedOperand(pkg, e.X, env, visiting, depth+1)
+		if !ok {
+			return 0, false
+		}
+		switch {
+		case e.Op == token.SUB:
+			u = 0 - u
+		case e.Op == token.XOR:
+			u = ^u
+		default:
+			return 0, false
+		}
+		return truncateUint(u, exprIntBits(pkg, e)), true
+	case *ast.BinaryExpr:
+		l, ok1 := p.evalUnsignedOperand(pkg, e.X, env, visiting, depth+1)
+		r, ok2 := p.evalUnsignedOperand(pkg, e.Y, env, visiting, depth+1)
+		if !ok1 || !ok2 {
+			return 0, false
+		}
+		n, ok := uint64BinOp(l, r, e.Op)
+		if !ok {
+			return 0, false
+		}
+		return truncateUint(n, exprIntBits(pkg, e)), true
+	case *ast.CallExpr:
+		if !isTypeConversion(pkg, e) || len(e.Args) != 1 {
+			return 0, false
+		}
+		u, ok := p.evalUnsignedOperand(pkg, e.Args[0], env, visiting, depth+1)
+		if !ok {
+			return 0, false
+		}
+		return truncateUint(u, exprIntBits(pkg, e)), true
+	}
+	return 0, false
+}
+
+func (p *Program) evalUnsignedOperand(pkg *packages.Package, expr ast.Expr, env map[string]string, visiting map[types.Object]bool, depth int) (uint64, bool) {
+	if isUnsignedIntExpr(pkg, expr) {
+		return p.evalUint64(pkg, expr, env, visiting, depth)
+	}
+	if u, ok := uint64Const(pkg, expr); ok {
+		return u, true
+	}
+	n, ok := p.evalInt(pkg, expr, env, visiting, depth)
+	if !ok {
+		return 0, false
+	}
+	return uint64FromInt(n), true
 }
 
 func constantToInt(v constant.Value) (int, bool) {

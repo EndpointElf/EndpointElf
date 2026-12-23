@@ -275,7 +275,13 @@ func mergeParams(dst, src []Param) []Param {
 				dst[i].Pattern = combineRegexPatterns(dst[i].Pattern, p.Pattern)
 				if dst[i].Schema != nil {
 					sch := *dst[i].Schema
-					sch.Pattern = anchorSegmentPattern(dst[i].Pattern)
+					if dst[i].In == InPath {
+						sch.Pattern = anchorSegmentPattern(dst[i].Pattern)
+					} else {
+						// Gorilla header (and query) regexes are substring
+						// matches; keep the union unanchored.
+						sch.Pattern = dst[i].Pattern
+					}
 					dst[i].Schema = &sch
 				}
 			} else if dst[i].Pattern == "" && p.Pattern != "" {
@@ -314,8 +320,51 @@ func anchorSegmentPattern(pattern string) string {
 	if pattern == "" {
 		return ""
 	}
-	if strings.HasPrefix(pattern, "^") && strings.HasSuffix(pattern, "$") {
+	if fullyAnchoredNonCapturing(pattern) {
 		return pattern
 	}
 	return "^(?:" + pattern + ")$"
+}
+
+// fullyAnchoredNonCapturing reports whether pattern is already ^(?:...)$
+// where the group opened after ^ closes immediately before the final $.
+// ^(?:foo)|(?:bar)$ starts with "^(?:" and ends with "$" but is not a
+// single fully-anchored group.
+func fullyAnchoredNonCapturing(pattern string) bool {
+	if !strings.HasPrefix(pattern, "^(?:") || !strings.HasSuffix(pattern, "$") {
+		return false
+	}
+	close := matchingParenClose(pattern, 1)
+	return close == len(pattern)-2
+}
+
+func matchingParenClose(s string, open int) int {
+	if open < 0 || open >= len(s) || s[open] != '(' {
+		return -1
+	}
+	depth := 0
+	i := open
+	for i < len(s) {
+		switch s[i] {
+		case '\\':
+			i += 2
+			continue
+		case '[':
+			end := classEnd(s[i:])
+			if end < 0 {
+				return -1
+			}
+			i += end
+			continue
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 {
+				return i
+			}
+		}
+		i++
+	}
+	return -1
 }
