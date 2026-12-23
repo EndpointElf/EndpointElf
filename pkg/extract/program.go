@@ -51,6 +51,14 @@ type Program struct {
 	// distinct instance. A factory that returns a package-level router is
 	// not marked, so every call shares that router.
 	chiFactoryProto map[string]bool
+	// gorillaCallState is the first Path/PathPrefix state computed at a call
+	// position. Later index passes reuse it instead of joining the path onto
+	// a receiver that the mutation already updated.
+	gorillaCallState map[string]objectState
+	// gorillaCallRecv is the receiver state used for that first computation
+	// (the route as it was before the mutation wrote the template).
+	gorillaCallRecv map[string]objectState
+
 	// chiPrototype maps a factory call-site instance to the router identity
 	// returned inside the factory (usually the NewRouter inside it).
 	chiPrototype map[string]string
@@ -60,6 +68,11 @@ type Program struct {
 	// inspectingFactories tracks *mux.Router factory functions currently being
 	// inspected so recursive factories cannot overflow the stack.
 	inspectingFactories map[types.Object]bool
+
+	// statusBindStack holds integer parameter bindings for the helper currently
+	// being inspected. intValue reads the top map so every status sink sees
+	// call-site constants passed into response helpers.
+	statusBindStack []map[types.Object]int
 
 	opts         Options
 	skipped      map[*packages.Package]bool
@@ -192,6 +205,8 @@ func LoadWithOptions(paths []string, opts Options) (*Program, error) {
 		objs:                make(map[types.Object]*objectState),
 		extraRouters:        make(map[types.Object][]objectState),
 		extraCallStates:     make(map[string][]objectState),
+		gorillaCallState:    make(map[string]objectState),
+		gorillaCallRecv:     make(map[string]objectState),
 		routerParent:        make(map[string]string),
 		routerUses:          make(map[string][]gorillaMW),
 		inspectingFactories: make(map[types.Object]bool),
@@ -635,6 +650,9 @@ func (p *Program) indexObjects() {
 						if p.indexCallArgs(pkg, call) {
 							changed = true
 						}
+						if p.indexGorillaRouteMutation(pkg, call) {
+							changed = true
+						}
 					}
 					return true
 				})
@@ -883,7 +901,16 @@ func (p *Program) stateFromCall(pkg *packages.Package, call *ast.CallExpr) (obje
 	case (sc.Name == "PathPrefix" || sc.Name == "Path") && len(sc.Args) > 0 && (sc.PkgPath == pkgGorillaMux || sc.PkgPath == ""):
 		// gorilla concatenates each Path/PathPrefix onto the route template
 		// accumulated so far (including a parent subrouter or PathPrefix).
+		key := p.gorillaCallKey(call)
 		recv, _ := p.stateFromExpr(pkg, sc.RecvExpr)
+		if st, ok := p.gorillaCallState[key]; ok && gorillaRouteHasOwnPath(recv) {
+			// Receiver already carries this mutation. Reusing the first
+			// computation avoids joining the segment onto the mutated
+			// ident. Path/PathPrefix that are not mutations (factory
+			// Subrouter, Router.PathPrefix) recompute so a later-bound
+			// parent routerID is not frozen.
+			return st, true
+		}
 		parent := templateOfState(recv)
 		if parent == "/" {
 			parent = ""
@@ -1085,6 +1112,134 @@ func (p *Program) isResolvedFrameworkCall(pkg *packages.Package, sc staticCall) 
 
 func isTrackedRouter(st objectState) bool {
 	return st.kind == kindRouter || st.kind == kindRoute || st.kind == kindGin || st.kind == kindChi || st.kind == kindHttpRouter
+}
+
+// indexGorillaRouteMutation records Path/PathPrefix applied to a path-less
+// *mux.Route variable after it was created, e.g.
+//
+//	rt := r.NewRoute()
+//	rt.Path("/reassign")
+//
+// Router.Path/PathPrefix create a new *Route and must not write the template
+// onto the router. A route that already has st.path is left alone so a later
+// Path does not spawn extraRouters.
+//
+// The Path/PathPrefix argument is stored as the route's own path segment so
+// templateOfState still joins an inherited subrouter prefix exactly once.
+// stateFromCall is evaluated first (and cached by call position) from the
+// pre-mutation receiver; extraction uses that snapshot when the same call
+// also appears in the registration chain so the segment is not joined twice.
+func (p *Program) indexGorillaRouteMutation(pkg *packages.Package, call *ast.CallExpr) bool {
+	sc := p.resolveCall(pkg, call)
+	if sc.Name != "Path" && sc.Name != "PathPrefix" {
+		return false
+	}
+	if sc.PkgPath != "" && sc.PkgPath != pkgGorillaMux {
+		return false
+	}
+	if sc.RecvExpr == nil {
+		return false
+	}
+	obj := p.objectOf(pkg, unparen(sc.RecvExpr))
+	if obj == nil {
+		return false
+	}
+	cur := p.objs[obj]
+	if cur == nil || cur.kind != kindRoute || cur.path != "" {
+		return false
+	}
+	if len(sc.Args) == 0 {
+		return false
+	}
+	recvSnap := *cur
+	// Compute (and, after this, cache) from the pre-mutation receiver.
+	st, ok := p.stateFromCall(pkg, call)
+	if !ok || st.path == "" {
+		return false
+	}
+	file := p.fileContaining(pkg, call.Pos())
+	env := localEnvAround(pkg, file, call.Pos())
+	seg, segOK := p.stringValueEnv(pkg, sc.Args[0], env)
+	if !segOK || seg == "" {
+		return false
+	}
+	p.recordGorillaPathCall(call, recvSnap, st)
+	if cur.path == seg {
+		return false
+	}
+	cur.path = seg
+	return true
+}
+
+func (p *Program) recordGorillaPathCall(call *ast.CallExpr, recv, st objectState) {
+	if call == nil || p.gorillaCallState == nil {
+		return
+	}
+	key := p.gorillaCallKey(call)
+	if key == "" {
+		return
+	}
+	if _, ok := p.gorillaCallState[key]; ok {
+		return
+	}
+	p.gorillaCallState[key] = st
+	p.gorillaCallRecv[key] = recv
+}
+
+// gorillaCallKey identifies a Path/PathPrefix CallExpr. CallExpr.Pos() is the
+// leftmost identifier, so r.PathPrefix("/api").Path("/x") would collide;
+// Lparen is unique per call.
+func (p *Program) gorillaCallKey(call *ast.CallExpr) string {
+	if call == nil {
+		return ""
+	}
+	if call.Lparen.IsValid() {
+		return p.posKey(call.Lparen)
+	}
+	return p.posKey(call.Pos())
+}
+
+// gorillaRecvBeforeInChainPath returns the receiver state from before a
+// Path/PathPrefix in call's chain mutated the chain-root ident. Extraction
+// joins that snapshot with the chain's Path argument so the mutation is not
+// applied twice.
+func (p *Program) gorillaRecvBeforeInChainPath(pkg *packages.Package, call *ast.CallExpr) (objectState, bool) {
+	if p.gorillaCallRecv == nil || call == nil {
+		return objectState{}, false
+	}
+	pathCall := p.gorillaPathCallOnRootIdent(pkg, call)
+	if pathCall == nil {
+		return objectState{}, false
+	}
+	st, ok := p.gorillaCallRecv[p.gorillaCallKey(pathCall)]
+	return st, ok
+}
+
+// gorillaPathCallOnRootIdent returns the Path/PathPrefix in the chain closest
+// to the root whose receiver is the same ident as muxChainRoot.
+func (p *Program) gorillaPathCallOnRootIdent(pkg *packages.Package, expr ast.Expr) *ast.CallExpr {
+	rootObj := p.objectOf(pkg, p.muxChainRoot(pkg, expr))
+	if rootObj == nil {
+		return nil
+	}
+	var found *ast.CallExpr
+	for expr != nil {
+		c := unwrapCall(expr)
+		if c == nil {
+			break
+		}
+		sc := p.resolveCall(pkg, c)
+		if (sc.Name == "Path" || sc.Name == "PathPrefix") && (sc.PkgPath == "" || sc.PkgPath == pkgGorillaMux) {
+			if p.objectOf(pkg, unparen(sc.RecvExpr)) == rootObj {
+				found = c
+			}
+		}
+		if sc.RecvExpr == nil {
+			break
+		}
+		expr = unparen(sc.RecvExpr)
+	}
+	return found
 }
 
 func (p *Program) bindRouterState(obj types.Object, st objectState) bool {

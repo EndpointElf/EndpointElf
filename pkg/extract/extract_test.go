@@ -4,6 +4,7 @@ import (
 	"go/token"
 	"net/http"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -22,6 +23,7 @@ func TestExtract_StdlibBasic(t *testing.T) {
 
 	got := indexRoutes(spec)
 	require.Contains(t, got, "GET /home")
+	require.Equal(t, "Welcome page", got["GET /home"].Summary)
 	require.Contains(t, got, "GET /about")
 	require.Contains(t, got, "POST /contact")
 	require.Contains(t, got, "GET /users/{id}")
@@ -214,6 +216,120 @@ func TestExtract_GorillaChainOrder(t *testing.T) {
 	// Parentheses around a chain still belong to one route.
 	require.Contains(t, got, "OPTIONS /wrapped")
 	require.NotContains(t, got, "GET /wrapped")
+}
+
+func TestExtract_GorillaPathless(t *testing.T) {
+	spec := mustExtract(t, "gorilla/pathless", extract.Options{Engine: "gorilla"})
+	got := indexRoutes(spec)
+
+	require.NotContains(t, got, "OPTIONS /")
+	require.NotContains(t, got, "OPTIONS /api")
+	require.NotContains(t, got, "OPTIONS /v1")
+	require.NotContains(t, got, "OPTIONS /chain")
+
+	require.Contains(t, got, "GET /")
+	require.Contains(t, got, "PUT /")
+	require.Contains(t, got, "OPTIONS /preflight")
+
+	require.Contains(t, got, "GET /ping")
+	require.NotEqual(t, "CORS pre-flight handler", got["GET /ping"].Summary)
+	require.Equal(t, "", got["GET /ping"].Summary)
+
+	require.Contains(t, got, "GET /api/x")
+	require.Contains(t, got, "GET /api/y")
+	require.Contains(t, got, "GET /api/z")
+	require.Contains(t, got, "GET /split")
+	require.Contains(t, got, "GET /v1/users")
+	require.Contains(t, got, "GET /prefix-route")
+
+	require.Contains(t, got, "PUT /rh")
+	require.Contains(t, got, "PUT /rhp")
+	require.Contains(t, got, "PUT /api/rh-sub")
+	require.Contains(t, got, "POST /reassign")
+	require.Contains(t, got, "GET /varassign")
+	require.Contains(t, got, "GET /named")
+	require.Contains(t, got, "GET /after")
+	require.Contains(t, got, "GET /q")
+
+	require.Contains(t, got, "GET /chain")
+	require.NotContains(t, got, "GET /chain/chain")
+	require.Contains(t, got, "GET /pfx")
+	require.NotContains(t, got, "GET /pfx/pfx")
+	require.Contains(t, got, "GET /saved")
+	require.NotContains(t, got, "GET /saved/saved")
+	require.Contains(t, got, "GET /bare")
+	require.Contains(t, got, "GET /api/subchain")
+	require.NotContains(t, got, "GET /api/subchain/subchain")
+	require.NotContains(t, got, "GET /api/api/subchain")
+	require.NotContains(t, got, "GET /api/api/subchain/subchain")
+	subchain := 0
+	for _, r := range spec.Routes {
+		if r.Path == "/api/subchain" {
+			subchain++
+		}
+	}
+	require.Equal(t, 1, subchain)
+
+	putRoot := 0
+	getRoot := 0
+	for _, r := range spec.Routes {
+		if r.Path == "/" {
+			switch r.Method {
+			case "PUT":
+				putRoot++
+			case "GET":
+				getRoot++
+			}
+		}
+	}
+	require.Equal(t, 1, putRoot)
+	require.Equal(t, 1, getRoot)
+
+	require.NotContains(t, got, "GET /users")
+	require.NotContains(t, got, "POST /")
+	for _, r := range spec.Routes {
+		require.NotEqual(t, "/users", r.Path)
+	}
+
+	joined := strings.Join(spec.Warnings, "\n")
+	require.Contains(t, joined, "could not resolve route path")
+	require.Contains(t, joined, `os.Getenv("DYNAMIC")`)
+	unresolved := 0
+	for _, w := range spec.Warnings {
+		if strings.Contains(w, "could not resolve route path") {
+			unresolved++
+		}
+	}
+	require.GreaterOrEqual(t, unresolved, 2)
+}
+
+func TestExtract_GorillaDocComments(t *testing.T) {
+	spec := mustExtract(t, "gorilla/doccomments", extract.Options{Engine: "gorilla"})
+	got := indexRoutes(spec)
+
+	require.Contains(t, got, "GET /prev")
+	require.Contains(t, got, "GET /next")
+	require.NotEqual(t, "trailing inline must not document /next", got["GET /next"].Summary)
+	require.Equal(t, "", got["GET /next"].Summary)
+
+	require.Equal(t, "Standalone doc for /docs", got["GET /docs"].Summary)
+	require.Equal(t, "First line of a multi-line group", got["GET /multiline"].Summary)
+
+	require.NotEqual(t, "trailing block", got["GET /block-next"].Summary)
+	require.Equal(t, "", got["GET /block-next"].Summary)
+	require.Equal(t, "Standalone block documents /block-docs", got["GET /block-docs"].Summary)
+
+	require.Equal(t, "own-line part may document /mixed", got["GET /mixed"].Summary)
+	require.Equal(t, "Allowed one blank line above the route", got["GET /blank"].Summary)
+}
+
+func TestExtract_StdlibComments(t *testing.T) {
+	spec := mustExtract(t, "stdlib/comments", extract.Options{Engine: "stdlib"})
+	got := indexRoutes(spec)
+
+	require.Contains(t, got, "GET /next")
+	require.Equal(t, "", got["GET /next"].Summary)
+	require.Equal(t, "Welcome page", got["GET /home"].Summary)
 }
 
 func TestExtract_GorillaComments(t *testing.T) {
