@@ -148,8 +148,8 @@ func TestExtract_GenericResponseHelpers_ExplicitAndCrossPackage(t *testing.T) {
 	require.NotNil(t, crossBad.Body)
 	require.NotNil(t, crossBad.Body.Schema)
 	// api.errorResponse collides with main.errorResponse (registered first
-	// by GET /status) so the component is package-prefixed.
-	require.Equal(t, "ApierrorResponse", crossBad.Body.Schema.Ref)
+	// by GET /status) so the component is package-prefixed PascalCase.
+	require.Equal(t, "ApiErrorResponse", crossBad.Body.Schema.Ref)
 
 	method := responseByStatus(got["GET /method"], http.StatusOK)
 	require.NotNil(t, method)
