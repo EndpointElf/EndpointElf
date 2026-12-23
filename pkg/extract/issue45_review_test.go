@@ -1,0 +1,77 @@
+package extract_test
+
+import (
+	"testing"
+
+	"github.com/EndpointElf/EndpointElf/pkg/extract"
+	"github.com/stretchr/testify/require"
+)
+
+// TestExtract_Issue45ReviewFixes covers the CodeRabbit findings on PR #74.
+func TestExtract_Issue45ReviewFixes(t *testing.T) {
+	spec := mustExtract(t, "issue45/app", extract.Options{Engine: "stdlib"})
+	got := indexRoutes(spec)
+
+	// depparams: shadowed inner variable must not mark the outer one.
+	require.False(t, hasParam(got["GET /dep-shadow-scope"], extract.InQuery, "depShadowGhost"))
+	scalar := got["GET /dep-shadow-scalar"]
+	require.True(t, hasParam(scalar, extract.InQuery, "depScalarInner"))
+	require.True(t, hasParam(scalar, extract.InQuery, "depScalarOuter"))
+
+	// depparams: sibling branches are tracked separately until the join.
+	branch := got["GET /dep-branch-order"]
+	require.False(t, hasParam(branch, extract.InQuery, "depBranchGhost"))
+	require.False(t, hasParam(branch, extract.InQuery, "depSwitchGhost"))
+	require.False(t, hasParam(branch, extract.InQuery, "depSwitchGhost2"))
+	require.True(t, hasParam(branch, extract.InQuery, "depBranchReal"))
+
+	// depparams: RHS of a parallel assignment is evaluated before binding.
+	require.False(t, hasParam(got["GET /dep-parallel-rhs"], extract.InQuery, "depParallelGhost"))
+
+	// depparams: a local func value shadowing a package function is not followed.
+	shadowFn := got["GET /dep-shadow-func"]
+	require.False(t, hasParam(shadowFn, extract.InHeader, "X-Dep-Shadow-Ghost"))
+	require.True(t, hasParam(shadowFn, extract.InHeader, "X-Dep-Shadow-Real"))
+
+	// depparams: r.Header passed to a dependency helper.
+	require.True(t, hasParam(got["GET /dep-header-arg"], extract.InHeader, "X-Dep-Header-Arg"))
+
+	// stringlist: parallel swap resolves both RHS values first.
+	swap := got["GET /list-parallel-swap"]
+	require.True(t, hasParam(swap, extract.InQuery, "swapA"))
+	require.True(t, hasParam(swap, extract.InQuery, "swapB"))
+
+	// stringlist: writes through a slice alias invalidate the original.
+	alias := got["GET /list-alias-mutate"]
+	require.False(t, hasParam(alias, extract.InQuery, "aliasStale"))
+	require.False(t, hasParam(got["GET /list-alias-branch"], extract.InQuery, "branchStale"))
+	// Arrays are copied, so the original keeps its contents.
+	require.True(t, hasParam(got["GET /list-array-copy"], extract.InQuery, "arrayKeep"))
+
+	// stringlist: keyed composite literal elements keep their index.
+	keyed := got["GET /list-keyed"]
+	require.True(t, hasParam(keyed, extract.InQuery, "keyedZero"))
+	require.True(t, hasParam(keyed, extract.InQuery, "keyedOne"))
+	require.True(t, hasParam(keyed, extract.InQuery, "mixedZero"))
+	require.True(t, hasParam(keyed, extract.InQuery, "mixedTwo"))
+
+	// stringlist: a range binding wins over an earlier scalar initializer.
+	reuse := got["GET /range-reuse-scalar"]
+	require.True(t, hasParam(reuse, extract.InQuery, "reuseRangeA"))
+	require.True(t, hasParam(reuse, extract.InQuery, "reuseRangeB"))
+	require.False(t, hasParam(reuse, extract.InQuery, "reuseScalar"))
+	reuseHdr := got["GET /range-reuse-header"]
+	require.True(t, hasParam(reuseHdr, extract.InHeader, "X-Reuse-A"))
+	require.True(t, hasParam(reuseHdr, extract.InHeader, "X-Reuse-B"))
+	require.False(t, hasParam(reuseHdr, extract.InHeader, "Reusehdrscalar"))
+
+	// handler: closures inside a range loop see the captured range binding.
+	closure := got["GET /range-closure"]
+	require.True(t, hasParam(closure, extract.InQuery, "closureA"))
+	require.True(t, hasParam(closure, extract.InQuery, "closureB"))
+
+	// handler: an = range with an unresolved list drops the earlier binding.
+	nested := got["GET /range-nested-assign"]
+	require.False(t, hasParam(nested, extract.InQuery, "nestedOuterA"))
+	require.False(t, hasParam(nested, extract.InQuery, "nestedOuterB"))
+}

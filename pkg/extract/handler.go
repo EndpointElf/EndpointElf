@@ -230,6 +230,23 @@ func (p *Program) inspectResolvedBoundIn(h resolvedHandler, schemas map[string]*
 
 	in := p.newInspector(h, schemas, visited, depth, filterMethod)
 	in.applyArgBindings(bind)
+	if bind != nil && bind.copyLists {
+		in.rangeLists = cloneStringListMap(bind.rangeLists)
+		in.stringLists = cloneStringListMap(bind.stringLists)
+		in.stringListStores = cloneStringListAliases(bind.listAliases)
+		for k, v := range bind.queryVars {
+			in.queryVars[k] = v
+		}
+		for k, v := range bind.urlVars {
+			in.urlVars[k] = v
+		}
+		for k, v := range bind.reqVars {
+			in.reqVars[k] = v
+		}
+		for k, v := range bind.ginCtxVars {
+			in.ginCtxVars[k] = v
+		}
+	}
 	in.statusBinds = binds
 	in.seedIncomingRequest(h.fn)
 	in.restoreMethodKnow(incoming)
@@ -497,9 +514,11 @@ type inspector struct {
 	// string literals/constants. A present nil value means invalidated.
 	stringLists map[types.Object][]string
 	// rangeLists binds a range value variable to a string list for the loop.
-	rangeLists      map[types.Object][]string
-	ctorDepth       int
-	queryStringArgs map[types.Object]string
+	rangeLists map[types.Object][]string
+	// stringListStores links slice variables that share backing storage.
+	stringListStores stringListStores
+	ctorDepth        int
+	queryStringArgs  map[types.Object]string
 
 	// argTypes/argInts/argStrs/argBindKinds map callee parameters to
 	// concrete values from the call site, so helpers like
@@ -567,8 +586,18 @@ type argBindings struct {
 	intUnknown map[types.Object]bool
 	// statusBinds is the integer-parameter map pushed on Program.statusBindStack
 	// while the callee is inspected. Directly invoked closures share the
-	// enclosing inspector's map so captured-param invalidation is visible.
 	statusBinds map[types.Object]int
+	// Captured string-list state for closures created inside a range loop.
+	rangeLists  map[types.Object][]string
+	stringLists map[types.Object][]string
+	listAliases stringListStores
+	copyLists   bool
+	// Captured request/query/URL tracking so a closure can recognise reads
+	// through variables declared in the enclosing function.
+	queryVars  map[types.Object]bool
+	urlVars    map[types.Object]bool
+	reqVars    map[types.Object]bool
+	ginCtxVars map[types.Object]bool
 }
 
 func (in *inspector) walkBlock(block *ast.BlockStmt) {
@@ -1557,6 +1586,11 @@ func (in *inspector) walkRangeStmt(s *ast.RangeStmt) {
 		in.invalidateStatusExpr(s.Value)
 		in.invalidateArgIntExpr(s.Key)
 		in.invalidateArgIntExpr(s.Value)
+		// An = range overwrites an existing variable, so an earlier range
+		// binding no longer describes it, even when the new list cannot be
+		// resolved. bindRangeStringList replaces the nil entry if it can.
+		in.invalidateRangeListExpr(s.Key)
+		in.invalidateRangeListExpr(s.Value)
 	}
 	unreachBefore := in.unreachable
 	snap := in.snapshotTrack()
@@ -1650,9 +1684,18 @@ func (in *inspector) walkExpr(expr ast.Expr) {
 		// the callee may skip the callback.
 		// Share the enclosing status-bind map so captured helper params
 		// invalidated inside the literal stay invalidated (PR #71).
-		var litBind *argBindings
+		litBind := &argBindings{
+			rangeLists:  in.rangeLists,
+			stringLists: in.stringLists,
+			listAliases: in.stringListStores,
+			copyLists:   true,
+			queryVars:   in.queryVars,
+			urlVars:     in.urlVars,
+			reqVars:     in.reqVars,
+			ginCtxVars:  in.ginCtxVars,
+		}
 		if in.statusBinds != nil {
-			litBind = &argBindings{statusBinds: in.statusBinds}
+			litBind.statusBinds = in.statusBinds
 		}
 		child := in.p.inspectResolvedBoundIn(resolvedHandler{
 			pkg:  in.pkg,
@@ -2027,6 +2070,21 @@ func (in *inspector) inspectCallee(call *ast.CallExpr, sc staticCall) {
 				bind = &argBindings{}
 			}
 			bind.statusBinds = statusBinds
+		}
+		if directLit {
+			// An immediately invoked closure sees the enclosing range and
+			// string-list bindings it captures.
+			if bind == nil {
+				bind = &argBindings{}
+			}
+			bind.rangeLists = in.rangeLists
+			bind.stringLists = in.stringLists
+			bind.listAliases = in.stringListStores
+			bind.copyLists = true
+			bind.queryVars = in.queryVars
+			bind.urlVars = in.urlVars
+			bind.reqVars = in.reqVars
+			bind.ginCtxVars = in.ginCtxVars
 		}
 		var sharedBefore map[types.Object]int
 		if shared {
@@ -2501,6 +2559,7 @@ type objTrack struct {
 	methodSnap  map[types.Object]methodKnow
 	stringList  map[types.Object][]string
 	rangeList   map[types.Object][]string
+	listAlias   stringListStores
 	statusBinds map[types.Object]int
 }
 
@@ -2548,6 +2607,7 @@ func (in *inspector) snapshotTrack() objTrack {
 		methodSnap:  cloneMethodKnowMap(in.methodSnapshots),
 		stringList:  cloneStringListMap(in.stringLists),
 		rangeList:   cloneStringListMap(in.rangeLists),
+		listAlias:   cloneStringListAliases(in.stringListStores),
 		statusBinds: cloneStatusBinds(in.statusBinds),
 	}
 }
@@ -2770,10 +2830,12 @@ func (in *inspector) restoreTrack(t objTrack) {
 	in.methodSnapshots = cloneMethodKnowMap(t.methodSnap)
 	in.stringLists = cloneStringListMap(t.stringList)
 	in.rangeLists = cloneStringListMap(t.rangeList)
+	in.stringListStores = cloneStringListAliases(t.listAlias)
 	in.restoreStatusBinds(t.statusBinds)
 }
 
 func unionTrack(a, b objTrack) objTrack {
+	joinedLists, joinedAliases := joinStringListState(a.stringList, b.stringList, a.listAlias, b.listAlias)
 	return objTrack{
 		query:       unionObjBoolMap(a.query, b.query),
 		url:         unionObjBoolMap(a.url, b.url),
@@ -2781,13 +2843,15 @@ func unionTrack(a, b objTrack) objTrack {
 		method:      unionObjBoolMap(a.method, b.method),
 		path:        unionObjBoolMap(a.path, b.path),
 		methodSnap:  joinMethodKnowMap(a.methodSnap, b.methodSnap),
-		stringList:  joinStringListMap(a.stringList, b.stringList),
+		stringList:  joinedLists,
+		listAlias:   joinedAliases,
 		rangeList:   joinStringListMap(a.rangeList, b.rangeList),
 		statusBinds: joinStatusBinds(a.statusBinds, b.statusBinds),
 	}
 }
 
 func joinTrack(a, b objTrack) objTrack {
+	joinedLists, joinedAliases := joinStringListState(a.stringList, b.stringList, a.listAlias, b.listAlias)
 	return objTrack{
 		query:       unionObjBoolMap(a.query, b.query),
 		url:         unionObjBoolMap(a.url, b.url),
@@ -2795,7 +2859,8 @@ func joinTrack(a, b objTrack) objTrack {
 		method:      intersectObjBoolMap(a.method, b.method),
 		path:        intersectObjBoolMap(a.path, b.path),
 		methodSnap:  joinMethodKnowMap(a.methodSnap, b.methodSnap),
-		stringList:  joinStringListMap(a.stringList, b.stringList),
+		stringList:  joinedLists,
+		listAlias:   joinedAliases,
 		rangeList:   joinStringListMap(a.rangeList, b.rangeList),
 		statusBinds: joinStatusBinds(a.statusBinds, b.statusBinds),
 	}

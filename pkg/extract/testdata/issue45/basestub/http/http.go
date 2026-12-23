@@ -69,3 +69,81 @@ func CycleA(r *http.Request) string {
 func CycleB(r *http.Request) string {
 	return CycleA(r)
 }
+
+// Review-thread cases (PR #74).
+
+func ShadowScope(r *http.Request, flag bool) string {
+	q := url.Values{}
+	{
+		q := r.URL.Query()
+		_ = q
+	}
+	return q.Get("depShadowGhost")
+}
+
+func BranchOrder(r *http.Request, flag bool) string {
+	q := url.Values{}
+	if flag {
+		q = r.URL.Query()
+	} else {
+		_ = q.Get("depBranchGhost")
+	}
+	return ""
+}
+
+func BranchReal(r *http.Request, flag bool) string {
+	q := url.Values{}
+	if flag {
+		q = r.URL.Query()
+		_ = q.Get("depBranchReal")
+	}
+	return ""
+}
+
+func SwitchOrder(r *http.Request, n int) string {
+	q := url.Values{}
+	switch n {
+	case 1:
+		q = r.URL.Query()
+	case 2:
+		_ = q.Get("depSwitchGhost")
+	default:
+		_ = q.Get("depSwitchGhost2")
+	}
+	return ""
+}
+
+func ParallelRHS(r *http.Request) string {
+	q := url.Values{}
+	var other string
+	q, other = r.URL.Query(), q.Get("depParallelGhost")
+	_ = other
+	return ""
+}
+
+func readGhost(r *http.Request) string {
+	return r.Header.Get("X-Dep-Shadow-Ghost")
+}
+
+func readReal(r *http.Request) string {
+	return r.Header.Get("X-Dep-Shadow-Real")
+}
+
+func ShadowFunc(r *http.Request) string {
+	_ = readReal(r)
+	readGhost := func(*http.Request) string { return "" }
+	return readGhost(r)
+}
+
+func ReadHeaderArg(h http.Header) string {
+	return h.Get("X-Dep-Header-Arg")
+}
+
+func ShadowScalar(r *http.Request) string {
+	name := "depScalarOuter"
+	{
+		name := "depScalarInner"
+		_ = r.URL.Query().Get(name)
+	}
+	return r.URL.Query().Get(name)
+}

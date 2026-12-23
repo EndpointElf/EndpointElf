@@ -36,14 +36,12 @@ func (in *inspector) walkNestedExpr(expr ast.Expr) {
 
 // walkCallArgs walks every argument as a general expression so helper calls
 // nested in composite-literal arguments (and similar) are not missed.
-// Selector receivers are walked too (GetLE(r).String()). CallExpr arguments
-// are walked here once; handleCall must not walk them again.
+// The selector receiver is walked by handleCall before this call, so it is
+// not walked again here (a second walk would re-apply receiver mutations).
+// CallExpr arguments are walked here once; handleCall must not walk them again.
 func (in *inspector) walkCallArgs(call *ast.CallExpr) {
 	if call == nil {
 		return
-	}
-	if sel, ok := unparen(call.Fun).(*ast.SelectorExpr); ok {
-		in.walkExpr(sel.X)
 	}
 	for _, a := range call.Args {
 		in.walkExpr(a)

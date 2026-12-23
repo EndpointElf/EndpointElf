@@ -60,6 +60,24 @@ func main() {
 	mux.HandleFunc("GET /range-cross", rangeCross)
 	mux.HandleFunc("GET /helper-recv", helperRecv)
 	mux.HandleFunc("POST /files/create", readValidateOpts)
+	mux.HandleFunc("GET /dep-shadow-scope", depShadowScope)
+	mux.HandleFunc("GET /dep-branch-order", depBranchOrder)
+	mux.HandleFunc("GET /dep-parallel-rhs", depParallelRHS)
+	mux.HandleFunc("GET /dep-shadow-func", depShadowFunc)
+	mux.HandleFunc("GET /dep-header-arg", depHeaderArg)
+	mux.HandleFunc("GET /dep-shadow-scalar", depShadowScalar)
+	mux.HandleFunc("GET /list-parallel-swap", listParallelSwap)
+	mux.HandleFunc("GET /list-alias-mutate", listAliasMutate)
+	mux.HandleFunc("GET /list-array-copy", listArrayCopy)
+	mux.HandleFunc("GET /list-keyed", listKeyed)
+	mux.HandleFunc("GET /range-reuse-scalar", rangeReuseScalar)
+	mux.HandleFunc("GET /range-reuse-header", rangeReuseHeader)
+	mux.HandleFunc("GET /range-closure", rangeClosure)
+	mux.HandleFunc("GET /closure-plain", closurePlain)
+	mux.HandleFunc("GET /range-nested-assign", rangeNestedAssign)
+	mux.HandleFunc("GET /range-nested-resolved", rangeNestedResolved)
+	mux.HandleFunc("GET /range-after-assign", rangeAfterAssign)
+	mux.HandleFunc("GET /list-alias-branch", listAliasBranch)
 	http.ListenAndServe(":8080", mux)
 }
 
@@ -257,5 +275,173 @@ func readValidateOpts(w http.ResponseWriter, r *http.Request) {
 		_ = q.Get(name)
 	}
 	_ = q.Get("validateTotals")
+	w.WriteHeader(http.StatusOK)
+}
+
+func depShadowScope(w http.ResponseWriter, r *http.Request) {
+	_ = moovhttp.ShadowScope(r, true)
+	w.WriteHeader(http.StatusOK)
+}
+
+func depBranchOrder(w http.ResponseWriter, r *http.Request) {
+	_ = moovhttp.BranchOrder(r, true)
+	_ = moovhttp.BranchReal(r, true)
+	_ = moovhttp.SwitchOrder(r, 1)
+	w.WriteHeader(http.StatusOK)
+}
+
+func depParallelRHS(w http.ResponseWriter, r *http.Request) {
+	_ = moovhttp.ParallelRHS(r)
+	w.WriteHeader(http.StatusOK)
+}
+
+func depShadowFunc(w http.ResponseWriter, r *http.Request) {
+	_ = moovhttp.ShadowFunc(r)
+	w.WriteHeader(http.StatusOK)
+}
+
+func depHeaderArg(w http.ResponseWriter, r *http.Request) {
+	_ = moovhttp.ReadHeaderArg(r.Header)
+	w.WriteHeader(http.StatusOK)
+}
+
+func depShadowScalar(w http.ResponseWriter, r *http.Request) {
+	_ = moovhttp.ShadowScalar(r)
+	w.WriteHeader(http.StatusOK)
+}
+
+func listParallelSwap(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	a := []string{"swapA"}
+	b := []string{"swapB"}
+	a, b = b, a
+	_ = q.Get(a[0])
+	_ = q.Get(b[0])
+	w.WriteHeader(http.StatusOK)
+}
+
+func listAliasMutate(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	names := []string{"aliasStale"}
+	alias := names
+	alias[0] = "aliasLive"
+	_ = q.Get(names[0])
+	for _, n := range names {
+		_ = q.Get(n)
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
+func listArrayCopy(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	names := [1]string{"arrayKeep"}
+	alias := names
+	alias[0] = "arrayChanged"
+	_ = q.Get(names[0])
+	w.WriteHeader(http.StatusOK)
+}
+
+func listKeyed(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	names := []string{1: "keyedOne", 0: "keyedZero"}
+	_ = q.Get(names[0])
+	_ = q.Get(names[1])
+	mixed := []string{"mixedZero", 2: "mixedTwo"}
+	_ = q.Get(mixed[0])
+	_ = q.Get(mixed[2])
+	w.WriteHeader(http.StatusOK)
+}
+
+func rangeReuseScalar(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	name := "reuseScalar"
+	for _, name = range []string{"reuseRangeA", "reuseRangeB"} {
+		_ = q.Get(name)
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
+func rangeReuseHeader(w http.ResponseWriter, r *http.Request) {
+	name := "reuseHdrScalar"
+	for _, name = range []string{"X-Reuse-A", "X-Reuse-B"} {
+		_ = r.Header.Get(name)
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
+func rangeClosure(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	names := []string{"closureA", "closureB"}
+	for _, name := range names {
+		qq := r.URL.Query()
+		runClosure(func() {
+			_ = q.Get(name)
+			_ = qq.Get(name)
+			_ = qq.Get("closureLit")
+			_ = r.URL.Query().Get(name)
+			_ = r.URL.Query().Get("closureDirect")
+		})
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
+func rangeNestedAssign(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	var k string
+	unknown := lookupNames()
+	for _, k = range []string{"nestedOuterA", "nestedOuterB"} {
+		for _, k = range unknown {
+			_ = k
+		}
+		_ = q.Get(k)
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
+func closurePlain(w http.ResponseWriter, r *http.Request) {
+	runClosure(func() {
+		_ = r.URL.Query().Get("plainClosure")
+	})
+	f := func() {
+		_ = r.URL.Query().Get("varClosure")
+	}
+	f()
+	w.WriteHeader(http.StatusOK)
+}
+
+func runClosure(f func()) { f() }
+
+func lookupNames() []string { return nil }
+
+func rangeNestedResolved(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	var k string
+	for _, k = range []string{"nestedResOuterA", "nestedResOuterB"} {
+		for _, k = range []string{"nestedResInner"} {
+			_ = k
+		}
+		_ = q.Get(k)
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
+func rangeAfterAssign(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	var k string
+	for _, k = range []string{"afterA", "afterB"} {
+		_ = k
+	}
+	_ = q.Get(k)
+	w.WriteHeader(http.StatusOK)
+}
+
+func listAliasBranch(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	names := []string{"branchStale"}
+	alias := names
+	if r.Method == "GET" {
+		alias[0] = "branchLive"
+	}
+	_ = q.Get(names[0])
 	w.WriteHeader(http.StatusOK)
 }

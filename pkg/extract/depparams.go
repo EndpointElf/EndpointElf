@@ -27,12 +27,16 @@ type depPackage struct {
 	failed bool
 }
 
+// depTrack records which variables of a dependency helper hold request-derived
+// values. Variables are keyed by their parser-resolved *ast.Object so a
+// shadowed inner declaration never shares state with an outer variable of the
+// same name. Unresolved identifiers fall back to a name key.
 type depTrack struct {
-	req    map[string]bool
-	url    map[string]bool
-	query  map[string]bool
-	header map[string]bool
-	str    map[string]string
+	req    map[any]bool
+	url    map[any]bool
+	query  map[any]bool
+	header map[any]bool
+	str    map[any]string
 }
 
 func skipDepPkgPath(path string) bool {
@@ -78,7 +82,7 @@ func (in *inspector) followDepParams(call *ast.CallExpr, sc staticCall) {
 	if sc.PkgPath == "" || skipDepPkgPath(sc.PkgPath) || in.p.isLoadedPkgPath(sc.PkgPath) {
 		return
 	}
-	if !in.callPassesTrackedQuerySource(sc) {
+	if !in.callPassesDepSource(sc) {
 		return
 	}
 	kinds := in.depArgKinds(call, sc)
@@ -89,9 +93,34 @@ func (in *inspector) followDepParams(call *ast.CallExpr, sc staticCall) {
 	in.params = mergeParams(in.params, params)
 }
 
+// callPassesDepSource reports whether a call passes a request, URL, query,
+// or request-header value, any of which a dependency helper may read.
+func (in *inspector) callPassesDepSource(sc staticCall) bool {
+	if in.callPassesTrackedQuerySource(sc) {
+		return true
+	}
+	if in.isPassedRequestHeader(sc.RecvExpr) {
+		return true
+	}
+	for _, a := range sc.Args {
+		if in.isPassedRequestHeader(a) {
+			return true
+		}
+	}
+	return false
+}
+
+// isPassedRequestHeader matches r.Header or gin c.Request.Header.
+func (in *inspector) isPassedRequestHeader(expr ast.Expr) bool {
+	if expr == nil {
+		return false
+	}
+	return in.isRequestHeader(expr)
+}
+
 func depKindsTracked(kinds []byte) bool {
 	for _, k := range kinds {
-		if k == 'R' || k == 'U' || k == 'Q' {
+		if k == 'R' || k == 'U' || k == 'Q' || k == 'H' {
 			return true
 		}
 	}
@@ -113,6 +142,8 @@ func (in *inspector) depArgKinds(call *ast.CallExpr, sc staticCall) []byte {
 			out[i] = 'U'
 		case in.isTrackedRequest(a):
 			out[i] = 'R'
+		case in.isPassedRequestHeader(a):
+			out[i] = 'H'
 		default:
 			out[i] = '-'
 		}
@@ -406,6 +437,23 @@ func (d *depPackage) findFunc(recv, name string) *ast.FuncDecl {
 	return found
 }
 
+// depParamIdents lists parameter identifiers in order, with nil for unnamed
+// parameters.
+func depParamIdents(fd *ast.FuncDecl) []*ast.Ident {
+	if fd == nil || fd.Type == nil || fd.Type.Params == nil {
+		return nil
+	}
+	var out []*ast.Ident
+	for _, f := range fd.Type.Params.List {
+		if len(f.Names) == 0 {
+			out = append(out, nil)
+			continue
+		}
+		out = append(out, f.Names...)
+	}
+	return out
+}
+
 func depParamNames(fd *ast.FuncDecl) []string {
 	if fd == nil || fd.Type == nil || fd.Type.Params == nil {
 		return nil
@@ -442,28 +490,38 @@ func (d *depPackage) extractFunc(fd *ast.FuncDecl, kinds []byte, strArgs map[str
 	defer delete(visiting, key)
 
 	tr := newDepTrack()
-	names := depParamNames(fd)
-	n := len(names)
+	idents := depParamIdents(fd)
+	n := len(idents)
 	if len(kinds) < n {
 		n = len(kinds)
 	}
 	for i := 0; i < n; i++ {
-		name := names[i]
-		if name == "" || name == "_" {
+		key := depKey(idents[i])
+		if key == nil {
 			continue
 		}
 		switch kinds[i] {
 		case 'R':
-			tr.req[name] = true
+			tr.req[key] = true
 		case 'U':
-			tr.url[name] = true
+			tr.url[key] = true
 		case 'Q':
-			tr.query[name] = true
+			tr.query[key] = true
+		case 'H':
+			tr.header[key] = true
 		}
 	}
-	for name, s := range strArgs {
-		if name != "" && name != "_" {
-			tr.str[name] = s
+	names := depParamNames(fd)
+	for i, name := range names {
+		if i >= len(idents) || name == "" || name == "_" {
+			continue
+		}
+		s, ok := strArgs[name]
+		if !ok {
+			continue
+		}
+		if key := depKey(idents[i]); key != nil {
+			tr.str[key] = s
 		}
 	}
 	return d.walkDepBlock(fd.Body, tr, visiting, depth)
@@ -471,32 +529,284 @@ func (d *depPackage) extractFunc(fd *ast.FuncDecl, kinds []byte, strArgs map[str
 
 func newDepTrack() *depTrack {
 	return &depTrack{
-		req:    map[string]bool{},
-		url:    map[string]bool{},
-		query:  map[string]bool{},
-		header: map[string]bool{},
-		str:    map[string]string{},
+		req:    map[any]bool{},
+		url:    map[any]bool{},
+		query:  map[any]bool{},
+		header: map[any]bool{},
+		str:    map[any]string{},
 	}
+}
+
+func cloneDepBoolMap(m map[any]bool) map[any]bool {
+	out := make(map[any]bool, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
+}
+
+func (tr *depTrack) clone() *depTrack {
+	if tr == nil {
+		return newDepTrack()
+	}
+	out := &depTrack{
+		req:    cloneDepBoolMap(tr.req),
+		url:    cloneDepBoolMap(tr.url),
+		query:  cloneDepBoolMap(tr.query),
+		header: cloneDepBoolMap(tr.header),
+		str:    make(map[any]string, len(tr.str)),
+	}
+	for k, v := range tr.str {
+		out.str[k] = v
+	}
+	return out
+}
+
+func unionDepBoolMap(a, b map[any]bool) map[any]bool {
+	out := cloneDepBoolMap(a)
+	for k, v := range b {
+		if v {
+			out[k] = true
+		}
+	}
+	return out
+}
+
+// joinDepTrack merges the tracking states that reach a join point from two
+// branches: a variable counts as request-derived when either branch derives
+// it, and a scalar binding survives only when both branches agree.
+func joinDepTrack(a, b *depTrack) *depTrack {
+	if a == nil {
+		return b.clone()
+	}
+	if b == nil {
+		return a.clone()
+	}
+	out := &depTrack{
+		req:    unionDepBoolMap(a.req, b.req),
+		url:    unionDepBoolMap(a.url, b.url),
+		query:  unionDepBoolMap(a.query, b.query),
+		header: unionDepBoolMap(a.header, b.header),
+		str:    map[any]string{},
+	}
+	for k, va := range a.str {
+		if vb, ok := b.str[k]; ok && va == vb {
+			out.str[k] = va
+		}
+	}
+	return out
+}
+
+// depKey returns the tracking key for an identifier: its resolved object when
+// the parser linked one, otherwise its name.
+func depKey(id *ast.Ident) any {
+	if id == nil || id.Name == "" || id.Name == "_" {
+		return nil
+	}
+	if id.Obj != nil {
+		return id.Obj
+	}
+	return id.Name
+}
+
+func depExprKey(expr ast.Expr) any {
+	id, ok := unparen(expr).(*ast.Ident)
+	if !ok {
+		return nil
+	}
+	return depKey(id)
 }
 
 func (d *depPackage) walkDepBlock(block *ast.BlockStmt, tr *depTrack, visiting map[string]bool, depth int) []Param {
 	if block == nil {
 		return nil
 	}
+	return d.walkDepStmts(block.List, tr, visiting, depth)
+}
+
+func (d *depPackage) walkDepStmts(stmts []ast.Stmt, tr *depTrack, visiting map[string]bool, depth int) []Param {
 	var params []Param
-	ast.Inspect(block, func(n ast.Node) bool {
-		if n == nil {
-			return false
+	for _, stmt := range stmts {
+		params = mergeParams(params, d.walkDepStmt(stmt, tr, visiting, depth))
+	}
+	return params
+}
+
+// walkDepStmt walks statements in execution order. Each branch of an if,
+// switch, select, or loop starts from a copy of the incoming tracker, and the
+// branch results are merged only at the join, so an assignment in one branch
+// cannot affect reads in a sibling branch.
+func (d *depPackage) walkDepStmt(stmt ast.Stmt, tr *depTrack, visiting map[string]bool, depth int) []Param {
+	if stmt == nil {
+		return nil
+	}
+	switch s := stmt.(type) {
+	case *ast.BlockStmt:
+		return d.walkDepStmts(s.List, tr, visiting, depth)
+	case *ast.AssignStmt:
+		var params []Param
+		for _, rhs := range s.Rhs {
+			params = mergeParams(params, d.walkDepExpr(rhs, tr, visiting, depth))
 		}
-		switch stmt := n.(type) {
-		case *ast.AssignStmt:
-			d.depAssign(stmt, tr)
-		case *ast.ValueSpec:
-			d.depValueSpec(stmt, tr)
+		for _, lhs := range s.Lhs {
+			if idx, ok := unparen(lhs).(*ast.IndexExpr); ok {
+				params = mergeParams(params, d.walkDepExpr(idx, tr, visiting, depth))
+			}
+		}
+		d.depAssign(s, tr)
+		return params
+	case *ast.DeclStmt:
+		gd, ok := s.Decl.(*ast.GenDecl)
+		if !ok {
+			return nil
+		}
+		var params []Param
+		for _, spec := range gd.Specs {
+			vs, ok := spec.(*ast.ValueSpec)
+			if !ok {
+				continue
+			}
+			for _, v := range vs.Values {
+				params = mergeParams(params, d.walkDepExpr(v, tr, visiting, depth))
+			}
+			if gd.Tok == token.VAR {
+				d.depValueSpec(vs, tr)
+			}
+		}
+		return params
+	case *ast.ExprStmt:
+		return d.walkDepExpr(s.X, tr, visiting, depth)
+	case *ast.ReturnStmt:
+		var params []Param
+		for _, res := range s.Results {
+			params = mergeParams(params, d.walkDepExpr(res, tr, visiting, depth))
+		}
+		return params
+	case *ast.IfStmt:
+		var params []Param
+		if s.Init != nil {
+			params = mergeParams(params, d.walkDepStmt(s.Init, tr, visiting, depth))
+		}
+		params = mergeParams(params, d.walkDepExpr(s.Cond, tr, visiting, depth))
+		thenTr := tr.clone()
+		params = mergeParams(params, d.walkDepBlock(s.Body, thenTr, visiting, depth))
+		elseTr := tr.clone()
+		params = mergeParams(params, d.walkDepStmt(s.Else, elseTr, visiting, depth))
+		*tr = *joinDepTrack(thenTr, elseTr)
+		return params
+	case *ast.ForStmt:
+		var params []Param
+		if s.Init != nil {
+			params = mergeParams(params, d.walkDepStmt(s.Init, tr, visiting, depth))
+		}
+		params = mergeParams(params, d.walkDepExpr(s.Cond, tr, visiting, depth))
+		bodyTr := tr.clone()
+		params = mergeParams(params, d.walkDepBlock(s.Body, bodyTr, visiting, depth))
+		if s.Post != nil {
+			params = mergeParams(params, d.walkDepStmt(s.Post, bodyTr, visiting, depth))
+		}
+		*tr = *joinDepTrack(tr, bodyTr)
+		return params
+	case *ast.RangeStmt:
+		params := d.walkDepExpr(s.X, tr, visiting, depth)
+		bodyTr := tr.clone()
+		params = mergeParams(params, d.walkDepBlock(s.Body, bodyTr, visiting, depth))
+		*tr = *joinDepTrack(tr, bodyTr)
+		return params
+	case *ast.SwitchStmt:
+		var params []Param
+		if s.Init != nil {
+			params = mergeParams(params, d.walkDepStmt(s.Init, tr, visiting, depth))
+		}
+		params = mergeParams(params, d.walkDepExpr(s.Tag, tr, visiting, depth))
+		return mergeParams(params, d.walkDepClauses(s.Body, tr, visiting, depth))
+	case *ast.TypeSwitchStmt:
+		var params []Param
+		if s.Init != nil {
+			params = mergeParams(params, d.walkDepStmt(s.Init, tr, visiting, depth))
+		}
+		params = mergeParams(params, d.walkDepStmt(s.Assign, tr, visiting, depth))
+		return mergeParams(params, d.walkDepClauses(s.Body, tr, visiting, depth))
+	case *ast.SelectStmt:
+		return d.walkDepClauses(s.Body, tr, visiting, depth)
+	case *ast.LabeledStmt:
+		return d.walkDepStmt(s.Stmt, tr, visiting, depth)
+	case *ast.SendStmt:
+		params := d.walkDepExpr(s.Chan, tr, visiting, depth)
+		return mergeParams(params, d.walkDepExpr(s.Value, tr, visiting, depth))
+	case *ast.GoStmt:
+		return d.walkDepExpr(s.Call, tr, visiting, depth)
+	case *ast.DeferStmt:
+		return d.walkDepExpr(s.Call, tr, visiting, depth)
+	}
+	return nil
+}
+
+// walkDepClauses walks switch/select clauses independently from the incoming
+// tracker. When no default clause exists, the incoming state also reaches the
+// join because no clause may run.
+func (d *depPackage) walkDepClauses(body *ast.BlockStmt, tr *depTrack, visiting map[string]bool, depth int) []Param {
+	if body == nil {
+		return nil
+	}
+	var params []Param
+	var merged *depTrack
+	hasDefault := false
+	for _, c := range body.List {
+		cc, ok := c.(*ast.CaseClause)
+		if !ok {
+			if comm, ok := c.(*ast.CommClause); ok {
+				clTr := tr.clone()
+				params = mergeParams(params, d.walkDepStmt(comm.Comm, clTr, visiting, depth))
+				params = mergeParams(params, d.walkDepStmts(comm.Body, clTr, visiting, depth))
+				if comm.Comm == nil {
+					hasDefault = true
+				}
+				merged = joinOrInitDepTrack(merged, clTr)
+			}
+			continue
+		}
+		clTr := tr.clone()
+		for _, e := range cc.List {
+			params = mergeParams(params, d.walkDepExpr(e, clTr, visiting, depth))
+		}
+		params = mergeParams(params, d.walkDepStmts(cc.Body, clTr, visiting, depth))
+		if len(cc.List) == 0 {
+			hasDefault = true
+		}
+		merged = joinOrInitDepTrack(merged, clTr)
+	}
+	if !hasDefault || merged == nil {
+		merged = joinOrInitDepTrack(merged, tr.clone())
+	}
+	*tr = *merged
+	return params
+}
+
+func joinOrInitDepTrack(merged, next *depTrack) *depTrack {
+	if merged == nil {
+		return next
+	}
+	return joinDepTrack(merged, next)
+}
+
+// walkDepExpr collects parameter reads from calls and index expressions inside
+// expr. Function literals are walked as statement lists so their branches are
+// tracked separately too.
+func (d *depPackage) walkDepExpr(expr ast.Expr, tr *depTrack, visiting map[string]bool, depth int) []Param {
+	if expr == nil {
+		return nil
+	}
+	var params []Param
+	ast.Inspect(expr, func(n ast.Node) bool {
+		switch e := n.(type) {
+		case *ast.FuncLit:
+			params = mergeParams(params, d.walkDepBlock(e.Body, tr, visiting, depth))
+			return false
 		case *ast.CallExpr:
-			params = mergeParams(params, d.depCall(stmt, tr, visiting, depth))
+			params = mergeParams(params, d.depCall(e, tr, visiting, depth))
 		case *ast.IndexExpr:
-			params = mergeParams(params, d.depIndex(stmt, tr))
+			params = mergeParams(params, d.depIndex(e, tr))
 		}
 		return true
 	})
@@ -516,13 +826,33 @@ func (d *depPackage) depIndex(idx *ast.IndexExpr, tr *depTrack) []Param {
 	return nil
 }
 
+type depBinding struct {
+	key    any
+	kind   byte
+	str    string
+	hasStr bool
+}
+
 func (d *depPackage) depAssign(stmt *ast.AssignStmt, tr *depTrack) {
 	if stmt == nil || len(stmt.Lhs) == 0 || len(stmt.Rhs) == 0 {
 		return
 	}
+	if stmt.Tok != token.ASSIGN && stmt.Tok != token.DEFINE {
+		for _, lhs := range stmt.Lhs {
+			if key := depExprKey(lhs); key != nil {
+				tr.clear(key)
+			}
+		}
+		return
+	}
+	var binds []depBinding
 	for i, lhs := range stmt.Lhs {
-		id, ok := unparen(lhs).(*ast.Ident)
-		if !ok || id.Name == "" || id.Name == "_" {
+		key := depExprKey(lhs)
+		if key == nil {
+			continue
+		}
+		if len(stmt.Rhs) == 1 && len(stmt.Lhs) > 1 {
+			binds = append(binds, depBinding{key: key})
 			continue
 		}
 		var rhs ast.Expr
@@ -533,16 +863,23 @@ func (d *depPackage) depAssign(stmt *ast.AssignStmt, tr *depTrack) {
 		} else {
 			continue
 		}
-		d.depBind(id.Name, rhs, tr)
+		binds = append(binds, d.depClassify(key, rhs, tr))
 	}
+	d.depApply(binds, tr)
 }
 
 func (d *depPackage) depValueSpec(vs *ast.ValueSpec, tr *depTrack) {
-	if vs == nil || len(vs.Values) == 0 {
+	if vs == nil {
 		return
 	}
+	var binds []depBinding
 	for i, name := range vs.Names {
-		if name == nil || name.Name == "" || name.Name == "_" {
+		key := depKey(name)
+		if key == nil {
+			continue
+		}
+		if len(vs.Values) == 0 || (len(vs.Values) == 1 && len(vs.Names) > 1) {
+			binds = append(binds, depBinding{key: key})
 			continue
 		}
 		var rhs ast.Expr
@@ -553,39 +890,66 @@ func (d *depPackage) depValueSpec(vs *ast.ValueSpec, tr *depTrack) {
 		} else {
 			continue
 		}
-		d.depBind(name.Name, rhs, tr)
+		binds = append(binds, d.depClassify(key, rhs, tr))
 	}
+	d.depApply(binds, tr)
 }
 
-func (d *depPackage) depBind(name string, rhs ast.Expr, tr *depTrack) {
-	tr.clear(name)
+// depClassify evaluates rhs against the tracker state before the assignment.
+func (d *depPackage) depClassify(key any, rhs ast.Expr, tr *depTrack) depBinding {
+	b := depBinding{key: key}
 	switch {
 	case d.isHeaderExpr(rhs, tr):
-		tr.header[name] = true
+		b.kind = 'H'
 	case d.isQueryExpr(rhs, tr):
-		tr.query[name] = true
+		b.kind = 'Q'
 	case d.isURLExpr(rhs, tr):
-		tr.url[name] = true
+		b.kind = 'U'
 	case d.isReqExpr(rhs, tr):
-		tr.req[name] = true
+		b.kind = 'R'
 	default:
 		if s, ok := d.evalString(rhs, tr); ok {
-			tr.str[name] = s
+			b.str = s
+			b.hasStr = true
+		}
+	}
+	return b
+}
+
+func (d *depPackage) depApply(binds []depBinding, tr *depTrack) {
+	for _, b := range binds {
+		tr.clear(b.key)
+		switch b.kind {
+		case 'H':
+			tr.header[b.key] = true
+		case 'Q':
+			tr.query[b.key] = true
+		case 'U':
+			tr.url[b.key] = true
+		case 'R':
+			tr.req[b.key] = true
+		default:
+			if b.hasStr {
+				tr.str[b.key] = b.str
+			}
 		}
 	}
 }
 
-func (tr *depTrack) clear(name string) {
-	delete(tr.req, name)
-	delete(tr.url, name)
-	delete(tr.query, name)
-	delete(tr.header, name)
-	delete(tr.str, name)
+func (tr *depTrack) clear(key any) {
+	if key == nil {
+		return
+	}
+	delete(tr.req, key)
+	delete(tr.url, key)
+	delete(tr.query, key)
+	delete(tr.header, key)
+	delete(tr.str, key)
 }
 
 func (d *depPackage) isReqExpr(expr ast.Expr, tr *depTrack) bool {
-	id, ok := unparen(expr).(*ast.Ident)
-	return ok && tr.req[id.Name]
+	key := depExprKey(expr)
+	return key != nil && tr.req[key]
 }
 
 func (d *depPackage) isURLExpr(expr ast.Expr, tr *depTrack) bool {
@@ -593,8 +957,8 @@ func (d *depPackage) isURLExpr(expr ast.Expr, tr *depTrack) bool {
 	if sel, ok := expr.(*ast.SelectorExpr); ok && sel.Sel.Name == "URL" {
 		return d.isReqExpr(sel.X, tr)
 	}
-	id, ok := expr.(*ast.Ident)
-	return ok && tr.url[id.Name]
+	key := depExprKey(expr)
+	return key != nil && tr.url[key]
 }
 
 func (d *depPackage) isHeaderExpr(expr ast.Expr, tr *depTrack) bool {
@@ -602,8 +966,8 @@ func (d *depPackage) isHeaderExpr(expr ast.Expr, tr *depTrack) bool {
 	if sel, ok := expr.(*ast.SelectorExpr); ok && sel.Sel.Name == "Header" {
 		return d.isReqExpr(sel.X, tr)
 	}
-	id, ok := expr.(*ast.Ident)
-	return ok && tr.header[id.Name]
+	key := depExprKey(expr)
+	return key != nil && tr.header[key]
 }
 
 func (d *depPackage) isQueryExpr(expr ast.Expr, tr *depTrack) bool {
@@ -614,8 +978,8 @@ func (d *depPackage) isQueryExpr(expr ast.Expr, tr *depTrack) bool {
 			return true
 		}
 	}
-	id, ok := expr.(*ast.Ident)
-	return ok && tr.query[id.Name]
+	key := depExprKey(expr)
+	return key != nil && tr.query[key]
 }
 
 func (d *depPackage) depCall(call *ast.CallExpr, tr *depTrack, visiting map[string]bool, depth int) []Param {
@@ -647,7 +1011,7 @@ func (d *depPackage) depCall(call *ast.CallExpr, tr *depTrack, visiting map[stri
 				return d.pathParams(call.Args[0], tr)
 			}
 		}
-		if ident, ok := unparen(recv).(*ast.Ident); ok && (tr.tracked(ident.Name) || d.isPkgIdent(ident.Name)) {
+		if ident, ok := unparen(recv).(*ast.Ident); ok && (tr.tracked(depKey(ident)) || d.isPkgIdent(ident)) {
 			return nil
 		}
 		return d.followDepHelper(d.helperFunc(recv, name), call, tr, visiting, depth)
@@ -656,7 +1020,29 @@ func (d *depPackage) depCall(call *ast.CallExpr, tr *depTrack, visiting map[stri
 	if !ok || id.Name == "" {
 		return nil
 	}
-	return d.followDepHelper(d.findFunc("", id.Name), call, tr, visiting, depth)
+	fd := d.depCalleeFunc(id)
+	if fd == nil {
+		return nil
+	}
+	return d.followDepHelper(fd, call, tr, visiting, depth)
+}
+
+// depCalleeFunc resolves an identifier call to a package-level function of the
+// dependency. A local variable or parameter that shadows the function name
+// resolves to its own object and is not followed. Cross-file references are
+// left unresolved by the parser (Obj nil) and fall back to the name lookup.
+func (d *depPackage) depCalleeFunc(id *ast.Ident) *ast.FuncDecl {
+	if id == nil || id.Name == "" {
+		return nil
+	}
+	if id.Obj != nil {
+		fd, ok := id.Obj.Decl.(*ast.FuncDecl)
+		if !ok || fd.Recv != nil {
+			return nil
+		}
+		return fd
+	}
+	return d.findFunc("", id.Name)
 }
 
 func (d *depPackage) helperFunc(recv ast.Expr, name string) *ast.FuncDecl {
@@ -689,10 +1075,16 @@ func (d *depPackage) findUniqueMethod(name string) *ast.FuncDecl {
 	return found
 }
 
-func (d *depPackage) isPkgIdent(name string) bool {
-	if name == "" || name == "_" {
+func (d *depPackage) isPkgIdent(id *ast.Ident) bool {
+	if id == nil || id.Name == "" || id.Name == "_" {
 		return false
 	}
+	// A resolved non-package object (local variable, parameter) shadows any
+	// import with the same name.
+	if id.Obj != nil {
+		return false
+	}
+	name := id.Name
 	for _, f := range d.files {
 		for _, spec := range f.Imports {
 			if spec.Name != nil && spec.Name.Name == name {
@@ -741,8 +1133,11 @@ func (d *depPackage) followDepHelper(fd *ast.FuncDecl, call *ast.CallExpr, tr *d
 	return d.extractFunc(fd, kinds, strArgs, visiting, depth+1)
 }
 
-func (tr *depTrack) tracked(name string) bool {
-	return tr.req[name] || tr.url[name] || tr.query[name] || tr.header[name]
+func (tr *depTrack) tracked(key any) bool {
+	if key == nil {
+		return false
+	}
+	return tr.req[key] || tr.url[key] || tr.query[key] || tr.header[key]
 }
 
 func (d *depPackage) callArgKinds(args []ast.Expr, tr *depTrack) []byte {
@@ -755,6 +1150,8 @@ func (d *depPackage) callArgKinds(args []ast.Expr, tr *depTrack) []byte {
 			out[i] = 'U'
 		case d.isReqExpr(a, tr):
 			out[i] = 'R'
+		case d.isHeaderExpr(a, tr):
+			out[i] = 'H'
 		default:
 			out[i] = '-'
 		}
@@ -812,8 +1209,10 @@ func (d *depPackage) evalString(expr ast.Expr, tr *depTrack) (string, bool) {
 		}
 	case *ast.Ident:
 		if tr != nil {
-			if s, ok := tr.str[e.Name]; ok {
-				return s, true
+			if key := depKey(e); key != nil {
+				if s, ok := tr.str[key]; ok {
+					return s, true
+				}
 			}
 		}
 		if s, ok := d.consts[e.Name]; ok {
@@ -829,14 +1228,14 @@ func (d *depPackage) evalString(expr ast.Expr, tr *depTrack) (string, bool) {
 		}
 	case *ast.CallExpr:
 		sel, ok := unparen(e.Fun).(*ast.SelectorExpr)
-		if ok && sel.Sel.Name == "CanonicalHeaderKey" && len(e.Args) >= 1 {
+		if ok && sel.Sel.Name == "CanonicalHeaderKey" && len(e.Args) >= 1 && d.selectorPkgUnshadowed(sel) {
 			s, ok := d.evalString(e.Args[0], tr)
 			if ok {
 				return http.CanonicalHeaderKey(s), true
 			}
 		}
 		id, ok := unparen(e.Fun).(*ast.Ident)
-		if ok && id.Name == "CanonicalHeaderKey" && len(e.Args) >= 1 {
+		if ok && id.Name == "CanonicalHeaderKey" && len(e.Args) >= 1 && !depLocalBinding(id) {
 			s, ok := d.evalString(e.Args[0], tr)
 			if ok {
 				return http.CanonicalHeaderKey(s), true
@@ -848,4 +1247,32 @@ func (d *depPackage) evalString(expr ast.Expr, tr *depTrack) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// depLocalBinding reports whether id resolves to a local variable or
+// parameter rather than a package-level declaration.
+func depLocalBinding(id *ast.Ident) bool {
+	if id == nil || id.Obj == nil {
+		return false
+	}
+	switch decl := id.Obj.Decl.(type) {
+	case *ast.AssignStmt:
+		return true
+	case *ast.ValueSpec:
+		return id.Obj.Kind == ast.Var
+	case *ast.Field:
+		_ = decl
+		return true
+	case *ast.RangeStmt:
+		return true
+	}
+	return false
+}
+
+func (d *depPackage) selectorPkgUnshadowed(sel *ast.SelectorExpr) bool {
+	id, ok := unparen(sel.X).(*ast.Ident)
+	if !ok {
+		return true
+	}
+	return !depLocalBinding(id)
 }
