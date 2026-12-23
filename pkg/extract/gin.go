@@ -673,9 +673,9 @@ func (in *inspector) handleGinCall(call *ast.CallExpr, sc staticCall) bool {
 				})
 			}
 			wrote := false
+			in.addStatusCodes(codes, body)
 			for _, code := range codes {
 				if code > 0 {
-					in.addResponse(code, body)
 					wrote = true
 				}
 			}
@@ -700,9 +700,9 @@ func (in *inspector) handleGinCall(call *ast.CallExpr, sc staticCall) bool {
 				Example:     ex,
 			})
 			wrote := false
+			in.addStatusCodes(codes, body)
 			for _, code := range codes {
 				if code > 0 {
-					in.addResponse(code, body)
 					wrote = true
 				}
 			}
@@ -724,9 +724,9 @@ func (in *inspector) handleGinCall(call *ast.CallExpr, sc staticCall) bool {
 				}
 			}
 			wrote := false
+			in.addStatusCodes(codes, &Body{ContentType: ct, Schema: &Schema{Type: "string"}})
 			for _, code := range codes {
 				if code > 0 {
-					in.addResponse(code, &Body{ContentType: ct, Schema: &Schema{Type: "string"}})
 					wrote = true
 				}
 			}
@@ -740,9 +740,9 @@ func (in *inspector) handleGinCall(call *ast.CallExpr, sc staticCall) bool {
 			codes := in.intValues(sc.Args[0])
 			unknown := in.intUnknownOf(sc.Args[0]) || len(codes) == 0
 			wrote := false
+			in.addStatusCodes(codes, nil)
 			for _, code := range codes {
 				if code > 0 {
-					in.addResponse(code, nil)
 					wrote = true
 				}
 			}
@@ -926,7 +926,10 @@ func (in *inspector) setGinRequestBody(body *Body) {
 
 func (in *inspector) applyGinBind(sc staticCall, kind string) {
 	if ginBindMustAbort(sc.Name) {
-		in.addResponse(http.StatusBadRequest, nil)
+		// Binding fails only on the error path, which aborts the request.
+		// Record that 400 without committing it as this path's status, so a
+		// later success write (c.JSON(200, ...)) keeps its own status and body.
+		in.recordResponse(http.StatusBadRequest, nil)
 	}
 	if len(sc.Args) < 1 {
 		return

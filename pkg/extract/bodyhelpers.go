@@ -86,7 +86,7 @@ func codecTag(contentType string) string {
 func (in *inspector) schemaOfBodyTarget(expr ast.Expr, tag string) *Schema {
 	t := in.concreteArgType(expr)
 	t = stripLeadingPointers(t)
-	return in.p.schemaOfTag(t, in.schemas, tag)
+	return in.p.schemaOfTag(substType(t, in.subst), in.schemas, tag)
 }
 
 func stripLeadingPointers(t types.Type) types.Type {
@@ -220,7 +220,7 @@ func (in *inspector) followBodyHelper(call *ast.CallExpr, sc staticCall) {
 		if h.body == nil {
 			continue
 		}
-		key := in.bodyHelperVisitKey(h, sc.Args, offset)
+		key := in.bodyHelperVisitKey(h, call, sc.Args, offset)
 		if in.bodyInProgress[key] {
 			continue
 		}
@@ -230,6 +230,7 @@ func (in *inspector) followBodyHelper(call *ast.CallExpr, sc staticCall) {
 		}
 		in.bodyInProgress[key] = true
 		child := in.newBodyChild(h)
+		child.subst = in.substForTarget(h, call)
 		child.bodyHelperFn = h.fn
 		in.seedBodyTracking(child, h, sc.Args, offset)
 		child.walkBlock(h.body)
@@ -322,7 +323,7 @@ func (in *inspector) bindEmptyInterfaceParam(child *inspector, obj types.Object,
 	child.paramTypes[obj] = t
 }
 
-func (in *inspector) bodyHelperVisitKey(h resolvedHandler, args []ast.Expr, argOffset int) string {
+func (in *inspector) bodyHelperVisitKey(h resolvedHandler, call *ast.CallExpr, args []ast.Expr, argOffset int) string {
 	var b strings.Builder
 	b.WriteString(h.pkg.PkgPath)
 	b.WriteString(":body:")
@@ -331,6 +332,10 @@ func (in *inspector) bodyHelperVisitKey(h resolvedHandler, args []ast.Expr, argO
 	b.WriteString(strconv.Itoa(int(h.body.Pos())))
 	b.WriteByte(':')
 	b.WriteString(strconv.Itoa(maxBodyHelperDepth - in.bodyDepth))
+	if sub := in.substForTarget(h, call); !sub.empty() {
+		b.WriteString(":subst:")
+		b.WriteString(substKey(sub))
+	}
 	mapped := args
 	if argOffset > 0 && argOffset <= len(args) {
 		mapped = args[argOffset:]
