@@ -4,5 +4,5 @@
 # Filepath where the generated OpenAPI document is written
 outputPath: api.yaml
 
-# auto | stdlib | gorilla
+# auto | stdlib | gorilla | gin | chi | httprouter
 engine: gorilla

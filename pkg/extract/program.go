@@ -51,6 +51,14 @@ type Program struct {
 	// distinct instance. A factory that returns a package-level router is
 	// not marked, so every call shares that router.
 	chiFactoryProto map[string]bool
+	// gorillaCallState is the first Path/PathPrefix state computed at a call
+	// position. Later index passes reuse it instead of joining the path onto
+	// a receiver that the mutation already updated.
+	gorillaCallState map[string]objectState
+	// gorillaCallRecv is the receiver state used for that first computation
+	// (the route as it was before the mutation wrote the template).
+	gorillaCallRecv map[string]objectState
+
 	// chiPrototype maps a factory call-site instance to the router identity
 	// returned inside the factory (usually the NewRouter inside it).
 	chiPrototype map[string]string
@@ -61,11 +69,32 @@ type Program struct {
 	// inspected so recursive factories cannot overflow the stack.
 	inspectingFactories map[types.Object]bool
 
+	// statusBindStack holds integer parameter bindings for the helper currently
+	// being inspected. intValue reads the top map so every status sink sees
+	// call-site constants passed into response helpers.
+	statusBindStack []map[types.Object]int
+
 	opts         Options
 	skipped      map[*packages.Package]bool
 	warnings     []string
 	flagDefaults map[types.Object]string
 	varInits     map[types.Object][]varInit
+	// ctorDeclPkgs caches same-module imported packages loaded on demand so
+	// query-wrapper constructor bodies can be inspected. findFuncDecl, pkgOf,
+	// and route detection still use p.pkgs (analyzed roots) only.
+	ctorDeclPkgs map[string]*packages.Package
+	// ctorLoadFailed caches import paths that constructor lookup should not
+	// retry, including third-party modules and load failures.
+	ctorLoadFailed map[string]bool
+	// ctorDeclCache caches findQueryCtorDecl results, including misses.
+	ctorDeclCache map[*types.Func]ctorDeclHit
+	// importMeta indexes the initial load's import graph for module-path checks.
+	importMeta map[string]*packages.Package
+	// rootModules is the set of module paths of analyzed root packages.
+	rootModules map[string]bool
+	// ctorLoadReady is set after Load returns so constructor lookup can fetch
+	// imported syntax without nesting packages.Load under the go-command pin.
+	ctorLoadReady bool
 
 	// Route-registration wrappers (user helpers that call mux.Handle on a
 	// path parameter). Rebuilt each Extract because package filters change.
@@ -192,12 +221,19 @@ func LoadWithOptions(paths []string, opts Options) (*Program, error) {
 		objs:                make(map[types.Object]*objectState),
 		extraRouters:        make(map[types.Object][]objectState),
 		extraCallStates:     make(map[string][]objectState),
+		gorillaCallState:    make(map[string]objectState),
+		gorillaCallRecv:     make(map[string]objectState),
 		routerParent:        make(map[string]string),
 		routerUses:          make(map[string][]gorillaMW),
 		inspectingFactories: make(map[types.Object]bool),
 		opts:                opts,
 		flagDefaults:        make(map[types.Object]string),
 		varInits:            make(map[types.Object][]varInit),
+		ctorDeclPkgs:        make(map[string]*packages.Package),
+		ctorLoadFailed:      make(map[string]bool),
+		ctorDeclCache:       make(map[*types.Func]ctorDeclHit),
+		importMeta:          make(map[string]*packages.Package),
+		rootModules:         make(map[string]bool),
 	}
 	if len(pkgs) > 0 && pkgs[0].Fset != nil {
 		p.fset = pkgs[0].Fset
@@ -216,6 +252,8 @@ func LoadWithOptions(paths []string, opts Options) (*Program, error) {
 		}
 		p.pkgs = append(p.pkgs, pkg)
 	}
+	p.indexCtorImports(pkgs)
+	p.collectRootModules()
 	if len(p.pkgs) == 0 {
 		if !userSetToolchain && isGoToolchainError(nil, pkgs) {
 			return nil, toolchainLoadError(origErr, origPkgs, nil, pkgs)
@@ -232,6 +270,7 @@ func LoadWithOptions(paths []string, opts Options) (*Program, error) {
 
 	p.indexStringSources()
 	p.indexObjects()
+	p.ctorLoadReady = true
 	return p, nil
 }
 
@@ -509,6 +548,239 @@ func isTestdataPath(abs string) bool {
 	return false
 }
 
+type ctorDeclHit struct {
+	pkg  *packages.Package
+	decl *ast.FuncDecl
+	ok   bool
+}
+
+func (p *Program) indexCtorImports(roots []*packages.Package) {
+	if p.importMeta == nil {
+		p.importMeta = make(map[string]*packages.Package)
+	}
+	packages.Visit(roots, nil, func(pkg *packages.Package) {
+		if pkg == nil || pkg.PkgPath == "" {
+			return
+		}
+		if _, ok := p.importMeta[pkg.PkgPath]; !ok {
+			p.importMeta[pkg.PkgPath] = pkg
+		}
+	})
+}
+
+func (p *Program) collectRootModules() {
+	if p.rootModules == nil {
+		p.rootModules = make(map[string]bool)
+	}
+	for _, pkg := range p.pkgs {
+		if pkg != nil && pkg.Module != nil && pkg.Module.Path != "" {
+			p.rootModules[pkg.Module.Path] = true
+		}
+	}
+}
+
+func isStdlibPackage(pkg *packages.Package) bool {
+	if pkg == nil {
+		return true
+	}
+	if pkg.Module != nil && (pkg.Module.Path == "std" || pkg.Module.Path == "cmd") {
+		return true
+	}
+	return isStdlibPath(pkg.PkgPath)
+}
+
+func isStdlibPath(path string) bool {
+	if path == "" || path == "unsafe" || path == "builtin" || path == "C" {
+		return true
+	}
+	i := strings.IndexByte(path, '/')
+	if i < 0 {
+		i = len(path)
+	}
+	return !strings.Contains(path[:i], ".")
+}
+
+func (p *Program) sameModuleAsRoots(path string) bool {
+	if p == nil || path == "" || isStdlibPath(path) || len(p.rootModules) == 0 {
+		return false
+	}
+	if meta := p.importMeta[path]; meta != nil && meta.Module != nil && meta.Module.Path != "" {
+		return p.rootModules[meta.Module.Path]
+	}
+	for mod := range p.rootModules {
+		if path == mod || strings.HasPrefix(path, mod+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// findQueryCtorDecl returns the declaration of fn when it is a query-wrapper
+// constructor in a same-module imported package. findFuncDecl does not use
+// this path: other callers never see imported syntax.
+func (p *Program) findQueryCtorDecl(fn *types.Func) (*packages.Package, *ast.FuncDecl) {
+	if p == nil || fn == nil {
+		return nil, nil
+	}
+	if hit, ok := p.ctorDeclCache[fn]; ok {
+		if !hit.ok {
+			return nil, nil
+		}
+		return hit.pkg, hit.decl
+	}
+	pkg, decl := p.lookupQueryCtorDecl(fn)
+	if p.ctorDeclCache == nil {
+		p.ctorDeclCache = map[*types.Func]ctorDeclHit{}
+	}
+	if decl == nil || decl.Body == nil {
+		p.ctorDeclCache[fn] = ctorDeclHit{}
+		return nil, nil
+	}
+	p.ctorDeclCache[fn] = ctorDeclHit{pkg: pkg, decl: decl, ok: true}
+	return pkg, decl
+}
+
+func (p *Program) lookupQueryCtorDecl(fn *types.Func) (*packages.Package, *ast.FuncDecl) {
+	if fn.Pkg() == nil {
+		return nil, nil
+	}
+	pkg := p.ensureCtorDeclPkg(fn.Pkg().Path())
+	if pkg == nil {
+		return nil, nil
+	}
+	if decl := funcDeclInPkg(pkg, fn); decl != nil {
+		return pkg, decl
+	}
+	if decl := funcDeclByNameRecv(pkg, fn); decl != nil {
+		return pkg, decl
+	}
+	return nil, nil
+}
+
+func (p *Program) ensureCtorDeclPkg(path string) *packages.Package {
+	if p == nil || !p.ctorLoadReady || path == "" {
+		return nil
+	}
+	if pkg := p.ctorDeclPkgs[path]; pkg != nil && pkg.TypesInfo != nil && len(pkg.Syntax) > 0 {
+		return pkg
+	}
+	if p.ctorLoadFailed[path] {
+		return nil
+	}
+	if !p.sameModuleAsRoots(path) {
+		if p.ctorLoadFailed == nil {
+			p.ctorLoadFailed = map[string]bool{}
+		}
+		p.ctorLoadFailed[path] = true
+		return nil
+	}
+	pkg := p.loadCtorDeclPkg(path)
+	if pkg == nil || pkg.TypesInfo == nil || len(pkg.Syntax) == 0 {
+		if p.ctorLoadFailed == nil {
+			p.ctorLoadFailed = map[string]bool{}
+		}
+		p.ctorLoadFailed[path] = true
+		return nil
+	}
+	if p.ctorDeclPkgs == nil {
+		p.ctorDeclPkgs = map[string]*packages.Package{}
+	}
+	p.ctorDeclPkgs[path] = pkg
+	return pkg
+}
+
+func (p *Program) loadCtorDeclPkg(path string) *packages.Package {
+	dir := ""
+	if len(p.roots) > 0 {
+		dir = p.roots[0]
+	}
+	cfg := &packages.Config{
+		Mode: packages.NeedName |
+			packages.NeedFiles |
+			packages.NeedCompiledGoFiles |
+			packages.NeedImports |
+			packages.NeedTypes |
+			packages.NeedTypesInfo |
+			packages.NeedSyntax |
+			packages.NeedModule,
+		Tests: p.opts.IncludeTests,
+		Dir:   dir,
+	}
+	restore, _ := pinGoCommand()
+	defer restore()
+	pkgs, err := packages.Load(cfg, path)
+	if err != nil || len(pkgs) == 0 {
+		return nil
+	}
+	for _, pkg := range pkgs {
+		if pkg != nil && pkg.PkgPath == path {
+			return pkg
+		}
+	}
+	return pkgs[0]
+}
+
+func funcDeclInPkg(pkg *packages.Package, fn *types.Func) *ast.FuncDecl {
+	if pkg == nil || pkg.TypesInfo == nil || fn == nil {
+		return nil
+	}
+	for _, file := range pkg.Syntax {
+		for _, decl := range file.Decls {
+			fd, ok := decl.(*ast.FuncDecl)
+			if !ok {
+				continue
+			}
+			if obj := pkg.TypesInfo.Defs[fd.Name]; obj == fn {
+				return fd
+			}
+			if fn.Pos().IsValid() && fd.Name.Pos() == fn.Pos() {
+				return fd
+			}
+		}
+	}
+	return nil
+}
+
+func funcDeclByNameRecv(pkg *packages.Package, fn *types.Func) *ast.FuncDecl {
+	if pkg == nil || pkg.TypesInfo == nil || fn == nil {
+		return nil
+	}
+	wantRecv := funcReceiverKey(fn)
+	for _, file := range pkg.Syntax {
+		for _, decl := range file.Decls {
+			fd, ok := decl.(*ast.FuncDecl)
+			if !ok || fd.Name == nil || fd.Name.Name != fn.Name() {
+				continue
+			}
+			obj := pkg.TypesInfo.Defs[fd.Name]
+			f, ok := obj.(*types.Func)
+			if !ok {
+				continue
+			}
+			if funcReceiverKey(f) == wantRecv {
+				return fd
+			}
+		}
+	}
+	return nil
+}
+
+func funcReceiverKey(fn *types.Func) string {
+	if fn == nil {
+		return ""
+	}
+	sig, ok := fn.Type().(*types.Signature)
+	if !ok || sig.Recv() == nil {
+		return ""
+	}
+	return types.TypeString(sig.Recv().Type(), func(pkg *types.Package) string {
+		if pkg == nil {
+			return ""
+		}
+		return pkg.Path()
+	})
+}
+
 func (p *Program) inRoots(pkg *packages.Package) bool {
 	files := pkg.GoFiles
 	if len(files) == 0 {
@@ -633,6 +905,9 @@ func (p *Program) indexObjects() {
 					}
 					if call, ok := n.(*ast.CallExpr); ok {
 						if p.indexCallArgs(pkg, call) {
+							changed = true
+						}
+						if p.indexGorillaRouteMutation(pkg, call) {
 							changed = true
 						}
 					}
@@ -883,7 +1158,16 @@ func (p *Program) stateFromCall(pkg *packages.Package, call *ast.CallExpr) (obje
 	case (sc.Name == "PathPrefix" || sc.Name == "Path") && len(sc.Args) > 0 && (sc.PkgPath == pkgGorillaMux || sc.PkgPath == ""):
 		// gorilla concatenates each Path/PathPrefix onto the route template
 		// accumulated so far (including a parent subrouter or PathPrefix).
+		key := p.gorillaCallKey(call)
 		recv, _ := p.stateFromExpr(pkg, sc.RecvExpr)
+		if st, ok := p.gorillaCallState[key]; ok && gorillaRouteHasOwnPath(recv) {
+			// Receiver already carries this mutation. Reusing the first
+			// computation avoids joining the segment onto the mutated
+			// ident. Path/PathPrefix that are not mutations (factory
+			// Subrouter, Router.PathPrefix) recompute so a later-bound
+			// parent routerID is not frozen.
+			return st, true
+		}
 		parent := templateOfState(recv)
 		if parent == "/" {
 			parent = ""
@@ -1085,6 +1369,134 @@ func (p *Program) isResolvedFrameworkCall(pkg *packages.Package, sc staticCall) 
 
 func isTrackedRouter(st objectState) bool {
 	return st.kind == kindRouter || st.kind == kindRoute || st.kind == kindGin || st.kind == kindChi || st.kind == kindHttpRouter
+}
+
+// indexGorillaRouteMutation records Path/PathPrefix applied to a path-less
+// *mux.Route variable after it was created, e.g.
+//
+//	rt := r.NewRoute()
+//	rt.Path("/reassign")
+//
+// Router.Path/PathPrefix create a new *Route and must not write the template
+// onto the router. A route that already has st.path is left alone so a later
+// Path does not spawn extraRouters.
+//
+// The Path/PathPrefix argument is stored as the route's own path segment so
+// templateOfState still joins an inherited subrouter prefix exactly once.
+// stateFromCall is evaluated first (and cached by call position) from the
+// pre-mutation receiver; extraction uses that snapshot when the same call
+// also appears in the registration chain so the segment is not joined twice.
+func (p *Program) indexGorillaRouteMutation(pkg *packages.Package, call *ast.CallExpr) bool {
+	sc := p.resolveCall(pkg, call)
+	if sc.Name != "Path" && sc.Name != "PathPrefix" {
+		return false
+	}
+	if sc.PkgPath != "" && sc.PkgPath != pkgGorillaMux {
+		return false
+	}
+	if sc.RecvExpr == nil {
+		return false
+	}
+	obj := p.objectOf(pkg, unparen(sc.RecvExpr))
+	if obj == nil {
+		return false
+	}
+	cur := p.objs[obj]
+	if cur == nil || cur.kind != kindRoute || cur.path != "" {
+		return false
+	}
+	if len(sc.Args) == 0 {
+		return false
+	}
+	recvSnap := *cur
+	// Compute (and, after this, cache) from the pre-mutation receiver.
+	st, ok := p.stateFromCall(pkg, call)
+	if !ok || st.path == "" {
+		return false
+	}
+	file := p.fileContaining(pkg, call.Pos())
+	env := localEnvAround(pkg, file, call.Pos())
+	seg, segOK := p.stringValueEnv(pkg, sc.Args[0], env)
+	if !segOK || seg == "" {
+		return false
+	}
+	p.recordGorillaPathCall(call, recvSnap, st)
+	if cur.path == seg {
+		return false
+	}
+	cur.path = seg
+	return true
+}
+
+func (p *Program) recordGorillaPathCall(call *ast.CallExpr, recv, st objectState) {
+	if call == nil || p.gorillaCallState == nil {
+		return
+	}
+	key := p.gorillaCallKey(call)
+	if key == "" {
+		return
+	}
+	if _, ok := p.gorillaCallState[key]; ok {
+		return
+	}
+	p.gorillaCallState[key] = st
+	p.gorillaCallRecv[key] = recv
+}
+
+// gorillaCallKey identifies a Path/PathPrefix CallExpr. CallExpr.Pos() is the
+// leftmost identifier, so r.PathPrefix("/api").Path("/x") would collide;
+// Lparen is unique per call.
+func (p *Program) gorillaCallKey(call *ast.CallExpr) string {
+	if call == nil {
+		return ""
+	}
+	if call.Lparen.IsValid() {
+		return p.posKey(call.Lparen)
+	}
+	return p.posKey(call.Pos())
+}
+
+// gorillaRecvBeforeInChainPath returns the receiver state from before a
+// Path/PathPrefix in call's chain mutated the chain-root ident. Extraction
+// joins that snapshot with the chain's Path argument so the mutation is not
+// applied twice.
+func (p *Program) gorillaRecvBeforeInChainPath(pkg *packages.Package, call *ast.CallExpr) (objectState, bool) {
+	if p.gorillaCallRecv == nil || call == nil {
+		return objectState{}, false
+	}
+	pathCall := p.gorillaPathCallOnRootIdent(pkg, call)
+	if pathCall == nil {
+		return objectState{}, false
+	}
+	st, ok := p.gorillaCallRecv[p.gorillaCallKey(pathCall)]
+	return st, ok
+}
+
+// gorillaPathCallOnRootIdent returns the Path/PathPrefix in the chain closest
+// to the root whose receiver is the same ident as muxChainRoot.
+func (p *Program) gorillaPathCallOnRootIdent(pkg *packages.Package, expr ast.Expr) *ast.CallExpr {
+	rootObj := p.objectOf(pkg, p.muxChainRoot(pkg, expr))
+	if rootObj == nil {
+		return nil
+	}
+	var found *ast.CallExpr
+	for expr != nil {
+		c := unwrapCall(expr)
+		if c == nil {
+			break
+		}
+		sc := p.resolveCall(pkg, c)
+		if (sc.Name == "Path" || sc.Name == "PathPrefix") && (sc.PkgPath == "" || sc.PkgPath == pkgGorillaMux) {
+			if p.objectOf(pkg, unparen(sc.RecvExpr)) == rootObj {
+				found = c
+			}
+		}
+		if sc.RecvExpr == nil {
+			break
+		}
+		expr = unparen(sc.RecvExpr)
+	}
+	return found
 }
 
 func (p *Program) bindRouterState(obj types.Object, st objectState) bool {

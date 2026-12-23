@@ -13,6 +13,7 @@ const (
 	pkgNetURL       = "net/url"
 	pkgGorillaMux   = "github.com/gorilla/mux"
 	pkgGin          = "github.com/gin-gonic/gin"
+	pkgGinBinding   = "github.com/gin-gonic/gin/binding"
 	pkgChi          = "github.com/go-chi/chi"
 	pkgChiV5        = "github.com/go-chi/chi/v5"
 	pkgHttpRouter   = "github.com/julienschmidt/httprouter"

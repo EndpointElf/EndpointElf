@@ -82,7 +82,7 @@ func newApp() *cli.App {
 		Authors: []*cli.Author{
 			{Name: "EndpointElf Team", Email: "support@endpointelf.com"},
 		},
-		Copyright: "(c) 2024 EndpointElf LLC",
+		Copyright: "(c) 2024-2026 EndpointElf LLC",
 		Flags: []cli.Flag{
 			flagVerbose,
 			flagDebug,
