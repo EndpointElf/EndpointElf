@@ -6,7 +6,9 @@ import (
 	"go/token"
 	"go/types"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"sync"
@@ -49,6 +51,14 @@ type Program struct {
 	// distinct instance. A factory that returns a package-level router is
 	// not marked, so every call shares that router.
 	chiFactoryProto map[string]bool
+	// gorillaCallState is the first Path/PathPrefix state computed at a call
+	// position. Later index passes reuse it instead of joining the path onto
+	// a receiver that the mutation already updated.
+	gorillaCallState map[string]objectState
+	// gorillaCallRecv is the receiver state used for that first computation
+	// (the route as it was before the mutation wrote the template).
+	gorillaCallRecv map[string]objectState
+
 	// chiPrototype maps a factory call-site instance to the router identity
 	// returned inside the factory (usually the NewRouter inside it).
 	chiPrototype map[string]string
@@ -58,6 +68,11 @@ type Program struct {
 	// inspectingFactories tracks *mux.Router factory functions currently being
 	// inspected so recursive factories cannot overflow the stack.
 	inspectingFactories map[types.Object]bool
+
+	// statusBindStack holds integer parameter bindings for the helper currently
+	// being inspected. intValue reads the top map so every status sink sees
+	// call-site constants passed into response helpers.
+	statusBindStack []map[types.Object]int
 
 	opts         Options
 	skipped      map[*packages.Package]bool
@@ -157,11 +172,29 @@ func LoadWithOptions(paths []string, opts Options) (*Program, error) {
 	// not Config.Env. Pin the process environment for the duration of the load
 	// so a newer `go` on PATH, or a module toolchain line, cannot make
 	// go/packages log.Fatalf ("package without types was imported").
-	restoreGo := pinGoCommand()
+	restoreGo, userSetToolchain := pinGoCommand()
 	defer restoreGo()
 
 	// When loading multiple roots, pass absolute patterns so Dir is only a default.
 	pkgs, err := packages.Load(cfg, patterns...)
+	var origErr error
+	var origPkgs []*packages.Package
+	if !userSetToolchain && shouldRetryToolchain(err, pkgs) {
+		// Process env is unset. Honor a saved GOTOOLCHAIN from `go env -w`
+		// (or default auto) before overriding it with GOTOOLCHAIN=auto.
+		if val, ok := configuredGoToolchain(); ok && !allowsAutoToolchainRetry(val) {
+			userSetToolchain = true
+		} else {
+			origErr, origPkgs = err, pkgs
+			_ = os.Setenv("GOTOOLCHAIN", "auto")
+			retryPkgs, retryErr := packages.Load(cfg, patterns...)
+			if isGoToolchainError(retryErr, retryPkgs) && (retryErr != nil || !hasTypeCheckable(retryPkgs)) {
+				return nil, toolchainLoadError(origErr, origPkgs, retryErr, retryPkgs)
+			}
+			// Successful retry (or a non-toolchain failure) replaces the pinned load.
+			pkgs, err = retryPkgs, retryErr
+		}
+	}
 	if err != nil {
 		return nil, fmt.Errorf("loading packages: %w", err)
 	}
@@ -172,6 +205,8 @@ func LoadWithOptions(paths []string, opts Options) (*Program, error) {
 		objs:                make(map[types.Object]*objectState),
 		extraRouters:        make(map[types.Object][]objectState),
 		extraCallStates:     make(map[string][]objectState),
+		gorillaCallState:    make(map[string]objectState),
+		gorillaCallRecv:     make(map[string]objectState),
 		routerParent:        make(map[string]string),
 		routerUses:          make(map[string][]gorillaMW),
 		inspectingFactories: make(map[types.Object]bool),
@@ -197,6 +232,9 @@ func LoadWithOptions(paths []string, opts Options) (*Program, error) {
 		p.pkgs = append(p.pkgs, pkg)
 	}
 	if len(p.pkgs) == 0 {
+		if !userSetToolchain && isGoToolchainError(nil, pkgs) {
+			return nil, toolchainLoadError(origErr, origPkgs, nil, pkgs)
+		}
 		var b strings.Builder
 		for _, e := range p.loadErrors {
 			fmt.Fprintf(&b, "\n  %s", e)
@@ -212,45 +250,82 @@ func LoadWithOptions(paths []string, opts Options) (*Program, error) {
 	return p, nil
 }
 
-// pinGoCommand points this process at the Go toolchain that compiled it and
-// sets GOTOOLCHAIN=local. The returned function restores the previous
-// environment and must be called.
+// pinGoCommand points this process at the Go toolchain that compiled it so
+// go/packages cannot be crashed by a newer `go` on PATH. It sets
+// GOTOOLCHAIN=local unless the user already set a non-empty GOTOOLCHAIN, in
+// which case that value is left unchanged. An empty GOTOOLCHAIN= is treated as
+// unset, matching the go command.
+//
+// userSetToolchain is captured after goPinMu is acquired and before any env
+// change, so a concurrent load's temporary GOTOOLCHAIN=local (or auto) is not
+// mistaken for a user override.
+//
+// The returned function restores the previous environment (including after a
+// GOTOOLCHAIN=auto retry) and must be called. It also releases the pin mutex.
 //
 // go/packages runs `exec.Command("go")`, which resolves the binary with
 // LookPath against the process PATH. Config.Env is applied only after that
 // lookup, so PATH has to change on the process itself.
-func pinGoCommand() func() {
+func pinGoCommand() (restore func(), userSetToolchain bool) {
 	goPinMu.Lock()
-	goroot := compiledGOROOT()
-	goBin := filepath.Join(goroot, "bin", "go")
-	if goroot == "" {
-		goPinMu.Unlock()
-		return func() {}
-	}
-	if st, err := os.Stat(goBin); err != nil || st.IsDir() {
-		goPinMu.Unlock()
-		return func() {}
-	}
-
-	bin := filepath.Join(goroot, "bin")
 	oldPath, hadPath := os.LookupEnv("PATH")
 	oldRoot, hadRoot := os.LookupEnv("GOROOT")
 	oldTC, hadTC := os.LookupEnv("GOTOOLCHAIN")
+	userSetToolchain = hadTC && oldTC != ""
 
+	restore = func() {
+		restoreEnv("PATH", oldPath, hadPath)
+		restoreEnv("GOROOT", oldRoot, hadRoot)
+		restoreEnv("GOTOOLCHAIN", oldTC, hadTC)
+		goPinMu.Unlock()
+	}
+
+	goBin := compiledGoBinary()
+	if goBin == "" {
+		return restore, userSetToolchain
+	}
+	goroot := compiledGOROOT()
+	bin := filepath.Dir(goBin)
 	path := bin
 	if hadPath && oldPath != "" {
 		path = bin + string(os.PathListSeparator) + oldPath
 	}
 	_ = os.Setenv("PATH", path)
 	_ = os.Setenv("GOROOT", goroot)
-	_ = os.Setenv("GOTOOLCHAIN", "local")
-
-	return func() {
-		restoreEnv("PATH", oldPath, hadPath)
-		restoreEnv("GOROOT", oldRoot, hadRoot)
-		restoreEnv("GOTOOLCHAIN", oldTC, hadTC)
-		goPinMu.Unlock()
+	if !userSetToolchain {
+		_ = os.Setenv("GOTOOLCHAIN", "local")
 	}
+	return restore, userSetToolchain
+}
+
+// configuredGoToolchain returns the effective GOTOOLCHAIN from the compiled go
+// binary and the user's environment file, not this process's temporary pin.
+// The second return is false if the value cannot be determined; callers then
+// keep the GOTOOLCHAIN=auto retry so a missing binary does not regress #61.
+//
+// The caller must hold goPinMu. GOTOOLCHAIN is cleared for the query so
+// `go env` sees GOENV/defaults rather than GOTOOLCHAIN=local.
+func configuredGoToolchain() (string, bool) {
+	goBin := compiledGoBinary()
+	if goBin == "" {
+		return "", false
+	}
+	old, had := os.LookupEnv("GOTOOLCHAIN")
+	_ = os.Unsetenv("GOTOOLCHAIN")
+	defer restoreEnv("GOTOOLCHAIN", old, had)
+
+	out, err := exec.Command(goBin, "env", "GOTOOLCHAIN").Output()
+	if err != nil {
+		return "", false
+	}
+	return strings.TrimSpace(string(out)), true
+}
+
+// allowsAutoToolchainRetry reports whether an effective GOTOOLCHAIN value
+// permits automatic toolchain upgrades.
+func allowsAutoToolchainRetry(val string) bool {
+	val = strings.TrimSpace(val)
+	return val == "auto" || strings.HasSuffix(val, "+auto")
 }
 
 func restoreEnv(key, val string, had bool) {
@@ -262,6 +337,109 @@ func restoreEnv(key, val string, had bool) {
 }
 
 var goPinMu sync.Mutex
+
+func hasTypeCheckable(pkgs []*packages.Package) bool {
+	for _, pkg := range pkgs {
+		if pkg != nil && pkg.TypesInfo != nil && pkg.Syntax != nil {
+			return true
+		}
+	}
+	return false
+}
+
+func shouldRetryToolchain(err error, pkgs []*packages.Package) bool {
+	if !isGoToolchainError(err, pkgs) {
+		return false
+	}
+	return err != nil || !hasTypeCheckable(pkgs)
+}
+
+func toolchainErrorText(err error, pkgs []*packages.Package) string {
+	var b strings.Builder
+	if err != nil {
+		b.WriteString(err.Error())
+		b.WriteByte('\n')
+	}
+	for _, pkg := range pkgs {
+		if pkg == nil {
+			continue
+		}
+		for _, e := range pkg.Errors {
+			b.WriteString(e.Msg)
+			b.WriteByte('\n')
+		}
+	}
+	return b.String()
+}
+
+func isGoToolchainError(err error, pkgs []*packages.Package) bool {
+	return isGoToolchainErrorText(toolchainErrorText(err, pkgs))
+}
+
+func isGoToolchainErrorText(text string) bool {
+	if text == "" {
+		return false
+	}
+	lower := strings.ToLower(text)
+	switch {
+	case strings.Contains(lower, "gotoolchain=local"),
+		strings.Contains(lower, "gotoolchain=off"),
+		strings.Contains(lower, "requires go >="),
+		strings.Contains(lower, "requires go 1."),
+		strings.Contains(lower, "requires go1."),
+		strings.Contains(lower, "requires toolchain"),
+		strings.Contains(lower, "downloading go1."),
+		strings.Contains(lower, "download go1."),
+		strings.Contains(lower, "toolchain not available"),
+		strings.Contains(lower, "golang.org/toolchain"):
+		return true
+	default:
+		return false
+	}
+}
+
+var requiredGoRe = regexp.MustCompile(`(?i)requires go(?:\s*>=\s*|\s+)(1\.\d+(?:\.\d+)?)|requires go(1\.\d+(?:\.\d+)?)|download(?:ing)? go(1\.\d+(?:\.\d+)?)`)
+
+func parseRequiredGoVersion(text string) string {
+	m := requiredGoRe.FindStringSubmatch(text)
+	if m == nil {
+		return ""
+	}
+	for _, g := range m[1:] {
+		if g != "" {
+			return g
+		}
+	}
+	return ""
+}
+
+func toolchainLoadError(firstErr error, firstPkgs []*packages.Package, retryErr error, retryPkgs []*packages.Package) error {
+	firstText := toolchainErrorText(firstErr, firstPkgs)
+	retryText := toolchainErrorText(retryErr, retryPkgs)
+	required := parseRequiredGoVersion(firstText + "\n" + retryText)
+	built := runtime.Version()
+
+	underlying := strings.TrimSpace(retryText)
+	if underlying == "" {
+		underlying = strings.TrimSpace(firstText)
+	}
+
+	reqLabel := required
+	if reqLabel == "" {
+		reqLabel = "a newer version than " + built
+	}
+
+	specific := " or a specific version"
+	if required != "" {
+		specific = " or GOTOOLCHAIN=go" + required
+	}
+
+	msg := fmt.Sprintf("loading packages: this module requires Go %s, but EndpointElf was built with %s. A newer Go toolchain is not available. Install or allow a newer Go toolchain, set GOTOOLCHAIN=auto%s, or upgrade/rebuild EndpointElf with a newer Go.", reqLabel, built, specific)
+	if underlying != "" {
+		msg += "\n" + underlying
+	}
+	return fmt.Errorf("%s", msg)
+}
 
 // compiledGOROOT is the GOROOT baked into this binary. runtime.GOROOT honors
 // the GOROOT environment variable, which may name a different toolchain than
@@ -276,6 +454,24 @@ func compiledGOROOT() string {
 		}
 	})
 	return compiledGOROOTValue
+}
+
+// compiledGoBinary is the go command in the compiled GOROOT (go.exe on Windows).
+func compiledGoBinary() string {
+	goroot := compiledGOROOT()
+	if goroot == "" {
+		return ""
+	}
+	name := "go"
+	if runtime.GOOS == "windows" {
+		name = "go.exe"
+	}
+	p := filepath.Join(goroot, "bin", name)
+	st, err := os.Stat(p)
+	if err != nil || st.IsDir() {
+		return ""
+	}
+	return p
 }
 
 var (
@@ -452,6 +648,9 @@ func (p *Program) indexObjects() {
 					}
 					if call, ok := n.(*ast.CallExpr); ok {
 						if p.indexCallArgs(pkg, call) {
+							changed = true
+						}
+						if p.indexGorillaRouteMutation(pkg, call) {
 							changed = true
 						}
 					}
@@ -702,7 +901,16 @@ func (p *Program) stateFromCall(pkg *packages.Package, call *ast.CallExpr) (obje
 	case (sc.Name == "PathPrefix" || sc.Name == "Path") && len(sc.Args) > 0 && (sc.PkgPath == pkgGorillaMux || sc.PkgPath == ""):
 		// gorilla concatenates each Path/PathPrefix onto the route template
 		// accumulated so far (including a parent subrouter or PathPrefix).
+		key := p.gorillaCallKey(call)
 		recv, _ := p.stateFromExpr(pkg, sc.RecvExpr)
+		if st, ok := p.gorillaCallState[key]; ok && gorillaRouteHasOwnPath(recv) {
+			// Receiver already carries this mutation. Reusing the first
+			// computation avoids joining the segment onto the mutated
+			// ident. Path/PathPrefix that are not mutations (factory
+			// Subrouter, Router.PathPrefix) recompute so a later-bound
+			// parent routerID is not frozen.
+			return st, true
+		}
 		parent := templateOfState(recv)
 		if parent == "/" {
 			parent = ""
@@ -904,6 +1112,134 @@ func (p *Program) isResolvedFrameworkCall(pkg *packages.Package, sc staticCall) 
 
 func isTrackedRouter(st objectState) bool {
 	return st.kind == kindRouter || st.kind == kindRoute || st.kind == kindGin || st.kind == kindChi || st.kind == kindHttpRouter
+}
+
+// indexGorillaRouteMutation records Path/PathPrefix applied to a path-less
+// *mux.Route variable after it was created, e.g.
+//
+//	rt := r.NewRoute()
+//	rt.Path("/reassign")
+//
+// Router.Path/PathPrefix create a new *Route and must not write the template
+// onto the router. A route that already has st.path is left alone so a later
+// Path does not spawn extraRouters.
+//
+// The Path/PathPrefix argument is stored as the route's own path segment so
+// templateOfState still joins an inherited subrouter prefix exactly once.
+// stateFromCall is evaluated first (and cached by call position) from the
+// pre-mutation receiver; extraction uses that snapshot when the same call
+// also appears in the registration chain so the segment is not joined twice.
+func (p *Program) indexGorillaRouteMutation(pkg *packages.Package, call *ast.CallExpr) bool {
+	sc := p.resolveCall(pkg, call)
+	if sc.Name != "Path" && sc.Name != "PathPrefix" {
+		return false
+	}
+	if sc.PkgPath != "" && sc.PkgPath != pkgGorillaMux {
+		return false
+	}
+	if sc.RecvExpr == nil {
+		return false
+	}
+	obj := p.objectOf(pkg, unparen(sc.RecvExpr))
+	if obj == nil {
+		return false
+	}
+	cur := p.objs[obj]
+	if cur == nil || cur.kind != kindRoute || cur.path != "" {
+		return false
+	}
+	if len(sc.Args) == 0 {
+		return false
+	}
+	recvSnap := *cur
+	// Compute (and, after this, cache) from the pre-mutation receiver.
+	st, ok := p.stateFromCall(pkg, call)
+	if !ok || st.path == "" {
+		return false
+	}
+	file := p.fileContaining(pkg, call.Pos())
+	env := localEnvAround(pkg, file, call.Pos())
+	seg, segOK := p.stringValueEnv(pkg, sc.Args[0], env)
+	if !segOK || seg == "" {
+		return false
+	}
+	p.recordGorillaPathCall(call, recvSnap, st)
+	if cur.path == seg {
+		return false
+	}
+	cur.path = seg
+	return true
+}
+
+func (p *Program) recordGorillaPathCall(call *ast.CallExpr, recv, st objectState) {
+	if call == nil || p.gorillaCallState == nil {
+		return
+	}
+	key := p.gorillaCallKey(call)
+	if key == "" {
+		return
+	}
+	if _, ok := p.gorillaCallState[key]; ok {
+		return
+	}
+	p.gorillaCallState[key] = st
+	p.gorillaCallRecv[key] = recv
+}
+
+// gorillaCallKey identifies a Path/PathPrefix CallExpr. CallExpr.Pos() is the
+// leftmost identifier, so r.PathPrefix("/api").Path("/x") would collide;
+// Lparen is unique per call.
+func (p *Program) gorillaCallKey(call *ast.CallExpr) string {
+	if call == nil {
+		return ""
+	}
+	if call.Lparen.IsValid() {
+		return p.posKey(call.Lparen)
+	}
+	return p.posKey(call.Pos())
+}
+
+// gorillaRecvBeforeInChainPath returns the receiver state from before a
+// Path/PathPrefix in call's chain mutated the chain-root ident. Extraction
+// joins that snapshot with the chain's Path argument so the mutation is not
+// applied twice.
+func (p *Program) gorillaRecvBeforeInChainPath(pkg *packages.Package, call *ast.CallExpr) (objectState, bool) {
+	if p.gorillaCallRecv == nil || call == nil {
+		return objectState{}, false
+	}
+	pathCall := p.gorillaPathCallOnRootIdent(pkg, call)
+	if pathCall == nil {
+		return objectState{}, false
+	}
+	st, ok := p.gorillaCallRecv[p.gorillaCallKey(pathCall)]
+	return st, ok
+}
+
+// gorillaPathCallOnRootIdent returns the Path/PathPrefix in the chain closest
+// to the root whose receiver is the same ident as muxChainRoot.
+func (p *Program) gorillaPathCallOnRootIdent(pkg *packages.Package, expr ast.Expr) *ast.CallExpr {
+	rootObj := p.objectOf(pkg, p.muxChainRoot(pkg, expr))
+	if rootObj == nil {
+		return nil
+	}
+	var found *ast.CallExpr
+	for expr != nil {
+		c := unwrapCall(expr)
+		if c == nil {
+			break
+		}
+		sc := p.resolveCall(pkg, c)
+		if (sc.Name == "Path" || sc.Name == "PathPrefix") && (sc.PkgPath == "" || sc.PkgPath == pkgGorillaMux) {
+			if p.objectOf(pkg, unparen(sc.RecvExpr)) == rootObj {
+				found = c
+			}
+		}
+		if sc.RecvExpr == nil {
+			break
+		}
+		expr = unparen(sc.RecvExpr)
+	}
+	return found
 }
 
 func (p *Program) bindRouterState(obj types.Object, st objectState) bool {

@@ -4,6 +4,7 @@ import (
 	"go/token"
 	"net/http"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -22,6 +23,7 @@ func TestExtract_StdlibBasic(t *testing.T) {
 
 	got := indexRoutes(spec)
 	require.Contains(t, got, "GET /home")
+	require.Equal(t, "Welcome page", got["GET /home"].Summary)
 	require.Contains(t, got, "GET /about")
 	require.Contains(t, got, "POST /contact")
 	require.Contains(t, got, "GET /users/{id}")
@@ -214,6 +216,120 @@ func TestExtract_GorillaChainOrder(t *testing.T) {
 	// Parentheses around a chain still belong to one route.
 	require.Contains(t, got, "OPTIONS /wrapped")
 	require.NotContains(t, got, "GET /wrapped")
+}
+
+func TestExtract_GorillaPathless(t *testing.T) {
+	spec := mustExtract(t, "gorilla/pathless", extract.Options{Engine: "gorilla"})
+	got := indexRoutes(spec)
+
+	require.NotContains(t, got, "OPTIONS /")
+	require.NotContains(t, got, "OPTIONS /api")
+	require.NotContains(t, got, "OPTIONS /v1")
+	require.NotContains(t, got, "OPTIONS /chain")
+
+	require.Contains(t, got, "GET /")
+	require.Contains(t, got, "PUT /")
+	require.Contains(t, got, "OPTIONS /preflight")
+
+	require.Contains(t, got, "GET /ping")
+	require.NotEqual(t, "CORS pre-flight handler", got["GET /ping"].Summary)
+	require.Equal(t, "", got["GET /ping"].Summary)
+
+	require.Contains(t, got, "GET /api/x")
+	require.Contains(t, got, "GET /api/y")
+	require.Contains(t, got, "GET /api/z")
+	require.Contains(t, got, "GET /split")
+	require.Contains(t, got, "GET /v1/users")
+	require.Contains(t, got, "GET /prefix-route")
+
+	require.Contains(t, got, "PUT /rh")
+	require.Contains(t, got, "PUT /rhp")
+	require.Contains(t, got, "PUT /api/rh-sub")
+	require.Contains(t, got, "POST /reassign")
+	require.Contains(t, got, "GET /varassign")
+	require.Contains(t, got, "GET /named")
+	require.Contains(t, got, "GET /after")
+	require.Contains(t, got, "GET /q")
+
+	require.Contains(t, got, "GET /chain")
+	require.NotContains(t, got, "GET /chain/chain")
+	require.Contains(t, got, "GET /pfx")
+	require.NotContains(t, got, "GET /pfx/pfx")
+	require.Contains(t, got, "GET /saved")
+	require.NotContains(t, got, "GET /saved/saved")
+	require.Contains(t, got, "GET /bare")
+	require.Contains(t, got, "GET /api/subchain")
+	require.NotContains(t, got, "GET /api/subchain/subchain")
+	require.NotContains(t, got, "GET /api/api/subchain")
+	require.NotContains(t, got, "GET /api/api/subchain/subchain")
+	subchain := 0
+	for _, r := range spec.Routes {
+		if r.Path == "/api/subchain" {
+			subchain++
+		}
+	}
+	require.Equal(t, 1, subchain)
+
+	putRoot := 0
+	getRoot := 0
+	for _, r := range spec.Routes {
+		if r.Path == "/" {
+			switch r.Method {
+			case "PUT":
+				putRoot++
+			case "GET":
+				getRoot++
+			}
+		}
+	}
+	require.Equal(t, 1, putRoot)
+	require.Equal(t, 1, getRoot)
+
+	require.NotContains(t, got, "GET /users")
+	require.NotContains(t, got, "POST /")
+	for _, r := range spec.Routes {
+		require.NotEqual(t, "/users", r.Path)
+	}
+
+	joined := strings.Join(spec.Warnings, "\n")
+	require.Contains(t, joined, "could not resolve route path")
+	require.Contains(t, joined, `os.Getenv("DYNAMIC")`)
+	unresolved := 0
+	for _, w := range spec.Warnings {
+		if strings.Contains(w, "could not resolve route path") {
+			unresolved++
+		}
+	}
+	require.GreaterOrEqual(t, unresolved, 2)
+}
+
+func TestExtract_GorillaDocComments(t *testing.T) {
+	spec := mustExtract(t, "gorilla/doccomments", extract.Options{Engine: "gorilla"})
+	got := indexRoutes(spec)
+
+	require.Contains(t, got, "GET /prev")
+	require.Contains(t, got, "GET /next")
+	require.NotEqual(t, "trailing inline must not document /next", got["GET /next"].Summary)
+	require.Equal(t, "", got["GET /next"].Summary)
+
+	require.Equal(t, "Standalone doc for /docs", got["GET /docs"].Summary)
+	require.Equal(t, "First line of a multi-line group", got["GET /multiline"].Summary)
+
+	require.NotEqual(t, "trailing block", got["GET /block-next"].Summary)
+	require.Equal(t, "", got["GET /block-next"].Summary)
+	require.Equal(t, "Standalone block documents /block-docs", got["GET /block-docs"].Summary)
+
+	require.Equal(t, "own-line part may document /mixed", got["GET /mixed"].Summary)
+	require.Equal(t, "Allowed one blank line above the route", got["GET /blank"].Summary)
+}
+
+func TestExtract_StdlibComments(t *testing.T) {
+	spec := mustExtract(t, "stdlib/comments", extract.Options{Engine: "stdlib"})
+	got := indexRoutes(spec)
+
+	require.Contains(t, got, "GET /next")
+	require.Equal(t, "", got["GET /next"].Summary)
+	require.Equal(t, "Welcome page", got["GET /home"].Summary)
 }
 
 func TestExtract_GorillaComments(t *testing.T) {
@@ -1138,6 +1254,138 @@ func TestExtract_GinReviewFixes(t *testing.T) {
 	assertRouteOrder(t, spec)
 }
 
+func TestExtract_GinConditionalMiddleware(t *testing.T) {
+	spec := mustExtract(t, "gin/conditionalmw", extract.Options{Engine: "gin"})
+	got := indexRoutes(spec)
+
+	getHead := []string{
+		"GET /health", "HEAD /health", "GET /version", "GET /plain",
+		"GET /any", "HEAD /any", "GET /admin/users", "GET /inline",
+		"GET /or/x", "GET /sw/x", "GET /maybe/x",
+	}
+	for _, key := range getHead {
+		require.Contains(t, got, key, "missing %s", key)
+		r := got[key]
+		require.False(t, hasStatus(r, http.StatusBadRequest), "%s must not get method-guarded middleware 400", key)
+		require.True(t, hasStatus(r, http.StatusUnauthorized), "%s keeps auth 401", key)
+	}
+
+	require.True(t, hasStatus(got["GET /health"], http.StatusOK))
+	require.True(t, hasStatus(got["HEAD /health"], http.StatusOK))
+	require.True(t, hasStatus(got["GET /version"], http.StatusOK))
+	require.True(t, hasStatus(got["GET /plain"], http.StatusOK))
+
+	plainOK := responseByStatus(got["GET /plain"], http.StatusOK)
+	require.NotNil(t, plainOK)
+	require.NotNil(t, plainOK.Body)
+	require.Equal(t, "text/plain", plainOK.Body.ContentType)
+	require.Equal(t, "text/plain", contentTypeHeaderDesc(plainOK))
+
+	mutating := []string{
+		"POST /items", "PUT /items", "POST /any", "PUT /any",
+		"PATCH /any", "DELETE /any", "POST /admin/users", "POST /inline",
+	}
+	for _, key := range mutating {
+		require.Contains(t, got, key, "missing %s", key)
+		r := got[key]
+		require.True(t, hasStatus(r, http.StatusBadRequest), "%s keeps method-guarded middleware 400", key)
+		require.True(t, hasStatus(r, http.StatusUnauthorized), "%s keeps auth 401", key)
+		bad := responseByStatus(r, http.StatusBadRequest)
+		require.NotNil(t, bad, key)
+		if bad.Body != nil {
+			require.NotContains(t, bad.Body.ContentType, ";", "%s media type must drop parameters", key)
+			require.Equal(t, "text/plain", bad.Body.ContentType, key)
+			require.Equal(t, "text/plain", contentTypeHeaderDesc(bad), key)
+		}
+	}
+
+	postItems := got["POST /items"]
+	require.True(t, hasStatus(postItems, http.StatusCreated))
+	require.NotNil(t, postItems.RequestBody)
+	require.Equal(t, "application/json", postItems.RequestBody.ContentType)
+
+	adminGET := got["GET /admin/users"]
+	require.True(t, hasParam(adminGET, extract.InHeader, "Authorization"))
+	require.True(t, hasParam(adminGET, extract.InHeader, "X-Admin"))
+	require.True(t, hasStatus(adminGET, http.StatusForbidden))
+	require.True(t, hasStatus(adminGET, http.StatusOK))
+	require.False(t, hasStatus(adminGET, http.StatusBadRequest))
+
+	adminPOST := got["POST /admin/users"]
+	require.True(t, hasStatus(adminPOST, http.StatusForbidden))
+	require.True(t, hasStatus(adminPOST, http.StatusCreated))
+	require.True(t, hasStatus(adminPOST, http.StatusBadRequest))
+	admin400 := responseByStatus(adminPOST, http.StatusBadRequest)
+	require.NotNil(t, admin400)
+	require.NotNil(t, admin400.Body)
+	require.Equal(t, "text/plain", admin400.Body.ContentType)
+	require.Equal(t, "text/plain", contentTypeHeaderDesc(admin400))
+
+	// || combination: 409 only on POST/PUT.
+	require.False(t, hasStatus(got["GET /or/x"], http.StatusConflict))
+	require.True(t, hasStatus(got["POST /or/x"], http.StatusConflict))
+	require.True(t, hasStatus(got["PUT /or/x"], http.StatusConflict))
+	require.True(t, hasStatus(got["GET /or/x"], http.StatusUnauthorized))
+
+	// Method switch: 415 only on POST.
+	require.False(t, hasStatus(got["GET /sw/x"], http.StatusUnsupportedMediaType))
+	require.True(t, hasStatus(got["POST /sw/x"], http.StatusUnsupportedMediaType))
+
+	// Unknown non-method condition: keep 418 on every method.
+	require.True(t, hasStatus(got["GET /maybe/x"], http.StatusTeapot))
+	require.True(t, hasStatus(got["POST /maybe/x"], http.StatusTeapot))
+
+	// Post-c.Next() error handler: 400 is kept (unknown Errors condition).
+	after := got["GET /after/ping"]
+	require.True(t, hasStatus(after, http.StatusNoContent))
+	require.True(t, hasStatus(after, http.StatusBadRequest))
+	require.True(t, hasStatus(after, http.StatusUnauthorized))
+
+	assertRouteOrder(t, spec)
+}
+
+func TestExtract_GinMethodState(t *testing.T) {
+	spec := mustExtract(t, "gin/methodstate", extract.Options{Engine: "gin"})
+	got := indexRoutes(spec)
+
+	// Finding 1: unlabeled break in a condition-less loop keeps trailing 404.
+	loopBreak := got["GET /loop-break"]
+	require.True(t, hasStatus(loopBreak, http.StatusOK))
+	require.True(t, hasStatus(loopBreak, http.StatusNotFound), "reachable break must keep trailing 404")
+
+	// Unlabeled break inside nested loop / nested switch does not exit the
+	// outer loop; trailing 404 is dropped because the body always returns.
+	loopNested := got["GET /loop-nested"]
+	require.True(t, hasStatus(loopNested, http.StatusOK))
+	require.False(t, hasStatus(loopNested, http.StatusNotFound), "nested unlabeled break must not keep trailing 404")
+
+	loopSwitch := got["GET /loop-switch"]
+	require.True(t, hasStatus(loopSwitch, http.StatusOK))
+	require.False(t, hasStatus(loopSwitch, http.StatusNotFound), "nested switch break must not keep trailing 404")
+
+	// Labeled break targeting the outer loop keeps trailing 404.
+	loopLabel := got["GET /loop-label"]
+	require.True(t, hasStatus(loopLabel, http.StatusNotFound), "labeled break from nested switch must keep trailing 404")
+	loopLabelFor := got["GET /loop-label-for"]
+	require.True(t, hasStatus(loopLabelFor, http.StatusNotFound), "labeled break from nested loop must keep trailing 404")
+
+	// Finding 2: rewriting c.Request.Method then branching on it keeps 418.
+	require.True(t, hasStatus(got["GET /rewrite-handler"], http.StatusTeapot))
+	require.True(t, hasStatus(got["GET /helper-rewrite"], http.StatusTeapot))
+
+	// Finding 3: method state carries through middleware in execution order.
+	require.True(t, hasStatus(got["GET /global-rewrite"], http.StatusTeapot), "global MW rewrite GET->POST then POST 418")
+	require.True(t, hasStatus(got["GET /inline-rewrite"], http.StatusTeapot), "inline MW rewrite then handler branch")
+	require.True(t, hasStatus(got["GET /unknown-rewrite"], http.StatusTeapot), "unknown method rewrite must not prune later 418")
+
+	public := got["GET /public/{filepath}"]
+	require.True(t, hasStatus(public, http.StatusTeapot), "static-route MW must inherit rewritten method")
+	require.True(t, hasStatus(got["GET /g/x"], http.StatusTeapot), "group router MW rewrite then later MW 418")
+	require.True(t, hasStatus(got["GET /g/assets/{filepath}"], http.StatusTeapot), "group static-route MW")
+
+	assertRouteOrder(t, spec)
+}
+
 func TestExtract_GinAutoEngine(t *testing.T) {
 	spec := mustExtract(t, "gin/basic", extract.Options{})
 	got := indexRoutes(spec)
@@ -1261,6 +1509,18 @@ func hasRespHeader(resp *extract.Response, name string) bool {
 		}
 	}
 	return false
+}
+
+func contentTypeHeaderDesc(resp *extract.Response) string {
+	if resp == nil {
+		return ""
+	}
+	for _, h := range resp.Headers {
+		if http.CanonicalHeaderKey(h.Name) == "Content-Type" {
+			return h.Description
+		}
+	}
+	return ""
 }
 
 func hasParam(r extract.Route, in, name string) bool {

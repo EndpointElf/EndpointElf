@@ -71,7 +71,7 @@ type Comment struct {
 <--->
 
 ```yaml
-openapi: 3.0.0
+openapi: 3.0.3
 info:
   contact: {}
   description: API for managing comments
