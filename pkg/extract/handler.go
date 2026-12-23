@@ -27,6 +27,9 @@ type handlerInfo struct {
 	// alwaysWrites is true when every path through a Gin function writes or
 	// aborts. Callers treat that callee as a definite write.
 	alwaysWrites bool
+	// wroteAll is true when every path that returns to the caller wrote a
+	// status. mergeChild uses it to decide whether the caller has written.
+	wroteAll bool
 	// methodOut is the live r.Method / c.Request.Method after walking this
 	// function. Middleware chains seed the next function with it.
 	methodOut methodKnow
@@ -207,13 +210,27 @@ func (p *Program) inspectResolvedBoundIn(h resolvedHandler, schemas map[string]*
 	if h.body == nil || depth > maxHandlerDepth {
 		return info
 	}
+	var binds map[types.Object]int
+	if bind != nil {
+		binds = bind.statusBinds
+	}
 	key := inspectVisitKey(h, bind, incoming, filterMethod)
+	if fp := statusBindFingerprint(binds); fp != "" {
+		key += ":" + fp
+	}
 	if cached, skip := visited.start(key); skip {
 		return cached
 	}
 
+	if binds == nil {
+		binds = map[types.Object]int{}
+	}
+	p.pushStatusBinds(binds)
+	defer p.popStatusBinds()
+
 	in := p.newInspector(h, schemas, visited, depth, filterMethod)
 	in.applyArgBindings(bind)
+	in.statusBinds = binds
 	in.seedIncomingRequest(h.fn)
 	in.restoreMethodKnow(incoming)
 	in.walkBlock(h.body)
@@ -225,6 +242,7 @@ func (p *Program) inspectResolvedBoundIn(h resolvedHandler, schemas map[string]*
 	in.finishOpen()
 	info.fallOpen = in.fallOpen
 	info.alwaysWrites = in.wroteDefinite && !in.fallOpen
+	info.wroteAll = in.mustWrite
 	info.methodOut = in.snapshotMethodKnow()
 	visited.finish(key, info)
 	return info
@@ -460,6 +478,8 @@ type inspector struct {
 	responses []Response
 	methods   []string
 	sawWrite  bool
+	// mustWrite is true when every continuing path so far has written a status.
+	mustWrite bool
 
 	encoderVars  map[string]string
 	marshalVars  map[string]*Body
@@ -503,6 +523,10 @@ type inspector struct {
 	// ginRelated is true for gin.Context handlers and functions that write
 	// via Gin, so implicit-200 tracking does not change other engines.
 	ginRelated bool
+
+	// statusBinds maps helper parameter objects to call-site integer constants.
+	// Mutated in place so Program.intValue (via the bind stack) stays in sync.
+	statusBinds map[types.Object]int
 }
 
 func (in *inspector) definiteWrite() {
@@ -534,6 +558,10 @@ type argBindings struct {
 	strs       map[types.Object]string
 	bindKinds  map[types.Object]string
 	intUnknown map[types.Object]bool
+	// statusBinds is the integer-parameter map pushed on Program.statusBindStack
+	// while the callee is inspected. Directly invoked closures share the
+	// enclosing inspector's map so captured-param invalidation is visible.
+	statusBinds map[types.Object]int
 }
 
 func (in *inspector) walkBlock(block *ast.BlockStmt) {
@@ -566,6 +594,9 @@ func (in *inspector) walkStmt(stmt ast.Stmt) {
 			in.walkExpr(rhs)
 		}
 		in.recordAssign(s)
+	case *ast.IncDecStmt:
+		in.invalidateStatusExpr(s.X)
+		in.invalidateArgIntExpr(s.X)
 	case *ast.DeclStmt:
 		in.walkDeclStmt(s)
 	case *ast.ReturnStmt:
@@ -750,6 +781,7 @@ func (in *inspector) walkIfStmt(s *ast.IfStmt) {
 	argBefore := in.snapshotArgs()
 	unreachBefore := in.unreachable
 	sawBefore := in.sawWrite
+	mustBefore := in.mustWrite
 	openBefore := in.open
 	retBefore := in.returned
 	in.walkBlock(s.Body)
@@ -758,10 +790,12 @@ func (in *inspector) walkIfStmt(s *ast.IfStmt) {
 	bodyArgs := in.snapshotArgs()
 	bodyUnreach := in.unreachable
 	bodySaw := in.sawWrite
+	bodyMust := in.mustWrite
 	bodyOpen := in.open
 	bodyRet := in.returned
 	in.unreachable = unreachBefore
 	in.sawWrite = sawBefore
+	in.mustWrite = mustBefore
 	in.open = openBefore
 	in.returned = retBefore
 	in.restoreTrack(snap)
@@ -772,6 +806,7 @@ func (in *inspector) walkIfStmt(s *ast.IfStmt) {
 	}
 	elseUnreach := in.unreachable
 	elseSaw := in.sawWrite
+	elseMust := in.mustWrite
 	elseOpen := in.open
 	elseRet := in.returned
 	elseArgs := in.snapshotArgs()
@@ -781,14 +816,28 @@ func (in *inspector) walkIfStmt(s *ast.IfStmt) {
 		if bodyUnreach {
 			// Then returned; later statements are the implicit else path.
 			in.sawWrite = sawBefore
+			in.mustWrite = mustBefore
 		} else {
 			in.sawWrite = bodySaw
+			in.mustWrite = bodyMust && mustBefore
 		}
 		in.open = (bodyOpen && !bodyRet) || openBefore
 		in.returned = retBefore
 		in.restoreArgs(joinArgs(bodyArgs, argBefore))
 	} else {
 		in.sawWrite = (bodySaw && !bodyUnreach) || elseSaw
+		thenCont := !bodyUnreach
+		elseCont := !elseUnreach
+		switch {
+		case thenCont && elseCont:
+			in.mustWrite = bodyMust && elseMust
+		case thenCont:
+			in.mustWrite = bodyMust
+		case elseCont:
+			in.mustWrite = elseMust
+		default:
+			in.mustWrite = bodyMust && elseMust
+		}
 		in.open = (bodyOpen && !bodyRet) || (elseOpen && !elseRet)
 		in.returned = bodyRet && elseRet
 		in.restoreArgs(joinArgs(bodyArgs, elseArgs))
@@ -830,6 +879,7 @@ func (in *inspector) walkSwitchStmt(s *ast.SwitchStmt) {
 	argBefore := in.snapshotArgs()
 	unreachBefore := in.unreachable
 	sawBefore := in.sawWrite
+	mustBefore := in.mustWrite
 	openBefore := in.open
 	retBefore := in.returned
 	acc := emptyTrack()
@@ -842,6 +892,7 @@ func (in *inspector) walkSwitchStmt(s *ast.SwitchStmt) {
 	allUnreach := true
 	hasCase := false
 	hasDefault := false
+	mustAcc := true
 	if s.Body != nil {
 		for _, stmt := range s.Body.List {
 			cc, ok := stmt.(*ast.CaseClause)
@@ -857,6 +908,7 @@ func (in *inspector) walkSwitchStmt(s *ast.SwitchStmt) {
 			in.restoreArgs(argBefore)
 			in.unreachable = unreachBefore
 			in.sawWrite = sawBefore
+			in.mustWrite = mustBefore
 			in.open = openBefore
 			in.returned = retBefore
 			for _, e := range cc.List {
@@ -891,6 +943,7 @@ func (in *inspector) walkSwitchStmt(s *ast.SwitchStmt) {
 				flowValid = true
 			}
 			allUnreach = allUnreach && in.unreachable
+			mustAcc = mustAcc && in.mustWrite
 			hasCase = true
 		}
 	}
@@ -913,15 +966,18 @@ func (in *inspector) walkSwitchStmt(s *ast.SwitchStmt) {
 			flowValid = true
 		}
 		allUnreach = false
+		mustAcc = mustAcc && mustBefore
 	}
 	if hasCase || hasDefault {
 		in.restoreTrack(acc)
 		in.restoreMethodKnow(methodAcc)
 		in.restoreArgs(argAcc)
+		in.mustWrite = mustAcc
 	} else {
 		in.restoreTrack(snap)
 		in.restoreMethodKnow(methodBefore)
 		in.restoreArgs(argBefore)
+		in.mustWrite = mustBefore
 	}
 	if flowValid {
 		in.open = openAcc
@@ -962,8 +1018,10 @@ func (in *inspector) walkMethodSwitchFiltered(s *ast.SwitchStmt) {
 	snap := in.snapshotTrack()
 	methodBefore := in.snapshotMethodKnow()
 	unreachBefore := in.unreachable
+	mustBefore := in.mustWrite
 	caseUnreach := false
 	sawCase := false
+	mustAcc := true
 	for i, cc := range cases {
 		if cc.List == nil {
 			continue
@@ -975,6 +1033,7 @@ func (in *inspector) walkMethodSwitchFiltered(s *ast.SwitchStmt) {
 		in.restoreTrack(snap)
 		in.restoreMethodKnow(methodBefore)
 		in.unreachable = unreachBefore
+		in.mustWrite = mustBefore
 		in.walkSwitchCasesFrom(cases, i)
 		if !sawCase {
 			caseUnreach = in.unreachable
@@ -982,6 +1041,7 @@ func (in *inspector) walkMethodSwitchFiltered(s *ast.SwitchStmt) {
 		} else {
 			caseUnreach = caseUnreach && in.unreachable
 		}
+		mustAcc = mustAcc && in.mustWrite
 	}
 	if !matched {
 		for i, cc := range cases {
@@ -991,18 +1051,22 @@ func (in *inspector) walkMethodSwitchFiltered(s *ast.SwitchStmt) {
 			in.restoreTrack(snap)
 			in.restoreMethodKnow(methodBefore)
 			in.unreachable = unreachBefore
+			in.mustWrite = mustBefore
 			in.walkSwitchCasesFrom(cases, i)
 			caseUnreach = in.unreachable
 			sawCase = true
+			mustAcc = mustAcc && in.mustWrite
 			break
 		}
 	}
 	if sawCase {
 		in.unreachable = caseUnreach
+		in.mustWrite = mustAcc
 	} else {
 		in.unreachable = unreachBefore
 		in.restoreTrack(snap)
 		in.restoreMethodKnow(methodBefore)
+		in.mustWrite = mustBefore
 	}
 }
 
@@ -1021,6 +1085,7 @@ func (in *inspector) walkTaglessSwitchFiltered(s *ast.SwitchStmt) {
 	argBefore := in.snapshotArgs()
 	unreachBefore := in.unreachable
 	sawBefore := in.sawWrite
+	mustBefore := in.mustWrite
 	openBefore := in.open
 	retBefore := in.returned
 	acc := emptyTrack()
@@ -1035,12 +1100,14 @@ func (in *inspector) walkTaglessSwitchFiltered(s *ast.SwitchStmt) {
 	matchedTrue := false
 	hasDefault := false
 	caseUnreach := false
+	mustAcc := true
 	for i, cc := range cases {
 		in.restoreTrack(snap)
 		in.restoreMethodKnow(methodBefore)
 		in.restoreArgs(argBefore)
 		in.unreachable = unreachBefore
 		in.sawWrite = sawBefore
+		in.mustWrite = mustBefore
 		in.open = openBefore
 		in.returned = retBefore
 		if cc.List == nil {
@@ -1083,6 +1150,7 @@ func (in *inspector) walkTaglessSwitchFiltered(s *ast.SwitchStmt) {
 		} else {
 			caseUnreach = caseUnreach && in.unreachable
 		}
+		mustAcc = mustAcc && in.mustWrite
 		hasCase = true
 	}
 	if !matchedTrue && hasDefault {
@@ -1095,6 +1163,7 @@ func (in *inspector) walkTaglessSwitchFiltered(s *ast.SwitchStmt) {
 			in.restoreArgs(argBefore)
 			in.unreachable = unreachBefore
 			in.sawWrite = sawBefore
+			in.mustWrite = mustBefore
 			in.open = openBefore
 			in.returned = retBefore
 			in.walkSwitchCasesFrom(cases, i)
@@ -1123,6 +1192,7 @@ func (in *inspector) walkTaglessSwitchFiltered(s *ast.SwitchStmt) {
 			} else {
 				caseUnreach = caseUnreach && in.unreachable
 			}
+			mustAcc = mustAcc && in.mustWrite
 			hasCase = true
 			break
 		}
@@ -1152,6 +1222,7 @@ func (in *inspector) walkTaglessSwitchFiltered(s *ast.SwitchStmt) {
 		} else {
 			caseUnreach = unreachBefore
 		}
+		mustAcc = mustAcc && mustBefore
 		hasCase = true
 	}
 	if hasCase {
@@ -1159,11 +1230,13 @@ func (in *inspector) walkTaglessSwitchFiltered(s *ast.SwitchStmt) {
 		in.restoreMethodKnow(methodAcc)
 		in.restoreArgs(argAcc)
 		in.unreachable = caseUnreach
+		in.mustWrite = mustAcc
 	} else {
 		in.restoreTrack(snap)
 		in.restoreMethodKnow(methodBefore)
 		in.restoreArgs(argBefore)
 		in.unreachable = unreachBefore
+		in.mustWrite = mustBefore
 	}
 	if flowValid {
 		in.open = openAcc
@@ -1230,6 +1303,7 @@ func (in *inspector) walkSelectStmt(s *ast.SelectStmt) {
 	argBefore := in.snapshotArgs()
 	unreachBefore := in.unreachable
 	sawBefore := in.sawWrite
+	mustBefore := in.mustWrite
 	openBefore := in.open
 	retBefore := in.returned
 	acc := emptyTrack()
@@ -1242,6 +1316,7 @@ func (in *inspector) walkSelectStmt(s *ast.SelectStmt) {
 	allUnreach := true
 	hasDefault := false
 	hasCase := false
+	mustAcc := true
 	for _, stmt := range s.Body.List {
 		cc, ok := stmt.(*ast.CommClause)
 		if !ok {
@@ -1255,6 +1330,7 @@ func (in *inspector) walkSelectStmt(s *ast.SelectStmt) {
 		in.restoreArgs(argBefore)
 		in.unreachable = unreachBefore
 		in.sawWrite = sawBefore
+		in.mustWrite = mustBefore
 		in.open = openBefore
 		in.returned = retBefore
 		if cc.Comm != nil {
@@ -1282,6 +1358,7 @@ func (in *inspector) walkSelectStmt(s *ast.SelectStmt) {
 			flowValid = true
 		}
 		allUnreach = allUnreach && in.unreachable
+		mustAcc = mustAcc && in.mustWrite
 		hasCase = true
 	}
 	if !hasDefault {
@@ -1303,15 +1380,18 @@ func (in *inspector) walkSelectStmt(s *ast.SelectStmt) {
 			flowValid = true
 		}
 		allUnreach = false
+		mustAcc = mustAcc && mustBefore
 	}
 	if hasCase {
 		in.restoreTrack(acc)
 		in.restoreMethodKnow(methodAcc)
 		in.restoreArgs(argAcc)
+		in.mustWrite = mustAcc
 	} else {
 		in.restoreTrack(snap)
 		in.restoreMethodKnow(methodBefore)
 		in.restoreArgs(argBefore)
+		in.mustWrite = mustBefore
 	}
 	if flowValid {
 		in.open = openAcc
@@ -1351,6 +1431,7 @@ func (in *inspector) walkTypeSwitchStmt(s *ast.TypeSwitchStmt) {
 	argBefore := in.snapshotArgs()
 	unreachBefore := in.unreachable
 	sawBefore := in.sawWrite
+	mustBefore := in.mustWrite
 	openBefore := in.open
 	retBefore := in.returned
 	acc := emptyTrack()
@@ -1363,6 +1444,7 @@ func (in *inspector) walkTypeSwitchStmt(s *ast.TypeSwitchStmt) {
 	allUnreach := true
 	hasDefault := false
 	hasCase := false
+	mustAcc := true
 	for _, stmt := range s.Body.List {
 		cc, ok := stmt.(*ast.CaseClause)
 		if !ok {
@@ -1376,6 +1458,7 @@ func (in *inspector) walkTypeSwitchStmt(s *ast.TypeSwitchStmt) {
 		in.restoreArgs(argBefore)
 		in.unreachable = unreachBefore
 		in.sawWrite = sawBefore
+		in.mustWrite = mustBefore
 		in.open = openBefore
 		in.returned = retBefore
 		for _, b := range cc.Body {
@@ -1400,6 +1483,7 @@ func (in *inspector) walkTypeSwitchStmt(s *ast.TypeSwitchStmt) {
 			flowValid = true
 		}
 		allUnreach = allUnreach && in.unreachable
+		mustAcc = mustAcc && in.mustWrite
 		hasCase = true
 	}
 	if !hasDefault {
@@ -1421,15 +1505,18 @@ func (in *inspector) walkTypeSwitchStmt(s *ast.TypeSwitchStmt) {
 			flowValid = true
 		}
 		allUnreach = false
+		mustAcc = mustAcc && mustBefore
 	}
 	if hasCase {
 		in.restoreTrack(acc)
 		in.restoreMethodKnow(methodAcc)
 		in.restoreArgs(argAcc)
+		in.mustWrite = mustAcc
 	} else {
 		in.restoreTrack(snap)
 		in.restoreMethodKnow(methodBefore)
 		in.restoreArgs(argBefore)
+		in.mustWrite = mustBefore
 	}
 	if flowValid {
 		in.open = openAcc
@@ -1454,11 +1541,18 @@ func (in *inspector) walkRangeStmt(s *ast.RangeStmt) {
 		return
 	}
 	in.walkExpr(s.X)
+	if s.Tok == token.ASSIGN {
+		in.invalidateStatusExpr(s.Key)
+		in.invalidateStatusExpr(s.Value)
+		in.invalidateArgIntExpr(s.Key)
+		in.invalidateArgIntExpr(s.Value)
+	}
 	unreachBefore := in.unreachable
 	snap := in.snapshotTrack()
 	methodBefore := in.snapshotMethodKnow()
 	argBefore := in.snapshotArgs()
 	sawBefore := in.sawWrite
+	mustBefore := in.mustWrite
 	openBefore := in.open
 	retBefore := in.returned
 	in.pushBreakTarget(breakKindLoop)
@@ -1476,6 +1570,7 @@ func (in *inspector) walkRangeStmt(s *ast.RangeStmt) {
 	in.returned = retBefore
 	in.unreachable = unreachBefore
 	in.sawWrite = sawBefore || in.sawWrite
+	in.mustWrite = mustBefore
 }
 
 func (in *inspector) walkForStmt(s *ast.ForStmt) {
@@ -1493,6 +1588,7 @@ func (in *inspector) walkForStmt(s *ast.ForStmt) {
 	methodBefore := in.snapshotMethodKnow()
 	argBefore := in.snapshotArgs()
 	sawBefore := in.sawWrite
+	mustBefore := in.mustWrite
 	openBefore := in.open
 	retBefore := in.returned
 	in.pushBreakTarget(breakKindLoop)
@@ -1515,6 +1611,7 @@ func (in *inspector) walkForStmt(s *ast.ForStmt) {
 		in.returned = retBefore
 		in.unreachable = unreachBefore
 		in.sawWrite = sawBefore || in.sawWrite
+		in.mustWrite = mustBefore
 		return
 	}
 	if exited {
@@ -1538,17 +1635,27 @@ func (in *inspector) walkExpr(expr ast.Expr) {
 		// Nested handler / middleware callback. Discover responses and
 		// params, but do not treat the literal as an unconditional write:
 		// the callee may skip the callback.
-		child := in.p.inspectResolvedIn(resolvedHandler{
+		// Share the enclosing status-bind map so captured helper params
+		// invalidated inside the literal stay invalidated (PR #71).
+		var litBind *argBindings
+		if in.statusBinds != nil {
+			litBind = &argBindings{statusBinds: in.statusBinds}
+		}
+		child := in.p.inspectResolvedBoundIn(resolvedHandler{
 			pkg:  in.pkg,
 			file: in.file,
 			body: e.Body,
 			fn:   e,
 			name: "funcLit",
-		}, in.schemas, in.visited, in.depth+1, in.filterMethod, in.snapshotMethodKnow())
+		}, in.schemas, in.visited, in.depth+1, in.filterMethod, litBind, in.snapshotMethodKnow())
 		in.mergeChildKeep(child, false)
 	case *ast.ParenExpr:
 		in.walkExpr(e.X)
 	case *ast.UnaryExpr:
+		if e.Op == token.AND {
+			in.invalidateStatusExpr(e.X)
+			in.invalidateArgIntExpr(e.X)
+		}
 		in.walkExpr(e.X)
 	case *ast.BinaryExpr:
 		in.observeMethodCompare(e)
@@ -1579,7 +1686,14 @@ func (in *inspector) mergeChildKeep(child handlerInfo, applyWrite bool) {
 	if child.unknownStatus {
 		in.unknownStatus = true
 	}
-	if len(child.responses) > 0 {
+	if applyWrite {
+		// A followed helper marks this path as written only when every path
+		// through the helper wrote a status (PR #71 wroteAll).
+		if child.wroteAll {
+			in.sawWrite = true
+			in.mustWrite = true
+		}
+	} else if len(child.responses) > 0 {
 		in.sawWrite = true
 	}
 	if child.fallOpen {
@@ -1592,6 +1706,13 @@ func (in *inspector) mergeChildKeep(child handlerInfo, applyWrite bool) {
 }
 
 func (in *inspector) handleCall(call *ast.CallExpr) {
+	// Invalidate before any early return (WriteHeader/Write/http.Error/header
+	// Set/…). Ordinary pass-by-value arguments are left bound.
+	for _, a := range call.Args {
+		in.invalidateAddrTaken(a)
+		in.invalidateArgIntAddrTaken(a)
+	}
+
 	sc := in.p.resolveCall(in.pkg, call)
 
 	// w.Header().Set / Add
@@ -1623,6 +1744,7 @@ func (in *inspector) handleCall(call *ast.CallExpr) {
 		if unknown {
 			in.unknownStatus = true
 			in.sawWrite = true
+			in.mustWrite = true
 			in.ginHTTPWrite()
 		}
 		return
@@ -1664,6 +1786,7 @@ func (in *inspector) handleCall(call *ast.CallExpr) {
 		if unknown {
 			in.unknownStatus = true
 			in.sawWrite = true
+			in.mustWrite = true
 			in.ginHTTPWrite()
 		}
 		return
@@ -1852,7 +1975,31 @@ func (in *inspector) inspectCallee(call *ast.CallExpr, sc staticCall) {
 		}
 		seen[h.body.Pos()] = true
 		bind := in.bindingsForCallee(call, h)
+		statusBinds := in.bindStatusArgs(h, call)
+		_, directLit := unparen(call.Fun).(*ast.FuncLit)
+		shared := directLit && in.statusBinds != nil
+		if shared {
+			// Share the enclosing map so captured-param invalidation is visible
+			// after the IIFE. Named helpers keep an isolated bind map.
+			for k, v := range statusBinds {
+				in.statusBinds[k] = v
+			}
+			statusBinds = in.statusBinds
+		}
+		if statusBinds != nil {
+			if bind == nil {
+				bind = &argBindings{}
+			}
+			bind.statusBinds = statusBinds
+		}
+		var sharedBefore map[types.Object]int
+		if shared {
+			sharedBefore = cloneStatusBinds(in.statusBinds)
+		}
 		child := in.p.inspectResolvedBoundIn(h, in.schemas, in.visited, in.depth+1, in.filterMethod, bind, in.snapshotMethodKnow())
+		if shared {
+			in.dropArgIntsInvalidatedIn(sharedBefore)
+		}
 		in.mergeChild(child)
 		if in.filterMethod != "" {
 			if !hadMethod {
@@ -2148,6 +2295,9 @@ func (in *inspector) recordAssign(stmt *ast.AssignStmt) {
 	if len(stmt.Lhs) == 0 || len(stmt.Rhs) == 0 {
 		return
 	}
+	for _, lhs := range stmt.Lhs {
+		in.invalidateStatusExpr(lhs)
+	}
 	ident, ok := stmt.Lhs[0].(*ast.Ident)
 	if ok && ident.Name != "_" {
 		in.valueVars[ident.Name] = stmt.Rhs[0]
@@ -2306,12 +2456,13 @@ const (
 )
 
 type objTrack struct {
-	query      map[types.Object]bool
-	url        map[types.Object]bool
-	req        map[types.Object]bool
-	method     map[types.Object]bool
-	path       map[types.Object]bool
-	methodSnap map[types.Object]methodKnow
+	query       map[types.Object]bool
+	url         map[types.Object]bool
+	req         map[types.Object]bool
+	method      map[types.Object]bool
+	path        map[types.Object]bool
+	methodSnap  map[types.Object]methodKnow
+	statusBinds map[types.Object]int
 }
 
 func emptyTrack() objTrack {
@@ -2350,12 +2501,13 @@ func unionObjBoolMap(a, b map[types.Object]bool) map[types.Object]bool {
 
 func (in *inspector) snapshotTrack() objTrack {
 	return objTrack{
-		query:      cloneObjBoolMap(in.queryVars),
-		url:        cloneObjBoolMap(in.urlVars),
-		req:        cloneObjBoolMap(in.reqVars),
-		method:     cloneObjBoolMap(in.methodVars),
-		path:       cloneObjBoolMap(in.pathVars),
-		methodSnap: cloneMethodKnowMap(in.methodSnapshots),
+		query:       cloneObjBoolMap(in.queryVars),
+		url:         cloneObjBoolMap(in.urlVars),
+		req:         cloneObjBoolMap(in.reqVars),
+		method:      cloneObjBoolMap(in.methodVars),
+		path:        cloneObjBoolMap(in.pathVars),
+		methodSnap:  cloneMethodKnowMap(in.methodSnapshots),
+		statusBinds: cloneStatusBinds(in.statusBinds),
 	}
 }
 
@@ -2575,27 +2727,30 @@ func (in *inspector) restoreTrack(t objTrack) {
 	in.methodVars = cloneObjBoolMap(t.method)
 	in.pathVars = cloneObjBoolMap(t.path)
 	in.methodSnapshots = cloneMethodKnowMap(t.methodSnap)
+	in.restoreStatusBinds(t.statusBinds)
 }
 
 func unionTrack(a, b objTrack) objTrack {
 	return objTrack{
-		query:      unionObjBoolMap(a.query, b.query),
-		url:        unionObjBoolMap(a.url, b.url),
-		req:        unionObjBoolMap(a.req, b.req),
-		method:     unionObjBoolMap(a.method, b.method),
-		path:       unionObjBoolMap(a.path, b.path),
-		methodSnap: joinMethodKnowMap(a.methodSnap, b.methodSnap),
+		query:       unionObjBoolMap(a.query, b.query),
+		url:         unionObjBoolMap(a.url, b.url),
+		req:         unionObjBoolMap(a.req, b.req),
+		method:      unionObjBoolMap(a.method, b.method),
+		path:        unionObjBoolMap(a.path, b.path),
+		methodSnap:  joinMethodKnowMap(a.methodSnap, b.methodSnap),
+		statusBinds: joinStatusBinds(a.statusBinds, b.statusBinds),
 	}
 }
 
 func joinTrack(a, b objTrack) objTrack {
 	return objTrack{
-		query:      unionObjBoolMap(a.query, b.query),
-		url:        unionObjBoolMap(a.url, b.url),
-		req:        unionObjBoolMap(a.req, b.req),
-		method:     intersectObjBoolMap(a.method, b.method),
-		path:       intersectObjBoolMap(a.path, b.path),
-		methodSnap: joinMethodKnowMap(a.methodSnap, b.methodSnap),
+		query:       unionObjBoolMap(a.query, b.query),
+		url:         unionObjBoolMap(a.url, b.url),
+		req:         unionObjBoolMap(a.req, b.req),
+		method:      intersectObjBoolMap(a.method, b.method),
+		path:        intersectObjBoolMap(a.path, b.path),
+		methodSnap:  joinMethodKnowMap(a.methodSnap, b.methodSnap),
+		statusBinds: joinStatusBinds(a.statusBinds, b.statusBinds),
 	}
 }
 
@@ -2952,6 +3107,7 @@ func (in *inspector) addHeader(key, value string) {
 
 func (in *inspector) addResponse(code int, body *Body) {
 	in.sawWrite = true
+	in.mustWrite = true
 	if body != nil && body.ContentType != "" {
 		body.ContentType = normalizeContentType(body.ContentType)
 	}
