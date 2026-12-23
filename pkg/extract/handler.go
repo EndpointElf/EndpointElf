@@ -266,6 +266,23 @@ func (p *Program) inspectResolvedBoundIn(h resolvedHandler, schemas map[string]*
 		in.sawWrite = true
 	}
 	in.applyArgBindings(bind)
+	if bind != nil && bind.copyLists {
+		in.rangeLists = cloneStringListMap(bind.rangeLists)
+		in.stringLists = cloneStringListMap(bind.stringLists)
+		in.stringListStores = cloneStringListAliases(bind.listAliases)
+		for k, v := range bind.queryVars {
+			in.queryVars[k] = v
+		}
+		for k, v := range bind.urlVars {
+			in.urlVars[k] = v
+		}
+		for k, v := range bind.reqVars {
+			in.reqVars[k] = v
+		}
+		for k, v := range bind.ginCtxVars {
+			in.ginCtxVars[k] = v
+		}
+	}
 	in.statusBinds = binds
 	in.seedIncomingRequest(h.fn)
 	in.restoreMethodKnow(incoming)
@@ -535,20 +552,27 @@ type inspector struct {
 	// mustWrite is true when every continuing path so far has written a status.
 	mustWrite bool
 
-	encoderVars     map[string]string
-	marshalVars     map[string]*Body
-	valueVars       map[string]ast.Expr
-	muxVars         map[types.Object]bool
-	ginCtxVars      map[types.Object]bool
-	queryVars       map[types.Object]bool
-	urlVars         map[types.Object]bool
-	reqVars         map[types.Object]bool
-	methodVars      map[types.Object]bool
-	pathVars        map[types.Object]bool
-	queryVisited    map[string]bool
-	queryDepth      int
-	ctorDepth       int
-	queryStringArgs map[types.Object]string
+	encoderVars  map[string]string
+	marshalVars  map[string]*Body
+	valueVars    map[string]ast.Expr
+	muxVars      map[types.Object]bool
+	ginCtxVars   map[types.Object]bool
+	queryVars    map[types.Object]bool
+	urlVars      map[types.Object]bool
+	reqVars      map[types.Object]bool
+	methodVars   map[types.Object]bool
+	pathVars     map[types.Object]bool
+	queryVisited map[string]bool
+	queryDepth   int
+	// stringLists tracks local/package slice or array variables holding
+	// string literals/constants. A present nil value means invalidated.
+	stringLists map[types.Object][]string
+	// rangeLists binds a range value variable to a string list for the loop.
+	rangeLists map[types.Object][]string
+	// stringListStores links slice variables that share backing storage.
+	stringListStores stringListStores
+	ctorDepth        int
+	queryStringArgs  map[types.Object]string
 
 	bodyReaderVars    map[types.Object]bool
 	bodyBytesVars     map[types.Object]bool
@@ -634,8 +658,18 @@ type argBindings struct {
 	intUnknown map[types.Object]bool
 	// statusBinds is the integer-parameter map pushed on Program.statusBindStack
 	// while the callee is inspected. Directly invoked closures share the
-	// enclosing inspector's map so captured-param invalidation is visible.
 	statusBinds map[types.Object]int
+	// Captured string-list state for closures created inside a range loop.
+	rangeLists  map[types.Object][]string
+	stringLists map[types.Object][]string
+	listAliases stringListStores
+	copyLists   bool
+	// Captured request/query/URL tracking so a closure can recognise reads
+	// through variables declared in the enclosing function.
+	queryVars  map[types.Object]bool
+	urlVars    map[types.Object]bool
+	reqVars    map[types.Object]bool
+	ginCtxVars map[types.Object]bool
 }
 
 func (in *inspector) walkBlock(block *ast.BlockStmt) {
@@ -711,6 +745,8 @@ func (in *inspector) walkStmt(stmt ast.Stmt) {
 		in.invalidateStatusExpr(s.X)
 		in.invalidateArgIntExpr(s.X)
 		in.invalidateQueryStringArg(s.X)
+	case *ast.SendStmt:
+		in.walkSendStmt(s)
 	case *ast.LabeledStmt:
 		in.walkLabeledStmt(s)
 	case *ast.BranchStmt:
@@ -851,6 +887,7 @@ func (in *inspector) walkDeclStmt(s *ast.DeclStmt) {
 			in.walkExpr(v)
 		}
 		in.recordQueryValueSpec(vs)
+		in.recordStringListValueSpec(vs)
 		in.recordBodyValueSpec(vs)
 	}
 }
@@ -1762,12 +1799,18 @@ func (in *inspector) walkRangeStmt(s *ast.RangeStmt) {
 		in.invalidateStatusExpr(s.Value)
 		in.invalidateArgIntExpr(s.Key)
 		in.invalidateArgIntExpr(s.Value)
+		// An = range overwrites an existing variable, so an earlier range
+		// binding no longer describes it, even when the new list cannot be
+		// resolved. bindRangeStringList replaces the nil entry if it can.
+		in.invalidateRangeListExpr(s.Key)
+		in.invalidateRangeListExpr(s.Value)
 	}
 	unreachBefore := in.unreachable
 	snap := in.snapshotTrack()
 	methodBefore := in.snapshotMethodKnow()
 	argBefore := in.snapshotArgs()
 	sawBefore := in.sawWrite
+	rangeObj := in.bindRangeStringList(s)
 	statusBefore := in.activeStatus
 	choicesBefore := in.statusChoices
 	mustBefore := in.mustWrite
@@ -1783,6 +1826,7 @@ func (in *inspector) walkRangeStmt(s *ast.RangeStmt) {
 	bodyRet := in.returned
 	in.restoreTrack(joinTrack(body, snap))
 	in.restoreMethodKnow(joinMethodKnow(bodyMethod, methodBefore))
+	in.unbindRangeStringList(rangeObj)
 	in.restoreArgs(joinArgs(bodyArgs, argBefore))
 	in.open = (bodyOpen && !bodyRet) || (openBefore && !retBefore)
 	in.returned = retBefore
@@ -1892,9 +1936,18 @@ func (in *inspector) walkExpr(expr ast.Expr) {
 		// the callee may skip the callback.
 		// Share the enclosing status-bind map so captured helper params
 		// invalidated inside the literal stay invalidated (PR #71).
-		var litBind *argBindings
+		litBind := &argBindings{
+			rangeLists:  in.rangeLists,
+			stringLists: in.stringLists,
+			listAliases: in.stringListStores,
+			copyLists:   true,
+			queryVars:   in.queryVars,
+			urlVars:     in.urlVars,
+			reqVars:     in.reqVars,
+			ginCtxVars:  in.ginCtxVars,
+		}
 		if in.statusBinds != nil {
-			litBind = &argBindings{statusBinds: in.statusBinds}
+			litBind.statusBinds = in.statusBinds
 		}
 		child := in.p.inspectResolvedBoundIn(resolvedHandler{
 			pkg:   in.pkg,
@@ -1928,6 +1981,8 @@ func (in *inspector) walkExpr(expr ast.Expr) {
 		in.walkExpr(e.Index)
 	case *ast.CompositeLit:
 		in.walkCompositeLit(e)
+	default:
+		in.walkNestedExpr(e)
 	}
 }
 
@@ -2025,6 +2080,7 @@ func (in *inspector) handleCall(call *ast.CallExpr) {
 		in.walkExpr(sel.X)
 	}
 	sc := in.p.resolveCall(in.pkg, call)
+	in.walkCallArgs(call)
 
 	// w.Header().Set / Add
 	if sc.Name == "Set" || sc.Name == "Add" {
@@ -2123,9 +2179,6 @@ func (in *inspector) handleCall(call *ast.CallExpr) {
 			}
 			in.ginHTTPWrite()
 		}
-		for _, a := range call.Args {
-			in.walkExpr(a)
-		}
 		return
 	}
 
@@ -2151,57 +2204,35 @@ func (in *inspector) handleCall(call *ast.CallExpr) {
 			in.reqBody = mergeRequestBody(in.reqBody, &Body{ContentType: ct, Schema: sch, Required: true})
 			in.bodyDecoded = true
 		}
-		in.walkExpr(sc.Args[0])
 		return
 	}
 
 	// r.Header.Get / Values
 	if (sc.Name == "Get" || sc.Name == "Values") && in.isRequestHeader(sc.RecvExpr) && len(sc.Args) >= 1 {
-		if key, ok := in.p.stringValue(in.pkg, sc.Args[0]); ok {
-			in.params = mergeParams(in.params, []Param{{
-				Name:     http.CanonicalHeaderKey(key),
-				In:       InHeader,
-				Required: false,
-				Schema:   &Schema{Type: "string"},
-			}})
-		}
+		in.emitHeaderKeys(sc.Args[0])
 		return
 	}
 
 	// r.URL.Query().Get / Has / GetAll, stored url.Values, wrappers, or tracked *url.URL.Query()
 	if (sc.Name == "Get" || sc.Name == "Has" || sc.Name == "GetAll") && in.isQueryValues(sc.RecvExpr) && len(sc.Args) >= 1 {
-		if key, ok := in.queryArgString(sc.Args[0]); ok {
-			in.addQueryParam(key)
-		}
+		in.emitQueryKeys(sc.Args[0])
 		if (sc.Name == "Get" || sc.Name == "Has") && in.isNetURLValuesMethod(call, sc) {
 			return
 		}
 		// User-defined Get/Has and GetAll: follow the method body with query
 		// tracking. Skip inspectCallee so the method is not walked as a
 		// generic handler (no seeded receiver / string bindings).
-		for _, a := range sc.Args {
-			in.walkExpr(a)
-		}
 		in.followQueryHelper(call, sc)
 		return
 	}
 
 	// r.FormValue / PostFormValue / PathValue
 	if (sc.Name == "FormValue" || sc.Name == "PostFormValue" || sc.Name == "PathValue") && in.isRequestIdent(sc.RecvExpr) && len(sc.Args) >= 1 {
-		if key, ok := in.p.stringValue(in.pkg, sc.Args[0]); ok {
-			loc := InQuery
-			req := false
-			if sc.Name == "PathValue" {
-				loc = InPath
-				req = true
-			}
-			if sc.Name == "PostFormValue" {
-				loc = InQuery
-			}
-			in.params = mergeParams(in.params, []Param{
-				{Name: key, In: loc, Required: req, Schema: &Schema{Type: "string"}},
-			})
+		if sc.Name == "PathValue" {
+			in.emitPathKeys(sc.Args[0])
+			return
 		}
+		in.emitQueryKeys(sc.Args[0])
 		return
 	}
 
@@ -2254,15 +2285,10 @@ func (in *inspector) handleCall(call *ast.CallExpr) {
 		return
 	}
 
-	// Walk arguments so nested reads such as parse(q.Get("limit")) are seen.
-	// FuncLit args are middleware / nested handlers.
-	for _, a := range sc.Args {
-		in.walkExpr(a)
-	}
-
 	// Recurse into callees that take a ResponseWriter.
 	in.inspectCallee(call, sc)
 	in.followQueryHelper(call, sc)
+	in.followDepParams(call, sc)
 	in.observeBodyUse(call, sc)
 	in.followBodyHelper(call, sc)
 }
@@ -2318,6 +2344,21 @@ func (in *inspector) inspectCallee(call *ast.CallExpr, sc staticCall) {
 				bind = &argBindings{}
 			}
 			bind.statusBinds = statusBinds
+		}
+		if directLit {
+			// An immediately invoked closure sees the enclosing range and
+			// string-list bindings it captures.
+			if bind == nil {
+				bind = &argBindings{}
+			}
+			bind.rangeLists = in.rangeLists
+			bind.stringLists = in.stringLists
+			bind.listAliases = in.stringListStores
+			bind.copyLists = true
+			bind.queryVars = in.queryVars
+			bind.urlVars = in.urlVars
+			bind.reqVars = in.reqVars
+			bind.ginCtxVars = in.ginCtxVars
 		}
 		var sharedBefore map[types.Object]int
 		if shared {
@@ -2652,6 +2693,7 @@ func (in *inspector) recordAssign(stmt *ast.AssignStmt) {
 	in.recordGinContextAssign(stmt)
 	in.recordQueryAssign(stmt)
 	in.recordMethodMutation(stmt)
+	in.recordStringListAssign(stmt)
 	in.recordBodyAssign(stmt)
 	in.recordArgBindingAssign(stmt)
 }
@@ -2796,6 +2838,9 @@ type objTrack struct {
 	method      map[types.Object]bool
 	path        map[types.Object]bool
 	methodSnap  map[types.Object]methodKnow
+	stringList  map[types.Object][]string
+	rangeList   map[types.Object][]string
+	listAlias   stringListStores
 	bodyReader  map[types.Object]bool
 	bodyBytes   map[types.Object]bool
 	statusBinds map[types.Object]int
@@ -2843,6 +2888,9 @@ func (in *inspector) snapshotTrack() objTrack {
 		method:      cloneObjBoolMap(in.methodVars),
 		path:        cloneObjBoolMap(in.pathVars),
 		methodSnap:  cloneMethodKnowMap(in.methodSnapshots),
+		stringList:  cloneStringListMap(in.stringLists),
+		rangeList:   cloneStringListMap(in.rangeLists),
+		listAlias:   cloneStringListAliases(in.stringListStores),
 		bodyReader:  cloneObjBoolMap(in.bodyReaderVars),
 		bodyBytes:   cloneObjBoolMap(in.bodyBytesVars),
 		statusBinds: cloneStatusBinds(in.statusBinds),
@@ -3065,12 +3113,16 @@ func (in *inspector) restoreTrack(t objTrack) {
 	in.methodVars = cloneObjBoolMap(t.method)
 	in.pathVars = cloneObjBoolMap(t.path)
 	in.methodSnapshots = cloneMethodKnowMap(t.methodSnap)
+	in.stringLists = cloneStringListMap(t.stringList)
+	in.rangeLists = cloneStringListMap(t.rangeList)
+	in.stringListStores = cloneStringListAliases(t.listAlias)
 	in.bodyReaderVars = cloneObjBoolMap(t.bodyReader)
 	in.bodyBytesVars = cloneObjBoolMap(t.bodyBytes)
 	in.restoreStatusBinds(t.statusBinds)
 }
 
 func unionTrack(a, b objTrack) objTrack {
+	joinedLists, joinedAliases := joinStringListState(a.stringList, b.stringList, a.listAlias, b.listAlias)
 	return objTrack{
 		query:       unionObjBoolMap(a.query, b.query),
 		url:         unionObjBoolMap(a.url, b.url),
@@ -3078,6 +3130,9 @@ func unionTrack(a, b objTrack) objTrack {
 		method:      unionObjBoolMap(a.method, b.method),
 		path:        unionObjBoolMap(a.path, b.path),
 		methodSnap:  joinMethodKnowMap(a.methodSnap, b.methodSnap),
+		stringList:  joinedLists,
+		listAlias:   joinedAliases,
+		rangeList:   joinStringListMap(a.rangeList, b.rangeList),
 		bodyReader:  unionObjBoolMap(a.bodyReader, b.bodyReader),
 		bodyBytes:   unionObjBoolMap(a.bodyBytes, b.bodyBytes),
 		statusBinds: joinStatusBinds(a.statusBinds, b.statusBinds),
@@ -3085,6 +3140,7 @@ func unionTrack(a, b objTrack) objTrack {
 }
 
 func joinTrack(a, b objTrack) objTrack {
+	joinedLists, joinedAliases := joinStringListState(a.stringList, b.stringList, a.listAlias, b.listAlias)
 	return objTrack{
 		query:       unionObjBoolMap(a.query, b.query),
 		url:         unionObjBoolMap(a.url, b.url),
@@ -3092,6 +3148,9 @@ func joinTrack(a, b objTrack) objTrack {
 		method:      intersectObjBoolMap(a.method, b.method),
 		path:        intersectObjBoolMap(a.path, b.path),
 		methodSnap:  joinMethodKnowMap(a.methodSnap, b.methodSnap),
+		stringList:  joinedLists,
+		listAlias:   joinedAliases,
+		rangeList:   joinStringListMap(a.rangeList, b.rangeList),
 		bodyReader:  unionObjBoolMap(a.bodyReader, b.bodyReader),
 		bodyBytes:   unionObjBoolMap(a.bodyBytes, b.bodyBytes),
 		statusBinds: joinStatusBinds(a.statusBinds, b.statusBinds),
@@ -3853,30 +3912,22 @@ func (in *inspector) observeSelector(sel *ast.SelectorExpr) {
 }
 
 func (in *inspector) observeIndex(e *ast.IndexExpr) {
-	// mux.Vars(r)["id"] or vars["id"] where vars := mux.Vars(r).
-	// Use stringValue, not queryArgString: bound helper strings are query
-	// names and must not become path params.
+	if e == nil {
+		return
+	}
+	// mux.Vars(r)["id"] or vars["id"] where vars := mux.Vars(r)
 	if in.isMuxVars(e.X) {
-		key, ok := in.p.stringValue(in.pkg, e.Index)
-		if !ok || key == "" {
-			return
-		}
-		in.params = mergeParams(in.params, []Param{{
-			Name:     key,
-			In:       InPath,
-			Required: true,
-			Schema:   &Schema{Type: "string"},
-		}})
+		in.emitPathKeys(e.Index)
 		return
 	}
 	// r.URL.Query()["foo"] or queryParams["foo"] (including q.Values[name]
 	// inside a wrapper method with a bound name parameter).
 	if in.isQueryValues(e.X) {
-		key, ok := in.queryArgString(e.Index)
-		if !ok || key == "" {
-			return
-		}
-		in.addQueryParam(key)
+		in.emitQueryKeys(e.Index)
+		return
+	}
+	if in.isRequestHeader(e.X) {
+		in.emitHeaderKeys(e.Index)
 	}
 }
 

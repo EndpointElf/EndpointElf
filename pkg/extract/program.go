@@ -96,6 +96,12 @@ type Program struct {
 	// imported syntax without nesting packages.Load under the go-command pin.
 	ctorLoadReady bool
 
+	// depPkgs and depFnParams cache syntax-only inspection of imported
+	// non-stdlib packages when a tracked *http.Request, *url.URL, or
+	// url.Values is passed to a function defined there.
+	depPkgs     map[string]*depPackage
+	depFnParams map[string][]Param
+
 	// Route-registration wrappers (user helpers that call mux.Handle on a
 	// path parameter). Rebuilt each Extract because package filters change.
 	wrappers         map[types.Object]*routeWrapper
