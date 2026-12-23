@@ -8,22 +8,35 @@ EndpointElf inspects Go source with `go/packages` and writes an OpenAPI 3 docume
 No AI model is used.
 
 ```
+endpointelf [global options] command [command options]
 endpointelf update [options] <source-dir> [source-dir...]
 ```
 
 If no source directory is given, the current directory is used.
 
+### Global flags
+
+| Flag | Description |
+| --- | --- |
+| `--verbose` | Verbose logging. Place this flag before the command. There is no `-v` alias because `-v` is `--version`. |
+| `--version`, `-v` | Print the version |
+| `--help`, `-h` | Show help |
+
+Example: `endpointelf --verbose update ./cmd/api`
+
 ### Flags
+
+Update flags belong after `update`. Flags placed before `update` (for example `endpointelf -output api.yaml update`) fail with `flag provided but not defined`.
 
 | Flag | Description |
 | --- | --- |
 | `-o, --output` | Output file. Default: `openapi.yaml`, or `main.tsp` when the format is TypeSpec |
-| `-b, --base` | Existing OpenAPI file to merge into |
-| `-c, --config` | Path to `endpointelf.yaml` |
-| `--engine` | `auto` (default), `stdlib`, `gorilla`, `gin`, `chi`, or `httprouter` |
+| `-b, --base` | Existing OpenAPI document to merge into (preserves summary, description, tags, info) |
+| `-c, --config` | Path to an EndpointElf config file (`endpointelf.yaml`) |
+| `--engine` | Route detector: `auto` (default), `stdlib`, `gorilla`, `gin`, `chi`, or `httprouter` |
 | `--format`, `--output.format` | Output format: `openapi` (default) or `typespec` |
 | `--openapi-version` | OpenAPI version to emit: `3.0.3` (default) or `3.1.1`; aliases `3.0` and `3.1`. Cannot be combined with TypeSpec output |
-| `-v, --verbose` | Verbose logging |
+| `--license-key` | Offline license key (overrides config `license.key`; `ENDPOINTELF_LICENSE_KEY` is also honored) |
 
 If `--base` is omitted and the output file already exists, that file is used as
 the base so hand-edited `info`, summaries, descriptions, and tags survive a
@@ -51,6 +64,7 @@ The generated TypeSpec uses `@typespec/http`. After installing
 
 ```
 endpointelf update ./cmd/api
+endpointelf --verbose update ./cmd/api
 endpointelf update -o docs/api.yaml --engine gorilla ./pkg/server
 endpointelf update --base docs/api.yaml --output docs/api.yaml .
 endpointelf update --openapi-version 3.1.1 ./cmd/api

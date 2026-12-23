@@ -567,27 +567,6 @@ func isNilIdent(expr ast.Expr) bool {
 	return ok && ident.Name == "nil"
 }
 
-func funcSignature(pkg *packages.Package, fn ast.Node) *types.Signature {
-	if pkg == nil || pkg.TypesInfo == nil || fn == nil {
-		return nil
-	}
-	if fd, ok := fn.(*ast.FuncDecl); ok && fd.Name != nil {
-		if obj := pkg.TypesInfo.Defs[fd.Name]; obj != nil {
-			if f, ok := obj.(*types.Func); ok {
-				sig, _ := f.Type().(*types.Signature)
-				return sig
-			}
-		}
-	}
-	if lit, ok := fn.(*ast.FuncLit); ok {
-		if tv, ok := pkg.TypesInfo.Types[lit]; ok {
-			sig, _ := tv.Type.(*types.Signature)
-			return sig
-		}
-	}
-	return nil
-}
-
 func (in *inspector) isEmbeddedValuesField(sel *ast.SelectorExpr) bool {
 	if sel == nil || sel.Sel == nil {
 		return false
