@@ -148,6 +148,8 @@ func main() {
 	mux.HandleFunc("GET /callback-status", callbackStatus)
 	mux.HandleFunc("GET /closure", closureInvoke)
 	mux.HandleFunc("GET /double-write", doubleWrite)
+	mux.HandleFunc("GET /reuse-helper", reuseHelperStatuses)
+	mux.HandleFunc("GET /unresolved-after-commit", unresolvedAfterCommit)
 	mux.HandleFunc("GET /fail-only", failOnly)
 	mux.HandleFunc("GET /index-call", indexCall)
 	mux.HandleFunc("GET /registered", genericRegistered[Item])
@@ -439,6 +441,33 @@ func doubleWrite(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusCreated)
 	w.WriteHeader(http.StatusBadRequest)
 	_ = json.NewEncoder(w).Encode(Status{State: "double"})
+}
+
+func reuseHelperStatuses(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("X-Create") != "" {
+		if r.Header.Get("X-Alt") != "" {
+			w.WriteHeader(http.StatusCreated)
+		} else {
+			w.WriteHeader(http.StatusAccepted)
+		}
+		encodeStatus(w, Status{State: "create"})
+		return
+	}
+	if r.Header.Get("X-A") != "" {
+		w.WriteHeader(http.StatusBadRequest)
+	} else {
+		w.WriteHeader(http.StatusConflict)
+	}
+	encodeStatus(w, Status{State: "err"})
+}
+
+var runtimeStatus int
+
+func unresolvedAfterCommit(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusBadRequest)
+	w.WriteHeader(http.StatusCreated)
+	w.WriteHeader(runtimeStatus)
+	_ = json.NewEncoder(w).Encode(Status{State: "kept"})
 }
 
 func genericRegistered[T any](w http.ResponseWriter, r *http.Request) {

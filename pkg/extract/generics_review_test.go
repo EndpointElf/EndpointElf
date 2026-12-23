@@ -120,6 +120,24 @@ func TestExtract_GenericReview_FirstCommittedStatus(t *testing.T) {
 	require.Equal(t, "Status", okSchema(t, got["GET /double-write"], http.StatusCreated).Ref)
 }
 
+func TestExtract_GenericReview_HelperStatusChoicesCache(t *testing.T) {
+	_, got := genericsReviewSpec(t)
+	r := got["GET /reuse-helper"]
+	require.Equal(t, "Status", okSchema(t, r, http.StatusCreated).Ref)
+	require.Equal(t, "Status", okSchema(t, r, http.StatusAccepted).Ref)
+	require.Equal(t, "Status", okSchema(t, r, http.StatusBadRequest).Ref)
+	require.Equal(t, "Status", okSchema(t, r, http.StatusConflict).Ref)
+}
+
+func TestExtract_GenericReview_UnresolvedWriteHeaderKeepsCommitted(t *testing.T) {
+	_, got := genericsReviewSpec(t)
+	r := got["GET /unresolved-after-commit"]
+	require.Equal(t, "Status", okSchema(t, r, http.StatusBadRequest).Ref)
+	if created := responseByStatus(r, http.StatusCreated); created != nil {
+		require.Nil(t, created.Body, "superfluous 201 must not carry the body")
+	}
+}
+
 func TestExtract_GenericReview_RegisteredGenericHandler(t *testing.T) {
 	_, got := genericsReviewSpec(t)
 	require.Equal(t, "Item", okSchema(t, got["GET /registered"], http.StatusOK).Ref)

@@ -147,6 +147,19 @@ func inspectKeySuffix(h resolvedHandler) string {
 		b.WriteString(":s")
 		b.WriteString(strconv.Itoa(h.inheritedStatus))
 	}
+	if len(h.inheritedStatuses) > 0 {
+		codes := cloneInts(h.inheritedStatuses)
+		sort.Ints(codes)
+		// ":S" is distinct from inheritedStatus's ":s" so a single committed
+		// code and a one-element choices set cannot collide.
+		b.WriteString(":S")
+		for i, c := range codes {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString(strconv.Itoa(c))
+		}
+	}
 	return b.String()
 }
 
@@ -195,12 +208,101 @@ func typeKey(t types.Type) string {
 	if t == nil {
 		return ""
 	}
-	return types.TypeString(t, func(p *types.Package) string {
+	return types.TypeString(normalizeTypeForKey(t), func(p *types.Package) string {
 		if p == nil {
 			return ""
 		}
 		return p.Path()
 	})
+}
+
+// universeAnyType is the predeclared `any` type. TypeString of this value is
+// "any" on both go1.26 (plain empty interface) and go1.27 (alias).
+func universeAnyType() types.Type {
+	if obj := types.Universe.Lookup("any"); obj != nil && obj.Type() != nil {
+		return obj.Type()
+	}
+	iface := types.NewInterfaceType(nil, nil)
+	iface.Complete()
+	return iface
+}
+
+func isUnnamedEmptyInterface(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	iface, ok := types.Unalias(t).(*types.Interface)
+	return ok && iface.Empty()
+}
+
+// normalizeTypeForKey rewrites unnamed empty interfaces (and aliases of them,
+// including predeclared `any` after Unalias on go1.27) to universe `any` so
+// TypeString is stable across Go versions. Named empty interfaces are left
+// intact so SourceData stays distinct from any.
+func normalizeTypeForKey(t types.Type) types.Type {
+	if t == nil {
+		return nil
+	}
+	switch t := t.(type) {
+	case *types.Alias:
+		if isUnnamedEmptyInterface(t) {
+			return universeAnyType()
+		}
+		return t
+	case *types.Interface:
+		if t.Empty() {
+			return universeAnyType()
+		}
+		return t
+	case *types.Pointer:
+		elem := normalizeTypeForKey(t.Elem())
+		if elem == t.Elem() {
+			return t
+		}
+		return types.NewPointer(elem)
+	case *types.Slice:
+		elem := normalizeTypeForKey(t.Elem())
+		if elem == t.Elem() {
+			return t
+		}
+		return types.NewSlice(elem)
+	case *types.Array:
+		elem := normalizeTypeForKey(t.Elem())
+		if elem == t.Elem() {
+			return t
+		}
+		return types.NewArray(elem, t.Len())
+	case *types.Map:
+		k := normalizeTypeForKey(t.Key())
+		v := normalizeTypeForKey(t.Elem())
+		if k == t.Key() && v == t.Elem() {
+			return t
+		}
+		return types.NewMap(k, v)
+	case *types.Named:
+		targs := t.TypeArgs()
+		if targs == nil || targs.Len() == 0 {
+			return t
+		}
+		args := make([]types.Type, targs.Len())
+		changed := false
+		for i := 0; i < targs.Len(); i++ {
+			args[i] = normalizeTypeForKey(targs.At(i))
+			if args[i] != targs.At(i) {
+				changed = true
+			}
+		}
+		if !changed {
+			return t
+		}
+		inst, err := types.Instantiate(nil, t.Origin(), args, false)
+		if err != nil || inst == nil {
+			return t
+		}
+		return inst
+	default:
+		return t
+	}
 }
 
 func typeListSlice(list *types.TypeList) []types.Type {
@@ -694,10 +796,37 @@ func typeArgComponentSuffix(t types.Type) string {
 			return t.Obj().Name()
 		}
 		return "T"
+	case *types.Interface:
+		return interfaceTypeArgSuffix(t)
 	default:
 		s := types.TypeString(t, func(*types.Package) string { return "" })
+		if s == "any" || s == "interface{}" {
+			return "Any"
+		}
 		return sanitizeIdent(s)
 	}
+}
+
+// interfaceTypeArgSuffix is stable across Go versions: after Unalias, go1.26
+// TypeString of the predeclared any interface is "any" while go1.27 prints
+// "interface{}". Empty interfaces always become "Any"; non-empty interfaces
+// use method/embed names so they do not inherit that spelling difference.
+func interfaceTypeArgSuffix(t *types.Interface) string {
+	if t == nil || t.Empty() {
+		return "Any"
+	}
+	var parts []string
+	for i := 0; i < t.NumExplicitMethods(); i++ {
+		parts = append(parts, t.ExplicitMethod(i).Name())
+	}
+	for i := 0; i < t.NumEmbeddeds(); i++ {
+		parts = append(parts, typeArgComponentSuffix(t.EmbeddedType(i)))
+	}
+	sort.Strings(parts)
+	if len(parts) == 0 {
+		return "Iface"
+	}
+	return "Iface" + strings.Join(parts, "")
 }
 
 func exportIdent(s string) string {

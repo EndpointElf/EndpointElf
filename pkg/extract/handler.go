@@ -2049,11 +2049,7 @@ func (in *inspector) handleCall(call *ast.CallExpr) {
 			in.ginHTTPWrite()
 		}
 		if unknown {
-			in.unknownStatus = true
-			in.sawWrite = true
-			in.activeStatus = statusUnknownCommitted
-			in.mustWrite = true
-			in.ginHTTPWrite()
+			in.noteUnresolvedStatusWrite()
 		}
 		return
 	}
@@ -2088,11 +2084,7 @@ func (in *inspector) handleCall(call *ast.CallExpr) {
 			in.ginHTTPWrite()
 		}
 		if unknown {
-			in.unknownStatus = true
-			in.sawWrite = true
-			in.activeStatus = statusUnknownCommitted
-			in.mustWrite = true
-			in.ginHTTPWrite()
+			in.noteUnresolvedStatusWrite()
 		}
 		return
 	}
@@ -3533,6 +3525,21 @@ func (in *inspector) finalStatusCommitted() bool {
 		return true
 	}
 	return in.activeStatus > 0 && !isInformationalStatus(in.activeStatus)
+}
+
+// noteUnresolvedStatusWrite records a WriteHeader/http.Error whose code cannot
+// be resolved. net/http keeps the first committed final status, so a later
+// unresolved call must not replace activeStatus or statusChoices; attachBody
+// would then put the body on the wrong response. When nothing is committed yet,
+// the unknown sentinel still applies (same-function Encode attaches to 200).
+func (in *inspector) noteUnresolvedStatusWrite() {
+	in.unknownStatus = true
+	in.sawWrite = true
+	in.mustWrite = true
+	in.ginHTTPWrite()
+	if !in.finalStatusCommitted() {
+		in.activeStatus = statusUnknownCommitted
+	}
 }
 
 func (in *inspector) recordResponse(code int, body *Body) {

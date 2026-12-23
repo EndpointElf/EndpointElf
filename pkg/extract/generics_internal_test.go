@@ -42,6 +42,24 @@ func TestInspectKeySuffix(t *testing.T) {
 	require.Contains(t, key, ":s400")
 }
 
+func TestInspectKeySuffix_InheritedStatuses(t *testing.T) {
+	unsorted := inspectKeySuffix(resolvedHandler{inheritedStatuses: []int{409, 400}})
+	require.Equal(t, ":S400,409", unsorted)
+	require.Equal(t, unsorted, inspectKeySuffix(resolvedHandler{inheritedStatuses: []int{400, 409}}))
+
+	create := inspectKeySuffix(resolvedHandler{inheritedStatuses: []int{201, 202}})
+	errSet := inspectKeySuffix(resolvedHandler{inheritedStatuses: []int{400, 409}})
+	require.NotEqual(t, create, errSet)
+
+	singleChoice := inspectKeySuffix(resolvedHandler{inheritedStatuses: []int{400}})
+	require.Equal(t, ":S400", singleChoice)
+	require.NotEqual(t, inspectKeySuffix(resolvedHandler{inheritedStatus: 400}), singleChoice)
+
+	both := inspectKeySuffix(resolvedHandler{inheritedStatus: 201, inheritedStatuses: []int{400, 409}})
+	require.Contains(t, both, ":s201")
+	require.Contains(t, both, ":S400,409")
+}
+
 func TestSubstType_TypeParamAndContainers(t *testing.T) {
 	pkg := types.NewPackage("example.com/p", "p")
 	tn := types.NewTypeName(token.NoPos, pkg, "T", nil)
@@ -98,6 +116,60 @@ func TestTypeArgComponentSuffix(t *testing.T) {
 	require.Equal(t, "String", typeArgComponentSuffix(types.Typ[types.String]))
 	require.True(t, typeArgAffectsSchema(item))
 	require.True(t, typeArgAffectsSchema(types.Typ[types.String]))
+}
+
+func emptyIface() *types.Interface {
+	iface := types.NewInterfaceType(nil, nil)
+	iface.Complete()
+	return iface
+}
+
+func TestTypeArgComponentSuffix_EmptyInterfaceAndAlias(t *testing.T) {
+	iface := emptyIface()
+	pkg := types.NewPackage("example.com/p", "p")
+	alias := types.NewAlias(types.NewTypeName(token.NoPos, pkg, "any", nil), iface)
+	anyT := types.Universe.Lookup("any").Type()
+
+	for _, tpe := range []types.Type{iface, alias, anyT} {
+		require.Equal(t, "Any", typeArgComponentSuffix(tpe))
+		require.Equal(t, "AnyList", typeArgComponentSuffix(types.NewSlice(tpe)))
+		require.Equal(t, "PtrAny", typeArgComponentSuffix(types.NewPointer(tpe)))
+		require.Equal(t, "AnyArray", typeArgComponentSuffix(types.NewArray(tpe, 2)))
+		require.Equal(t, "MapStringAny", typeArgComponentSuffix(types.NewMap(types.Typ[types.String], tpe)))
+	}
+
+	require.Equal(t, typeKey(iface), typeKey(alias))
+	require.Equal(t, typeKey(types.NewSlice(iface)), typeKey(types.NewSlice(alias)))
+	require.Equal(t, "any", typeKey(iface))
+	require.Equal(t, "[]any", typeKey(types.NewSlice(iface)))
+
+	origin := types.NewNamed(types.NewTypeName(token.NoPos, pkg, "Envelope", nil), types.NewStruct(nil, nil), nil)
+	tn := types.NewTypeName(token.NoPos, pkg, "T", nil)
+	tp := types.NewTypeParam(tn, anyT)
+	origin.SetTypeParams([]*types.TypeParam{tp})
+	instIface, err := types.Instantiate(nil, origin, []types.Type{types.NewSlice(iface)}, false)
+	require.NoError(t, err)
+	instAlias, err := types.Instantiate(nil, origin, []types.Type{types.NewSlice(alias)}, false)
+	require.NoError(t, err)
+	keyIface, displayIface := namedSchemaIdentity(instIface.(*types.Named))
+	keyAlias, displayAlias := namedSchemaIdentity(instAlias.(*types.Named))
+	require.Equal(t, "Envelope_AnyList", displayIface)
+	require.Equal(t, displayIface, displayAlias)
+	require.Equal(t, keyIface, keyAlias)
+}
+
+func TestTypeArgComponentSuffix_NonEmptyInterface(t *testing.T) {
+	pkg := types.NewPackage("example.com/p", "p")
+	sig := types.NewSignatureType(nil, nil, nil, nil, nil, false)
+	foo := types.NewFunc(token.NoPos, pkg, "Foo", sig)
+	bar := types.NewFunc(token.NoPos, pkg, "Bar", sig)
+	iface := types.NewInterfaceType([]*types.Func{foo, bar}, nil)
+	iface.Complete()
+	got := typeArgComponentSuffix(iface)
+	require.Equal(t, got, typeArgComponentSuffix(iface))
+	require.NotEqual(t, "Any", got)
+	require.NotContains(t, got, "interface")
+	require.Equal(t, got+"List", typeArgComponentSuffix(types.NewSlice(iface)))
 }
 
 func TestNamedSchemaIdentity_Instantiated(t *testing.T) {
