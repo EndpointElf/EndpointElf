@@ -13,6 +13,7 @@ import (
 
 const maxHandlerDepth = 8
 const maxQueryHelperDepth = 4
+const maxBodyHelperDepth = 4
 
 type handlerInfo struct {
 	params        []Param
@@ -72,9 +73,7 @@ func (p *Program) inspectHandlerRawFilterIn(pkg *packages.Package, expr ast.Expr
 	for _, h := range p.resolveHandler(pkg, expr, 0) {
 		got := p.inspectResolvedIn(h, schemas, visited, 0, filterMethod, incoming)
 		info.params = mergeParams(info.params, got.params)
-		if info.body == nil {
-			info.body = got.body
-		}
+		info.body = mergeRequestBody(info.body, got.body)
 		info.responses = mergeResponses(info.responses, got.responses, schemas)
 		info.methods = sortMethods(append(info.methods, got.methods...))
 		if got.unknownStatus {
@@ -251,6 +250,7 @@ func (p *Program) inspectResolvedBoundIn(h resolvedHandler, schemas map[string]*
 	in.seedIncomingRequest(h.fn)
 	in.restoreMethodKnow(incoming)
 	in.walkBlock(h.body)
+	in.finalizeRawBody()
 	info.params = in.params
 	info.body = in.reqBody
 	info.responses = in.responses
@@ -343,6 +343,11 @@ func (p *Program) newInspector(h resolvedHandler, schemas map[string]*Schema, vi
 		pathVars:        map[types.Object]bool{},
 		methodSnapshots: map[types.Object]methodKnow{},
 		queryVisited:    map[string]bool{},
+		bodyReaderVars:  map[types.Object]bool{},
+		bodyBytesVars:   map[types.Object]bool{},
+		paramTypes:      map[types.Object]types.Type{},
+		bodyInProgress:  map[string]bool{},
+		bodyHelperCache: map[string]bodyHelperResult{},
 		argTypes:        map[types.Object]types.Type{},
 		argInts:         map[types.Object]int{},
 		argStrs:         map[types.Object]string{},
@@ -520,6 +525,24 @@ type inspector struct {
 	ctorDepth        int
 	queryStringArgs  map[types.Object]string
 
+	bodyReaderVars    map[types.Object]bool
+	bodyBytesVars     map[types.Object]bool
+	paramTypes        map[types.Object]types.Type
+	bodyInProgress    map[string]bool
+	bodyHelperCache   map[string]bodyHelperResult
+	bodyDepth         int
+	helperReturnKinds map[token.Pos][]bodyKind
+	// bodyHelperFn is the function a body-helper child is inspecting, used to
+	// resolve named results of bare returns. bodyReturnKinds records the body
+	// kind of each result at each ReturnStmt.
+	bodyHelperFn    ast.Node
+	bodyReturnKinds []bodyKind
+
+	bodyJSONValid  bool
+	bodyJSONParser bool
+	bodyRawReader  bool
+	bodyRawParser  bool
+	bodyDecoded    bool
 	// argTypes/argInts/argStrs/argBindKinds map callee parameters to
 	// concrete values from the call site, so helpers like
 	// bind(ctx, &req) and successOrAbort(ctx, 404, err) resolve the
@@ -636,6 +659,7 @@ func (in *inspector) walkStmt(stmt ast.Stmt) {
 		for _, r := range s.Results {
 			in.walkExpr(r)
 		}
+		in.recordBodyReturn(s)
 		if in.ginRelated && in.open {
 			in.fallOpen = true
 		}
@@ -789,6 +813,7 @@ func (in *inspector) walkDeclStmt(s *ast.DeclStmt) {
 		}
 		in.recordQueryValueSpec(vs)
 		in.recordStringListValueSpec(vs)
+		in.recordBodyValueSpec(vs)
 	}
 }
 
@@ -1771,8 +1796,8 @@ func (in *inspector) mergeChildKeep(child handlerInfo, applyWrite bool) {
 	in.params = mergeParams(in.params, child.params)
 	if in.ginRelated {
 		in.setGinRequestBody(child.body)
-	} else if in.reqBody == nil {
-		in.reqBody = child.body
+	} else {
+		in.reqBody = mergeRequestBody(in.reqBody, child.body)
 	}
 	in.responses = mergeResponses(in.responses, child.responses, in.schemas)
 	in.methods = sortMethods(append(in.methods, child.methods...))
@@ -1941,10 +1966,19 @@ func (in *inspector) handleCall(call *ast.CallExpr) {
 		}
 	}
 
+	// json.Unmarshal / xml.Unmarshal of body-derived bytes.
+	if sc.Name == "Unmarshal" {
+		if body := in.bodyFromUnmarshal(call, sc); body != nil {
+			in.reqBody = mergeRequestBody(in.reqBody, body)
+			in.bodyDecoded = true
+		}
+	}
+
 	// json.NewDecoder(r.Body).Decode(&x)
 	if sc.Name == "Decode" && len(sc.Args) >= 1 {
 		if ct, sch := in.decodeSchema(call); ct != "" {
-			in.reqBody = &Body{ContentType: ct, Schema: sch, Required: true}
+			in.reqBody = mergeRequestBody(in.reqBody, &Body{ContentType: ct, Schema: sch, Required: true})
+			in.bodyDecoded = true
 		}
 		return
 	}
@@ -2031,6 +2065,8 @@ func (in *inspector) handleCall(call *ast.CallExpr) {
 	in.inspectCallee(call, sc)
 	in.followQueryHelper(call, sc)
 	in.followDepParams(call, sc)
+	in.observeBodyUse(call, sc)
+	in.followBodyHelper(call, sc)
 }
 
 func (in *inspector) inspectCallee(call *ast.CallExpr, sc staticCall) {
@@ -2414,6 +2450,7 @@ func (in *inspector) recordAssign(stmt *ast.AssignStmt) {
 	in.recordQueryAssign(stmt)
 	in.recordMethodMutation(stmt)
 	in.recordStringListAssign(stmt)
+	in.recordBodyAssign(stmt)
 	in.recordArgBindingAssign(stmt)
 }
 
@@ -2560,6 +2597,8 @@ type objTrack struct {
 	stringList  map[types.Object][]string
 	rangeList   map[types.Object][]string
 	listAlias   stringListStores
+	bodyReader  map[types.Object]bool
+	bodyBytes   map[types.Object]bool
 	statusBinds map[types.Object]int
 }
 
@@ -2608,6 +2647,8 @@ func (in *inspector) snapshotTrack() objTrack {
 		stringList:  cloneStringListMap(in.stringLists),
 		rangeList:   cloneStringListMap(in.rangeLists),
 		listAlias:   cloneStringListAliases(in.stringListStores),
+		bodyReader:  cloneObjBoolMap(in.bodyReaderVars),
+		bodyBytes:   cloneObjBoolMap(in.bodyBytesVars),
 		statusBinds: cloneStatusBinds(in.statusBinds),
 	}
 }
@@ -2831,6 +2872,8 @@ func (in *inspector) restoreTrack(t objTrack) {
 	in.stringLists = cloneStringListMap(t.stringList)
 	in.rangeLists = cloneStringListMap(t.rangeList)
 	in.stringListStores = cloneStringListAliases(t.listAlias)
+	in.bodyReaderVars = cloneObjBoolMap(t.bodyReader)
+	in.bodyBytesVars = cloneObjBoolMap(t.bodyBytes)
 	in.restoreStatusBinds(t.statusBinds)
 }
 
@@ -2846,6 +2889,8 @@ func unionTrack(a, b objTrack) objTrack {
 		stringList:  joinedLists,
 		listAlias:   joinedAliases,
 		rangeList:   joinStringListMap(a.rangeList, b.rangeList),
+		bodyReader:  unionObjBoolMap(a.bodyReader, b.bodyReader),
+		bodyBytes:   unionObjBoolMap(a.bodyBytes, b.bodyBytes),
 		statusBinds: joinStatusBinds(a.statusBinds, b.statusBinds),
 	}
 }
@@ -2862,6 +2907,8 @@ func joinTrack(a, b objTrack) objTrack {
 		stringList:  joinedLists,
 		listAlias:   joinedAliases,
 		rangeList:   joinStringListMap(a.rangeList, b.rangeList),
+		bodyReader:  unionObjBoolMap(a.bodyReader, b.bodyReader),
+		bodyBytes:   unionObjBoolMap(a.bodyBytes, b.bodyBytes),
 		statusBinds: joinStatusBinds(a.statusBinds, b.statusBinds),
 	}
 }
@@ -3119,11 +3166,10 @@ func (in *inspector) decodeSchema(call *ast.CallExpr) (contentType string, schem
 	if contentType == "" || len(call.Args) == 0 {
 		return contentType, nil
 	}
-	t := in.p.typeOf(in.pkg, call.Args[0])
-	if ptr, ok := t.(*types.Pointer); ok {
-		t = ptr.Elem()
+	if len(inner.Args) < 1 || !in.isBodyReaderExpr(inner.Args[0]) {
+		return "", nil
 	}
-	return contentType, in.p.schemaOf(t, in.schemas)
+	return contentType, in.schemaOfBodyTarget(call.Args[0], codecTag(contentType))
 }
 
 func (in *inspector) bodyFromWriteArg(arg ast.Expr) *Body {
@@ -4005,6 +4051,9 @@ func (in *inspector) isQueryValues(expr ast.Expr) bool {
 
 func (in *inspector) isTrackedRequest(expr ast.Expr) bool {
 	expr = unparen(expr)
+	if call, ok := expr.(*ast.CallExpr); ok {
+		return in.isRequestWithContext(call)
+	}
 	ident, ok := expr.(*ast.Ident)
 	if !ok {
 		return false
@@ -4015,6 +4064,27 @@ func (in *inspector) isTrackedRequest(expr ast.Expr) bool {
 		}
 	}
 	return ident.Name == in.rName
+}
+
+// isRequestWithContext reports whether call is (*net/http.Request).WithContext
+// on a tracked request. WithContext returns a shallow copy of the request that
+// shares its Body, so r.WithContext(ctx) still refers to the request.
+func (in *inspector) isRequestWithContext(call *ast.CallExpr) bool {
+	sel, ok := unparen(call.Fun).(*ast.SelectorExpr)
+	if !ok || sel.Sel.Name != "WithContext" || len(call.Args) != 1 {
+		return false
+	}
+	if in.pkg != nil && in.pkg.TypesInfo != nil {
+		obj, ok := in.pkg.TypesInfo.ObjectOf(sel.Sel).(*types.Func)
+		if !ok || obj.Pkg() == nil || obj.Pkg().Path() != pkgNetHTTP {
+			return false
+		}
+		sig, ok := obj.Type().(*types.Signature)
+		if !ok || sig.Recv() == nil {
+			return false
+		}
+	}
+	return in.isTrackedRequest(sel.X)
 }
 
 func (in *inspector) isTrackedURL(expr ast.Expr) bool {
@@ -4172,6 +4242,11 @@ func (in *inspector) newQueryChild(h resolvedHandler) *inspector {
 		pathVars:        map[types.Object]bool{},
 		methodSnapshots: map[types.Object]methodKnow{},
 		queryVisited:    in.queryVisited,
+		bodyReaderVars:  map[types.Object]bool{},
+		bodyBytesVars:   map[types.Object]bool{},
+		paramTypes:      map[types.Object]types.Type{},
+		bodyInProgress:  map[string]bool{},
+		bodyHelperCache: map[string]bodyHelperResult{},
 		queryStringArgs: map[types.Object]string{},
 	}
 }

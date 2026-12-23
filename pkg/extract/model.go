@@ -49,6 +49,9 @@ type Body struct {
 	Required    bool
 	// Example is a literal value observed in source (composite lit, string, etc).
 	Example any
+	// Alternates are additional content types for the same payload, such as
+	// text/plain alongside application/json when a handler accepts both.
+	Alternates []*Body
 }
 
 // Response is one status code the handler can produce.
