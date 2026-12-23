@@ -91,16 +91,17 @@ var httpMethodByName = map[string]string{
 }
 
 func (p *Program) intValue(pkg *packages.Package, expr ast.Expr) (int, bool) {
-	if expr == nil {
+	if expr == nil || pkg == nil {
 		return 0, false
 	}
-	if pkg != nil && pkg.TypesInfo != nil {
+	if pkg.TypesInfo != nil {
 		if tv, ok := pkg.TypesInfo.Types[expr]; ok && tv.Value != nil {
 			if n, ok := constantToInt(tv.Value); ok {
 				return n, true
 			}
 		}
 	}
+	expr = unparen(expr)
 	if n, ok := p.boundIntValue(pkg, expr); ok {
 		return n, true
 	}
@@ -111,10 +112,12 @@ func (p *Program) intValue(pkg *packages.Package, expr ast.Expr) (int, bool) {
 			return n, err == nil
 		}
 	case *ast.Ident:
-		if obj := pkg.TypesInfo.ObjectOf(e); obj != nil {
-			if c, ok := obj.(*types.Const); ok {
-				if n, ok := constantToInt(c.Val()); ok {
-					return n, true
+		if pkg.TypesInfo != nil {
+			if obj := pkg.TypesInfo.ObjectOf(e); obj != nil {
+				if c, ok := obj.(*types.Const); ok {
+					if n, ok := constantToInt(c.Val()); ok {
+						return n, true
+					}
 				}
 			}
 		}
@@ -131,14 +134,19 @@ func (p *Program) intValue(pkg *packages.Package, expr ast.Expr) (int, bool) {
 				return n, true
 			}
 		}
-		if obj := pkg.TypesInfo.ObjectOf(e.Sel); obj != nil {
-			if c, ok := obj.(*types.Const); ok {
-				if n, ok := constantToInt(c.Val()); ok {
-					return n, true
+		if pkg.TypesInfo != nil {
+			if obj := pkg.TypesInfo.ObjectOf(e.Sel); obj != nil {
+				if c, ok := obj.(*types.Const); ok {
+					if n, ok := constantToInt(c.Val()); ok {
+						return n, true
+					}
 				}
 			}
 		}
 	case *ast.CallExpr:
+		// int(http.StatusOK) and similar conversions (with integer
+		// narrowing). Ordinary function calls are left to status
+		// resolution so their returned codes win.
 		return p.convertedIntValue(pkg, e)
 	}
 	return 0, false
@@ -322,6 +330,7 @@ var statusTextByCode = map[int]string{
 	409: "Conflict",
 	410: "Gone",
 	412: "Precondition Failed",
+	413: "Request Entity Too Large",
 	415: "Unsupported Media Type",
 	422: "Unprocessable Entity",
 	429: "Too Many Requests",
