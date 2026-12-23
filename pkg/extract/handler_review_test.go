@@ -1,0 +1,95 @@
+package extract
+
+import (
+	"go/ast"
+	"go/token"
+	"go/types"
+	"net/http"
+	"path/filepath"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
+
+func TestJoinIntBindsUnknownBranch(t *testing.T) {
+	t.Parallel()
+	a := types.NewVar(token.NoPos, nil, "a", types.Typ[types.Int])
+	b := types.NewVar(token.NoPos, nil, "b", types.Typ[types.Int])
+
+	ints, choices, unknown := joinIntBinds(
+		map[types.Object]int{a: 400}, nil, nil,
+		nil, nil, map[types.Object]bool{a: true},
+	)
+	require.Equal(t, 400, ints[a])
+	require.Nil(t, choices)
+	require.True(t, unknown[a], "known on one reachable arm and unknown on the other stays unknown")
+
+	ints, choices, unknown = joinIntBinds(
+		map[types.Object]int{a: 400}, nil, nil,
+		map[types.Object]int{a: 500}, nil, nil,
+	)
+	require.Nil(t, ints)
+	require.Equal(t, []int{400, 500}, choices[a])
+	require.False(t, unknown[a], "two known integers are choices, not unknown")
+
+	ints, choices, unknown = joinIntBinds(
+		map[types.Object]int{a: 400, b: 500}, nil, nil,
+		map[types.Object]int{a: 400, b: 500}, nil, nil,
+	)
+	require.Equal(t, 400, ints[a])
+	require.Equal(t, 500, ints[b])
+	require.Nil(t, choices)
+	require.False(t, unknown[a])
+	require.False(t, unknown[b])
+}
+
+func TestInspect_GinBranchRebindUnknownStatus(t *testing.T) {
+	p, err := LoadWithOptions([]string{filepath.Join("testdata", "gin", "issue37review")}, Options{Engine: "gin"})
+	require.NoError(t, err)
+	h, ok := findResolvedFunc(p, "branchRebindUnknown")
+	require.True(t, ok, "branchRebindUnknown fixture handler")
+
+	info := p.inspectResolvedIn(h, map[string]*Schema{}, newVisitSet(), 0, http.MethodGet, methodKnow{})
+	info = finalizeHandlerInfo(info)
+	require.True(t, info.unknownStatus, "unresolved helper argument must keep an unknown status possibility")
+	require.False(t, info.fallOpen, "AbortWithStatus is a write even when one branch is unresolved")
+	require.True(t, handlerHasStatus(info, http.StatusBadRequest), "known 400 from the false path is kept")
+	require.False(t, handlerHasStatus(info, http.StatusOK), "must not invent an implicit 200")
+
+	known, ok := findResolvedFunc(p, "branchRebind")
+	require.True(t, ok)
+	knownInfo := finalizeHandlerInfo(p.inspectResolvedIn(known, map[string]*Schema{}, newVisitSet(), 0, http.MethodGet, methodKnow{}))
+	require.False(t, knownInfo.unknownStatus, "both branches known must not be marked unknown")
+	require.True(t, handlerHasStatus(knownInfo, http.StatusBadRequest))
+	require.True(t, handlerHasStatus(knownInfo, http.StatusInternalServerError))
+}
+
+func findResolvedFunc(p *Program, name string) (resolvedHandler, bool) {
+	for _, pkg := range p.userPackages() {
+		for _, file := range pkg.Syntax {
+			for _, decl := range file.Decls {
+				fn, ok := decl.(*ast.FuncDecl)
+				if !ok || fn.Name == nil || fn.Body == nil || fn.Name.Name != name {
+					continue
+				}
+				return resolvedHandler{
+					pkg:  pkg,
+					file: file,
+					body: fn.Body,
+					fn:   fn,
+					name: name,
+				}, true
+			}
+		}
+	}
+	return resolvedHandler{}, false
+}
+
+func handlerHasStatus(info handlerInfo, code int) bool {
+	for _, r := range info.responses {
+		if r.Status == code {
+			return true
+		}
+	}
+	return false
+}
