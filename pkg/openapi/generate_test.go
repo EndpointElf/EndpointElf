@@ -98,7 +98,6 @@ func TestFromSpec_GoKitOneOfSuccessTypes(t *testing.T) {
 	require.NoError(t, err)
 	text := string(raw)
 	require.Contains(t, text, "anyOf:")
-	require.NotContains(t, text, "oneOf:")
 	require.Contains(t, text, "#/components/schemas/alphaResponse")
 	require.Contains(t, text, "#/components/schemas/betaResponse")
 

@@ -973,7 +973,7 @@ func (p *Program) isBuiltinAppend(pkg *packages.Package, call *ast.CallExpr) boo
 	if pkg == nil || call == nil {
 		return false
 	}
-	obj := p.objectOf(pkg, call.Fun)
+	obj := p.objectOf(pkg, unparen(call.Fun))
 	b, ok := obj.(*types.Builtin)
 	return ok && b.Name() == "append"
 }
