@@ -343,6 +343,14 @@ func (in *inspector) emitHeaderKeys(expr ast.Expr) {
 }
 
 func (in *inspector) emitQueryKeys(expr ast.Expr) {
+	// queryArgString resolves literals/constants and string names bound from
+	// the call site inside url.Values wrapper helpers (PR #68).
+	if s, ok := in.queryArgString(expr); ok {
+		if s != "" {
+			in.addQueryParam(s)
+		}
+		return
+	}
 	in.emitParamKeys(expr, InQuery, false, false)
 }
 
