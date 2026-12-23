@@ -91,13 +91,19 @@ var httpMethodByName = map[string]string{
 }
 
 func (p *Program) intValue(pkg *packages.Package, expr ast.Expr) (int, bool) {
-	if expr == nil {
+	if expr == nil || pkg == nil {
 		return 0, false
 	}
-	if tv, ok := pkg.TypesInfo.Types[expr]; ok && tv.Value != nil {
-		if n, ok := constantToInt(tv.Value); ok {
-			return n, true
+	if pkg.TypesInfo != nil {
+		if tv, ok := pkg.TypesInfo.Types[expr]; ok && tv.Value != nil {
+			if n, ok := constantToInt(tv.Value); ok {
+				return n, true
+			}
 		}
+	}
+	expr = unparen(expr)
+	if n, ok := p.boundIntValue(pkg, expr); ok {
+		return n, true
 	}
 	switch e := expr.(type) {
 	case *ast.BasicLit:
@@ -106,10 +112,12 @@ func (p *Program) intValue(pkg *packages.Package, expr ast.Expr) (int, bool) {
 			return n, err == nil
 		}
 	case *ast.Ident:
-		if obj := pkg.TypesInfo.ObjectOf(e); obj != nil {
-			if c, ok := obj.(*types.Const); ok {
-				if n, ok := constantToInt(c.Val()); ok {
-					return n, true
+		if pkg.TypesInfo != nil {
+			if obj := pkg.TypesInfo.ObjectOf(e); obj != nil {
+				if c, ok := obj.(*types.Const); ok {
+					if n, ok := constantToInt(c.Val()); ok {
+						return n, true
+					}
 				}
 			}
 		}
@@ -126,18 +134,20 @@ func (p *Program) intValue(pkg *packages.Package, expr ast.Expr) (int, bool) {
 				return n, true
 			}
 		}
-		if obj := pkg.TypesInfo.ObjectOf(e.Sel); obj != nil {
-			if c, ok := obj.(*types.Const); ok {
-				if n, ok := constantToInt(c.Val()); ok {
-					return n, true
+		if pkg.TypesInfo != nil {
+			if obj := pkg.TypesInfo.ObjectOf(e.Sel); obj != nil {
+				if c, ok := obj.(*types.Const); ok {
+					if n, ok := constantToInt(c.Val()); ok {
+						return n, true
+					}
 				}
 			}
 		}
 	case *ast.CallExpr:
-		// int(http.StatusOK) and similar conversions
-		if len(e.Args) == 1 {
-			return p.intValue(pkg, e.Args[0])
-		}
+		// int(http.StatusOK) and similar conversions (with integer
+		// narrowing). Ordinary function calls are left to status
+		// resolution so their returned codes win.
+		return p.convertedIntValue(pkg, e)
 	}
 	return 0, false
 }
@@ -182,6 +192,96 @@ func (p *Program) assignedMethodString(pkg *packages.Package, expr ast.Expr) (st
 		}
 	}
 	return "", false
+}
+
+func (p *Program) convertedIntValue(pkg *packages.Package, call *ast.CallExpr) (int, bool) {
+	if !isTypeConversion(pkg, call) {
+		return 0, false
+	}
+	n, ok := p.intValue(pkg, call.Args[0])
+	if !ok {
+		return 0, false
+	}
+	return applyIntegerConversion(pkg, call, n)
+}
+
+func isTypeConversion(pkg *packages.Package, call *ast.CallExpr) bool {
+	if call == nil || len(call.Args) != 1 {
+		return false
+	}
+	fun := unparen(call.Fun)
+	if pkg == nil || pkg.TypesInfo == nil {
+		return false
+	}
+	if tv, ok := pkg.TypesInfo.Types[fun]; ok && tv.IsType() {
+		return true
+	}
+	var obj types.Object
+	switch f := fun.(type) {
+	case *ast.Ident:
+		obj = pkg.TypesInfo.ObjectOf(f)
+	case *ast.SelectorExpr:
+		obj = pkg.TypesInfo.ObjectOf(f.Sel)
+	}
+	_, ok := obj.(*types.TypeName)
+	return ok
+}
+
+func applyIntegerConversion(pkg *packages.Package, call *ast.CallExpr, n int) (int, bool) {
+	var dest types.Type
+	if pkg != nil && pkg.TypesInfo != nil {
+		if tv, ok := pkg.TypesInfo.Types[call]; ok && tv.Type != nil {
+			dest = tv.Type
+		} else if tv, ok := pkg.TypesInfo.Types[unparen(call.Fun)]; ok && tv.Type != nil {
+			dest = tv.Type
+		}
+	}
+	if dest == nil {
+		return 0, false
+	}
+	return convertToIntegerType(n, dest)
+}
+
+func convertToIntegerType(n int, dest types.Type) (int, bool) {
+	if dest == nil {
+		return 0, false
+	}
+	b, ok := types.Unalias(dest).Underlying().(*types.Basic)
+	if !ok || b.Info()&types.IsInteger == 0 {
+		return 0, false
+	}
+	bits := integerBitSize(b.Kind())
+	if bits == 0 {
+		return n, true
+	}
+	return truncateInt(n, bits, b.Info()&types.IsUnsigned == 0), true
+}
+
+func integerBitSize(kind types.BasicKind) uint {
+	switch kind { //nolint:exhaustive // only fixed-width integers truncate
+	case types.Int8, types.Uint8:
+		return 8
+	case types.Int16, types.Uint16:
+		return 16
+	case types.Int32, types.Uint32:
+		return 32
+	case types.Int64, types.Uint64:
+		return 64
+	default:
+		return 0
+	}
+}
+
+func truncateInt(n int, bits uint, signed bool) int {
+	if bits == 0 || bits >= uint(strconv.IntSize) {
+		return n
+	}
+	shift := strconv.IntSize - int(bits)
+	if signed {
+		return n << shift >> shift
+	}
+	mask := int(^uint(0) >> shift)
+	return n & mask
 }
 
 func constantToInt(v constant.Value) (int, bool) {
@@ -230,6 +330,7 @@ var statusTextByCode = map[int]string{
 	409: "Conflict",
 	410: "Gone",
 	412: "Precondition Failed",
+	413: "Request Entity Too Large",
 	415: "Unsupported Media Type",
 	422: "Unprocessable Entity",
 	429: "Too Many Requests",

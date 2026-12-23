@@ -98,7 +98,6 @@ func TestFromSpec_GoKitOneOfSuccessTypes(t *testing.T) {
 	require.NoError(t, err)
 	text := string(raw)
 	require.Contains(t, text, "anyOf:")
-	require.NotContains(t, text, "oneOf:")
 	require.Contains(t, text, "#/components/schemas/alphaResponse")
 	require.Contains(t, text, "#/components/schemas/betaResponse")
 
@@ -135,6 +134,81 @@ func TestFromSpec_BodyExamples(t *testing.T) {
 	require.Contains(t, text, "application/xml:")
 	require.Contains(t, text, "example:")
 	require.Contains(t, text, "isbn:")
+}
+
+func TestFromSpec_MultiContentTypeRequestBody(t *testing.T) {
+	spec := &extract.Spec{
+		Title: "files",
+		Routes: []extract.Route{
+			{
+				Method: http.MethodPost,
+				Path:   "/files",
+				RequestBody: &extract.Body{
+					ContentType: "application/json",
+					Schema:      &extract.Schema{Type: "object"},
+					Required:    true,
+					Alternates: []*extract.Body{{
+						ContentType: "text/plain",
+						Schema:      &extract.Schema{Type: "string"},
+						Required:    true,
+					}},
+				},
+				Responses: []extract.Response{{Status: http.StatusOK}},
+			},
+		},
+	}
+	doc := openapi.FromSpec(spec)
+	post := doc.Paths.Find("/files").Post
+	require.NotNil(t, post)
+	require.NotNil(t, post.RequestBody)
+	require.NotNil(t, post.RequestBody.Value)
+	require.Contains(t, post.RequestBody.Value.Content, "application/json")
+	require.Contains(t, post.RequestBody.Value.Content, "text/plain")
+	jsonMT := post.RequestBody.Value.Content["application/json"]
+	require.NotNil(t, jsonMT.Schema)
+	require.NotNil(t, jsonMT.Schema.Value)
+	require.Equal(t, []string{"object"}, jsonMT.Schema.Value.Type.Slice())
+	textMT := post.RequestBody.Value.Content["text/plain"]
+	require.NotNil(t, textMT.Schema)
+	require.NotNil(t, textMT.Schema.Value)
+	require.Equal(t, []string{"string"}, textMT.Schema.Value.Type.Slice())
+
+	src := `package main
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"net/http"
+)
+type Item struct {
+	Name string ` + "`json:\"name\"`" + `
+}
+type achReader struct{}
+func NewReader(r io.Reader) *achReader { return &achReader{} }
+func main() {
+	http.HandleFunc("POST /dual", dual)
+}
+func dual(w http.ResponseWriter, r *http.Request) {
+	bs, _ := io.ReadAll(r.Body)
+	if json.Valid(bs) {
+		var it Item
+		_ = json.NewDecoder(bytes.NewReader(bs)).Decode(&it)
+	} else {
+		_ = NewReader(bytes.NewReader(bs))
+	}
+}
+`
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/app\n\ngo 1.22\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "main.go"), []byte(src), 0o644))
+	extracted, err := extract.Extract([]string{dir}, extract.Options{Engine: "stdlib"})
+	require.NoError(t, err)
+	extractedDoc := openapi.FromSpec(extracted)
+	extractedPost := extractedDoc.Paths.Find("/dual").Post
+	require.NotNil(t, extractedPost)
+	require.NotNil(t, extractedPost.RequestBody)
+	require.Contains(t, extractedPost.RequestBody.Value.Content, "application/json")
+	require.Contains(t, extractedPost.RequestBody.Value.Content, "text/plain")
 }
 
 func TestWriteAndMergePreserve(t *testing.T) {

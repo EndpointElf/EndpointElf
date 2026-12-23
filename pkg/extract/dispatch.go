@@ -206,7 +206,7 @@ func (p *Program) expandDispatchRoutes(pkg *packages.Package, handler ast.Expr, 
 		for _, r := range rs {
 			key := r.Method + "\x00" + r.Path
 			if i, ok := seen[key]; ok {
-				routes[i] = mergeRoute(routes[i], r)
+				routes[i] = mergeRoute(routes[i], r, schemas)
 				continue
 			}
 			seen[key] = len(routes)
@@ -242,9 +242,9 @@ func (p *Program) collectDispatchDeep(h resolvedHandler, schemas map[string]*Sch
 	stack[key] = true
 	defer delete(stack, key)
 
-	inspVisited := map[string]bool{}
-	if h.pkg != nil {
-		inspVisited[h.pkg.PkgPath+":"+h.name+":"+strconv.Itoa(int(h.body.Pos()))] = true
+	inspVisited := newVisitSet()
+	if h.pkg != nil && h.body != nil {
+		inspVisited.markInProgress(inspectVisitKey(h, nil, methodKnow{}, ""))
 	}
 	in := p.newInspector(h, schemas, inspVisited, depth, "")
 	in.seedIncomingRequest(h.fn)
@@ -506,9 +506,8 @@ func (p *Program) inspectStmts(h resolvedHandler, stmts []ast.Stmt, schemas map[
 	if len(stmts) == 0 || h.body == nil {
 		return info
 	}
-	visited := map[string]bool{}
-	key := h.pkg.PkgPath + ":" + h.name + ":" + strconv.Itoa(int(h.body.Pos()))
-	visited[key] = true
+	visited := newVisitSet()
+	visited.markInProgress(inspectVisitKey(h, nil, methodKnow{}, filterMethod))
 	in := p.newInspector(h, schemas, visited, 0, filterMethod)
 	in.seedIncomingRequest(h.fn)
 	in.walkStmtList(stmts)
