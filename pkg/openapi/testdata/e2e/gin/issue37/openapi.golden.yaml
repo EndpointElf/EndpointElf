@@ -1,0 +1,82 @@
+openapi: 3.0.3
+info:
+  title: issue37
+  version: 1.0.0
+paths:
+  /application:
+    post:
+      operationId: postApplication
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateAppRequest"
+      responses:
+        "200":
+          description: OK
+          headers:
+            Content-Type:
+              description: application/json
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CreateAppRequest"
+        "400":
+          description: Bad Request
+  "/application/{id}":
+    delete:
+      operationId: deleteApplicationId
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: OK
+        "400":
+          description: Bad Request
+        "404":
+          description: Not Found
+  /message:
+    get:
+      operationId: getMessage
+      parameters:
+        - name: limit
+          in: query
+          schema:
+            type: integer
+        - name: since
+          in: query
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: OK
+          headers:
+            Content-Type:
+              description: application/json
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties:
+                  type: object
+              example: {}
+        "400":
+          description: Bad Request
+components:
+  schemas:
+    CreateAppRequest:
+      type: object
+      properties:
+        name:
+          type: string
+      required:
+        - name
