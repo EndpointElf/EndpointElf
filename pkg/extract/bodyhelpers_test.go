@@ -267,7 +267,10 @@ func TestExtract_BodyHelpers(t *testing.T) {
 	xmlBody := got["POST /xml-unmarshal"]
 	require.NotNil(t, xmlBody.RequestBody)
 	require.Equal(t, "application/xml", xmlBody.RequestBody.ContentType)
-	require.Equal(t, "Item", xmlBody.RequestBody.Schema.Ref)
+	// XML targets are converted with xml tags and stay inline, so the
+	// property uses the Go field name rather than the json tag.
+	require.Empty(t, xmlBody.RequestBody.Schema.Ref)
+	require.Equal(t, []string{"Name"}, bodyPropNames(xmlBody.RequestBody.Schema))
 
 	fileJSON := got["POST /filejson"]
 	require.NotNil(t, fileJSON.RequestBody)
@@ -305,4 +308,15 @@ func hasBodyContentType(body *extract.Body, ct string) bool {
 		}
 	}
 	return false
+}
+
+func bodyPropNames(s *extract.Schema) []string {
+	var out []string
+	if s == nil {
+		return out
+	}
+	for _, p := range s.Properties {
+		out = append(out, p.Name)
+	}
+	return out
 }

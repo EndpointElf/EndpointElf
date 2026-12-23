@@ -508,6 +508,11 @@ type inspector struct {
 	bodyHelperCache   map[string]bodyHelperResult
 	bodyDepth         int
 	helperReturnKinds map[token.Pos][]bodyKind
+	// bodyHelperFn is the function a body-helper child is inspecting, used to
+	// resolve named results of bare returns. bodyReturnKinds records the body
+	// kind of each result at each ReturnStmt.
+	bodyHelperFn    ast.Node
+	bodyReturnKinds []bodyKind
 
 	bodyJSONValid  bool
 	bodyJSONParser bool
@@ -620,6 +625,7 @@ func (in *inspector) walkStmt(stmt ast.Stmt) {
 		for _, r := range s.Results {
 			in.walkExpr(r)
 		}
+		in.recordBodyReturn(s)
 		if in.ginRelated && in.open {
 			in.fallOpen = true
 		}
@@ -3104,7 +3110,7 @@ func (in *inspector) decodeSchema(call *ast.CallExpr) (contentType string, schem
 	if len(inner.Args) < 1 || !in.isBodyReaderExpr(inner.Args[0]) {
 		return "", nil
 	}
-	return contentType, in.schemaOfBodyTarget(call.Args[0])
+	return contentType, in.schemaOfBodyTarget(call.Args[0], codecTag(contentType))
 }
 
 func (in *inspector) bodyFromWriteArg(arg ast.Expr) *Body {
@@ -3994,6 +4000,9 @@ func (in *inspector) isQueryValues(expr ast.Expr) bool {
 
 func (in *inspector) isTrackedRequest(expr ast.Expr) bool {
 	expr = unparen(expr)
+	if call, ok := expr.(*ast.CallExpr); ok {
+		return in.isRequestWithContext(call)
+	}
 	ident, ok := expr.(*ast.Ident)
 	if !ok {
 		return false
@@ -4004,6 +4013,27 @@ func (in *inspector) isTrackedRequest(expr ast.Expr) bool {
 		}
 	}
 	return ident.Name == in.rName
+}
+
+// isRequestWithContext reports whether call is (*net/http.Request).WithContext
+// on a tracked request. WithContext returns a shallow copy of the request that
+// shares its Body, so r.WithContext(ctx) still refers to the request.
+func (in *inspector) isRequestWithContext(call *ast.CallExpr) bool {
+	sel, ok := unparen(call.Fun).(*ast.SelectorExpr)
+	if !ok || sel.Sel.Name != "WithContext" || len(call.Args) != 1 {
+		return false
+	}
+	if in.pkg != nil && in.pkg.TypesInfo != nil {
+		obj, ok := in.pkg.TypesInfo.ObjectOf(sel.Sel).(*types.Func)
+		if !ok || obj.Pkg() == nil || obj.Pkg().Path() != pkgNetHTTP {
+			return false
+		}
+		sig, ok := obj.Type().(*types.Signature)
+		if !ok || sig.Recv() == nil {
+			return false
+		}
+	}
+	return in.isTrackedRequest(sel.X)
 }
 
 func (in *inspector) isTrackedURL(expr ast.Expr) bool {

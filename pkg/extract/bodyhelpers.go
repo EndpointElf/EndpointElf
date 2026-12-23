@@ -35,20 +35,56 @@ type bodyHelperResult struct {
 }
 
 func (in *inspector) bodyFromUnmarshal(call *ast.CallExpr, sc staticCall) *Body {
-	ct := in.codecContentType(sc, call)
+	ct := in.unmarshalCodecContentType(sc, call)
 	if ct == "" || call == nil || len(call.Args) < 2 {
 		return nil
 	}
 	if !in.isBodyBytesExpr(call.Args[0]) {
 		return nil
 	}
-	return &Body{ContentType: ct, Schema: in.schemaOfBodyTarget(call.Args[1]), Required: true}
+	return &Body{ContentType: ct, Schema: in.schemaOfBodyTarget(call.Args[1], codecTag(ct)), Required: true}
 }
 
-func (in *inspector) schemaOfBodyTarget(expr ast.Expr) *Schema {
+// unmarshalCodecContentType resolves the codec package for json.Unmarshal /
+// xml.Unmarshal through types.Info (including import aliases). Unlike
+// codecContentType it never falls back to a receiver spelled "json" or "xml",
+// so a user-defined method on a local value with that name is not treated as a
+// codec call.
+func (in *inspector) unmarshalCodecContentType(sc staticCall, call *ast.CallExpr) string {
+	switch sc.PkgPath {
+	case pkgEncodingJSON:
+		return "application/json"
+	case pkgEncodingXML:
+		return "application/xml"
+	}
+	if sc.PkgPath != "" || call == nil {
+		return ""
+	}
+	sel, ok := unparen(call.Fun).(*ast.SelectorExpr)
+	if !ok {
+		return ""
+	}
+	if in.p.isPkgName(in.pkg, sel.X, pkgEncodingJSON) {
+		return "application/json"
+	}
+	if in.p.isPkgName(in.pkg, sel.X, pkgEncodingXML) {
+		return "application/xml"
+	}
+	return ""
+}
+
+// codecTag returns the struct tag key the codec uses for field names.
+func codecTag(contentType string) string {
+	if contentType == "application/xml" || contentType == "text/xml" {
+		return "xml"
+	}
+	return "json"
+}
+
+func (in *inspector) schemaOfBodyTarget(expr ast.Expr, tag string) *Schema {
 	t := in.concreteArgType(expr)
 	t = stripLeadingPointers(t)
-	return in.p.schemaOf(t, in.schemas)
+	return in.p.schemaOfTag(t, in.schemas, tag)
 }
 
 func stripLeadingPointers(t types.Type) types.Type {
@@ -192,6 +228,7 @@ func (in *inspector) followBodyHelper(call *ast.CallExpr, sc staticCall) {
 		}
 		in.bodyInProgress[key] = true
 		child := in.newBodyChild(h)
+		child.bodyHelperFn = h.fn
 		in.seedBodyTracking(child, h, sc.Args, offset)
 		child.walkBlock(h.body)
 		child.finalizeRawBody()
@@ -334,7 +371,9 @@ func typeVisitKey(t types.Type) string {
 }
 
 func (in *inspector) captureBodyHelperResult(h resolvedHandler) bodyHelperResult {
-	kinds := in.resultKindsFromReturns(h)
+	// Kinds are recorded at each ReturnStmt while the tracking state matches
+	// that return, so a later reassignment cannot erase an earlier return.
+	kinds := in.bodyReturnKinds
 	if kinds != nil {
 		kinds = append([]bodyKind(nil), kinds...)
 	}
@@ -374,36 +413,58 @@ func (in *inspector) applyBodyHelperResult(call *ast.CallExpr, res bodyHelperRes
 	}
 }
 
-func (in *inspector) resultKindsFromReturns(h resolvedHandler) []bodyKind {
-	if h.body == nil {
+// recordBodyReturn classifies the results of one return statement using the
+// body tracking state at that point. A bare return uses the function's named
+// result variables. Nested function literals are inspected separately, so
+// their returns are not seen here.
+func (in *inspector) recordBodyReturn(ret *ast.ReturnStmt) {
+	if ret == nil || in.bodyHelperFn == nil {
+		return
+	}
+	results := ret.Results
+	if len(results) == 0 {
+		results = namedResultIdents(in.bodyHelperFn)
+	}
+	for i, r := range results {
+		k := in.exprBodyKind(r)
+		for len(in.bodyReturnKinds) <= i {
+			in.bodyReturnKinds = append(in.bodyReturnKinds, bodyKindNone)
+		}
+		if k != bodyKindNone {
+			in.bodyReturnKinds[i] = k
+		}
+	}
+}
+
+func namedResultIdents(fn ast.Node) []ast.Expr {
+	var ft *ast.FuncType
+	switch f := fn.(type) {
+	case *ast.FuncDecl:
+		ft = f.Type
+	case *ast.FuncLit:
+		ft = f.Type
+	}
+	if ft == nil || ft.Results == nil {
 		return nil
 	}
-	var kinds []bodyKind
-	ast.Inspect(h.body, func(n ast.Node) bool {
-		if _, isLit := n.(*ast.FuncLit); isLit {
-			return false
+	var out []ast.Expr
+	named := false
+	for _, field := range ft.Results.List {
+		if len(field.Names) == 0 {
+			out = append(out, nil)
+			continue
 		}
-		ret, ok := n.(*ast.ReturnStmt)
-		if !ok {
-			return true
+		for _, n := range field.Names {
+			if n.Name != "" && n.Name != "_" {
+				named = true
+			}
+			out = append(out, n)
 		}
-		for i, r := range ret.Results {
-			k := bodyKindNone
-			if in.isBodyReaderExpr(r) {
-				k = bodyKindReader
-			} else if in.isBodyBytesExpr(r) {
-				k = bodyKindBytes
-			}
-			for len(kinds) <= i {
-				kinds = append(kinds, bodyKindNone)
-			}
-			if k != bodyKindNone {
-				kinds[i] = k
-			}
-		}
-		return true
-	})
-	return kinds
+	}
+	if !named {
+		return nil
+	}
+	return out
 }
 
 func (in *inspector) recordBodyAssign(stmt *ast.AssignStmt) {
@@ -431,6 +492,7 @@ func (in *inspector) recordBodyTracking(lhs, rhs []ast.Expr) {
 	type pending struct {
 		obj  types.Object
 		kind bodyKind
+		idx  int
 	}
 	updates := make([]pending, 0, len(lhs))
 	kinds := in.rhsBodyKinds(lhs, rhs)
@@ -447,11 +509,42 @@ func (in *inspector) recordBodyTracking(lhs, rhs []ast.Expr) {
 		if i < len(kinds) {
 			k = kinds[i]
 		}
-		updates = append(updates, pending{obj: obj, kind: k})
+		updates = append(updates, pending{obj: obj, kind: k, idx: i})
 	}
 	for _, u := range updates {
 		in.applyBodyTrack(u.obj, u.kind)
+		in.rebindParamType(u.obj, lhs, rhs, u.idx)
 	}
+}
+
+// rebindParamType updates the caller-bound concrete type of an any-typed
+// helper parameter when the helper reassigns that parameter. The binding is
+// replaced with the assigned value's concrete type, or cleared when that type
+// is unknown or still an empty interface.
+func (in *inspector) rebindParamType(obj types.Object, lhs, rhs []ast.Expr, i int) {
+	if obj == nil || len(in.paramTypes) == 0 {
+		return
+	}
+	if _, bound := in.paramTypes[obj]; !bound {
+		return
+	}
+	var t types.Type
+	switch {
+	case len(rhs) == len(lhs):
+		t = in.concreteArgType(rhs[i])
+	case len(rhs) == 1 && len(lhs) > 1:
+		if tv, ok := in.pkg.TypesInfo.Types[unparen(rhs[0])]; ok {
+			if tup, ok := tv.Type.(*types.Tuple); ok && i < tup.Len() {
+				t = tup.At(i).Type()
+			}
+		}
+	}
+	t = stripLeadingPointers(t)
+	if t == nil || isEmptyInterface(t) {
+		delete(in.paramTypes, obj)
+		return
+	}
+	in.paramTypes[obj] = t
 }
 
 func (in *inspector) rhsBodyKinds(lhs, rhs []ast.Expr) []bodyKind {
@@ -783,16 +876,18 @@ func (in *inspector) exprReferencesBodyBytesDepth(expr ast.Expr, depth int) bool
 }
 
 func (in *inspector) finalizeRawBody() {
-	if in.bodyJSONValid && in.bodyRawReader {
+	// JSON plus text/plain requires evidence of raw-text parsing
+	// (bodyRawParser); building a bytes.Reader over the body is not enough.
+	if in.bodyJSONValid && in.bodyRawParser {
 		in.ensureJSONAndTextBody()
 		return
 	}
 	if in.reqBody != nil {
 		return
 	}
-	if !in.hasTrackedBodyBytes() {
-		return
-	}
+	// bodyJSONParser / bodyRawParser are recorded at the parse call while the
+	// bytes are still tracked, so a later reassignment of the byte variable
+	// must not drop the parsed body.
 	if in.bodyJSONParser {
 		in.reqBody = &Body{ContentType: "application/json", Schema: &Schema{Type: "object"}, Required: true}
 		return
@@ -807,12 +902,14 @@ func (in *inspector) ensureJSONAndTextBody() {
 	if s := schemaForContentType(in.reqBody, "application/json"); s != nil {
 		jsonSch = s
 	}
-	out := &Body{ContentType: "application/json", Schema: jsonSch, Required: true}
 	textSch := &Schema{Type: "string"}
 	if s := schemaForContentType(in.reqBody, "text/plain"); s != nil {
 		textSch = s
 	}
-	in.reqBody = mergeRequestBody(out, &Body{ContentType: "text/plain", Schema: textSch, Required: true})
+	// Merge into the accumulated body so other media types already found
+	// (for example application/xml) are kept.
+	in.reqBody = mergeRequestBody(in.reqBody, &Body{ContentType: "application/json", Schema: jsonSch, Required: true})
+	in.reqBody = mergeRequestBody(in.reqBody, &Body{ContentType: "text/plain", Schema: textSch, Required: true})
 }
 
 func (in *inspector) hasTrackedBodyBytes() bool {
