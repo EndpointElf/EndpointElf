@@ -632,3 +632,90 @@ func toolchainRunnable(t *testing.T, v goVer) bool {
 	got, ok := parseGoVersion(string(out))
 	return ok && got == v
 }
+
+func TestIsStdlibPackage(t *testing.T) {
+	t.Parallel()
+	if !isStdlibPackage(&packages.Package{PkgPath: "net/url"}) {
+		t.Fatal("net/url")
+	}
+	if !isStdlibPackage(&packages.Package{PkgPath: "fmt"}) {
+		t.Fatal("fmt")
+	}
+	if !isStdlibPackage(&packages.Package{PkgPath: "unsafe"}) {
+		t.Fatal("unsafe")
+	}
+	if !isStdlibPackage(&packages.Package{PkgPath: "encoding/json", Module: &packages.Module{Path: "std"}}) {
+		t.Fatal("std module")
+	}
+	if isStdlibPackage(&packages.Package{
+		PkgPath: "github.com/gorilla/mux",
+		Module:  &packages.Module{Path: "github.com/gorilla/mux"},
+	}) {
+		t.Fatal("gorilla/mux")
+	}
+	if isStdlibPackage(&packages.Package{
+		PkgPath: "github.com/EndpointElf/EndpointElf/pkg/extract/testdata/stdlib/querywrap/api",
+		Module:  &packages.Module{Path: "github.com/EndpointElf/EndpointElf"},
+	}) {
+		t.Fatal("same-module import")
+	}
+}
+
+func TestFindQueryCtorDecl_ImportedSameModule(t *testing.T) {
+	prog, err := LoadWithOptions([]string{filepath.Join("testdata", "stdlib", "crreview68")}, Options{})
+	require.NoError(t, err)
+	require.NotEmpty(t, prog.pkgs)
+	for _, pkg := range prog.pkgs {
+		require.True(t, prog.inRoots(pkg), "root package %s must stay in p.pkgs", pkg.PkgPath)
+	}
+
+	var fn *types.Func
+	for _, pkg := range prog.pkgs {
+		if pkg.TypesInfo == nil {
+			continue
+		}
+		for id, obj := range pkg.TypesInfo.Uses {
+			if id == nil || id.Name != "NewFixedQueryParams" {
+				continue
+			}
+			if f, ok := obj.(*types.Func); ok {
+				fn = f
+				break
+			}
+		}
+	}
+	require.NotNil(t, fn, "caller TypesInfo must see NewFixedQueryParams")
+
+	rootPkg, rootDecl := prog.findFuncDecl(fn)
+	require.Nil(t, rootPkg, "findFuncDecl must not see imported packages")
+	require.Nil(t, rootDecl)
+
+	apiPath := "github.com/EndpointElf/EndpointElf/pkg/extract/testdata/stdlib/querywrap/api"
+	gotPkg, decl := prog.findQueryCtorDecl(fn)
+	require.NotNil(t, decl)
+	require.NotNil(t, decl.Body)
+	require.NotNil(t, gotPkg)
+	require.Equal(t, apiPath, gotPkg.PkgPath)
+	require.False(t, prog.inRoots(gotPkg), "imported api package must not be treated as a scan root")
+	for _, pkg := range prog.pkgs {
+		require.NotEqual(t, gotPkg, pkg, "imported api package must not join p.pkgs")
+	}
+	cachedPkg, cachedDecl := prog.findQueryCtorDecl(fn)
+	require.Equal(t, gotPkg, cachedPkg, "constructor decl lookup must be cached")
+	require.Equal(t, decl, cachedDecl)
+	require.Equal(t, gotPkg, prog.ctorDeclPkgs[apiPath], "on-demand load must be cached on Program")
+}
+
+func TestCtorDeclLoad_SkipsThirdPartyAndCachesFailure(t *testing.T) {
+	prog, err := LoadWithOptions([]string{filepath.Join("testdata", "stdlib", "crreview68")}, Options{})
+	require.NoError(t, err)
+
+	third := "github.com/moov-io/base/http"
+	require.False(t, prog.sameModuleAsRoots(third))
+	require.Nil(t, prog.ensureCtorDeclPkg(third))
+	require.True(t, prog.ctorLoadFailed[third], "third-party skip must be cached")
+	require.Nil(t, prog.ensureCtorDeclPkg(third))
+
+	apiPath := "github.com/EndpointElf/EndpointElf/pkg/extract/testdata/stdlib/querywrap/api"
+	require.True(t, prog.sameModuleAsRoots(apiPath))
+}

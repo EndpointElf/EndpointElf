@@ -79,6 +79,22 @@ type Program struct {
 	warnings     []string
 	flagDefaults map[types.Object]string
 	varInits     map[types.Object][]varInit
+	// ctorDeclPkgs caches same-module imported packages loaded on demand so
+	// query-wrapper constructor bodies can be inspected. findFuncDecl, pkgOf,
+	// and route detection still use p.pkgs (analyzed roots) only.
+	ctorDeclPkgs map[string]*packages.Package
+	// ctorLoadFailed caches import paths that constructor lookup should not
+	// retry, including third-party modules and load failures.
+	ctorLoadFailed map[string]bool
+	// ctorDeclCache caches findQueryCtorDecl results, including misses.
+	ctorDeclCache map[*types.Func]ctorDeclHit
+	// importMeta indexes the initial load's import graph for module-path checks.
+	importMeta map[string]*packages.Package
+	// rootModules is the set of module paths of analyzed root packages.
+	rootModules map[string]bool
+	// ctorLoadReady is set after Load returns so constructor lookup can fetch
+	// imported syntax without nesting packages.Load under the go-command pin.
+	ctorLoadReady bool
 
 	// Route-registration wrappers (user helpers that call mux.Handle on a
 	// path parameter). Rebuilt each Extract because package filters change.
@@ -213,6 +229,11 @@ func LoadWithOptions(paths []string, opts Options) (*Program, error) {
 		opts:                opts,
 		flagDefaults:        make(map[types.Object]string),
 		varInits:            make(map[types.Object][]varInit),
+		ctorDeclPkgs:        make(map[string]*packages.Package),
+		ctorLoadFailed:      make(map[string]bool),
+		ctorDeclCache:       make(map[*types.Func]ctorDeclHit),
+		importMeta:          make(map[string]*packages.Package),
+		rootModules:         make(map[string]bool),
 	}
 	if len(pkgs) > 0 && pkgs[0].Fset != nil {
 		p.fset = pkgs[0].Fset
@@ -231,6 +252,8 @@ func LoadWithOptions(paths []string, opts Options) (*Program, error) {
 		}
 		p.pkgs = append(p.pkgs, pkg)
 	}
+	p.indexCtorImports(pkgs)
+	p.collectRootModules()
 	if len(p.pkgs) == 0 {
 		if !userSetToolchain && isGoToolchainError(nil, pkgs) {
 			return nil, toolchainLoadError(origErr, origPkgs, nil, pkgs)
@@ -247,6 +270,7 @@ func LoadWithOptions(paths []string, opts Options) (*Program, error) {
 
 	p.indexStringSources()
 	p.indexObjects()
+	p.ctorLoadReady = true
 	return p, nil
 }
 
@@ -522,6 +546,239 @@ func isTestdataPath(abs string) bool {
 		}
 	}
 	return false
+}
+
+type ctorDeclHit struct {
+	pkg  *packages.Package
+	decl *ast.FuncDecl
+	ok   bool
+}
+
+func (p *Program) indexCtorImports(roots []*packages.Package) {
+	if p.importMeta == nil {
+		p.importMeta = make(map[string]*packages.Package)
+	}
+	packages.Visit(roots, nil, func(pkg *packages.Package) {
+		if pkg == nil || pkg.PkgPath == "" {
+			return
+		}
+		if _, ok := p.importMeta[pkg.PkgPath]; !ok {
+			p.importMeta[pkg.PkgPath] = pkg
+		}
+	})
+}
+
+func (p *Program) collectRootModules() {
+	if p.rootModules == nil {
+		p.rootModules = make(map[string]bool)
+	}
+	for _, pkg := range p.pkgs {
+		if pkg != nil && pkg.Module != nil && pkg.Module.Path != "" {
+			p.rootModules[pkg.Module.Path] = true
+		}
+	}
+}
+
+func isStdlibPackage(pkg *packages.Package) bool {
+	if pkg == nil {
+		return true
+	}
+	if pkg.Module != nil && (pkg.Module.Path == "std" || pkg.Module.Path == "cmd") {
+		return true
+	}
+	return isStdlibPath(pkg.PkgPath)
+}
+
+func isStdlibPath(path string) bool {
+	if path == "" || path == "unsafe" || path == "builtin" || path == "C" {
+		return true
+	}
+	i := strings.IndexByte(path, '/')
+	if i < 0 {
+		i = len(path)
+	}
+	return !strings.Contains(path[:i], ".")
+}
+
+func (p *Program) sameModuleAsRoots(path string) bool {
+	if p == nil || path == "" || isStdlibPath(path) || len(p.rootModules) == 0 {
+		return false
+	}
+	if meta := p.importMeta[path]; meta != nil && meta.Module != nil && meta.Module.Path != "" {
+		return p.rootModules[meta.Module.Path]
+	}
+	for mod := range p.rootModules {
+		if path == mod || strings.HasPrefix(path, mod+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// findQueryCtorDecl returns the declaration of fn when it is a query-wrapper
+// constructor in a same-module imported package. findFuncDecl does not use
+// this path: other callers never see imported syntax.
+func (p *Program) findQueryCtorDecl(fn *types.Func) (*packages.Package, *ast.FuncDecl) {
+	if p == nil || fn == nil {
+		return nil, nil
+	}
+	if hit, ok := p.ctorDeclCache[fn]; ok {
+		if !hit.ok {
+			return nil, nil
+		}
+		return hit.pkg, hit.decl
+	}
+	pkg, decl := p.lookupQueryCtorDecl(fn)
+	if p.ctorDeclCache == nil {
+		p.ctorDeclCache = map[*types.Func]ctorDeclHit{}
+	}
+	if decl == nil || decl.Body == nil {
+		p.ctorDeclCache[fn] = ctorDeclHit{}
+		return nil, nil
+	}
+	p.ctorDeclCache[fn] = ctorDeclHit{pkg: pkg, decl: decl, ok: true}
+	return pkg, decl
+}
+
+func (p *Program) lookupQueryCtorDecl(fn *types.Func) (*packages.Package, *ast.FuncDecl) {
+	if fn.Pkg() == nil {
+		return nil, nil
+	}
+	pkg := p.ensureCtorDeclPkg(fn.Pkg().Path())
+	if pkg == nil {
+		return nil, nil
+	}
+	if decl := funcDeclInPkg(pkg, fn); decl != nil {
+		return pkg, decl
+	}
+	if decl := funcDeclByNameRecv(pkg, fn); decl != nil {
+		return pkg, decl
+	}
+	return nil, nil
+}
+
+func (p *Program) ensureCtorDeclPkg(path string) *packages.Package {
+	if p == nil || !p.ctorLoadReady || path == "" {
+		return nil
+	}
+	if pkg := p.ctorDeclPkgs[path]; pkg != nil && pkg.TypesInfo != nil && len(pkg.Syntax) > 0 {
+		return pkg
+	}
+	if p.ctorLoadFailed[path] {
+		return nil
+	}
+	if !p.sameModuleAsRoots(path) {
+		if p.ctorLoadFailed == nil {
+			p.ctorLoadFailed = map[string]bool{}
+		}
+		p.ctorLoadFailed[path] = true
+		return nil
+	}
+	pkg := p.loadCtorDeclPkg(path)
+	if pkg == nil || pkg.TypesInfo == nil || len(pkg.Syntax) == 0 {
+		if p.ctorLoadFailed == nil {
+			p.ctorLoadFailed = map[string]bool{}
+		}
+		p.ctorLoadFailed[path] = true
+		return nil
+	}
+	if p.ctorDeclPkgs == nil {
+		p.ctorDeclPkgs = map[string]*packages.Package{}
+	}
+	p.ctorDeclPkgs[path] = pkg
+	return pkg
+}
+
+func (p *Program) loadCtorDeclPkg(path string) *packages.Package {
+	dir := ""
+	if len(p.roots) > 0 {
+		dir = p.roots[0]
+	}
+	cfg := &packages.Config{
+		Mode: packages.NeedName |
+			packages.NeedFiles |
+			packages.NeedCompiledGoFiles |
+			packages.NeedImports |
+			packages.NeedTypes |
+			packages.NeedTypesInfo |
+			packages.NeedSyntax |
+			packages.NeedModule,
+		Tests: p.opts.IncludeTests,
+		Dir:   dir,
+	}
+	restore, _ := pinGoCommand()
+	defer restore()
+	pkgs, err := packages.Load(cfg, path)
+	if err != nil || len(pkgs) == 0 {
+		return nil
+	}
+	for _, pkg := range pkgs {
+		if pkg != nil && pkg.PkgPath == path {
+			return pkg
+		}
+	}
+	return pkgs[0]
+}
+
+func funcDeclInPkg(pkg *packages.Package, fn *types.Func) *ast.FuncDecl {
+	if pkg == nil || pkg.TypesInfo == nil || fn == nil {
+		return nil
+	}
+	for _, file := range pkg.Syntax {
+		for _, decl := range file.Decls {
+			fd, ok := decl.(*ast.FuncDecl)
+			if !ok {
+				continue
+			}
+			if obj := pkg.TypesInfo.Defs[fd.Name]; obj == fn {
+				return fd
+			}
+			if fn.Pos().IsValid() && fd.Name.Pos() == fn.Pos() {
+				return fd
+			}
+		}
+	}
+	return nil
+}
+
+func funcDeclByNameRecv(pkg *packages.Package, fn *types.Func) *ast.FuncDecl {
+	if pkg == nil || pkg.TypesInfo == nil || fn == nil {
+		return nil
+	}
+	wantRecv := funcReceiverKey(fn)
+	for _, file := range pkg.Syntax {
+		for _, decl := range file.Decls {
+			fd, ok := decl.(*ast.FuncDecl)
+			if !ok || fd.Name == nil || fd.Name.Name != fn.Name() {
+				continue
+			}
+			obj := pkg.TypesInfo.Defs[fd.Name]
+			f, ok := obj.(*types.Func)
+			if !ok {
+				continue
+			}
+			if funcReceiverKey(f) == wantRecv {
+				return fd
+			}
+		}
+	}
+	return nil
+}
+
+func funcReceiverKey(fn *types.Func) string {
+	if fn == nil {
+		return ""
+	}
+	sig, ok := fn.Type().(*types.Signature)
+	if !ok || sig.Recv() == nil {
+		return ""
+	}
+	return types.TypeString(sig.Recv().Type(), func(pkg *types.Package) string {
+		if pkg == nil {
+			return ""
+		}
+		return pkg.Path()
+	})
 }
 
 func (p *Program) inRoots(pkg *packages.Package) bool {
