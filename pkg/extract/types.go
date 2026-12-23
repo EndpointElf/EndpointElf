@@ -265,7 +265,7 @@ func (p *Program) resolveCall(pkg *packages.Package, call *ast.CallExpr) staticC
 		return staticCall{}
 	}
 	sc := staticCall{Args: call.Args, Call: call}
-	fun := unwrapInstantiation(call.Fun)
+	fun := unwrapGenericInstantiation(pkg, call.Fun)
 
 	// Prefer type information.
 	if pkg.TypesInfo != nil {

@@ -46,6 +46,97 @@ func unwrapInstantiation(expr ast.Expr) ast.Expr {
 	}
 }
 
+// unwrapGenericInstantiation is unwrapInstantiation restricted to index
+// expressions that types.Info records as generic instantiations. A runtime
+// index such as fns[0] (calling a function stored in a slice) is left intact so
+// it is not mistaken for the indexed function itself.
+func unwrapGenericInstantiation(pkg *packages.Package, expr ast.Expr) ast.Expr {
+	expr = unparen(expr)
+	for {
+		var x ast.Expr
+		switch e := expr.(type) {
+		case *ast.IndexExpr:
+			x = e.X
+		case *ast.IndexListExpr:
+			x = e.X
+		default:
+			return expr
+		}
+		if !isGenericInstantiation(pkg, x) {
+			return expr
+		}
+		expr = unparen(x)
+	}
+}
+
+// isGenericInstantiation reports whether x (the indexed operand of an index
+// expression) names a generic function or type recorded in TypesInfo.Instances.
+func isGenericInstantiation(pkg *packages.Package, x ast.Expr) bool {
+	if pkg == nil || pkg.TypesInfo == nil || pkg.TypesInfo.Instances == nil {
+		return false
+	}
+	var id *ast.Ident
+	switch b := unparen(x).(type) {
+	case *ast.Ident:
+		id = b
+	case *ast.SelectorExpr:
+		id = b.Sel
+	case *ast.IndexExpr, *ast.IndexListExpr:
+		return isGenericInstantiation(pkg, indexOperand(b))
+	}
+	if id == nil {
+		return false
+	}
+	_, ok := pkg.TypesInfo.Instances[id]
+	return ok
+}
+
+func indexOperand(e ast.Expr) ast.Expr {
+	switch x := e.(type) {
+	case *ast.IndexExpr:
+		return x.X
+	case *ast.IndexListExpr:
+		return x.X
+	}
+	return e
+}
+
+// substForInstantiation builds the substitution for an instantiated generic
+// function reference such as handler[Item] used as a value (a registered
+// handler), which never passes through substForCall.
+func substForInstantiation(pkg *packages.Package, expr ast.Expr) *typeSubst {
+	e := unparen(expr)
+	switch e.(type) {
+	case *ast.IndexExpr, *ast.IndexListExpr:
+	default:
+		return nil
+	}
+	base := unwrapGenericInstantiation(pkg, e)
+	if base == e {
+		return nil
+	}
+	args := instanceTypeArgs(pkg, base)
+	if len(args) == 0 {
+		return nil
+	}
+	fn := calleeFunc(pkg, base)
+	sig := originSignature(fn)
+	if sig == nil || sig.TypeParams() == nil || sig.TypeParams().Len() == 0 {
+		return nil
+	}
+	tparams := sig.TypeParams()
+	subst := &typeSubst{m: map[*types.TypeParam]types.Type{}}
+	for i := 0; i < tparams.Len() && i < len(args); i++ {
+		if args[i] != nil {
+			subst.m[tparams.At(i)] = args[i]
+		}
+	}
+	if len(subst.m) == 0 {
+		return nil
+	}
+	return subst
+}
+
 func inspectKeySuffix(h resolvedHandler) string {
 	var b strings.Builder
 	if sk := substKey(h.subst); sk != "" {
@@ -306,6 +397,18 @@ func (p *Program) substForCall(pkg *packages.Package, call *ast.CallExpr, parent
 func (p *Program) recvTypeArgs(pkg *packages.Package, fun ast.Expr, instSig *types.Signature, parent *typeSubst) []types.Type {
 	fun = unwrapInstantiation(fun)
 	if sel, ok := fun.(*ast.SelectorExpr); ok {
+		// Promoted method: the receiver expression is the outer type
+		// (outer[Status, Item] embedding helper[B]); the selected method's
+		// own receiver (helper[Item]) carries the right type arguments.
+		if pkg != nil && pkg.TypesInfo != nil {
+			if seln := pkg.TypesInfo.Selections[sel]; seln != nil && len(seln.Index()) > 1 {
+				if fn, ok := seln.Obj().(*types.Func); ok {
+					if sig, ok := fn.Type().(*types.Signature); ok && sig.Recv() != nil {
+						return namedTypeArgs(substType(sig.Recv().Type(), parent))
+					}
+				}
+			}
+		}
 		if args := namedTypeArgs(substType(p.typeOf(pkg, sel.X), parent)); len(args) > 0 {
 			return args
 		}
@@ -467,6 +570,32 @@ func substType(t types.Type, subst *typeSubst) types.Type {
 			return t
 		}
 		return inst
+	case *types.Struct:
+		// Anonymous struct such as struct{ Data T }{item} inside a generic helper.
+		n := t.NumFields()
+		fields := make([]*types.Var, n)
+		tags := make([]string, n)
+		changed := false
+		for i := 0; i < n; i++ {
+			f := t.Field(i)
+			ft := substType(f.Type(), subst)
+			if ft != f.Type() {
+				changed = true
+				f = types.NewField(f.Pos(), f.Pkg(), f.Name(), ft, f.Embedded())
+			}
+			fields[i] = f
+			tags[i] = t.Tag(i)
+		}
+		if !changed {
+			return t
+		}
+		return types.NewStruct(fields, tags)
+	case *types.Chan:
+		elem := substType(t.Elem(), subst)
+		if elem == t.Elem() {
+			return t
+		}
+		return types.NewChan(t.Dir(), elem)
 	default:
 		return t
 	}
@@ -527,14 +656,10 @@ func typeArgAffectsSchema(t types.Type) bool {
 			return false
 		}
 		return true
-	case *types.Pointer:
-		return typeArgAffectsSchema(t.Elem())
-	case *types.Slice:
-		return typeArgAffectsSchema(t.Elem())
-	case *types.Array:
-		return typeArgAffectsSchema(t.Elem())
-	case *types.Map:
-		return typeArgAffectsSchema(t.Key()) || typeArgAffectsSchema(t.Elem())
+	case *types.Pointer, *types.Slice, *types.Array, *types.Map:
+		// The container shape itself changes the schema ([]any and [2]any are
+		// arrays, *any is nullable) even when the element is an interface.
+		return true
 	default:
 		return true
 	}
@@ -611,11 +736,129 @@ func (in *inspector) schemaOfType(t types.Type) *Schema {
 const statusUnknownCommitted = -1
 
 func (in *inspector) inheritedWriteStatus() int {
+	if len(in.statusChoices) > 0 {
+		// Differing committed statuses across branches; see inheritedStatuses.
+		return 0
+	}
 	if !in.sawWrite {
 		return 0
 	}
-	if in.activeStatus != 0 {
+	if in.activeStatus != 0 && !isInformationalStatus(in.activeStatus) {
 		return in.activeStatus
 	}
 	return 0
+}
+
+func (in *inspector) inheritedStatusChoices() []int {
+	return cloneInts(in.statusChoices)
+}
+
+// isInformationalStatus reports a 1xx status other than 101. net/http sends
+// those without committing the final status, so a later body write still
+// establishes the final status (implicit 200).
+func isInformationalStatus(code int) bool {
+	return code >= 100 && code <= 199 && code != 101
+}
+
+// statusState is the committed-status state of one control-flow path.
+type statusState struct {
+	status  int
+	choices []int
+}
+
+func (in *inspector) statusState() statusState {
+	return statusState{status: in.activeStatus, choices: in.statusChoices}
+}
+
+func (in *inspector) setStatusState(st statusState) {
+	in.activeStatus = st.status
+	in.statusChoices = cloneInts(st.choices)
+}
+
+func cloneInts(s []int) []int {
+	if len(s) == 0 {
+		return nil
+	}
+	return append([]int(nil), s...)
+}
+
+// committedCodes returns the final statuses committed on a path and whether
+// the path committed a final status at all.
+func committedCodes(st statusState) ([]int, bool) {
+	if len(st.choices) > 0 {
+		return st.choices, true
+	}
+	if st.status == statusUnknownCommitted {
+		return nil, true
+	}
+	if st.status > 0 && !isInformationalStatus(st.status) {
+		return []int{st.status}, true
+	}
+	return nil, false
+}
+
+// joinStatusStates joins the committed status of continuing paths. When every
+// path committed a final status but they differ, the result keeps the set of
+// committed codes so a later body write attaches to each of them instead of
+// inventing a 200. When any path has no committed status, the joined status is
+// 0 (a later body write may still be an implicit 200 on that path).
+func joinStatusStates(states ...statusState) statusState {
+	if len(states) == 0 {
+		return statusState{}
+	}
+	same := true
+	for _, st := range states[1:] {
+		if st.status != states[0].status || !intsEqual(st.choices, states[0].choices) {
+			same = false
+			break
+		}
+	}
+	if same {
+		return statusState{status: states[0].status, choices: cloneInts(states[0].choices)}
+	}
+	var union []int
+	unknown := false
+	for _, st := range states {
+		codes, committed := committedCodes(st)
+		if !committed {
+			return statusState{}
+		}
+		if len(st.choices) == 0 && st.status == statusUnknownCommitted {
+			unknown = true
+		}
+		for _, c := range codes {
+			if !containsInt(union, c) {
+				union = append(union, c)
+			}
+		}
+	}
+	if unknown || len(union) == 0 {
+		return statusState{status: statusUnknownCommitted}
+	}
+	sort.Ints(union)
+	if len(union) == 1 {
+		return statusState{status: union[0]}
+	}
+	return statusState{choices: union}
+}
+
+func intsEqual(a, b []int) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func containsInt(s []int, v int) bool {
+	for _, x := range s {
+		if x == v {
+			return true
+		}
+	}
+	return false
 }

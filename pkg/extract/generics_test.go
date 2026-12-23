@@ -227,11 +227,14 @@ func TestExtract_GenericResponseHelpers_ActiveStatusPropagation(t *testing.T) {
 		require.NotEqual(t, "errorResponse", ok.Body.Schema.Ref)
 	}
 
-	fail := responseByStatus(r, http.StatusInternalServerError)
-	require.NotNil(t, fail)
-	require.NotNil(t, fail.Body)
-	require.NotNil(t, fail.Body.Schema)
-	require.Equal(t, "errorResponse", fail.Body.Schema.Ref)
+	// writeFail attempts 500 after 400 was committed; net/http ignores the
+	// superfluous WriteHeader, so the error body belongs to 400, not 500.
+	// The ignored 500 occurrence itself is still listed, matching the existing
+	// behavior of keeping later WriteHeader occurrences (e.g. condition side effects).
+	require.Equal(t, "errorResponse", bad.Body.Schema.Ref)
+	if fail := responseByStatus(r, http.StatusInternalServerError); fail != nil {
+		require.Nil(t, fail.Body, "the ignored 500 must not carry the error body")
+	}
 }
 
 func TestExtract_GenericResponseHelpers_JoinDoesNotStealSuccess(t *testing.T) {

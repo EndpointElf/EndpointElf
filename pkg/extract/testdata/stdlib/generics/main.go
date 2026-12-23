@@ -6,6 +6,11 @@ import (
 	"net/http"
 
 	"github.com/EndpointElf/EndpointElf/pkg/extract/testdata/stdlib/generics/api"
+
+	"github.com/EndpointElf/EndpointElf/pkg/extract/testdata/stdlib/generics/pa"
+	"github.com/EndpointElf/EndpointElf/pkg/extract/testdata/stdlib/generics/pb"
+	"github.com/EndpointElf/EndpointElf/pkg/extract/testdata/stdlib/generics/pc"
+	"github.com/EndpointElf/EndpointElf/pkg/extract/testdata/stdlib/generics/pd"
 )
 
 type Status struct {
@@ -129,6 +134,23 @@ func main() {
 	mux.HandleFunc("GET /after-helper", afterHelper)
 	mux.HandleFunc("GET /entity-iface", entityIface)
 	mux.HandleFunc("GET /entity-item", entityItem)
+	mux.HandleFunc("GET /promoted", promotedOuter)
+	mux.HandleFunc("GET /anon", anonStruct)
+	mux.HandleFunc("GET /wrap-pkgs", wrapPkgs)
+	mux.HandleFunc("GET /envelope-any", envelopeAny)
+	mux.HandleFunc("GET /envelope-slice-any", envelopeSliceAny)
+	mux.HandleFunc("GET /early-hints", earlyHints)
+	mux.HandleFunc("GET /loop-break", loopBreakReturn)
+	mux.HandleFunc("GET /branch-differ", branchDiffer)
+	mux.HandleFunc("GET /select-join", selectJoin)
+	mux.HandleFunc("GET /select-join-200", selectJoinAfterWrite)
+	mux.HandleFunc("GET /range-zero", rangeZero)
+	mux.HandleFunc("GET /callback-status", callbackStatus)
+	mux.HandleFunc("GET /closure", closureInvoke)
+	mux.HandleFunc("GET /double-write", doubleWrite)
+	mux.HandleFunc("GET /fail-only", failOnly)
+	mux.HandleFunc("GET /index-call", indexCall)
+	mux.HandleFunc("GET /registered", genericRegistered[Item])
 	http.ListenAndServe(":8080", mux)
 }
 
@@ -292,4 +314,151 @@ func entityIface(w http.ResponseWriter, r *http.Request) {
 
 func entityItem(w http.ResponseWriter, r *http.Request) {
 	_ = jsonResponse(w, Entity[Item]{Name: "x", SourceData: Item{Name: "d"}})
+}
+
+type outerGen[A, B any] struct {
+	helper[B]
+}
+
+func promotedOuter(w http.ResponseWriter, r *http.Request) {
+	o := outerGen[Status, Item]{}
+	_ = o.JSON(w, Item{Name: "promoted"})
+}
+
+func sendAnon[T any](w http.ResponseWriter, v T) {
+	_ = json.NewEncoder(w).Encode(struct {
+		Data T `json:"data"`
+	}{v})
+}
+
+func anonStruct(w http.ResponseWriter, r *http.Request) {
+	sendAnon(w, Item{Name: "anon"})
+}
+
+type Wrapper[T any] struct {
+	Data T `json:"data"`
+}
+
+func wrapPkgs(w http.ResponseWriter, r *http.Request) {
+	switch r.Header.Get("X-Pkg") {
+	case "b":
+		_ = json.NewEncoder(w).Encode(Wrapper[pb.Item]{})
+	case "c":
+		_ = json.NewEncoder(w).Encode(Wrapper[pc.Item]{})
+	case "d":
+		_ = json.NewEncoder(w).Encode(Wrapper[pd.Item]{})
+	default:
+		_ = json.NewEncoder(w).Encode(Wrapper[pa.Item]{})
+	}
+}
+
+func envelopeAny(w http.ResponseWriter, r *http.Request) {
+	_ = json.NewEncoder(w).Encode(Envelope[any]{})
+}
+
+func envelopeSliceAny(w http.ResponseWriter, r *http.Request) {
+	_ = json.NewEncoder(w).Encode(Envelope[[]any]{})
+}
+
+func earlyHints(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusEarlyHints)
+	_ = jsonEncode(w, Status{State: "hints"})
+}
+
+func loopBreakReturn(w http.ResponseWriter, r *http.Request) {
+	for {
+		if r.Header.Get("X-Ready") != "" {
+			break
+		}
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func encodeStatus(w http.ResponseWriter, v Status) {
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func branchDiffer(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("X-A") != "" {
+		w.WriteHeader(http.StatusBadRequest)
+	} else {
+		w.WriteHeader(http.StatusConflict)
+	}
+	encodeStatus(w, Status{State: "branch"})
+}
+
+func selectJoin(w http.ResponseWriter, r *http.Request) {
+	a := make(chan struct{})
+	b := make(chan struct{})
+	select {
+	case <-a:
+		w.WriteHeader(http.StatusConflict)
+	case <-b:
+		w.WriteHeader(http.StatusConflict)
+	}
+	_ = json.NewEncoder(w).Encode(Status{State: "select"})
+}
+
+func rangeZero(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusCreated)
+	items := []string{}
+	for _, x := range items {
+		_ = x
+		w.WriteHeader(http.StatusBadRequest)
+	}
+	_ = json.NewEncoder(w).Encode(Status{State: "range"})
+}
+
+func storeCallback(cb func()) {
+	_ = cb
+}
+
+func callbackStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("X-Ok") != "" {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	storeCallback(func() {
+		w.WriteHeader(http.StatusBadRequest)
+	})
+	_ = json.NewEncoder(w).Encode(Status{State: "cb"})
+}
+
+func closureInvoke(w http.ResponseWriter, r *http.Request) {
+	sendClosure[Item](w, Item{Name: "closure"})
+}
+
+func sendClosure[T any](w http.ResponseWriter, value T) {
+	func() {
+		_ = json.NewEncoder(w).Encode(value)
+	}()
+}
+
+func doubleWrite(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusCreated)
+	w.WriteHeader(http.StatusBadRequest)
+	_ = json.NewEncoder(w).Encode(Status{State: "double"})
+}
+
+func genericRegistered[T any](w http.ResponseWriter, r *http.Request) {
+	var value T
+	_ = json.NewEncoder(w).Encode(value)
+}
+
+func failOnly(w http.ResponseWriter, r *http.Request) {
+	writeFail(w, "boom")
+}
+
+func indexCall(w http.ResponseWriter, r *http.Request) {
+	Error := []func(http.ResponseWriter, string, int){
+		func(http.ResponseWriter, string, int) {},
+	}
+	Error[0](w, "ignored", http.StatusTeapot)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func selectJoinAfterWrite(w http.ResponseWriter, r *http.Request) {
+	w.Write([]byte("ok"))
+	selectJoin(w, r)
 }

@@ -3,6 +3,7 @@ package extract
 import (
 	"fmt"
 	"go/types"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -349,7 +350,7 @@ func componentName(pkgPath, name string, schemas map[string]*Schema) string {
 	// Collision: prefix with package name.
 	pkg := defaultPkgName(pkgPath)
 	if pkg == "" || pkg == name {
-		return name
+		return uniqueComponentName(name, schemas)
 	}
 	alt := exportName(pkg) + name
 	if _, exists := schemas[alt]; !exists {
@@ -357,7 +358,21 @@ func componentName(pkgPath, name string, schemas map[string]*Schema) string {
 	}
 	// Last resort: include more of the path.
 	alt = exportName(strings.ReplaceAll(pkgPath, "/", "_")) + name
-	return alt
+	return uniqueComponentName(alt, schemas)
+}
+
+// uniqueComponentName returns name if unused, otherwise name with the smallest
+// numeric suffix >= 2 that is unused.
+func uniqueComponentName(name string, schemas map[string]*Schema) string {
+	if _, exists := schemas[name]; !exists {
+		return name
+	}
+	for i := 2; ; i++ {
+		cand := name + strconv.Itoa(i)
+		if _, exists := schemas[cand]; !exists {
+			return cand
+		}
+	}
 }
 
 func exportName(s string) string {
