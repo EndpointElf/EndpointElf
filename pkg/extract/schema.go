@@ -3,6 +3,7 @@ package extract
 import (
 	"fmt"
 	"go/types"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -76,9 +77,12 @@ func (p *Program) schemaNamed(named *types.Named, schemas map[string]*Schema, vi
 		pkgPath = named.Obj().Pkg().Path()
 	}
 	name := named.Obj().Name()
-	key := pkgPath + "." + name
+	key, instName := namedSchemaIdentity(named)
+	if instName != "" {
+		name = instName
+	}
 
-	if s := wellKnownSchema(pkgPath, name); s != nil {
+	if s := wellKnownSchema(pkgPath, named.Obj().Name()); s != nil {
 		return s
 	}
 
@@ -343,18 +347,31 @@ func componentName(pkgPath, name string, schemas map[string]*Schema) string {
 	if _, exists := schemas[name]; !exists {
 		return name
 	}
-	// Collision: prefix with package name.
+	// Collision: prefix with a PascalCase package segment and capitalize the type.
 	pkg := defaultPkgName(pkgPath)
-	if pkg == "" || pkg == name {
-		return name
+	if pkg != "" {
+		alt := pascalIdent(pkg) + exportName(name)
+		if alt != "" && alt != name {
+			if _, exists := schemas[alt]; !exists {
+				return alt
+			}
+		}
 	}
-	alt := exportName(pkg) + name
-	if _, exists := schemas[alt]; !exists {
-		return alt
+	// Last resort: include more of the path, still PascalCase. If that name
+	// is taken too, append a numeric suffix.
+	base := pascalIdent(pkgPath) + exportName(name)
+	if base == "" {
+		base = name
 	}
-	// Last resort: include more of the path.
-	alt = exportName(strings.ReplaceAll(pkgPath, "/", "_")) + name
-	return alt
+	if _, exists := schemas[base]; !exists {
+		return base
+	}
+	for i := 2; ; i++ {
+		n := base + strconv.Itoa(i)
+		if _, exists := schemas[n]; !exists {
+			return n
+		}
+	}
 }
 
 func exportName(s string) string {
@@ -363,6 +380,32 @@ func exportName(s string) string {
 	}
 	r, size := utf8.DecodeRuneInString(s)
 	return string(unicode.ToUpper(r)) + s[size:]
+}
+
+// pascalIdent converts a package path or path segment to PascalCase by
+// splitting on '-', '_', '.', and '/' and capitalizing each part.
+// The result contains only letters and digits so it stays within
+// ^[a-zA-Z0-9._-]+$.
+func pascalIdent(s string) string {
+	var b strings.Builder
+	start := true
+	for _, r := range s {
+		if r == '-' || r == '_' || r == '.' || r == '/' {
+			start = true
+			continue
+		}
+		if !unicode.IsLetter(r) && !unicode.IsDigit(r) {
+			start = true
+			continue
+		}
+		if start {
+			b.WriteRune(unicode.ToUpper(r))
+			start = false
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
 }
 
 func unique(in []string) []string {

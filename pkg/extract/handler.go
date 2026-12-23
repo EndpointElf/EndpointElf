@@ -5,6 +5,7 @@ import (
 	"go/token"
 	"go/types"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -13,6 +14,7 @@ import (
 
 const maxHandlerDepth = 8
 const maxQueryHelperDepth = 4
+const maxBodyHelperDepth = 4
 
 type handlerInfo struct {
 	params        []Param
@@ -20,6 +22,13 @@ type handlerInfo struct {
 	responses     []Response
 	methods       []string
 	unknownStatus bool
+	// finalStatus is the inspector's active WriteHeader code after walking
+	// this helper. mergeChild copies it onto the caller so a later body write
+	// attaches to the helper's status (WriteHeader(404) then caller Encode).
+	finalStatus int
+	// finalStatuses holds finalStatus alternatives when branches committed
+	// different final statuses.
+	finalStatuses []int
 	// fallOpen is true when a Gin handler or followed helper/closure can
 	// finish without writing a response (Gin then replies 200). Abort-only
 	// functions leave this false so they do not pick up an implicit 200.
@@ -41,6 +50,14 @@ type resolvedHandler struct {
 	body *ast.BlockStmt
 	fn   ast.Node
 	name string
+	// subst is the call-site instantiation of a generic helper (T → Status).
+	subst *typeSubst
+	// inheritedStatus is the caller's active WriteHeader code, used when the
+	// helper writes a body without calling WriteHeader itself.
+	inheritedStatus int
+	// inheritedStatuses holds the committed codes when control-flow branches
+	// committed different final statuses before the call (e.g. 400 vs 409).
+	inheritedStatuses []int
 }
 
 func (p *Program) inspectHandler(pkg *packages.Package, expr ast.Expr, schemas map[string]*Schema) handlerInfo {
@@ -72,9 +89,7 @@ func (p *Program) inspectHandlerRawFilterIn(pkg *packages.Package, expr ast.Expr
 	for _, h := range p.resolveHandler(pkg, expr, 0) {
 		got := p.inspectResolvedIn(h, schemas, visited, 0, filterMethod, incoming)
 		info.params = mergeParams(info.params, got.params)
-		if info.body == nil {
-			info.body = got.body
-		}
+		info.body = mergeRequestBody(info.body, got.body)
 		info.responses = mergeResponses(info.responses, got.responses, schemas)
 		info.methods = sortMethods(append(info.methods, got.methods...))
 		if got.unknownStatus {
@@ -229,16 +244,40 @@ func (p *Program) inspectResolvedBoundIn(h resolvedHandler, schemas map[string]*
 	defer p.popStatusBinds()
 
 	in := p.newInspector(h, schemas, visited, depth, filterMethod)
+	in.subst = h.subst
+	if len(h.inheritedStatuses) > 0 {
+		in.sawWrite = true
+		in.statusChoices = cloneInts(h.inheritedStatuses)
+		for _, code := range h.inheritedStatuses {
+			in.responses = mergeResponses(in.responses, []Response{{
+				Status:      code,
+				Description: statusText(code),
+			}}, schemas)
+		}
+	} else if h.inheritedStatus > 0 && !isInformationalStatus(h.inheritedStatus) {
+		in.sawWrite = true
+		in.activeStatus = h.inheritedStatus
+	} else if h.inheritedStatus < 0 {
+		// Caller already committed WriteHeader with an unresolved code
+		// (ErrorResponseStatus(w, status, err) then encodeError). Seed
+		// sawWrite so encodeError does not invent 200; that 200 would
+		// mergeBody-steal a later success JsonResponse body. Same-function
+		// WriteHeader(code)+Encode still attaches to 200 (see attachBody).
+		in.sawWrite = true
+	}
 	in.applyArgBindings(bind)
 	in.statusBinds = binds
 	in.seedIncomingRequest(h.fn)
 	in.restoreMethodKnow(incoming)
 	in.walkBlock(h.body)
+	in.finalizeRawBody()
 	info.params = in.params
 	info.body = in.reqBody
 	info.responses = in.responses
 	info.methods = sortMethods(in.methods)
 	info.unknownStatus = in.unknownStatus
+	info.finalStatus = in.activeStatus
+	info.finalStatuses = cloneInts(in.statusChoices)
 	in.finishOpen()
 	info.fallOpen = in.fallOpen
 	info.alwaysWrites = in.wroteDefinite && !in.fallOpen
@@ -264,6 +303,9 @@ func methodKnowKey(k methodKnow) string {
 // nested walks. Keying on depth would re-enter the same helper at every depth.
 func inspectVisitKey(h resolvedHandler, bind *argBindings, incoming methodKnow, filterMethod string) string {
 	key := h.pkg.PkgPath + ":" + h.name + ":" + strconv.Itoa(int(h.body.Pos()))
+	// Generic instantiation and inherited WriteHeader status change the
+	// inspection result, so they are part of the cache key (PR #76).
+	key += inspectKeySuffix(h)
 	key += "\x00f:" + filterMethod + "\x00m:" + methodKnowKey(incoming)
 	if bind == nil {
 		return key
@@ -326,6 +368,11 @@ func (p *Program) newInspector(h resolvedHandler, schemas map[string]*Schema, vi
 		pathVars:        map[types.Object]bool{},
 		methodSnapshots: map[types.Object]methodKnow{},
 		queryVisited:    map[string]bool{},
+		bodyReaderVars:  map[types.Object]bool{},
+		bodyBytesVars:   map[types.Object]bool{},
+		paramTypes:      map[types.Object]types.Type{},
+		bodyInProgress:  map[string]bool{},
+		bodyHelperCache: map[string]bodyHelperResult{},
 		argTypes:        map[types.Object]types.Type{},
 		argInts:         map[types.Object]int{},
 		argStrs:         map[types.Object]string{},
@@ -478,6 +525,13 @@ type inspector struct {
 	responses []Response
 	methods   []string
 	sawWrite  bool
+	// activeStatus is the WriteHeader code on the current control-flow path.
+	// 0 means no status has been committed (implicit 200 on the next body write).
+	activeStatus int
+	// statusChoices holds the committed final statuses when branches that
+	// continue here committed different codes (activeStatus is then 0).
+	statusChoices []int
+	subst         *typeSubst
 	// mustWrite is true when every continuing path so far has written a status.
 	mustWrite bool
 
@@ -496,6 +550,24 @@ type inspector struct {
 	ctorDepth       int
 	queryStringArgs map[types.Object]string
 
+	bodyReaderVars    map[types.Object]bool
+	bodyBytesVars     map[types.Object]bool
+	paramTypes        map[types.Object]types.Type
+	bodyInProgress    map[string]bool
+	bodyHelperCache   map[string]bodyHelperResult
+	bodyDepth         int
+	helperReturnKinds map[token.Pos][]bodyKind
+	// bodyHelperFn is the function a body-helper child is inspecting, used to
+	// resolve named results of bare returns. bodyReturnKinds records the body
+	// kind of each result at each ReturnStmt.
+	bodyHelperFn    ast.Node
+	bodyReturnKinds []bodyKind
+
+	bodyJSONValid  bool
+	bodyJSONParser bool
+	bodyRawReader  bool
+	bodyRawParser  bool
+	bodyDecoded    bool
 	// argTypes/argInts/argStrs/argBindKinds map callee parameters to
 	// concrete values from the call site, so helpers like
 	// bind(ctx, &req) and successOrAbort(ctx, 404, err) resolve the
@@ -602,14 +674,21 @@ func (in *inspector) walkStmt(stmt ast.Stmt) {
 		for _, r := range s.Results {
 			in.walkExpr(r)
 		}
+		in.recordBodyReturn(s)
 		if in.ginRelated && in.open {
 			in.fallOpen = true
 		}
 		in.returned = true
 		in.open = false
-		if in.filterMethod != "" {
-			in.unreachable = true
-		}
+		// Always mark the rest of this block unreachable, including when
+		// filterMethod is empty. jsonResponse's error branch is
+		// WriteHeader(400); return encodeError(...) with no else. If return
+		// did not set unreachable, walkIfStmt would treat the then-branch as
+		// falling through (bodyUnreach=false, sawWrite=true) and the success
+		// w.Write(data) would never emit 200 (body attaches to 400, or 200 is
+		// skipped). Nested switch/select/type-switch restore unreachable after
+		// the construct, so statements after those still run.
+		in.unreachable = true
 	case *ast.IfStmt:
 		in.walkIfStmt(s)
 	case *ast.BlockStmt:
@@ -651,6 +730,11 @@ type breakTarget struct {
 	kind   breakTargetKind
 	labels []string
 	exited bool
+	// breakState joins the committed-status state over reachable breaks
+	// exiting this target; breakSaw is whether any of them had written.
+	breakSet   bool
+	breakState statusState
+	breakSaw   bool
 }
 
 func (in *inspector) walkLabeledStmt(s *ast.LabeledStmt) {
@@ -686,21 +770,21 @@ func (in *inspector) pushBreakTarget(kind breakTargetKind) {
 	in.pendingLabels = nil
 }
 
-func (in *inspector) popBreakTarget() bool {
+func (in *inspector) popBreakTarget() breakTarget {
 	n := len(in.breakTargets)
 	if n == 0 {
-		return false
+		return breakTarget{}
 	}
 	t := in.breakTargets[n-1]
 	in.breakTargets = in.breakTargets[:n-1]
-	return t.exited
+	return t
 }
 
 // noteBreak records a reachable break. An unlabeled break exits the
 // innermost for/range/switch/type-switch/select. A labeled break exits
 // the target carrying that label.
 func (in *inspector) noteBreak(label string) {
-	if in.filterMethod == "" || in.unreachable {
+	if in.unreachable {
 		return
 	}
 	n := len(in.breakTargets)
@@ -710,6 +794,7 @@ func (in *inspector) noteBreak(label string) {
 	if label == "" {
 		if in.breakTargets[n-1].isBreakable() {
 			in.breakTargets[n-1].exited = true
+			in.recordBreakState(n - 1)
 		}
 		return
 	}
@@ -720,10 +805,24 @@ func (in *inspector) noteBreak(label string) {
 		for _, l := range in.breakTargets[i].labels {
 			if l == label {
 				in.breakTargets[i].exited = true
+				in.recordBreakState(i)
 				return
 			}
 		}
 	}
+}
+
+func (in *inspector) recordBreakState(i int) {
+	t := &in.breakTargets[i]
+	st := in.statusState()
+	if !t.breakSet {
+		t.breakSet = true
+		t.breakState = st
+		t.breakSaw = in.sawWrite
+		return
+	}
+	t.breakState = joinStatusStates(t.breakState, st)
+	t.breakSaw = t.breakSaw || in.sawWrite
 }
 
 func (t breakTarget) isBreakable() bool {
@@ -752,6 +851,7 @@ func (in *inspector) walkDeclStmt(s *ast.DeclStmt) {
 			in.walkExpr(v)
 		}
 		in.recordQueryValueSpec(vs)
+		in.recordBodyValueSpec(vs)
 	}
 }
 
@@ -784,6 +884,8 @@ func (in *inspector) walkIfStmt(s *ast.IfStmt) {
 	argBefore := in.snapshotArgs()
 	unreachBefore := in.unreachable
 	sawBefore := in.sawWrite
+	statusBefore := in.activeStatus
+	choicesBefore := in.statusChoices
 	mustBefore := in.mustWrite
 	openBefore := in.open
 	retBefore := in.returned
@@ -793,11 +895,16 @@ func (in *inspector) walkIfStmt(s *ast.IfStmt) {
 	bodyArgs := in.snapshotArgs()
 	bodyUnreach := in.unreachable
 	bodySaw := in.sawWrite
+	bodyStatus := in.activeStatus
+	bodyChoices := in.statusChoices
 	bodyMust := in.mustWrite
 	bodyOpen := in.open
 	bodyRet := in.returned
 	in.unreachable = unreachBefore
 	in.sawWrite = sawBefore
+	in.activeStatus = statusBefore
+	in.statusChoices = choicesBefore
+	in.statusChoices = choicesBefore
 	in.mustWrite = mustBefore
 	in.open = openBefore
 	in.returned = retBefore
@@ -809,6 +916,8 @@ func (in *inspector) walkIfStmt(s *ast.IfStmt) {
 	}
 	elseUnreach := in.unreachable
 	elseSaw := in.sawWrite
+	elseStatus := in.activeStatus
+	elseChoices := in.statusChoices
 	elseMust := in.mustWrite
 	elseOpen := in.open
 	elseRet := in.returned
@@ -819,9 +928,17 @@ func (in *inspector) walkIfStmt(s *ast.IfStmt) {
 		if bodyUnreach {
 			// Then returned; later statements are the implicit else path.
 			in.sawWrite = sawBefore
+			in.activeStatus = statusBefore
+			in.statusChoices = choicesBefore
 			in.mustWrite = mustBefore
 		} else {
 			in.sawWrite = bodySaw
+			// Continuation joins "then wrote a status" with "then not taken".
+			// Keep a definite active status only when both sides agree.
+			in.setStatusState(joinStatusStates(
+				statusState{status: bodyStatus, choices: bodyChoices},
+				statusState{status: statusBefore, choices: choicesBefore},
+			))
 			in.mustWrite = bodyMust && mustBefore
 		}
 		in.open = (bodyOpen && !bodyRet) || openBefore
@@ -829,6 +946,19 @@ func (in *inspector) walkIfStmt(s *ast.IfStmt) {
 		in.restoreArgs(joinArgs(bodyArgs, argBefore))
 	} else {
 		in.sawWrite = (bodySaw && !bodyUnreach) || elseSaw
+		switch {
+		case bodyUnreach:
+			in.setStatusState(statusState{status: elseStatus, choices: elseChoices})
+		case elseUnreach:
+			in.setStatusState(statusState{status: bodyStatus, choices: bodyChoices})
+		default:
+			// Differing committed codes (400 vs 409) are kept as choices so a
+			// later body write attaches to each instead of inventing a 200.
+			in.setStatusState(joinStatusStates(
+				statusState{status: bodyStatus, choices: bodyChoices},
+				statusState{status: elseStatus, choices: elseChoices},
+			))
+		}
 		thenCont := !bodyUnreach
 		elseCont := !elseUnreach
 		switch {
@@ -862,7 +992,7 @@ func (in *inspector) walkSwitchStmt(s *ast.SwitchStmt) {
 	}
 	in.walkExpr(s.Tag)
 	in.pushBreakTarget(breakKindSwitch)
-	defer in.popBreakTarget()
+	defer func() { in.popBreakTarget() }()
 	methodSwitch := in.isMethodSwitch(s)
 	if in.filterMethod != "" && methodSwitch {
 		if _, ok := in.switchTagMethod(s); ok {
@@ -882,6 +1012,8 @@ func (in *inspector) walkSwitchStmt(s *ast.SwitchStmt) {
 	argBefore := in.snapshotArgs()
 	unreachBefore := in.unreachable
 	sawBefore := in.sawWrite
+	statusBefore := in.activeStatus
+	choicesBefore := in.statusChoices
 	mustBefore := in.mustWrite
 	openBefore := in.open
 	retBefore := in.returned
@@ -895,6 +1027,7 @@ func (in *inspector) walkSwitchStmt(s *ast.SwitchStmt) {
 	allUnreach := true
 	hasCase := false
 	hasDefault := false
+	join := statusJoin{sawBefore: sawBefore, statusBefore: statusBefore, choicesBefore: choicesBefore, hasDefault: false}
 	mustAcc := true
 	if s.Body != nil {
 		for _, stmt := range s.Body.List {
@@ -905,12 +1038,15 @@ func (in *inspector) walkSwitchStmt(s *ast.SwitchStmt) {
 			if cc.List == nil {
 				defaultBody = cc.Body
 				hasDefault = true
+				join.hasDefault = true
 			}
 			in.restoreTrack(snap)
 			in.restoreMethodKnow(methodBefore)
 			in.restoreArgs(argBefore)
 			in.unreachable = unreachBefore
 			in.sawWrite = sawBefore
+			in.activeStatus = statusBefore
+			in.statusChoices = choicesBefore
 			in.mustWrite = mustBefore
 			in.open = openBefore
 			in.returned = retBefore
@@ -927,6 +1063,7 @@ func (in *inspector) walkSwitchStmt(s *ast.SwitchStmt) {
 			for _, b := range cc.Body {
 				in.walkStmt(b)
 			}
+			join.record(in.unreachable, in.sawWrite, in.statusState())
 			if accValid {
 				acc = joinTrack(acc, in.snapshotTrack())
 				methodAcc = joinMethodKnow(methodAcc, in.snapshotMethodKnow())
@@ -989,6 +1126,9 @@ func (in *inspector) walkSwitchStmt(s *ast.SwitchStmt) {
 		in.open = openBefore
 		in.returned = retBefore
 	}
+	// A return inside a case does not make statements after the switch
+	// unreachable (other cases / implicit default still run), except when
+	// method-filtering an exhaustive switch whose every case returned.
 	if in.filterMethod != "" && (hasCase || hasDefault) {
 		if hasDefault {
 			in.unreachable = unreachBefore || allUnreach
@@ -998,9 +1138,58 @@ func (in *inspector) walkSwitchStmt(s *ast.SwitchStmt) {
 	} else {
 		in.unreachable = unreachBefore
 	}
+	join.apply(in)
 	if in.filterMethod == "" && methodSwitch && defaultBody != nil && in.branchDocumentsDefaultGET(defaultBody) {
 		in.methods = append(in.methods, http.MethodGet)
 	}
+}
+
+// statusJoin combines WriteHeader state from switch/select cases for the
+// statements that run after the construct (same idea as if-without-else).
+type statusJoin struct {
+	sawBefore     bool
+	statusBefore  int
+	choicesBefore []int
+	hasDefault    bool
+	fallSet       bool
+	fallSaw       bool
+	fall          statusState
+}
+
+func (j *statusJoin) record(unreach, saw bool, st statusState) {
+	if unreach {
+		return
+	}
+	if !j.fallSet {
+		j.fallSaw = saw
+		j.fall = st
+		j.fallSet = true
+		return
+	}
+	j.fallSaw = j.fallSaw || saw
+	j.fall = joinStatusStates(j.fall, st)
+}
+
+func (j statusJoin) apply(in *inspector) {
+	before := statusState{status: j.statusBefore, choices: j.choicesBefore}
+	if !j.hasDefault {
+		if !j.fallSet {
+			// Every case returned; continuation is the implicit default.
+			in.sawWrite = j.sawBefore
+			in.setStatusState(before)
+			return
+		}
+		in.sawWrite = j.fallSaw || j.sawBefore
+		in.setStatusState(joinStatusStates(j.fall, before))
+		return
+	}
+	if !j.fallSet {
+		in.sawWrite = j.sawBefore
+		in.setStatusState(before)
+		return
+	}
+	in.sawWrite = j.fallSaw
+	in.setStatusState(j.fall)
 }
 
 func (in *inspector) walkMethodSwitchFiltered(s *ast.SwitchStmt) {
@@ -1088,6 +1277,8 @@ func (in *inspector) walkTaglessSwitchFiltered(s *ast.SwitchStmt) {
 	argBefore := in.snapshotArgs()
 	unreachBefore := in.unreachable
 	sawBefore := in.sawWrite
+	statusBefore := in.activeStatus
+	choicesBefore := in.statusChoices
 	mustBefore := in.mustWrite
 	openBefore := in.open
 	retBefore := in.returned
@@ -1110,6 +1301,8 @@ func (in *inspector) walkTaglessSwitchFiltered(s *ast.SwitchStmt) {
 		in.restoreArgs(argBefore)
 		in.unreachable = unreachBefore
 		in.sawWrite = sawBefore
+		in.activeStatus = statusBefore
+		in.statusChoices = choicesBefore
 		in.mustWrite = mustBefore
 		in.open = openBefore
 		in.returned = retBefore
@@ -1166,6 +1359,8 @@ func (in *inspector) walkTaglessSwitchFiltered(s *ast.SwitchStmt) {
 			in.restoreArgs(argBefore)
 			in.unreachable = unreachBefore
 			in.sawWrite = sawBefore
+			in.activeStatus = statusBefore
+			in.statusChoices = choicesBefore
 			in.mustWrite = mustBefore
 			in.open = openBefore
 			in.returned = retBefore
@@ -1300,12 +1495,14 @@ func (in *inspector) walkSelectStmt(s *ast.SelectStmt) {
 		return
 	}
 	in.pushBreakTarget(breakKindSelect)
-	defer in.popBreakTarget()
+	defer func() { in.popBreakTarget() }()
 	snap := in.snapshotTrack()
 	methodBefore := in.snapshotMethodKnow()
 	argBefore := in.snapshotArgs()
 	unreachBefore := in.unreachable
 	sawBefore := in.sawWrite
+	statusBefore := in.activeStatus
+	choicesBefore := in.statusChoices
 	mustBefore := in.mustWrite
 	openBefore := in.open
 	retBefore := in.returned
@@ -1319,6 +1516,9 @@ func (in *inspector) walkSelectStmt(s *ast.SelectStmt) {
 	allUnreach := true
 	hasDefault := false
 	hasCase := false
+	// A select (with or without default) always runs exactly one clause, so
+	// the pre-select status is not an implicit join arm.
+	join := statusJoin{sawBefore: sawBefore, statusBefore: statusBefore, choicesBefore: choicesBefore, hasDefault: true}
 	mustAcc := true
 	for _, stmt := range s.Body.List {
 		cc, ok := stmt.(*ast.CommClause)
@@ -1327,12 +1527,15 @@ func (in *inspector) walkSelectStmt(s *ast.SelectStmt) {
 		}
 		if cc.Comm == nil {
 			hasDefault = true
+			join.hasDefault = true
 		}
 		in.restoreTrack(snap)
 		in.restoreMethodKnow(methodBefore)
 		in.restoreArgs(argBefore)
 		in.unreachable = unreachBefore
 		in.sawWrite = sawBefore
+		in.activeStatus = statusBefore
+		in.statusChoices = choicesBefore
 		in.mustWrite = mustBefore
 		in.open = openBefore
 		in.returned = retBefore
@@ -1342,6 +1545,7 @@ func (in *inspector) walkSelectStmt(s *ast.SelectStmt) {
 		for _, b := range cc.Body {
 			in.walkStmt(b)
 		}
+		join.record(in.unreachable, in.sawWrite, in.statusState())
 		if accValid {
 			acc = joinTrack(acc, in.snapshotTrack())
 			methodAcc = joinMethodKnow(methodAcc, in.snapshotMethodKnow())
@@ -1412,6 +1616,7 @@ func (in *inspector) walkSelectStmt(s *ast.SelectStmt) {
 	} else {
 		in.unreachable = unreachBefore
 	}
+	join.apply(in)
 }
 
 func (in *inspector) walkTypeSwitchStmt(s *ast.TypeSwitchStmt) {
@@ -1428,12 +1633,14 @@ func (in *inspector) walkTypeSwitchStmt(s *ast.TypeSwitchStmt) {
 		return
 	}
 	in.pushBreakTarget(breakKindSwitch)
-	defer in.popBreakTarget()
+	defer func() { in.popBreakTarget() }()
 	snap := in.snapshotTrack()
 	methodBefore := in.snapshotMethodKnow()
 	argBefore := in.snapshotArgs()
 	unreachBefore := in.unreachable
 	sawBefore := in.sawWrite
+	statusBefore := in.activeStatus
+	choicesBefore := in.statusChoices
 	mustBefore := in.mustWrite
 	openBefore := in.open
 	retBefore := in.returned
@@ -1447,6 +1654,7 @@ func (in *inspector) walkTypeSwitchStmt(s *ast.TypeSwitchStmt) {
 	allUnreach := true
 	hasDefault := false
 	hasCase := false
+	join := statusJoin{sawBefore: sawBefore, statusBefore: statusBefore, choicesBefore: choicesBefore}
 	mustAcc := true
 	for _, stmt := range s.Body.List {
 		cc, ok := stmt.(*ast.CaseClause)
@@ -1455,18 +1663,22 @@ func (in *inspector) walkTypeSwitchStmt(s *ast.TypeSwitchStmt) {
 		}
 		if cc.List == nil {
 			hasDefault = true
+			join.hasDefault = true
 		}
 		in.restoreTrack(snap)
 		in.restoreMethodKnow(methodBefore)
 		in.restoreArgs(argBefore)
 		in.unreachable = unreachBefore
 		in.sawWrite = sawBefore
+		in.activeStatus = statusBefore
+		in.statusChoices = choicesBefore
 		in.mustWrite = mustBefore
 		in.open = openBefore
 		in.returned = retBefore
 		for _, b := range cc.Body {
 			in.walkStmt(b)
 		}
+		join.record(in.unreachable, in.sawWrite, in.statusState())
 		if accValid {
 			acc = joinTrack(acc, in.snapshotTrack())
 			methodAcc = joinMethodKnow(methodAcc, in.snapshotMethodKnow())
@@ -1537,6 +1749,7 @@ func (in *inspector) walkTypeSwitchStmt(s *ast.TypeSwitchStmt) {
 	} else {
 		in.unreachable = unreachBefore
 	}
+	join.apply(in)
 }
 
 func (in *inspector) walkRangeStmt(s *ast.RangeStmt) {
@@ -1555,12 +1768,14 @@ func (in *inspector) walkRangeStmt(s *ast.RangeStmt) {
 	methodBefore := in.snapshotMethodKnow()
 	argBefore := in.snapshotArgs()
 	sawBefore := in.sawWrite
+	statusBefore := in.activeStatus
+	choicesBefore := in.statusChoices
 	mustBefore := in.mustWrite
 	openBefore := in.open
 	retBefore := in.returned
 	in.pushBreakTarget(breakKindLoop)
 	in.walkBlock(s.Body)
-	in.popBreakTarget()
+	rangeBreak := in.popBreakTarget()
 	body := in.snapshotTrack()
 	bodyMethod := in.snapshotMethodKnow()
 	bodyArgs := in.snapshotArgs()
@@ -1571,8 +1786,21 @@ func (in *inspector) walkRangeStmt(s *ast.RangeStmt) {
 	in.restoreArgs(joinArgs(bodyArgs, argBefore))
 	in.open = (bodyOpen && !bodyRet) || (openBefore && !retBefore)
 	in.returned = retBefore
+	bodyUnreach := in.unreachable
 	in.unreachable = unreachBefore
+	bodyState := in.statusState()
 	in.sawWrite = sawBefore || in.sawWrite
+	before := statusState{status: statusBefore, choices: choicesBefore}
+	// Paths leaving a range: zero iterations (pre-loop status), normal
+	// completion of the body, and breaks out of the loop.
+	states := []statusState{before}
+	if !bodyUnreach {
+		states = append(states, bodyState)
+	}
+	if rangeBreak.breakSet {
+		states = append(states, rangeBreak.breakState)
+	}
+	in.setStatusState(joinStatusStates(states...))
 	in.mustWrite = mustBefore
 }
 
@@ -1591,6 +1819,8 @@ func (in *inspector) walkForStmt(s *ast.ForStmt) {
 	methodBefore := in.snapshotMethodKnow()
 	argBefore := in.snapshotArgs()
 	sawBefore := in.sawWrite
+	statusBefore := in.activeStatus
+	choicesBefore := in.statusChoices
 	mustBefore := in.mustWrite
 	openBefore := in.open
 	retBefore := in.returned
@@ -1599,7 +1829,8 @@ func (in *inspector) walkForStmt(s *ast.ForStmt) {
 	if s.Post != nil && !in.unreachable {
 		in.walkStmt(s.Post)
 	}
-	exited := in.popBreakTarget()
+	loopBreak := in.popBreakTarget()
+	exited := loopBreak.exited
 	bodyUnreach := in.unreachable
 	body := in.snapshotTrack()
 	bodyMethod := in.snapshotMethodKnow()
@@ -1613,16 +1844,37 @@ func (in *inspector) walkForStmt(s *ast.ForStmt) {
 		in.open = (bodyOpen && !bodyRet) || (openBefore && !retBefore)
 		in.returned = retBefore
 		in.unreachable = unreachBefore
+		bodyState := in.statusState()
 		in.sawWrite = sawBefore || in.sawWrite
+		before := statusState{status: statusBefore, choices: choicesBefore}
+		// Paths leaving a conditional loop: zero iterations (pre-loop
+		// status), the condition failing after the body, and breaks.
+		states := []statusState{before}
+		if !bodyUnreach {
+			states = append(states, bodyState)
+		}
+		if loopBreak.breakSet {
+			states = append(states, loopBreak.breakState)
+		}
+		in.setStatusState(joinStatusStates(states...))
 		in.mustWrite = mustBefore
 		return
+	}
+	if loopBreak.breakSet {
+		// Only breaks leave a condition-less loop; the status after the loop
+		// is the status at those breaks, not at a return inside the body.
+		in.setStatusState(loopBreak.breakState)
+		if loopBreak.breakSaw {
+			in.sawWrite = true
+		}
 	}
 	if exited {
 		in.open = (bodyOpen && !bodyRet) || (openBefore && !retBefore)
 		in.returned = retBefore
 		in.restoreArgs(joinArgs(bodyArgs, argBefore))
 	}
-	if !bodyUnreach || (in.filterMethod != "" && exited) {
+	// A reachable break continues after the loop even when the body falls through via return.
+	if !bodyUnreach || exited {
 		in.unreachable = unreachBefore
 	}
 }
@@ -1645,11 +1897,12 @@ func (in *inspector) walkExpr(expr ast.Expr) {
 			litBind = &argBindings{statusBinds: in.statusBinds}
 		}
 		child := in.p.inspectResolvedBoundIn(resolvedHandler{
-			pkg:  in.pkg,
-			file: in.file,
-			body: e.Body,
-			fn:   e,
-			name: "funcLit",
+			pkg:   in.pkg,
+			file:  in.file,
+			body:  e.Body,
+			fn:    e,
+			name:  "funcLit",
+			subst: in.subst,
 		}, in.schemas, in.visited, in.depth+1, in.filterMethod, litBind, in.snapshotMethodKnow())
 		in.mergeChildKeep(child, false)
 	case *ast.ParenExpr:
@@ -1716,8 +1969,8 @@ func (in *inspector) mergeChildKeep(child handlerInfo, applyWrite bool) {
 	in.params = mergeParams(in.params, child.params)
 	if in.ginRelated {
 		in.setGinRequestBody(child.body)
-	} else if in.reqBody == nil {
-		in.reqBody = child.body
+	} else {
+		in.reqBody = mergeRequestBody(in.reqBody, child.body)
 	}
 	in.responses = mergeResponses(in.responses, child.responses, in.schemas)
 	in.methods = sortMethods(append(in.methods, child.methods...))
@@ -1733,6 +1986,20 @@ func (in *inspector) mergeChildKeep(child handlerInfo, applyWrite bool) {
 		}
 	} else if len(child.responses) > 0 {
 		in.sawWrite = true
+	}
+	// A followed helper (or callback) that ended with a committed status
+	// hands that status to the caller so a later body write attaches to it
+	// (WriteHeader(404) then caller Encode) (PR #76).
+	// Only propagate when the child definitely runs on this path; a stored
+	// callback (applyWrite=false) may never execute.
+	if applyWrite {
+		if len(child.finalStatuses) > 0 {
+			in.statusChoices = cloneInts(child.finalStatuses)
+			in.activeStatus = 0
+		} else if len(child.responses) > 0 && child.finalStatus > 0 && !isInformationalStatus(child.finalStatus) {
+			in.activeStatus = child.finalStatus
+			in.statusChoices = nil
+		}
 	}
 	if child.fallOpen {
 		in.ginRelated = true
@@ -1778,18 +2045,11 @@ func (in *inspector) handleCall(call *ast.CallExpr) {
 		codes := in.intValues(sc.Args[0])
 		unknown := in.intUnknownOf(sc.Args[0]) || len(codes) == 0
 		if len(codes) > 0 {
-			for _, code := range codes {
-				if code > 0 {
-					in.addResponse(code, nil)
-				}
-			}
+			in.addStatusCodes(codes, nil)
 			in.ginHTTPWrite()
 		}
 		if unknown {
-			in.unknownStatus = true
-			in.sawWrite = true
-			in.mustWrite = true
-			in.ginHTTPWrite()
+			in.noteUnresolvedStatusWrite()
 		}
 		return
 	}
@@ -1820,18 +2080,11 @@ func (in *inspector) handleCall(call *ast.CallExpr) {
 				Schema:      &Schema{Type: "string"},
 				Example:     nonempty(msg),
 			})
-			for _, code := range codes {
-				if code > 0 {
-					in.addResponse(code, body)
-				}
-			}
+			in.addStatusCodes(codes, body)
 			in.ginHTTPWrite()
 		}
 		if unknown {
-			in.unknownStatus = true
-			in.sawWrite = true
-			in.mustWrite = true
-			in.ginHTTPWrite()
+			in.noteUnresolvedStatusWrite()
 		}
 		return
 	}
@@ -1851,11 +2104,7 @@ func (in *inspector) handleCall(call *ast.CallExpr) {
 			if loc != "" {
 				in.addHeader("Location", loc)
 			}
-			for _, code := range codes {
-				if code > 0 {
-					in.addResponse(code, nil)
-				}
-			}
+			in.addStatusCodes(codes, nil)
 			in.ginHTTPWrite()
 		}
 		return
@@ -1888,10 +2137,19 @@ func (in *inspector) handleCall(call *ast.CallExpr) {
 		}
 	}
 
+	// json.Unmarshal / xml.Unmarshal of body-derived bytes.
+	if sc.Name == "Unmarshal" {
+		if body := in.bodyFromUnmarshal(call, sc); body != nil {
+			in.reqBody = mergeRequestBody(in.reqBody, body)
+			in.bodyDecoded = true
+		}
+	}
+
 	// json.NewDecoder(r.Body).Decode(&x)
 	if sc.Name == "Decode" && len(sc.Args) >= 1 {
 		if ct, sch := in.decodeSchema(call); ct != "" {
-			in.reqBody = &Body{ContentType: ct, Schema: sch, Required: true}
+			in.reqBody = mergeRequestBody(in.reqBody, &Body{ContentType: ct, Schema: sch, Required: true})
+			in.bodyDecoded = true
 		}
 		in.walkExpr(sc.Args[0])
 		return
@@ -2005,6 +2263,22 @@ func (in *inspector) handleCall(call *ast.CallExpr) {
 	// Recurse into callees that take a ResponseWriter.
 	in.inspectCallee(call, sc)
 	in.followQueryHelper(call, sc)
+	in.observeBodyUse(call, sc)
+	in.followBodyHelper(call, sc)
+}
+
+// substForTarget returns the substitution for inspecting h at call. An invoked
+// closure has no type parameters of its own but may capture values whose types
+// mention the enclosing generic helper's type parameters, so it keeps the
+// enclosing substitution.
+func (in *inspector) substForTarget(h resolvedHandler, call *ast.CallExpr) *typeSubst {
+	sub := in.p.substForCall(in.pkg, call, in.subst)
+	if sub == nil && !in.subst.empty() {
+		if _, ok := h.fn.(*ast.FuncLit); ok {
+			return in.subst
+		}
+	}
+	return sub
 }
 
 func (in *inspector) inspectCallee(call *ast.CallExpr, sc staticCall) {
@@ -2049,6 +2323,9 @@ func (in *inspector) inspectCallee(call *ast.CallExpr, sc staticCall) {
 		if shared {
 			sharedBefore = cloneStatusBinds(in.statusBinds)
 		}
+		h.subst = in.substForTarget(h, call)
+		h.inheritedStatus = in.inheritedWriteStatus()
+		h.inheritedStatuses = in.inheritedStatusChoices()
 		child := in.p.inspectResolvedBoundIn(h, in.schemas, in.visited, in.depth+1, in.filterMethod, bind, in.snapshotMethodKnow())
 		if shared {
 			in.dropArgIntsInvalidatedIn(sharedBefore)
@@ -2080,6 +2357,9 @@ func (in *inspector) inspectCallee(call *ast.CallExpr, sc staticCall) {
 			continue
 		}
 		seen[h.body.Pos()] = true
+		h.subst = in.substForTarget(h, call)
+		h.inheritedStatus = in.inheritedWriteStatus()
+		h.inheritedStatuses = in.inheritedStatusChoices()
 		child := in.p.inspectResolvedIn(h, in.schemas, in.visited, in.depth+1, in.filterMethod, in.snapshotMethodKnow())
 		in.mergeChild(child)
 		if in.filterMethod != "" {
@@ -2372,6 +2652,7 @@ func (in *inspector) recordAssign(stmt *ast.AssignStmt) {
 	in.recordGinContextAssign(stmt)
 	in.recordQueryAssign(stmt)
 	in.recordMethodMutation(stmt)
+	in.recordBodyAssign(stmt)
 	in.recordArgBindingAssign(stmt)
 }
 
@@ -2515,6 +2796,8 @@ type objTrack struct {
 	method      map[types.Object]bool
 	path        map[types.Object]bool
 	methodSnap  map[types.Object]methodKnow
+	bodyReader  map[types.Object]bool
+	bodyBytes   map[types.Object]bool
 	statusBinds map[types.Object]int
 }
 
@@ -2560,6 +2843,8 @@ func (in *inspector) snapshotTrack() objTrack {
 		method:      cloneObjBoolMap(in.methodVars),
 		path:        cloneObjBoolMap(in.pathVars),
 		methodSnap:  cloneMethodKnowMap(in.methodSnapshots),
+		bodyReader:  cloneObjBoolMap(in.bodyReaderVars),
+		bodyBytes:   cloneObjBoolMap(in.bodyBytesVars),
 		statusBinds: cloneStatusBinds(in.statusBinds),
 	}
 }
@@ -2780,6 +3065,8 @@ func (in *inspector) restoreTrack(t objTrack) {
 	in.methodVars = cloneObjBoolMap(t.method)
 	in.pathVars = cloneObjBoolMap(t.path)
 	in.methodSnapshots = cloneMethodKnowMap(t.methodSnap)
+	in.bodyReaderVars = cloneObjBoolMap(t.bodyReader)
+	in.bodyBytesVars = cloneObjBoolMap(t.bodyBytes)
 	in.restoreStatusBinds(t.statusBinds)
 }
 
@@ -2791,6 +3078,8 @@ func unionTrack(a, b objTrack) objTrack {
 		method:      unionObjBoolMap(a.method, b.method),
 		path:        unionObjBoolMap(a.path, b.path),
 		methodSnap:  joinMethodKnowMap(a.methodSnap, b.methodSnap),
+		bodyReader:  unionObjBoolMap(a.bodyReader, b.bodyReader),
+		bodyBytes:   unionObjBoolMap(a.bodyBytes, b.bodyBytes),
 		statusBinds: joinStatusBinds(a.statusBinds, b.statusBinds),
 	}
 }
@@ -2803,6 +3092,8 @@ func joinTrack(a, b objTrack) objTrack {
 		method:      intersectObjBoolMap(a.method, b.method),
 		path:        intersectObjBoolMap(a.path, b.path),
 		methodSnap:  joinMethodKnowMap(a.methodSnap, b.methodSnap),
+		bodyReader:  unionObjBoolMap(a.bodyReader, b.bodyReader),
+		bodyBytes:   unionObjBoolMap(a.bodyBytes, b.bodyBytes),
 		statusBinds: joinStatusBinds(a.statusBinds, b.statusBinds),
 	}
 }
@@ -2969,7 +3260,7 @@ func (in *inspector) bodyFromEncode(call *ast.CallExpr, sc staticCall) *Body {
 	tag := tagForContentType(ct)
 	return in.finishBody(&Body{
 		ContentType: in.preferredContentType(ct),
-		Schema:      in.p.schemaOf(in.p.typeOf(in.pkg, call.Args[0]), in.schemas),
+		Schema:      in.schemaOfType(in.p.typeOf(in.pkg, call.Args[0])),
 		Example:     in.p.exampleFromExprTag(in.pkg, arg, tag),
 	})
 }
@@ -3015,7 +3306,7 @@ func (in *inspector) bodyFromMarshal(call *ast.CallExpr, sc staticCall) *Body {
 	arg := call.Args[0]
 	return in.finishBody(&Body{
 		ContentType: ct,
-		Schema:      in.p.schemaOf(in.p.typeOf(in.pkg, arg), in.schemas),
+		Schema:      in.schemaOfType(in.p.typeOf(in.pkg, arg)),
 		Example:     in.p.exampleFromExprTag(in.pkg, in.resolveValue(arg), tagForContentType(ct)),
 	})
 }
@@ -3060,11 +3351,10 @@ func (in *inspector) decodeSchema(call *ast.CallExpr) (contentType string, schem
 	if contentType == "" || len(call.Args) == 0 {
 		return contentType, nil
 	}
-	t := in.p.typeOf(in.pkg, call.Args[0])
-	if ptr, ok := t.(*types.Pointer); ok {
-		t = ptr.Elem()
+	if len(inner.Args) < 1 || !in.isBodyReaderExpr(inner.Args[0]) {
+		return "", nil
 	}
-	return contentType, in.p.schemaOf(t, in.schemas)
+	return contentType, in.schemaOfBodyTarget(call.Args[0], codecTag(contentType))
 }
 
 func (in *inspector) bodyFromWriteArg(arg ast.Expr) *Body {
@@ -3159,8 +3449,100 @@ func (in *inspector) addHeader(key, value string) {
 }
 
 func (in *inspector) addResponse(code int, body *Body) {
+	if isInformationalStatus(code) {
+		// Informational responses do not commit the final status.
+		in.recordResponse(code, body)
+		return
+	}
+	if in.finalStatusCommitted() {
+		// net/http ignores a superfluous WriteHeader after the final status
+		// was committed; keep the first committed status. The occurrence is
+		// still recorded, but a body passed here belongs to the committed status.
+		in.sawWrite = true
+		in.recordResponse(code, nil)
+		if body != nil {
+			in.attachBody(body)
+		}
+		return
+	}
+	in.sawWrite = true
+	in.activeStatus = code
+	in.statusChoices = nil
+	in.mustWrite = true
+	in.recordResponse(code, body)
+}
+
+// addStatusCodes records the status codes of one WriteHeader-like call. Several
+// codes are alternatives of that single call (a status argument with several
+// possible values), not successive writes, so they are all recorded. When the
+// path already committed a final status, net/http ignores the call; a body is
+// then attached to the committed status.
+func (in *inspector) addStatusCodes(codes []int, body *Body) {
+	if in.finalStatusCommitted() {
+		for _, code := range codes {
+			if code > 0 {
+				in.recordResponse(code, nil)
+			}
+		}
+		if body != nil {
+			in.sawWrite = true
+			in.attachBody(body)
+		}
+		return
+	}
+	var finals []int
+	for _, code := range codes {
+		if code <= 0 {
+			continue
+		}
+		in.recordResponse(code, body)
+		if !isInformationalStatus(code) && !containsInt(finals, code) {
+			finals = append(finals, code)
+		}
+	}
+	if len(finals) == 0 {
+		return
+	}
 	in.sawWrite = true
 	in.mustWrite = true
+	if len(finals) == 1 {
+		in.activeStatus = finals[0]
+		in.statusChoices = nil
+		return
+	}
+	sort.Ints(finals)
+	in.activeStatus = 0
+	in.statusChoices = finals
+}
+
+// finalStatusCommitted reports whether this path already committed a final
+// status (including an unresolved one or differing branch statuses).
+func (in *inspector) finalStatusCommitted() bool {
+	if len(in.statusChoices) > 0 {
+		return true
+	}
+	if in.activeStatus == statusUnknownCommitted {
+		return true
+	}
+	return in.activeStatus > 0 && !isInformationalStatus(in.activeStatus)
+}
+
+// noteUnresolvedStatusWrite records a WriteHeader/http.Error whose code cannot
+// be resolved. net/http keeps the first committed final status, so a later
+// unresolved call must not replace activeStatus or statusChoices; attachBody
+// would then put the body on the wrong response. When nothing is committed yet,
+// the unknown sentinel still applies (same-function Encode attaches to 200).
+func (in *inspector) noteUnresolvedStatusWrite() {
+	in.unknownStatus = true
+	in.sawWrite = true
+	in.mustWrite = true
+	in.ginHTTPWrite()
+	if !in.finalStatusCommitted() {
+		in.activeStatus = statusUnknownCommitted
+	}
+}
+
+func (in *inspector) recordResponse(code int, body *Body) {
 	if body != nil && body.ContentType != "" {
 		body.ContentType = normalizeContentType(body.ContentType)
 	}
@@ -3194,15 +3576,89 @@ func (in *inspector) attachBody(body *Body) {
 	if body == nil {
 		return
 	}
+	if len(in.statusChoices) > 0 {
+		// Branches committed different final statuses; the body is written
+		// under whichever of them the request committed.
+		for _, code := range in.statusChoices {
+			found := false
+			for i := range in.responses {
+				if in.responses[i].Status == code {
+					in.responses[i].Body = mergeBody(in.responses[i].Body, body, in.schemas)
+					found = true
+					break
+				}
+			}
+			if !found {
+				in.recordResponse(code, body)
+			}
+		}
+		in.sawWrite = true
+		return
+	}
 	if len(in.responses) == 0 {
-		in.addResponse(http.StatusOK, body)
+		if in.activeStatus > 0 && !isInformationalStatus(in.activeStatus) {
+			in.recordResponse(in.activeStatus, body)
+			return
+		}
+		if in.sawWrite && in.activeStatus == 0 {
+			// Inherited unknown WriteHeader from the caller (inspectResolved
+			// seeded sawWrite without a concrete code). Inventing 200 here
+			// would let encodeError after ErrorResponseStatus(w, status, err)
+			// steal a later success 200 via mergeBody.
+			return
+		}
+		// No status yet, or unknown WriteHeader in this same function
+		// (activeStatus == statusUnknownCommitted): attach to implicit 200
+		// like master (writeStatusResponse(w, code, Status)).
+		in.sawWrite = true
+		in.mustWrite = true
+		if in.activeStatus != statusUnknownCommitted {
+			in.activeStatus = http.StatusOK
+		}
+		in.recordResponse(http.StatusOK, body)
 		return
 	}
 	idx := len(in.responses) - 1
-	for i := len(in.responses) - 1; i >= 0; i-- {
-		if in.responses[i].Status >= 200 && in.responses[i].Status < 300 {
-			idx = i
-			break
+	if in.activeStatus > 0 && !isInformationalStatus(in.activeStatus) {
+		found := false
+		for i := len(in.responses) - 1; i >= 0; i-- {
+			if in.responses[i].Status == in.activeStatus {
+				idx = i
+				found = true
+				break
+			}
+		}
+		if !found {
+			// The committed status was recorded elsewhere (e.g. inherited from
+			// the caller); attach the body to it rather than to a superfluous
+			// later WriteHeader occurrence.
+			in.recordResponse(in.activeStatus, body)
+			return
+		}
+	} else {
+		for i := len(in.responses) - 1; i >= 0; i-- {
+			if in.responses[i].Status >= 200 && in.responses[i].Status < 300 {
+				idx = i
+				break
+			}
+		}
+	}
+	if !(in.responses[idx].Status >= 200 && in.responses[idx].Status < 300) && !(in.activeStatus > 0 && !isInformationalStatus(in.activeStatus) && in.responses[idx].Status == in.activeStatus) {
+		onlyInfo := true
+		for _, r := range in.responses {
+			if !isInformationalStatus(r.Status) {
+				onlyInfo = false
+				break
+			}
+		}
+		if onlyInfo {
+			in.sawWrite = true
+			in.mustWrite = true
+			if in.activeStatus != statusUnknownCommitted {
+				in.activeStatus = http.StatusOK
+			}
+			in.recordResponse(http.StatusOK, body)
+			return
 		}
 	}
 	in.responses[idx].Body = mergeBody(in.responses[idx].Body, body, in.schemas)
@@ -3954,6 +4410,9 @@ func (in *inspector) isQueryValues(expr ast.Expr) bool {
 
 func (in *inspector) isTrackedRequest(expr ast.Expr) bool {
 	expr = unparen(expr)
+	if call, ok := expr.(*ast.CallExpr); ok {
+		return in.isRequestWithContext(call)
+	}
 	ident, ok := expr.(*ast.Ident)
 	if !ok {
 		return false
@@ -3964,6 +4423,27 @@ func (in *inspector) isTrackedRequest(expr ast.Expr) bool {
 		}
 	}
 	return ident.Name == in.rName
+}
+
+// isRequestWithContext reports whether call is (*net/http.Request).WithContext
+// on a tracked request. WithContext returns a shallow copy of the request that
+// shares its Body, so r.WithContext(ctx) still refers to the request.
+func (in *inspector) isRequestWithContext(call *ast.CallExpr) bool {
+	sel, ok := unparen(call.Fun).(*ast.SelectorExpr)
+	if !ok || sel.Sel.Name != "WithContext" || len(call.Args) != 1 {
+		return false
+	}
+	if in.pkg != nil && in.pkg.TypesInfo != nil {
+		obj, ok := in.pkg.TypesInfo.ObjectOf(sel.Sel).(*types.Func)
+		if !ok || obj.Pkg() == nil || obj.Pkg().Path() != pkgNetHTTP {
+			return false
+		}
+		sig, ok := obj.Type().(*types.Signature)
+		if !ok || sig.Recv() == nil {
+			return false
+		}
+	}
+	return in.isTrackedRequest(sel.X)
 }
 
 func (in *inspector) isTrackedURL(expr ast.Expr) bool {
@@ -4121,6 +4601,11 @@ func (in *inspector) newQueryChild(h resolvedHandler) *inspector {
 		pathVars:        map[types.Object]bool{},
 		methodSnapshots: map[types.Object]methodKnow{},
 		queryVisited:    in.queryVisited,
+		bodyReaderVars:  map[types.Object]bool{},
+		bodyBytesVars:   map[types.Object]bool{},
+		paramTypes:      map[types.Object]types.Type{},
+		bodyInProgress:  map[string]bool{},
+		bodyHelperCache: map[string]bodyHelperResult{},
 		queryStringArgs: map[types.Object]string{},
 	}
 }
@@ -4793,6 +5278,20 @@ func (p *Program) resolveHandler(pkg *packages.Package, expr ast.Expr, depth int
 		return p.resolveSelectorHandler(pkg, e, depth)
 	case *ast.CallExpr:
 		return p.resolveCallHandler(pkg, e, depth)
+	case *ast.IndexExpr, *ast.IndexListExpr:
+		base := unwrapGenericInstantiation(pkg, e)
+		if base == ast.Expr(e) {
+			return nil
+		}
+		hs := p.resolveHandler(pkg, base, depth)
+		if sub := substForInstantiation(pkg, e); sub != nil {
+			for i := range hs {
+				if hs[i].subst == nil {
+					hs[i].subst = sub
+				}
+			}
+		}
+		return hs
 	case *ast.UnaryExpr:
 		return p.resolveHandler(pkg, e.X, depth+1)
 	case *ast.ParenExpr:
@@ -5000,7 +5499,8 @@ func (p *Program) findFuncDecl(fn *types.Func) (*packages.Package, *ast.FuncDecl
 				if !ok {
 					continue
 				}
-				if obj := pkg.TypesInfo.Defs[fd.Name]; obj == fn {
+				origin := fn.Origin()
+				if obj := pkg.TypesInfo.Defs[fd.Name]; obj == fn || (origin != nil && obj == origin) {
 					return pkg, fd
 				}
 				if fn.Pos().IsValid() && fd.Name.Pos() == fn.Pos() {

@@ -459,6 +459,19 @@ func bodyRef(body *extract.Body) *openapi3.RequestBodyRef {
 	}
 	content := openapi3.NewContent()
 	content[ct] = mediaType(body)
+	for _, alt := range body.Alternates {
+		if alt == nil {
+			continue
+		}
+		altCT := alt.ContentType
+		if altCT == "" {
+			altCT = "application/json"
+		}
+		if _, exists := content[altCT]; exists {
+			continue
+		}
+		content[altCT] = mediaType(alt)
+	}
 	return &openapi3.RequestBodyRef{
 		Value: &openapi3.RequestBody{
 			Required: body.Required,

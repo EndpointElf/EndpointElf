@@ -267,16 +267,17 @@ func (p *Program) resolveCall(pkg *packages.Package, call *ast.CallExpr) staticC
 		return staticCall{}
 	}
 	sc := staticCall{Args: call.Args, Call: call}
+	fun := unwrapGenericInstantiation(pkg, call.Fun)
 
 	// Prefer type information.
 	if pkg.TypesInfo != nil {
 		var obj types.Object
-		switch fun := call.Fun.(type) {
+		switch f := fun.(type) {
 		case *ast.SelectorExpr:
-			sc.RecvExpr = fun.X
-			obj = pkg.TypesInfo.ObjectOf(fun.Sel)
+			sc.RecvExpr = f.X
+			obj = pkg.TypesInfo.ObjectOf(f.Sel)
 		case *ast.Ident:
-			obj = pkg.TypesInfo.ObjectOf(fun)
+			obj = pkg.TypesInfo.ObjectOf(f)
 		}
 		if fn, ok := obj.(*types.Func); ok {
 			sc.Name = fn.Name()
@@ -291,12 +292,12 @@ func (p *Program) resolveCall(pkg *packages.Package, call *ast.CallExpr) staticC
 	}
 
 	// Name-based fallback.
-	switch fun := call.Fun.(type) {
+	switch f := fun.(type) {
 	case *ast.SelectorExpr:
-		sc.RecvExpr = fun.X
-		sc.Name = fun.Sel.Name
-		if ident, ok := fun.X.(*ast.Ident); ok {
-			if t := p.typeOf(pkg, fun.X); t != nil && typeName(t) != "" {
+		sc.RecvExpr = f.X
+		sc.Name = f.Sel.Name
+		if ident, ok := f.X.(*ast.Ident); ok {
+			if t := p.typeOf(pkg, f.X); t != nil && typeName(t) != "" {
 				// Prefer a resolved non-package receiver over a package-name
 				// fallback (e.g. a local variable named gin).
 				sc.PkgPath = typePkgPath(t)
@@ -323,10 +324,10 @@ func (p *Program) resolveCall(pkg *packages.Package, call *ast.CallExpr) staticC
 				// Best-effort: treat selector of a local ident as a method.
 				sc.Recv = ident.Name
 			}
-		} else if t := p.typeOf(pkg, fun.X); t != nil {
+		} else if t := p.typeOf(pkg, f.X); t != nil {
 			sc.PkgPath = typePkgPath(t)
 			sc.Recv = typeName(t)
-		} else if inner, ok := fun.X.(*ast.CallExpr); ok {
+		} else if inner, ok := f.X.(*ast.CallExpr); ok {
 			// Chained call: infer from the inner call when possible.
 			innerSC := p.resolveCall(pkg, inner)
 			sc.PkgPath = innerSC.PkgPath
@@ -335,7 +336,7 @@ func (p *Program) resolveCall(pkg *packages.Package, call *ast.CallExpr) staticC
 			}
 		}
 	case *ast.Ident:
-		sc.Name = fun.Name
+		sc.Name = f.Name
 	}
 	return sc
 }
