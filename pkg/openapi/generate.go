@@ -74,6 +74,7 @@ func FromSpecWithOptions(spec *extract.Spec, maxOperations int) GenerateResult {
 			addRoute(doc, route)
 		}
 	}
+	ensureUniqueOperationIDs(doc)
 	return GenerateResult{
 		Document:           doc,
 		TotalOperations:    total,

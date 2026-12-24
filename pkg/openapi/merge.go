@@ -32,10 +32,10 @@ func MergePreserving(base, generated *openapi3.T) *openapi3.T {
 		if base == nil {
 			return emptyDocument()
 		}
-		return base
+		return uniqueDocument(base)
 	}
 	if base == nil {
-		return generated
+		return uniqueDocument(generated)
 	}
 
 	generated = cloneOpenAPIDoc(generated)
@@ -107,6 +107,7 @@ func MergePreserving(base, generated *openapi3.T) *openapi3.T {
 	if reconcileComponentRequiredWithExamples(&out, base) {
 		rebindLocalComponentRefs(&out)
 	}
+	ensureUniqueOperationIDs(&out)
 	return &out
 }
 
