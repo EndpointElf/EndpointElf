@@ -2,6 +2,7 @@ package extract
 
 import (
 	"go/ast"
+	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -378,4 +379,82 @@ func h(http.ResponseWriter, *http.Request) {}
 	}
 	joined := strings.Join(spec.Warnings, "\n")
 	require.Contains(t, joined, "could not resolve route path")
+}
+
+func TestPR77_RegexToGorillaPaths_UnanchoredStartIsPartial(t *testing.T) {
+	t.Parallel()
+	paths, ok, partial := regexToGorillaPathsDetail(`/foo$`, "re")
+	require.True(t, ok)
+	require.True(t, partial)
+	require.Equal(t, []string{"/foo"}, paths)
+	require.Equal(t, "regex not anchored at start", regexPartialWarn(`/foo$`))
+
+	ntfy, ntfyOK, ntfyPartial := regexToGorillaPathsDetail(`/v1/account/reservation/([-_A-Za-z0-9]+)$`, "apiAccountReservationSingleRegex")
+	require.True(t, ntfyOK)
+	require.True(t, ntfyPartial)
+	require.NotEmpty(t, ntfy)
+
+	anchored, aOK, aPartial := regexToGorillaPathsDetail(`^/foo$`, "re")
+	require.True(t, aOK)
+	require.False(t, aPartial)
+	require.Equal(t, []string{"/foo"}, anchored)
+}
+
+func TestPR77_RegexToGorillaPaths_WordBoundaryRejected(t *testing.T) {
+	t.Parallel()
+	_, ok := regexToGorillaPaths(`^/foo\b`, "re")
+	require.False(t, ok)
+	_, ok = regexToGorillaPaths(`^/foo\B$`, "re")
+	require.False(t, ok)
+}
+
+func TestPR77_RegexToGorillaPaths_FoldCaseQuantifiedRejected(t *testing.T) {
+	t.Parallel()
+	_, ok := regexToGorillaPaths(`^/x/(?i:abc)+$`, "re")
+	require.False(t, ok)
+	_, ok = regexToGorillaPaths(`^/x/(?i:[a-z])+$`, "re")
+	require.False(t, ok)
+}
+
+func TestPR77_GorillaTemplateMatchesPath_UnicodeEscape(t *testing.T) {
+	t.Parallel()
+	paths, ok := regexToGorillaPaths(`^/x/[éê]+$`, "re")
+	require.True(t, ok)
+	require.Len(t, paths, 1)
+	matches, known := gorillaTemplateMatchesPath(paths[0], "/x/é")
+	require.True(t, known)
+	require.True(t, matches)
+}
+
+func TestPR77_IntersectPathEq_CompileFailureKeepsLiteral(t *testing.T) {
+	t.Parallel()
+	kept, warn, ok, unconverted := intersectPathEq(
+		condAlt{pathEq: "/x/{id:*}", fromRegex: true},
+		condAlt{pathEq: "/x/foo"},
+	)
+	require.True(t, ok)
+	require.False(t, unconverted)
+	require.Equal(t, "/x/foo", kept)
+	require.Empty(t, warn)
+}
+
+func TestPR77_MethodsFromAlts_FoldsNeqExclusions(t *testing.T) {
+	t.Parallel()
+	got := methodsFromAlts([]condAlt{{neq: []string{http.MethodPost}}})
+	require.NotContains(t, got, http.MethodPost)
+	require.Contains(t, got, http.MethodGet)
+	require.Empty(t, methodsFromAlts([]condAlt{{}}))
+}
+
+func TestPR77_CondAnd_EmptyStaysEmpty(t *testing.T) {
+	t.Parallel()
+	in := &inspector{}
+	empty := []condAlt{}
+	ghost := []condAlt{{pathEq: "/ghost"}}
+	require.Empty(t, in.condAnd(empty, ghost, nil))
+	require.Empty(t, in.condAnd(ghost, empty, nil))
+	unconstrained := []condAlt{{}}
+	andUnconstrained := in.condAnd(ghost, unconstrained, nil)
+	require.Len(t, andUnconstrained, 1)
+	require.Equal(t, "/ghost", andUnconstrained[0].pathEq)
 }

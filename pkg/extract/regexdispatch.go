@@ -51,7 +51,7 @@ func (in *inspector) pathMatchString(expr ast.Expr) regexMatchResult {
 	case approx:
 		res.warn = "unresolved regex operand replaced with .+"
 	case partial:
-		res.warn = "skipped regex alternative"
+		res.warn = regexPartialWarn(pattern)
 	}
 	return res
 }

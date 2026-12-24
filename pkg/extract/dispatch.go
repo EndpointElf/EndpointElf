@@ -1375,25 +1375,28 @@ func pathDispatchArms(s *ast.IfStmt, pathAlts []condAlt, extraMethods, inherited
 		extra = mergeMethodLists(extra, inherited)
 	}
 	hasExtra := len(extra) > 0 && !isImpossibleMethods(extra)
+	seenExtra := map[string]bool{}
 	for _, alt := range pathAlts {
 		path := dispatchPath(alt)
 		if path == "" {
 			continue
 		}
 		pathMethods := mergeMethodLists(alt.methods, inherited)
-		if isImpossibleMethods(pathMethods) {
-			continue
-		}
-		if hasExtra {
+		if hasExtra && !seenExtra[path] {
 			// Method-only disjuncts are a separate arm so their methods are
 			// combined after default-method resolution. Do not carry this
-			// path disjunct's exclusions onto that union.
+			// path disjunct's exclusions onto that union. Keep this arm even
+			// when the path-specific methods are impossible.
+			seenExtra[path] = true
 			arms = append(arms, dispatchArm{
 				path:    path,
 				methods: extra,
 				stmts:   s.Body.List,
 				pos:     s.Pos(),
 			})
+		}
+		if isImpossibleMethods(pathMethods) {
+			continue
 		}
 		arms = append(arms, dispatchArm{
 			path:    path,
@@ -1751,10 +1754,10 @@ func (in *inspector) pathHasPrefix(expr ast.Expr) (string, bool) {
 
 func (in *inspector) condAnd(a, b []condAlt, expr ast.Expr) []condAlt {
 	if len(a) == 0 {
-		return b
+		return a
 	}
 	if len(b) == 0 {
-		return a
+		return b
 	}
 	out := make([]condAlt, 0, len(a)*len(b))
 	for _, x := range a {
@@ -1828,12 +1831,20 @@ func intersectPathEq(a, b condAlt) (kept string, warn string, ok bool, unconvert
 	case aTmpl && bTmpl:
 		return "", "could not represent regex conjunction", false, true
 	case aTmpl && !bTmpl:
-		if gorillaTemplateMatchesPath(a.pathEq, b.pathEq) {
+		matches, known := gorillaTemplateMatchesPath(a.pathEq, b.pathEq)
+		if !known {
+			return b.pathEq, "", true, false
+		}
+		if matches {
 			return b.pathEq, "", true, false
 		}
 		return "", "unsatisfiable path and regex conjunction", false, false
 	case !aTmpl && bTmpl:
-		if gorillaTemplateMatchesPath(b.pathEq, a.pathEq) {
+		matches, known := gorillaTemplateMatchesPath(b.pathEq, a.pathEq)
+		if !known {
+			return a.pathEq, "", true, false
+		}
+		if matches {
 			return a.pathEq, "", true, false
 		}
 		return "", "unsatisfiable path and regex conjunction", false, false
@@ -1846,9 +1857,9 @@ func isPathTemplate(path string) bool {
 	return strings.Contains(path, "{")
 }
 
-func gorillaTemplateMatchesPath(tmpl, lit string) bool {
+func gorillaTemplateMatchesPath(tmpl, lit string) (matches, known bool) {
 	if tmpl == "" || lit == "" {
-		return false
+		return false, true
 	}
 	var b strings.Builder
 	b.WriteByte('^')
@@ -1857,7 +1868,7 @@ func gorillaTemplateMatchesPath(tmpl, lit string) bool {
 		if tmpl[i] == '{' {
 			end := scanParamEnd(tmpl, i)
 			if end < 0 {
-				return false
+				return false, true
 			}
 			_, pat := splitWildcardRaw(tmpl[i+1 : end])
 			if pat == "" {
@@ -1876,11 +1887,56 @@ func gorillaTemplateMatchesPath(tmpl, lit string) bool {
 		i++
 	}
 	b.WriteByte('$')
-	re, err := regexp.Compile(b.String())
+	re, err := regexp.Compile(ecmaUnicodeEscapesToGo(b.String()))
 	if err != nil {
+		return false, false
+	}
+	return re.MatchString(lit), true
+}
+
+// ecmaUnicodeEscapesToGo rewrites ECMAScript \uXXXX escapes to Go \x{XXXX}.
+// A backslash that is itself escaped is left unchanged.
+func ecmaUnicodeEscapesToGo(s string) string {
+	if !strings.Contains(s, `\u`) {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s) + 8)
+	for i := 0; i < len(s); {
+		if s[i] != '\\' {
+			b.WriteByte(s[i])
+			i++
+			continue
+		}
+		if i+1 < len(s) && s[i+1] == '\\' {
+			b.WriteString(`\\`)
+			i += 2
+			continue
+		}
+		if i+5 < len(s) && s[i+1] == 'u' && isHex4(s[i+2:i+6]) {
+			b.WriteString(`\x{`)
+			b.WriteString(s[i+2 : i+6])
+			b.WriteByte('}')
+			i += 6
+			continue
+		}
+		b.WriteByte(s[i])
+		i++
+	}
+	return b.String()
+}
+
+func isHex4(s string) bool {
+	if len(s) != 4 {
 		return false
 	}
-	return re.MatchString(lit)
+	for i := 0; i < 4; i++ {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
+			return false
+		}
+	}
+	return true
 }
 
 func regexMultiPath(alts []condAlt) bool {
@@ -1978,19 +2034,41 @@ func methodsFromAlts(alts []condAlt) []string {
 	if len(alts) == 0 {
 		return nil
 	}
-	var methods []string
-	sawPossible := false
-	for _, a := range alts {
-		if isImpossibleMethods(a.methods) {
-			continue
-		}
-		sawPossible = true
-		methods = append(methods, a.methods...)
+	methods, neq := followConstraintsFromAlts(alts)
+	if isImpossibleMethods(methods) {
+		return methods
 	}
-	if !sawPossible {
-		return impossibleMethodSet()
+	if len(neq) > 0 {
+		base := methods
+		if len(base) == 0 {
+			base = append([]string(nil), standardHTTPMethods...)
+		}
+		out := subtractMethods(base, neq)
+		if len(out) == 0 {
+			return impossibleMethodSet()
+		}
+		return out
+	}
+	if len(methods) == 0 || isFullStandardMethodSet(methods) {
+		return nil
 	}
 	return sortMethods(methods)
+}
+
+func isFullStandardMethodSet(methods []string) bool {
+	if len(methods) != len(standardHTTPMethods) {
+		return false
+	}
+	seen := map[string]bool{}
+	for _, m := range methods {
+		seen[m] = true
+	}
+	for _, m := range standardHTTPMethods {
+		if !seen[m] {
+			return false
+		}
+	}
+	return true
 }
 
 func singlePathNeq(alts []condAlt) (string, bool) {

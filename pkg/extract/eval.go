@@ -221,6 +221,14 @@ func (p *Program) evalSprintf(pkg *packages.Package, call *ast.CallExpr, env map
 	}
 	args := make([]any, 0, len(call.Args)-1)
 	for _, a := range call.Args[1:] {
+		if isUnsignedIntExpr(pkg, a) {
+			u, ok := p.evalUint64(pkg, a, env, visiting, depth+1)
+			if !ok {
+				return "", false
+			}
+			args = append(args, u)
+			continue
+		}
 		if tv, ok := pkg.TypesInfo.Types[a]; ok && tv.Value != nil {
 			if v := constantGoValue(tv.Value); v != nil {
 				args = append(args, v)

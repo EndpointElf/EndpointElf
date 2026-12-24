@@ -419,3 +419,244 @@ func handle(w http.ResponseWriter, r *http.Request) {
 	require.NotContains(t, got, "GET /items/{id}")
 	require.NotContains(t, got, "POST /items/{id}")
 }
+
+func TestPR77_DispatchInheritedNeqExcludesNestedRegex(t *testing.T) {
+	spec := extractStdlibSrc(t, `package main
+import (
+	"net/http"
+	"regexp"
+)
+
+var re = regexp.MustCompile(`+"`"+`^/items/[0-9]+$`+"`"+`)
+
+func main() { http.HandleFunc("/", handle) }
+func handle(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		if r.Method == http.MethodPost && re.MatchString(r.URL.Path) {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+	}
+	http.NotFound(w, r)
+}
+`)
+	got := indexRoutes(spec)
+	require.NotContains(t, got, "POST /items/{id}")
+}
+
+func TestPR77_DispatchInheritedNeqExcludesNestedLiteral(t *testing.T) {
+	spec := extractStdlibSrc(t, `package main
+import "net/http"
+
+func main() { http.HandleFunc("/", handle) }
+func handle(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		if r.Method == http.MethodPost && r.URL.Path == "/lit" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+	}
+	http.NotFound(w, r)
+}
+`)
+	got := indexRoutes(spec)
+	require.NotContains(t, got, "POST /lit")
+}
+
+func TestPR77_DispatchInheritedMethodsAfterCombiningAltsRegex(t *testing.T) {
+	spec := extractStdlibSrc(t, `package main
+import (
+	"net/http"
+	"regexp"
+)
+
+var re = regexp.MustCompile(`+"`"+`^/items/[0-9]+$`+"`"+`)
+
+func main() { http.HandleFunc("/", handle) }
+func handle(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		if r.Method == http.MethodGet || (r.Method == http.MethodPost && re.MatchString(r.URL.Path)) {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+	}
+	http.NotFound(w, r)
+}
+`)
+	got := indexRoutes(spec)
+	require.Contains(t, got, "GET /items/{id}")
+	require.True(t, hasStatus(got["GET /items/{id}"], http.StatusOK))
+	require.NotContains(t, got, "POST /items/{id}")
+}
+
+func TestPR77_DispatchUnsatisfiableAndDoesNotRevivePath(t *testing.T) {
+	spec := extractStdlibSrc(t, `package main
+import (
+	"net/http"
+	"regexp"
+)
+
+var numRe = regexp.MustCompile(`+"`"+`^/users/[0-9]+$`+"`"+`)
+
+func main() { http.HandleFunc("/", handle) }
+func handle(w http.ResponseWriter, r *http.Request) {
+	if (r.URL.Path == "/users/me" && numRe.MatchString(r.URL.Path)) && r.URL.Path == "/ghost" {
+		w.WriteHeader(http.StatusAccepted)
+		return
+	}
+	http.NotFound(w, r)
+}
+`)
+	got := indexRoutes(spec)
+	require.NotContains(t, got, "GET /ghost")
+	require.False(t, hasStatus(got["GET /ghost"], http.StatusAccepted))
+}
+
+func TestPR77_DispatchUnrecognizedConjunctStillEmits(t *testing.T) {
+	spec := extractStdlibSrc(t, `package main
+import (
+	"net/http"
+	"regexp"
+)
+
+var fileRegex = regexp.MustCompile(`+"`"+`^/file/([0-9]+)$`+"`"+`)
+
+type Server struct{ attachment bool }
+
+func main() {
+	s := &Server{attachment: true}
+	http.HandleFunc("/", s.handle)
+}
+func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
+	if fileRegex.MatchString(r.URL.Path) && s.attachment {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	http.NotFound(w, r)
+}
+`)
+	got := indexRoutes(spec)
+	require.Contains(t, got, "GET /file/{id}")
+	require.True(t, hasStatus(got["GET /file/{id}"], http.StatusOK))
+}
+
+func TestPR77_DispatchUnanchoredRegexWarnsButEmits(t *testing.T) {
+	spec := extractStdlibSrc(t, `package main
+import (
+	"net/http"
+	"regexp"
+)
+
+var re = regexp.MustCompile(`+"`"+`/v1/account/reservation/([-_A-Za-z0-9]+)$`+"`"+`)
+
+func main() { http.HandleFunc("/", handle) }
+func handle(w http.ResponseWriter, r *http.Request) {
+	if re.MatchString(r.URL.Path) {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	http.NotFound(w, r)
+}
+`)
+	got := indexRoutes(spec)
+	require.Contains(t, got, "GET /v1/account/reservation/{topic}")
+	require.True(t, hasStatus(got["GET /v1/account/reservation/{topic}"], http.StatusNoContent))
+	joined := strings.Join(spec.Warnings, "\n")
+	require.Contains(t, joined, "regex not anchored at start")
+}
+
+func TestPR77_DispatchWordBoundaryRejected(t *testing.T) {
+	spec := extractStdlibSrc(t, `package main
+import (
+	"net/http"
+	"regexp"
+)
+
+var re = regexp.MustCompile(`+"`"+`^/foo\b`+"`"+`)
+
+func main() { http.HandleFunc("/", handle) }
+func handle(w http.ResponseWriter, r *http.Request) {
+	if re.MatchString(r.URL.Path) {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	http.NotFound(w, r)
+}
+`)
+	got := indexRoutes(spec)
+	require.NotContains(t, got, "GET /foo")
+	require.NotContains(t, got, "GET /foo/{path}")
+	joined := strings.Join(spec.Warnings, "\n")
+	require.Contains(t, joined, "could not convert regex MatchString dispatch")
+}
+
+func TestPR77_DispatchFoldCaseQuantifiedRejected(t *testing.T) {
+	spec := extractStdlibSrc(t, `package main
+import (
+	"net/http"
+	"regexp"
+)
+
+var re = regexp.MustCompile(`+"`"+`^/x/(?i:abc)+$`+"`"+`)
+
+func main() { http.HandleFunc("/", handle) }
+func handle(w http.ResponseWriter, r *http.Request) {
+	if re.MatchString(r.URL.Path) {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	http.NotFound(w, r)
+}
+`)
+	got := indexRoutes(spec)
+	for key := range got {
+		require.NotContains(t, key, "/x/{")
+		require.NotEqual(t, "GET /x/ABC", key)
+		require.NotEqual(t, "GET /x/abc", key)
+	}
+	joined := strings.Join(spec.Warnings, "\n")
+	require.Contains(t, joined, "could not convert regex MatchString dispatch")
+}
+
+func TestPR77_DispatchUnicodeClassLiteralConjunction(t *testing.T) {
+	spec := extractStdlibSrc(t, `package main
+import (
+	"net/http"
+	"regexp"
+)
+
+var accentRe = regexp.MustCompile(`+"`"+`^/x/[éê]+$`+"`"+`)
+
+func main() { http.HandleFunc("/", handle) }
+func handle(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/x/é" && accentRe.MatchString(r.URL.Path) {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	http.NotFound(w, r)
+}
+`)
+	got := indexRoutes(spec)
+	require.Contains(t, got, "GET /x/é")
+	require.True(t, hasStatus(got["GET /x/é"], http.StatusOK))
+}
+
+func TestPR77_DispatchSprintfUnsignedShift(t *testing.T) {
+	spec := extractStdlibSrc(t, `package main
+import (
+	"fmt"
+	"net/http"
+)
+
+func main() {
+	s := "x"
+	http.HandleFunc(fmt.Sprintf("/%d", uint64(len(s))<<63), h)
+	http.HandleFunc(fmt.Sprintf("/hi/%d", int(uint64(len(s))<<63)), h)
+}
+
+func h(http.ResponseWriter, *http.Request) {}
+`)
+	got := indexRoutes(spec)
+	require.Contains(t, got, "GET /9223372036854775808")
+	require.Contains(t, got, "GET /hi/-9223372036854775808")
+}

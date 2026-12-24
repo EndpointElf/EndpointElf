@@ -46,6 +46,7 @@ func regexToGorillaPathsDetail(pattern, varName string) (paths []string, ok bool
 	if err != nil {
 		return nil, false, false
 	}
+	unanchored := !regexpAnchoredAtStart(re)
 	toks, tokOK := tokenizeRegexp(re)
 	if !tokOK {
 		return nil, false, false
@@ -74,9 +75,55 @@ func regexToGorillaPathsDetail(pattern, varName string) (paths []string, ok bool
 		out = append(out, p)
 	}
 	if len(out) == 0 {
-		return nil, false, skipped
+		return nil, false, skipped || unanchored
 	}
-	return out, true, skipped
+	return out, true, skipped || unanchored
+}
+
+func regexPartialWarn(pattern string) string {
+	re, err := syntax.Parse(pattern, syntax.Perl)
+	if err != nil || regexpAnchoredAtStart(re) {
+		return "skipped regex alternative"
+	}
+	return "regex not anchored at start"
+}
+
+// regexpAnchoredAtStart reports whether every alternative of re is anchored
+// at the start of the string (^ or \A), walking through captures and
+// concatenations and requiring every branch of an alternation to be anchored.
+func regexpAnchoredAtStart(re *syntax.Regexp) bool {
+	if re == nil {
+		return false
+	}
+	switch re.Op { //nolint:exhaustive // only anchors, captures, concatenations and alternations can anchor the start
+	case syntax.OpBeginText, syntax.OpBeginLine:
+		return true
+	case syntax.OpCapture:
+		if len(re.Sub) == 0 {
+			return false
+		}
+		return regexpAnchoredAtStart(re.Sub[0])
+	case syntax.OpConcat:
+		for _, sub := range re.Sub {
+			if sub == nil || sub.Op == syntax.OpEmptyMatch {
+				continue
+			}
+			return regexpAnchoredAtStart(sub)
+		}
+		return false
+	case syntax.OpAlternate:
+		if len(re.Sub) == 0 {
+			return false
+		}
+		for _, sub := range re.Sub {
+			if !regexpAnchoredAtStart(sub) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
 }
 
 func tokenizeRegexp(re *syntax.Regexp) ([]reTok, bool) {
@@ -87,9 +134,10 @@ func tokenizeRegexp(re *syntax.Regexp) ([]reTok, bool) {
 	case syntax.OpNoMatch:
 		return nil, false
 	case syntax.OpEmptyMatch, syntax.OpBeginLine,
-		syntax.OpBeginText, syntax.OpWordBoundary,
-		syntax.OpNoWordBoundary:
+		syntax.OpBeginText:
 		return nil, true
+	case syntax.OpWordBoundary, syntax.OpNoWordBoundary:
+		return nil, false
 	case syntax.OpEndLine, syntax.OpEndText:
 		return []reTok{{kind: reTokEnd}}, true
 	case syntax.OpConcat:
@@ -158,6 +206,9 @@ func tokenizeRegexp(re *syntax.Regexp) ([]reTok, bool) {
 		if regexpHasSlash(re.Sub[0]) {
 			return nil, false
 		}
+		if regexpHasFoldCase(re.Sub[0]) {
+			return nil, false
+		}
 		pat, ok := ecmaPattern(re)
 		if !ok || pat == "" {
 			return nil, false
@@ -204,6 +255,21 @@ func regexpHasSlash(re *syntax.Regexp) bool {
 	}
 	for _, sub := range re.Sub {
 		if regexpHasSlash(sub) {
+			return true
+		}
+	}
+	return false
+}
+
+func regexpHasFoldCase(re *syntax.Regexp) bool {
+	if re == nil {
+		return false
+	}
+	if re.Op == syntax.OpLiteral || re.Op == syntax.OpCharClass {
+		return re.Flags&syntax.FoldCase != 0
+	}
+	for _, sub := range re.Sub {
+		if regexpHasFoldCase(sub) {
 			return true
 		}
 	}
@@ -730,8 +796,14 @@ func ecmaPattern(re *syntax.Regexp) (string, bool) {
 	}
 	switch re.Op {
 	case syntax.OpLiteral:
+		if re.Flags&syntax.FoldCase != 0 {
+			return "", false
+		}
 		return ecmaQuoteMeta(string(re.Rune)), true
 	case syntax.OpCharClass:
+		if re.Flags&syntax.FoldCase != 0 {
+			return "", false
+		}
 		return classToECMA(re.Rune)
 	case syntax.OpAnyCharNotNL, syntax.OpAnyChar:
 		return ".", true
