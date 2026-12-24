@@ -77,15 +77,21 @@ func regexToGorillaPathsDetail(pattern, varName string) (paths []string, ok bool
 	if len(out) == 0 {
 		return nil, false, skipped || unanchored
 	}
-	return out, true, skipped || unanchored
+	return out, true, skipped || unanchored || regexpHasEndLine(re)
 }
 
 func regexPartialWarn(pattern string) string {
 	re, err := syntax.Parse(pattern, syntax.Perl)
-	if err != nil || regexpAnchoredAtStart(re) {
+	if err != nil {
 		return "skipped regex alternative"
 	}
-	return "regex not anchored at start"
+	if !regexpAnchoredAtStart(re) {
+		return "regex not anchored at start"
+	}
+	if regexpHasEndLine(re) {
+		return "regex uses multiline end assertion"
+	}
+	return "skipped regex alternative"
 }
 
 // regexpAnchoredAtStart reports whether every alternative of re is anchored
@@ -126,15 +132,42 @@ func regexpAnchoredAtStart(re *syntax.Regexp) bool {
 	}
 }
 
+func regexpHasEndLine(re *syntax.Regexp) bool {
+	if re == nil {
+		return false
+	}
+	if re.Op == syntax.OpEndLine {
+		return true
+	}
+	for _, sub := range re.Sub {
+		if regexpHasEndLine(sub) {
+			return true
+		}
+	}
+	return false
+}
+
 func tokenizeRegexp(re *syntax.Regexp) ([]reTok, bool) {
+	return tokenizeRegexpAt(re, true)
+}
+
+func tokenizeRegexpAt(re *syntax.Regexp, atStart bool) ([]reTok, bool) {
 	if re == nil {
 		return nil, false
 	}
 	switch re.Op {
 	case syntax.OpNoMatch:
 		return nil, false
-	case syntax.OpEmptyMatch, syntax.OpBeginLine,
-		syntax.OpBeginText, syntax.OpEndLine:
+	case syntax.OpEmptyMatch:
+		return nil, true
+	case syntax.OpBeginText, syntax.OpBeginLine:
+		// Interior ^ would otherwise be dropped, publishing
+		// /foobar from ^/foo^bar$ or /y from ^/(x|^y)$.
+		if atStart {
+			return nil, true
+		}
+		return nil, false
+	case syntax.OpEndLine:
 		// OpEndLine is (?m)$: it also matches before a newline, so it
 		// must not become reTokEnd (which would publish an exact path).
 		return nil, true
@@ -144,10 +177,14 @@ func tokenizeRegexp(re *syntax.Regexp) ([]reTok, bool) {
 		return []reTok{{kind: reTokEnd}}, true
 	case syntax.OpConcat:
 		var out []reTok
+		at := atStart
 		for _, sub := range re.Sub {
-			toks, ok := tokenizeRegexp(sub)
+			toks, ok := tokenizeRegexpAt(sub, at)
 			if !ok {
 				return nil, false
+			}
+			if len(toks) > 0 {
+				at = false
 			}
 			out = append(out, toks...)
 		}
@@ -156,7 +193,7 @@ func tokenizeRegexp(re *syntax.Regexp) ([]reTok, bool) {
 		if len(re.Sub) == 0 {
 			return nil, true
 		}
-		return tokenizeRegexp(re.Sub[0])
+		return tokenizeRegexpAt(re.Sub[0], atStart)
 	case syntax.OpLiteral:
 		if re.Flags&syntax.FoldCase != 0 {
 			return nil, false
@@ -179,7 +216,7 @@ func tokenizeRegexp(re *syntax.Regexp) ([]reTok, bool) {
 	case syntax.OpAlternate:
 		alts := make([][]reTok, 0, len(re.Sub))
 		for _, sub := range re.Sub {
-			toks, ok := tokenizeRegexp(sub)
+			toks, ok := tokenizeRegexpAt(sub, atStart)
 			if !ok {
 				return nil, false
 			}
@@ -196,7 +233,7 @@ func tokenizeRegexp(re *syntax.Regexp) ([]reTok, bool) {
 		if len(re.Sub) == 0 {
 			return nil, true
 		}
-		inner, ok := tokenizeRegexp(re.Sub[0])
+		inner, ok := tokenizeRegexpAt(re.Sub[0], atStart)
 		if !ok {
 			return nil, false
 		}
@@ -516,7 +553,7 @@ func lastParamAtEnd(seg string) (start, end int, ok bool) {
 
 func coversTrailingPathSegments(pattern string) bool {
 	switch pattern {
-	case ".+", ".*":
+	case ".+", ".*", "(?:.)+", "(?:.)*":
 		return true
 	}
 	return false

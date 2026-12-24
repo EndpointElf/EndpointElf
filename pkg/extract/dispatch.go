@@ -160,6 +160,20 @@ func gorillaSegmentMatches(pattern, seg string) bool {
 	return re.MatchString(seg)
 }
 
+// gorillaSegmentMatchesKnown reports whether pattern matches the whole
+// segment. known is false when the pattern cannot be compiled, even after
+// rewriting ECMAScript \uXXXX escapes to Go syntax.
+func gorillaSegmentMatchesKnown(pattern, seg string) (matches, known bool) {
+	if pattern == "" {
+		return true, true
+	}
+	re, err := regexp.Compile(ecmaUnicodeEscapesToGo("^(?:" + pattern + ")$"))
+	if err != nil {
+		return false, false
+	}
+	return re.MatchString(seg), true
+}
+
 func prefixToOpenAPI(prefix string) string {
 	prefix = strings.TrimSpace(prefix)
 	if prefix == "" {
@@ -1920,6 +1934,14 @@ func specializeTemplateWithPrefix(tmpl, prefix string) (string, specPrefixStatus
 				if end+1 != len(tmpl) {
 					return "", specPrefixBroader
 				}
+				// Restricted slash-spanning patterns (a.+, a.b.*, …)
+				// cannot be specialised by prepending the remaining
+				// prefix: the leftover suffix may fail the original
+				// pattern, and the specialised template may advertise
+				// suffixes the original rejects.
+				if !coversTrailingPathSegments(pat) {
+					return "", specPrefixBroader
+				}
 				rest := prefix[pi:]
 				if rest == "" {
 					b.WriteString(tmpl[ti:])
@@ -1946,7 +1968,11 @@ func specializeTemplateWithPrefix(tmpl, prefix string) (string, specPrefixStatus
 			if pi >= len(prefix) {
 				return "", specPrefixBroader
 			}
-			if !gorillaSegmentMatches(pat, seg) {
+			matches, known := gorillaSegmentMatchesKnown(pat, seg)
+			if !known {
+				return "", specPrefixBroader
+			}
+			if !matches {
 				return "", specPrefixUnsat
 			}
 			b.WriteString(seg)
@@ -1974,7 +2000,8 @@ func paramMatchesAcrossSlashes(pat string) bool {
 	if pat == "" {
 		return false
 	}
-	return gorillaSegmentMatches(pat, "a/b")
+	matches, known := gorillaSegmentMatchesKnown(pat, "a/b")
+	return known && matches
 }
 
 func gorillaTemplateMatchesPath(tmpl, lit string) (matches, known bool) {
