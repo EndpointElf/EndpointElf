@@ -27,6 +27,16 @@ import (
 // mergeSchemaRef. Inputs are not mutated.
 //
 // Paths that exist only in base are kept. Generated paths are added or updated.
+//
+// Non-empty operationIds are then made unique. Operations whose operationId
+// is preserved from base keep that id over a colliding generated operation,
+// even when the generated operation sorts earlier by path. Two base
+// operations that share an id are resolved in path/method order among
+// themselves using the same Slash-then-numeric rules as
+// ensureUniqueOperationIDs. A generated trailing-slash operation renamed
+// because its id collided with a base-authored id first tries the unsuffixed
+// natural id when that id is free (GET /a/ reclaims getA after generated /a
+// was overridden), then numeric suffixes of the current id.
 func MergePreserving(base, generated *openapi3.T) *openapi3.T {
 	if generated == nil {
 		if base == nil {
@@ -107,8 +117,34 @@ func MergePreserving(base, generated *openapi3.T) *openapi3.T {
 	if reconcileComponentRequiredWithExamples(&out, base) {
 		rebindLocalComponentRefs(&out)
 	}
-	ensureUniqueOperationIDs(&out)
+	assignUniqueOperationIDs(&out, baseAuthoredOperations(base, &out))
 	return &out
+}
+
+// baseAuthoredOperations reports merged path+method pairs whose operationId
+// is preserved from base. A matching base path is found by templated shape
+// (findPathByTemplate) so template parameter names may differ after
+// canonicalization. The method is base-authored when that base operation
+// exists and has a non-empty OperationID: base-only paths, base-only
+// methods on shared paths, and merged operations where mergeOperation
+// copied base.OperationID.
+func baseAuthoredOperations(base, merged *openapi3.T) map[pathMethod]struct{} {
+	if base == nil || base.Paths == nil || merged == nil || merged.Paths == nil {
+		return nil
+	}
+	out := make(map[pathMethod]struct{})
+	for _, po := range collectPathOperations(merged) {
+		_, item := findPathByTemplate(base.Paths, po.path)
+		if item == nil {
+			continue
+		}
+		baseOp := item.GetOperation(po.method)
+		if baseOp == nil || baseOp.OperationID == "" {
+			continue
+		}
+		out[pathMethod{path: po.path, method: po.method}] = struct{}{}
+	}
+	return out
 }
 
 // droppedPathKeyRemaps records old path keys from base or generated that are
