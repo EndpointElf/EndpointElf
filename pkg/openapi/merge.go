@@ -40,9 +40,12 @@ import (
 // operation, even if the current id did not collide (GET /a/ reclaims
 // getA after generated /a was overridden to fetchA). An already-natural
 // id is left alone, so GET /a/slash/ keeps getASlash. A generated
-// trailing-slash operation renamed because its id collided with a
-// base-authored id uses the same natural-then-numeric rule. Base-authored
-// ids are never taken from another operation.
+// operation whose id came from an explicit route.Name is never reclaimed
+// to the method+path natural id (GET /a/ named getA2 stays getA2) but is
+// still renamed on collision. A generated trailing-slash operation
+// renamed because its id collided with a base-authored id uses the same
+// natural-then-numeric rule. Base-authored ids are never taken from
+// another operation.
 func MergePreserving(base, generated *openapi3.T) *openapi3.T {
 	if generated == nil {
 		if base == nil {
@@ -59,6 +62,7 @@ func MergePreserving(base, generated *openapi3.T) *openapi3.T {
 	ctx := &schemaMergeCtx{base: base.Components, gen: generated.Components}
 
 	out := *generated
+	copyExplicitNamedRouteIDs(generated, &out)
 	out.Info = mergeInfo(base.Info, generated.Info)
 	if len(base.Servers) > 0 {
 		out.Servers = base.Servers
@@ -81,6 +85,7 @@ func MergePreserving(base, generated *openapi3.T) *openapi3.T {
 			canonical := canonicalPathKey(&out, path)
 			if canonical != path {
 				genItem = rewritePathItemTemplateNames(genItem, path, canonical)
+				remapExplicitNamedRoutePath(&out, path, canonical)
 			}
 			var basePath string
 			var baseItem *openapi3.PathItem
