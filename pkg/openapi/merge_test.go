@@ -2000,6 +2000,125 @@ components:
 	assertLinkParamKeys(t, loaded.Components.Links["GetFileByOp"].Value.Parameters)
 }
 
+func TestMergePreserving_LinkParamsUseFinalOperationIDOwnership(t *testing.T) {
+	const baseYAML = `
+openapi: 3.0.3
+info:
+  title: links
+  version: 1.0.0
+paths:
+  /a:
+    get:
+      operationId: fetchA
+      responses:
+        '200':
+          description: ok
+          links:
+            byOp:
+              operationId: getASlash
+              parameters:
+                old: '$response.body#/id'
+                path.old: '$request.path.old'
+                query.old: '$request.query.old'
+            byRef:
+              operationRef: '#/paths/~1z~1{old}/get'
+              parameters:
+                old: '$response.body#/id'
+                path.old: '$request.path.old'
+  /z/{old}:
+    parameters:
+      - name: old
+        in: path
+        required: true
+        schema:
+          type: string
+    get:
+      operationId: getASlash
+      responses:
+        '200':
+          description: ok
+components:
+  links:
+    GetByOp:
+      operationId: getASlash
+      parameters:
+        old: '$response.body#/id'
+        path.old: '$request.path.old'
+        query.old: '$request.query.old'
+    GetByRef:
+      operationRef: '#/paths/~1z~1{old}/get'
+      parameters:
+        old: '$response.body#/id'
+        path.old: '$request.path.old'
+`
+	base, err := openapi3.NewLoader().LoadFromData([]byte(baseYAML))
+	require.NoError(t, err)
+	require.NoError(t, base.Validate(context.Background()))
+	baseLink := base.Paths.Value("/a").Get.Responses.Value("200").Value.Links["byOp"].Value
+	require.Contains(t, baseLink.Parameters, "path.old")
+
+	idParam := extract.Param{Name: "new", In: extract.InPath, Required: true, Schema: &extract.Schema{Type: "string"}}
+	generated := FromSpec(&extract.Spec{
+		Title:   "links",
+		Version: "1.0.0",
+		Routes: []extract.Route{
+			{Method: http.MethodGet, Path: "/a"},
+			{Method: http.MethodGet, Path: "/a/"},
+			{Method: http.MethodGet, Path: "/z/{new}", Params: []extract.Param{idParam}},
+		},
+	})
+	require.Equal(t, "getA", generated.Paths.Value("/a").Get.OperationID)
+	require.Equal(t, "getASlash", generated.Paths.Value("/a/").Get.OperationID)
+
+	merged := MergePreserving(base, generated)
+	ids := operationIDsByEndpoint(merged)
+	require.Equal(t, "fetchA", ids["GET /a"])
+	require.Equal(t, "getA", ids["GET /a/"])
+	require.Equal(t, "getASlash", ids["GET /z/{new}"])
+	require.NotNil(t, merged.Paths.Value("/z/{new}"))
+	require.Nil(t, merged.Paths.Value("/z/{old}"))
+
+	assertRewritten := func(t *testing.T, params map[string]any) {
+		t.Helper()
+		require.Contains(t, params, "new")
+		require.Contains(t, params, "path.new")
+		require.NotContains(t, params, "old")
+		require.NotContains(t, params, "path.old")
+		require.Equal(t, "$response.body#/id", params["new"])
+		require.Equal(t, "$request.path.old", params["path.new"])
+	}
+
+	links := merged.Paths.Value("/a").Get.Responses.Value("200").Value.Links
+	assertRewritten(t, links["byOp"].Value.Parameters)
+	require.Contains(t, links["byOp"].Value.Parameters, "query.old")
+	assertRewritten(t, links["byRef"].Value.Parameters)
+	require.Equal(t, "#/paths/~1z~1{new}/get", links["byRef"].Value.OperationRef)
+	assertRewritten(t, merged.Components.Links["GetByOp"].Value.Parameters)
+	assertRewritten(t, merged.Components.Links["GetByRef"].Value.Parameters)
+	require.Equal(t, "#/paths/~1z~1{new}/get", merged.Components.Links["GetByRef"].Value.OperationRef)
+
+	require.Contains(t, base.Paths.Value("/a").Get.Responses.Value("200").Value.Links["byOp"].Value.Parameters, "path.old")
+	require.Equal(t, "#/paths/~1z~1{old}/get", base.Paths.Value("/a").Get.Responses.Value("200").Value.Links["byRef"].Value.OperationRef)
+	require.Contains(t, base.Components.Links["GetByOp"].Value.Parameters, "path.old")
+
+	raw, err := MarshalYAML(merged)
+	require.NoError(t, err)
+	text := string(raw)
+	require.Contains(t, text, "path.new:")
+	require.NotContains(t, text, "path.old:")
+	require.Contains(t, text, "#/paths/~1z~1{new}/get")
+	require.NotContains(t, text, "#/paths/~1z~1{old}")
+
+	loaded, err := openapi3.NewLoader().LoadFromData(raw)
+	require.NoError(t, err)
+	require.NoError(t, loaded.Validate(context.Background()))
+	got := loaded.Paths.Value("/a").Get.Responses.Value("200").Value.Links
+	assertRewritten(t, got["byOp"].Value.Parameters)
+	assertRewritten(t, got["byRef"].Value.Parameters)
+	assertRewritten(t, loaded.Components.Links["GetByOp"].Value.Parameters)
+	assertRewritten(t, loaded.Components.Links["GetByRef"].Value.Parameters)
+}
+
 func TestMergePreserving_CallbackRefCachedValueMatchesYAML(t *testing.T) {
 	const baseYAML = `
 openapi: 3.0.3

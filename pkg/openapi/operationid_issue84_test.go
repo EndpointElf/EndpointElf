@@ -844,6 +844,654 @@ func TestEnsureUniqueOperationIDs_NilAndEmpty(t *testing.T) {
 	require.Equal(t, "get2", doc.Paths.Value("/").Get.OperationID)
 }
 
+func TestMergePreserving_CallbackAndWebhookIDsReserved(t *testing.T) {
+	t.Run("inline and nested callback ids are not reused", func(t *testing.T) {
+		const src = `
+openapi: 3.0.3
+info:
+  title: cbs
+  version: 1.0.0
+paths:
+  /a:
+    post:
+      operationId: dup
+      callbacks:
+        onEvent:
+          '{$request.body#/url}':
+            post:
+              operationId: dup2
+              callbacks:
+                nested:
+                  '{$request.body#/nested}':
+                    post:
+                      operationId: nestedDup
+                      responses:
+                        '200':
+                          description: ok
+              responses:
+                '200':
+                  description: ok
+      responses:
+        '200':
+          description: ok
+  /b:
+    post:
+      operationId: dup
+      responses:
+        '200':
+          description: ok
+`
+		doc, err := openapi3.NewLoader().LoadFromData([]byte(src))
+		require.NoError(t, err)
+		baseA := doc.Paths.Value("/a").Post
+		baseB := doc.Paths.Value("/b").Post
+		cb := baseA.Callbacks["onEvent"].Value.Value("{$request.body#/url}").Post
+		nested := cb.Callbacks["nested"].Value.Value("{$request.body#/nested}").Post
+		require.Equal(t, "dup2", cb.OperationID)
+		require.Equal(t, "nestedDup", nested.OperationID)
+
+		generated := issue84Doc(map[string]*openapi3.PathItem{
+			"/a": {Post: issue84Op("postA")},
+			"/b": {Post: issue84Op("postB")},
+		})
+		merged := MergePreserving(doc, generated)
+		require.Equal(t, "dup", merged.Paths.Value("/a").Post.OperationID)
+		require.Equal(t, "dup3", merged.Paths.Value("/b").Post.OperationID)
+		gotCB := merged.Paths.Value("/a").Post.Callbacks["onEvent"].Value.Value("{$request.body#/url}").Post
+		require.Equal(t, "dup2", gotCB.OperationID)
+		require.Equal(t, "nestedDup", gotCB.Callbacks["nested"].Value.Value("{$request.body#/nested}").Post.OperationID)
+		require.Equal(t, "dup", baseA.OperationID)
+		require.Equal(t, "dup", baseB.OperationID)
+		require.Equal(t, "dup2", cb.OperationID)
+		require.Same(t, baseA, doc.Paths.Value("/a").Post)
+		require.Same(t, cb, doc.Paths.Value("/a").Post.Callbacks["onEvent"].Value.Value("{$request.body#/url}").Post)
+		requireDocumentWideUniqueIDs(t, merged)
+		require.NoError(t, merged.Validate(context.Background()))
+	})
+
+	t.Run("components.callbacks ids are not reused", func(t *testing.T) {
+		const src = `
+openapi: 3.0.3
+info:
+  title: cbs
+  version: 1.0.0
+paths:
+  /a:
+    post:
+      operationId: dup
+      callbacks:
+        onEvent:
+          $ref: '#/components/callbacks/OnEvent'
+      responses:
+        '200':
+          description: ok
+  /b:
+    post:
+      operationId: dup
+      responses:
+        '200':
+          description: ok
+components:
+  callbacks:
+    OnEvent:
+      '{$request.body#/url}':
+        post:
+          operationId: dup2
+          responses:
+            '200':
+              description: ok
+`
+		doc, err := openapi3.NewLoader().LoadFromData([]byte(src))
+		require.NoError(t, err)
+		generated := issue84Doc(map[string]*openapi3.PathItem{
+			"/a": {Post: issue84Op("postA")},
+			"/b": {Post: issue84Op("postB")},
+		})
+		merged := MergePreserving(doc, generated)
+		require.Equal(t, "dup", merged.Paths.Value("/a").Post.OperationID)
+		require.Equal(t, "dup3", merged.Paths.Value("/b").Post.OperationID)
+		require.Equal(t, "dup2", merged.Components.Callbacks["OnEvent"].Value.Value("{$request.body#/url}").Post.OperationID)
+		require.Equal(t, "dup2", doc.Components.Callbacks["OnEvent"].Value.Value("{$request.body#/url}").Post.OperationID)
+		requireDocumentWideUniqueIDs(t, merged)
+		require.NoError(t, merged.Validate(context.Background()))
+	})
+
+	t.Run("path operation matching a callback id is renamed", func(t *testing.T) {
+		const src = `
+openapi: 3.0.3
+info:
+  title: cbs
+  version: 1.0.0
+paths:
+  /a:
+    post:
+      operationId: dup2
+      callbacks:
+        onEvent:
+          '{$request.body#/url}':
+            post:
+              operationId: dup2
+              responses:
+                '200':
+                  description: ok
+      responses:
+        '200':
+          description: ok
+`
+		doc, err := openapi3.NewLoader().LoadFromData([]byte(src))
+		require.NoError(t, err)
+		require.Equal(t, "dup2", doc.Paths.Value("/a").Post.OperationID)
+		merged := MergePreserving(nil, doc)
+		require.Equal(t, "dup22", merged.Paths.Value("/a").Post.OperationID)
+		require.Equal(t, "dup2", merged.Paths.Value("/a").Post.Callbacks["onEvent"].Value.Value("{$request.body#/url}").Post.OperationID)
+		require.Equal(t, "dup2", doc.Paths.Value("/a").Post.OperationID)
+		require.NotSame(t, doc, merged)
+		requireDocumentWideUniqueIDs(t, merged)
+		require.NoError(t, merged.Validate(context.Background()))
+	})
+
+	t.Run("webhook ids on 3.1 docs are not reused", func(t *testing.T) {
+		const src = `
+openapi: 3.1.1
+info:
+  title: hooks
+  version: 1.0.0
+paths:
+  /a:
+    post:
+      operationId: dup
+      responses:
+        '200':
+          description: ok
+  /b:
+    post:
+      operationId: dup
+      responses:
+        '200':
+          description: ok
+webhooks:
+  onFoo:
+    post:
+      operationId: dup2
+      responses:
+        '200':
+          description: ok
+`
+		doc, err := openapi3.NewLoader().LoadFromData([]byte(src))
+		require.NoError(t, err)
+		require.Equal(t, "dup2", doc.Webhooks["onFoo"].Post.OperationID)
+		hook := doc.Webhooks["onFoo"].Post
+		merged := MergePreserving(nil, doc)
+		require.Equal(t, "dup", merged.Paths.Value("/a").Post.OperationID)
+		require.Equal(t, "dup3", merged.Paths.Value("/b").Post.OperationID)
+		require.Equal(t, "dup2", merged.Webhooks["onFoo"].Post.OperationID)
+		require.Equal(t, "dup2", hook.OperationID)
+		require.Same(t, hook, doc.Webhooks["onFoo"].Post)
+		requireDocumentWideUniqueIDs(t, merged)
+		require.NoError(t, merged.Validate(context.Background()))
+	})
+}
+
+func TestMergePreserving_PathItemAliasOfRenamedTarget(t *testing.T) {
+	const src = `{
+  "openapi": "3.0.3",
+  "info": {"title": "refs", "version": "1.0.0"},
+  "paths": {
+    "/a": {"$ref": "#/paths/~1z"},
+    "/z": {
+      "get": {
+        "operationId": "dup",
+        "responses": {"200": {"description": "ok"}}
+      }
+    }
+  }
+}`
+	load := func(t *testing.T) *openapi3.T {
+		t.Helper()
+		doc, err := openapi3.NewLoader().LoadFromData([]byte(src))
+		require.NoError(t, err)
+		require.Equal(t, "#/paths/~1z", doc.Paths.Value("/a").Ref)
+		require.Equal(t, "dup", doc.Paths.Value("/a").Get.OperationID)
+		require.Equal(t, "dup", doc.Paths.Value("/z").Get.OperationID)
+		require.Same(t, doc.Paths.Value("/a").Get, doc.Paths.Value("/z").Get)
+		return doc
+	}
+	assertRoundTrip := func(t *testing.T, merged *openapi3.T) {
+		t.Helper()
+		require.Empty(t, merged.Paths.Value("/a").Ref)
+		require.Equal(t, "dup", merged.Paths.Value("/a").Get.OperationID)
+		require.Equal(t, "dup2", merged.Paths.Value("/z").Get.OperationID)
+		require.NotSame(t, merged.Paths.Value("/a").Get, merged.Paths.Value("/z").Get)
+		requireUniqueNonEmptyIDs(t, merged)
+		require.NoError(t, merged.Validate(context.Background()))
+
+		raw, err := json.Marshal(merged)
+		require.NoError(t, err)
+		loaded, err := openapi3.NewLoader().LoadFromData(raw)
+		require.NoError(t, err)
+		require.NoError(t, loaded.Validate(context.Background()))
+		require.Equal(t, "dup", loaded.Paths.Value("/a").Get.OperationID)
+		require.Equal(t, "dup2", loaded.Paths.Value("/z").Get.OperationID)
+		require.Empty(t, loaded.Paths.Value("/a").Ref)
+		requireUniqueNonEmptyIDs(t, loaded)
+	}
+
+	t.Run("uniqueDocument generated shortcut", func(t *testing.T) {
+		doc := load(t)
+		a := doc.Paths.Value("/a")
+		z := doc.Paths.Value("/z")
+		aGet := a.Get
+		merged := MergePreserving(nil, doc)
+		require.Equal(t, "#/paths/~1z", doc.Paths.Value("/a").Ref)
+		require.Equal(t, "dup", aGet.OperationID)
+		require.Same(t, a, doc.Paths.Value("/a"))
+		require.Same(t, z, doc.Paths.Value("/z"))
+		require.Same(t, aGet, doc.Paths.Value("/a").Get)
+		require.Same(t, aGet, doc.Paths.Value("/z").Get)
+		require.NotSame(t, a, merged.Paths.Value("/a"))
+		require.NotSame(t, z, merged.Paths.Value("/z"))
+		assertRoundTrip(t, merged)
+	})
+
+	t.Run("uniqueDocument base shortcut", func(t *testing.T) {
+		doc := load(t)
+		a := doc.Paths.Value("/a")
+		merged := MergePreserving(doc, nil)
+		require.Equal(t, "#/paths/~1z", doc.Paths.Value("/a").Ref)
+		require.Same(t, a, doc.Paths.Value("/a"))
+		require.NotSame(t, a, merged.Paths.Value("/a"))
+		assertRoundTrip(t, merged)
+	})
+
+	t.Run("merge overlay", func(t *testing.T) {
+		doc := load(t)
+		base := issue84Doc(map[string]*openapi3.PathItem{
+			"/health": {Get: issue84Op("getHealth")},
+		})
+		a := doc.Paths.Value("/a")
+		merged := MergePreserving(base, doc)
+		require.Equal(t, "#/paths/~1z", doc.Paths.Value("/a").Ref)
+		require.Same(t, a, doc.Paths.Value("/a"))
+		require.Equal(t, "getHealth", merged.Paths.Value("/health").Get.OperationID)
+		assertRoundTrip(t, merged)
+	})
+}
+
+func TestMergePreserving_PathItemAliasChainOfRenamedTarget(t *testing.T) {
+	const chainAZ = `{
+  "openapi": "3.0.3",
+  "info": {"title": "refs", "version": "1.0.0"},
+  "paths": {
+    "/a": {"$ref": "#/paths/~1b"},
+    "/b": {"$ref": "#/paths/~1z"},
+    "/z": {
+      "get": {
+        "operationId": "dup",
+        "responses": {"200": {"description": "ok"}}
+      }
+    }
+  }
+}`
+	const chainZA = `{
+  "openapi": "3.0.3",
+  "info": {"title": "refs", "version": "1.0.0"},
+  "paths": {
+    "/z": {"$ref": "#/paths/~1b"},
+    "/b": {"$ref": "#/paths/~1a"},
+    "/a": {
+      "get": {
+        "operationId": "dup",
+        "responses": {"200": {"description": "ok"}}
+      }
+    }
+  }
+}`
+
+	type chainCase struct {
+		name                string
+		src                 string
+		aRef, bRef          string
+		aGetNil             bool
+		wantA, wantB, wantZ string
+	}
+	cases := []chainCase{
+		{
+			name:    "a-b-z loader chain",
+			src:     chainAZ,
+			aRef:    "#/paths/~1b",
+			bRef:    "#/paths/~1z",
+			aGetNil: true,
+			wantA:   "dup",
+			wantB:   "dup2",
+			wantZ:   "dup3",
+		},
+		{
+			name:    "z-b-a reverse-order keys",
+			src:     chainZA,
+			aRef:    "",
+			bRef:    "#/paths/~1a",
+			aGetNil: false,
+			wantA:   "dup",
+			wantB:   "dup2",
+			wantZ:   "dup3",
+		},
+	}
+
+	assertMergedChain := func(t *testing.T, merged *openapi3.T, wantA, wantB, wantZ string) {
+		t.Helper()
+		for _, path := range []string{"/a", "/b", "/z"} {
+			item := merged.Paths.Value(path)
+			require.NotNil(t, item, path)
+			require.NotEmpty(t, item.Operations(), "%s must not marshal as empty", path)
+			require.NotNil(t, item.Get, path)
+			require.NotEmpty(t, item.Get.OperationID, path)
+		}
+		require.Empty(t, merged.Paths.Value("/a").Ref)
+		require.Empty(t, merged.Paths.Value("/b").Ref)
+		require.Equal(t, wantA, merged.Paths.Value("/a").Get.OperationID)
+		require.Equal(t, wantB, merged.Paths.Value("/b").Get.OperationID)
+		require.Equal(t, wantZ, merged.Paths.Value("/z").Get.OperationID)
+		require.NotSame(t, merged.Paths.Value("/a").Get, merged.Paths.Value("/b").Get)
+		require.NotSame(t, merged.Paths.Value("/a").Get, merged.Paths.Value("/z").Get)
+		requireUniqueNonEmptyIDs(t, merged)
+		require.NoError(t, merged.Validate(context.Background()))
+
+		raw, err := json.Marshal(merged)
+		require.NoError(t, err)
+		var asMap map[string]any
+		require.NoError(t, json.Unmarshal(raw, &asMap))
+		paths, ok := asMap["paths"].(map[string]any)
+		require.True(t, ok)
+		for _, path := range []string{"/a", "/b", "/z"} {
+			entry, ok := paths[path].(map[string]any)
+			require.True(t, ok, path)
+			require.NotEmpty(t, entry, "%s marshaled empty", path)
+			_, hasRef := entry["$ref"]
+			_, hasGet := entry["get"]
+			require.True(t, hasRef || hasGet, "%s has neither $ref nor get: %v", path, entry)
+			require.True(t, hasGet, "%s must keep resolved get, got %v", path, entry)
+		}
+		loaded, err := openapi3.NewLoader().LoadFromData(raw)
+		require.NoError(t, err)
+		require.NoError(t, loaded.Validate(context.Background()))
+		require.Equal(t, wantA, loaded.Paths.Value("/a").Get.OperationID)
+		require.Equal(t, wantB, loaded.Paths.Value("/b").Get.OperationID)
+		require.Equal(t, wantZ, loaded.Paths.Value("/z").Get.OperationID)
+		require.NotNil(t, loaded.Paths.Value("/a").Get)
+		require.NotNil(t, loaded.Paths.Value("/b").Get)
+		requireUniqueNonEmptyIDs(t, loaded)
+	}
+
+	assertInputUnchanged := func(t *testing.T, doc *openapi3.T, a, b, z *openapi3.PathItem, aRef, bRef string, aGet *openapi3.Operation) {
+		t.Helper()
+		require.Same(t, a, doc.Paths.Value("/a"))
+		require.Same(t, b, doc.Paths.Value("/b"))
+		require.Same(t, z, doc.Paths.Value("/z"))
+		require.Equal(t, aRef, doc.Paths.Value("/a").Ref)
+		require.Equal(t, bRef, doc.Paths.Value("/b").Ref)
+		require.Same(t, aGet, doc.Paths.Value("/a").Get)
+		if aGet != nil {
+			require.Equal(t, "dup", aGet.OperationID)
+		}
+		if g := doc.Paths.Value("/b").Get; g != nil {
+			require.Equal(t, "dup", g.OperationID)
+		}
+		if g := doc.Paths.Value("/z").Get; g != nil {
+			require.Equal(t, "dup", g.OperationID)
+		}
+	}
+
+	for _, tc := range cases {
+		load := func(t *testing.T) *openapi3.T {
+			t.Helper()
+			doc, err := openapi3.NewLoader().LoadFromData([]byte(tc.src))
+			require.NoError(t, err)
+			require.Equal(t, tc.aRef, doc.Paths.Value("/a").Ref)
+			require.Equal(t, tc.bRef, doc.Paths.Value("/b").Ref)
+			if tc.aGetNil {
+				require.Nil(t, doc.Paths.Value("/a").Get, "loader must leave /a unresolved")
+				require.NotNil(t, doc.Paths.Value("/b").Get)
+				require.NotNil(t, doc.Paths.Value("/z").Get)
+			} else {
+				require.NotNil(t, doc.Paths.Value("/a").Get)
+			}
+			return doc
+		}
+
+		t.Run(tc.name+"/uniqueDocument generated shortcut", func(t *testing.T) {
+			doc := load(t)
+			a, b, z := doc.Paths.Value("/a"), doc.Paths.Value("/b"), doc.Paths.Value("/z")
+			aGet := a.Get
+			merged := MergePreserving(nil, doc)
+			assertInputUnchanged(t, doc, a, b, z, tc.aRef, tc.bRef, aGet)
+			require.NotSame(t, a, merged.Paths.Value("/a"))
+			assertMergedChain(t, merged, tc.wantA, tc.wantB, tc.wantZ)
+		})
+
+		t.Run(tc.name+"/uniqueDocument base shortcut", func(t *testing.T) {
+			doc := load(t)
+			a, b, z := doc.Paths.Value("/a"), doc.Paths.Value("/b"), doc.Paths.Value("/z")
+			aGet := a.Get
+			merged := MergePreserving(doc, nil)
+			assertInputUnchanged(t, doc, a, b, z, tc.aRef, tc.bRef, aGet)
+			assertMergedChain(t, merged, tc.wantA, tc.wantB, tc.wantZ)
+		})
+
+		t.Run(tc.name+"/merge overlay", func(t *testing.T) {
+			doc := load(t)
+			base := issue84Doc(map[string]*openapi3.PathItem{
+				"/health": {Get: issue84Op("getHealth")},
+			})
+			baseHealth := base.Paths.Value("/health").Get
+			a, b, z := doc.Paths.Value("/a"), doc.Paths.Value("/b"), doc.Paths.Value("/z")
+			aGet := a.Get
+			merged := MergePreserving(base, doc)
+			assertInputUnchanged(t, doc, a, b, z, tc.aRef, tc.bRef, aGet)
+			require.Equal(t, "getHealth", baseHealth.OperationID)
+			require.Same(t, baseHealth, base.Paths.Value("/health").Get)
+			require.Equal(t, "getHealth", merged.Paths.Value("/health").Get.OperationID)
+			assertMergedChain(t, merged, tc.wantA, tc.wantB, tc.wantZ)
+		})
+	}
+
+	t.Run("constructed fully resolved chain", func(t *testing.T) {
+		orig := issue84Op("dup")
+		doc := issue84Doc(map[string]*openapi3.PathItem{
+			"/z": {Get: orig},
+			"/b": {Ref: "#/paths/~1z", Get: orig},
+			"/a": {Ref: "#/paths/~1b", Get: orig},
+		})
+		merged := MergePreserving(nil, doc)
+		require.Equal(t, "dup", orig.OperationID)
+		require.Same(t, orig, doc.Paths.Value("/a").Get)
+		assertMergedChain(t, merged, "dup", "dup2", "dup3")
+	})
+}
+
+func TestMergePreserving_UnresolvedAliasRefLeftInPlace(t *testing.T) {
+	doc := issue84Doc(map[string]*openapi3.PathItem{
+		"/a": {Ref: "#/paths/~1missing"},
+		"/x": {Get: issue84Op("dup")},
+		"/z": {Get: issue84Op("dup")},
+	})
+	a := doc.Paths.Value("/a")
+	merged := MergePreserving(nil, doc)
+	require.Same(t, a, doc.Paths.Value("/a"))
+	require.Equal(t, "#/paths/~1missing", doc.Paths.Value("/a").Ref)
+	require.Equal(t, "#/paths/~1missing", merged.Paths.Value("/a").Ref)
+	require.Nil(t, merged.Paths.Value("/a").Get)
+	require.Equal(t, "dup", merged.Paths.Value("/x").Get.OperationID)
+	require.Equal(t, "dup2", merged.Paths.Value("/z").Get.OperationID)
+	raw, err := json.Marshal(merged)
+	require.NoError(t, err)
+	var asMap map[string]any
+	require.NoError(t, json.Unmarshal(raw, &asMap))
+	entry := asMap["paths"].(map[string]any)["/a"].(map[string]any)
+	require.Equal(t, "#/paths/~1missing", entry["$ref"])
+	require.NotContains(t, entry, "get")
+}
+
+func TestMergePreserving_PathItemAliasJSONPointerTilde(t *testing.T) {
+	const src = `{
+  "openapi": "3.0.3",
+  "info": {"title": "refs", "version": "1.0.0"},
+  "paths": {
+    "/a": {"$ref": "#/paths/~1foo~0bar"},
+    "/foo~bar": {
+      "get": {
+        "operationId": "dup",
+        "responses": {"200": {"description": "ok"}}
+      }
+    }
+  }
+}`
+	doc, err := openapi3.NewLoader().LoadFromData([]byte(src))
+	require.NoError(t, err)
+	require.Equal(t, "#/paths/~1foo~0bar", doc.Paths.Value("/a").Ref)
+	require.Equal(t, "dup", doc.Paths.Value("/foo~bar").Get.OperationID)
+	a := doc.Paths.Value("/a")
+
+	merged := MergePreserving(nil, doc)
+	require.Equal(t, "#/paths/~1foo~0bar", doc.Paths.Value("/a").Ref)
+	require.Same(t, a, doc.Paths.Value("/a"))
+	require.Empty(t, merged.Paths.Value("/a").Ref)
+	require.Equal(t, "dup", merged.Paths.Value("/a").Get.OperationID)
+	require.Equal(t, "dup2", merged.Paths.Value("/foo~bar").Get.OperationID)
+
+	raw, err := json.Marshal(merged)
+	require.NoError(t, err)
+	loaded, err := openapi3.NewLoader().LoadFromData(raw)
+	require.NoError(t, err)
+	require.NoError(t, loaded.Validate(context.Background()))
+	require.Equal(t, "dup", loaded.Paths.Value("/a").Get.OperationID)
+	require.Equal(t, "dup2", loaded.Paths.Value("/foo~bar").Get.OperationID)
+	requireUniqueNonEmptyIDs(t, loaded)
+}
+
+func TestMergePreserving_ReclaimsNaturalIDWhenFree(t *testing.T) {
+	t.Run("trailing slash reclaims natural after overlay frees it", func(t *testing.T) {
+		generated := FromSpec(&extract.Spec{
+			Title:   "gen",
+			Version: "1.0.0",
+			Routes: []extract.Route{
+				{Method: http.MethodGet, Path: "/a"},
+				{Method: http.MethodGet, Path: "/a/"},
+			},
+		})
+		require.Equal(t, "getA", generated.Paths.Value("/a").Get.OperationID)
+		require.Equal(t, "getASlash", generated.Paths.Value("/a/").Get.OperationID)
+		genSlash := generated.Paths.Value("/a/").Get
+
+		base := issue84Doc(map[string]*openapi3.PathItem{
+			"/a": {Get: issue84Op("fetchA")},
+		})
+		baseA := base.Paths.Value("/a").Get
+
+		merged := MergePreserving(base, generated)
+		ids := operationIDsByEndpoint(merged)
+		require.Equal(t, "fetchA", ids["GET /a"])
+		require.Equal(t, "getA", ids["GET /a/"])
+		require.Equal(t, "fetchA", baseA.OperationID)
+		require.Equal(t, "getASlash", genSlash.OperationID)
+		require.Same(t, baseA, base.Paths.Value("/a").Get)
+		require.Same(t, genSlash, generated.Paths.Value("/a/").Get)
+		requireUniqueNonEmptyIDs(t, merged)
+		require.NoError(t, merged.Validate(context.Background()))
+	})
+
+	t.Run("does not steal natural owned by another operation", func(t *testing.T) {
+		generated := FromSpec(&extract.Spec{
+			Title:   "gen",
+			Version: "1.0.0",
+			Routes: []extract.Route{
+				{Method: http.MethodGet, Path: "/a"},
+				{Method: http.MethodGet, Path: "/a/"},
+			},
+		})
+		base := issue84Doc(map[string]*openapi3.PathItem{
+			"/a":    {Get: issue84Op("fetchA")},
+			"/keep": {Get: issue84Op("getA")},
+		})
+		merged := MergePreserving(base, generated)
+		ids := operationIDsByEndpoint(merged)
+		require.Equal(t, "fetchA", ids["GET /a"])
+		require.Equal(t, "getA", ids["GET /keep"])
+		require.Equal(t, "getASlash", ids["GET /a/"])
+		require.Equal(t, "getA", base.Paths.Value("/keep").Get.OperationID)
+		requireUniqueNonEmptyIDs(t, merged)
+		require.NoError(t, merged.Validate(context.Background()))
+	})
+
+	t.Run("does not change base-authored trailing slash id", func(t *testing.T) {
+		base := issue84Doc(map[string]*openapi3.PathItem{
+			"/a":  {Get: issue84Op("fetchA")},
+			"/a/": {Get: issue84Op("getASlash")},
+		})
+		generated := issue84Doc(map[string]*openapi3.PathItem{
+			"/a":  {Get: issue84Op("getA")},
+			"/a/": {Get: issue84Op("getASlash")},
+		})
+		merged := MergePreserving(base, generated)
+		ids := operationIDsByEndpoint(merged)
+		require.Equal(t, "fetchA", ids["GET /a"])
+		require.Equal(t, "getASlash", ids["GET /a/"])
+		require.Equal(t, "getASlash", base.Paths.Value("/a/").Get.OperationID)
+		requireUniqueNonEmptyIDs(t, merged)
+		require.NoError(t, merged.Validate(context.Background()))
+	})
+
+	t.Run("plain generation keeps slash suffix", func(t *testing.T) {
+		generated := FromSpec(&extract.Spec{
+			Title:   "gen",
+			Version: "1.0.0",
+			Routes: []extract.Route{
+				{Method: http.MethodGet, Path: "/a"},
+				{Method: http.MethodGet, Path: "/a/"},
+			},
+		})
+		require.Equal(t, "getA", generated.Paths.Value("/a").Get.OperationID)
+		require.Equal(t, "getASlash", generated.Paths.Value("/a/").Get.OperationID)
+		fromGen := MergePreserving(nil, generated)
+		require.Equal(t, "getA", fromGen.Paths.Value("/a").Get.OperationID)
+		require.Equal(t, "getASlash", fromGen.Paths.Value("/a/").Get.OperationID)
+		require.Equal(t, "getASlash", generated.Paths.Value("/a/").Get.OperationID)
+	})
+
+	t.Run("round 1 base priority still holds", func(t *testing.T) {
+		generated := FromSpec(&extract.Spec{
+			Title:   "gen",
+			Version: "1.0.0",
+			Routes: []extract.Route{
+				{Method: http.MethodGet, Path: "/a"},
+				{Method: http.MethodGet, Path: "/a/"},
+			},
+		})
+		base := issue84Doc(map[string]*openapi3.PathItem{
+			"/a": {Get: issue84Op("fetchA")},
+			"/z": {Get: issue84Op("getASlash")},
+		})
+		merged := MergePreserving(base, generated)
+		ids := operationIDsByEndpoint(merged)
+		require.Equal(t, "fetchA", ids["GET /a"])
+		require.Equal(t, "getASlash", ids["GET /z"])
+		require.Equal(t, "getA", ids["GET /a/"])
+		require.Equal(t, "fetchA", base.Paths.Value("/a").Get.OperationID)
+		require.Equal(t, "getASlash", base.Paths.Value("/z").Get.OperationID)
+		requireUniqueNonEmptyIDs(t, merged)
+		require.NoError(t, merged.Validate(context.Background()))
+	})
+
+	t.Run("ensureUniqueOperationIDs does not reclaim without prefer", func(t *testing.T) {
+		doc := issue84Doc(map[string]*openapi3.PathItem{
+			"/a":  {Get: issue84Op("fetchA")},
+			"/a/": {Get: issue84Op("getASlash")},
+		})
+		ensureUniqueOperationIDs(doc)
+		require.Equal(t, "fetchA", doc.Paths.Value("/a").Get.OperationID)
+		require.Equal(t, "getASlash", doc.Paths.Value("/a/").Get.OperationID)
+	})
+}
+
 func TestEnsureUniqueOperationIDs_PreservesUniques(t *testing.T) {
 	desc := "OK"
 	doc := &openapi3.T{
@@ -938,5 +1586,80 @@ func requireUniqueNonEmptyIDs(t *testing.T, doc *openapi3.T) {
 			t.Fatalf("duplicate operationId %q for %s and %s", id, prev, endpoint)
 		}
 		seen[id] = endpoint
+	}
+}
+
+func requireDocumentWideUniqueIDs(t *testing.T, doc *openapi3.T) {
+	t.Helper()
+	seen := map[string]string{}
+	record := func(loc, id string) {
+		t.Helper()
+		if id == "" {
+			return
+		}
+		if prev, ok := seen[id]; ok {
+			t.Fatalf("duplicate operationId %q for %s and %s", id, prev, loc)
+		}
+		seen[id] = loc
+	}
+	seenOp := map[*openapi3.Operation]struct{}{}
+	seenCB := map[*openapi3.Callback]struct{}{}
+	seenItem := map[*openapi3.PathItem]struct{}{}
+	var walkOp func(loc string, op *openapi3.Operation)
+	var walkItem func(loc string, item *openapi3.PathItem)
+	var walkCB func(loc string, cb *openapi3.Callback)
+	walkOp = func(loc string, op *openapi3.Operation) {
+		if op == nil {
+			return
+		}
+		if _, ok := seenOp[op]; ok {
+			return
+		}
+		seenOp[op] = struct{}{}
+		record(loc, op.OperationID)
+		for name, ref := range op.Callbacks {
+			if ref != nil {
+				walkCB(loc+"/callbacks/"+name, ref.Value)
+			}
+		}
+	}
+	walkItem = func(loc string, item *openapi3.PathItem) {
+		if item == nil {
+			return
+		}
+		if _, ok := seenItem[item]; ok {
+			return
+		}
+		seenItem[item] = struct{}{}
+		for method, op := range item.Operations() {
+			walkOp(loc+" "+method, op)
+		}
+	}
+	walkCB = func(loc string, cb *openapi3.Callback) {
+		if cb == nil {
+			return
+		}
+		if _, ok := seenCB[cb]; ok {
+			return
+		}
+		seenCB[cb] = struct{}{}
+		for _, k := range cb.Keys() {
+			walkItem(loc+"["+k+"]", cb.Value(k))
+		}
+	}
+	if doc.Paths != nil {
+		for path, item := range doc.Paths.Map() {
+			walkItem(path, item)
+		}
+	}
+	if doc.Components != nil {
+		for name, ref := range doc.Components.Callbacks {
+			if ref != nil {
+				walkCB("components.callbacks."+name, ref.Value)
+			}
+		}
+	}
+	for name, item := range doc.Webhooks {
+		walkItem("webhooks."+name, item)
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/url"
 	"reflect"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -33,10 +34,13 @@ import (
 // even when the generated operation sorts earlier by path. Two base
 // operations that share an id are resolved in path/method order among
 // themselves using the same Slash-then-numeric rules as
-// ensureUniqueOperationIDs. A generated trailing-slash operation renamed
-// because its id collided with a base-authored id first tries the unsuffixed
-// natural id when that id is free (GET /a/ reclaims getA after generated /a
-// was overridden), then numeric suffixes of the current id.
+// ensureUniqueOperationIDs. A generated trailing-slash operation whose
+// current id is natural+"Slash"*n reclaims natural when that id is free
+// and not owned by another operation, even if the current id did not
+// collide (GET /a/ reclaims getA after generated /a was overridden to
+// fetchA). A generated trailing-slash operation renamed because its id
+// collided with a base-authored id uses the same natural-then-numeric
+// rule. Base-authored ids are never taken from another operation.
 func MergePreserving(base, generated *openapi3.T) *openapi3.T {
 	if generated == nil {
 		if base == nil {
@@ -110,14 +114,17 @@ func MergePreserving(base, generated *openapi3.T) *openapi3.T {
 	}
 
 	out.Components = mergeComponents(base.Components, generated.Components, ctx)
-	if remaps := droppedPathKeyRemaps(base.Paths, generated.Paths, out.Paths); len(remaps) > 0 {
-		retargetLocalPathRefs(&out, remaps)
-	}
 	rebindLocalComponentRefs(&out)
 	if reconcileComponentRequiredWithExamples(&out, base) {
 		rebindLocalComponentRefs(&out)
 	}
 	assignUniqueOperationIDs(&out, baseAuthoredOperations(base, &out))
+	// Retarget after uniqueness so operationId -> path ownership used by
+	// link parameter key rewrites is the final assignment, not a temporary
+	// generated id that uniqueness will give back to a base-authored op.
+	if remaps := droppedPathKeyRemaps(base.Paths, generated.Paths, out.Paths); len(remaps) > 0 {
+		retargetLocalPathRefs(&out, remaps)
+	}
 	return &out
 }
 
@@ -221,7 +228,9 @@ func operationIDPaths(doc *openapi3.T) map[string]string {
 		return nil
 	}
 	out := make(map[string]string)
-	for _, path := range doc.Paths.Keys() {
+	keys := append([]string(nil), doc.Paths.Keys()...)
+	sort.Strings(keys)
+	for _, path := range keys {
 		item := doc.Paths.Value(path)
 		if item == nil {
 			continue
