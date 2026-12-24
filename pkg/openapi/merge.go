@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/url"
 	"reflect"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -27,15 +28,33 @@ import (
 // mergeSchemaRef. Inputs are not mutated.
 //
 // Paths that exist only in base are kept. Generated paths are added or updated.
+//
+// Non-empty operationIds are then made unique. Operations whose operationId
+// is preserved from base keep that id over a colliding generated operation,
+// even when the generated operation sorts earlier by path. Two base
+// operations that share an id are resolved in path/method order among
+// themselves using the same Slash-then-numeric rules as
+// ensureUniqueOperationIDs. A generated trailing-slash operation whose
+// current id is a uniqueness suffix of its method+path natural id
+// reclaims that natural id when it is free and not owned by another
+// operation, even if the current id did not collide (GET /a/ reclaims
+// getA after generated /a was overridden to fetchA). An already-natural
+// id is left alone, so GET /a/slash/ keeps getASlash. A generated
+// operation whose id came from an explicit route.Name is never reclaimed
+// to the method+path natural id (GET /a/ named getA2 stays getA2) but is
+// still renamed on collision. A generated trailing-slash operation
+// renamed because its id collided with a base-authored id uses the same
+// natural-then-numeric rule. Base-authored ids are never taken from
+// another operation.
 func MergePreserving(base, generated *openapi3.T) *openapi3.T {
 	if generated == nil {
 		if base == nil {
 			return emptyDocument()
 		}
-		return base
+		return uniqueDocument(base)
 	}
 	if base == nil {
-		return generated
+		return uniqueDocument(generated)
 	}
 
 	generated = cloneOpenAPIDoc(generated)
@@ -43,6 +62,7 @@ func MergePreserving(base, generated *openapi3.T) *openapi3.T {
 	ctx := &schemaMergeCtx{base: base.Components, gen: generated.Components}
 
 	out := *generated
+	copyExplicitNamedRouteIDs(generated, &out)
 	out.Info = mergeInfo(base.Info, generated.Info)
 	if len(base.Servers) > 0 {
 		out.Servers = base.Servers
@@ -65,6 +85,7 @@ func MergePreserving(base, generated *openapi3.T) *openapi3.T {
 			canonical := canonicalPathKey(&out, path)
 			if canonical != path {
 				genItem = rewritePathItemTemplateNames(genItem, path, canonical)
+				remapExplicitNamedRoutePath(&out, path, canonical)
 			}
 			var basePath string
 			var baseItem *openapi3.PathItem
@@ -100,14 +121,44 @@ func MergePreserving(base, generated *openapi3.T) *openapi3.T {
 	}
 
 	out.Components = mergeComponents(base.Components, generated.Components, ctx)
-	if remaps := droppedPathKeyRemaps(base.Paths, generated.Paths, out.Paths); len(remaps) > 0 {
-		retargetLocalPathRefs(&out, remaps)
-	}
 	rebindLocalComponentRefs(&out)
 	if reconcileComponentRequiredWithExamples(&out, base) {
 		rebindLocalComponentRefs(&out)
 	}
+	assignUniqueOperationIDs(&out, baseAuthoredOperations(base, &out))
+	// Retarget after uniqueness so operationId -> path ownership used by
+	// link parameter key rewrites is the final assignment, not a temporary
+	// generated id that uniqueness will give back to a base-authored op.
+	if remaps := droppedPathKeyRemaps(base.Paths, generated.Paths, out.Paths); len(remaps) > 0 {
+		retargetLocalPathRefs(&out, remaps)
+	}
 	return &out
+}
+
+// baseAuthoredOperations reports merged path+method pairs whose operationId
+// is preserved from base. A matching base path is found by templated shape
+// (findPathByTemplate) so template parameter names may differ after
+// canonicalization. The method is base-authored when that base operation
+// exists and has a non-empty OperationID: base-only paths, base-only
+// methods on shared paths, and merged operations where mergeOperation
+// copied base.OperationID.
+func baseAuthoredOperations(base, merged *openapi3.T) map[pathMethod]struct{} {
+	if base == nil || base.Paths == nil || merged == nil || merged.Paths == nil {
+		return nil
+	}
+	out := make(map[pathMethod]struct{})
+	for _, po := range collectPathOperations(merged) {
+		_, item := findPathByTemplate(base.Paths, po.path)
+		if item == nil {
+			continue
+		}
+		baseOp := item.GetOperation(po.method)
+		if baseOp == nil || baseOp.OperationID == "" {
+			continue
+		}
+		out[pathMethod{path: po.path, method: po.method}] = struct{}{}
+	}
+	return out
 }
 
 // droppedPathKeyRemaps records old path keys from base or generated that are
@@ -184,7 +235,9 @@ func operationIDPaths(doc *openapi3.T) map[string]string {
 		return nil
 	}
 	out := make(map[string]string)
-	for _, path := range doc.Paths.Keys() {
+	keys := append([]string(nil), doc.Paths.Keys()...)
+	sort.Strings(keys)
+	for _, path := range keys {
 		item := doc.Paths.Value(path)
 		if item == nil {
 			continue

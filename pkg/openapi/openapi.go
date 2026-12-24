@@ -99,6 +99,9 @@ func GenerateWithOptions(sourceDirs []string, opts GenerateOptions) (GenerateRes
 	} else if res.Document != nil {
 		res.Document.OpenAPI = target
 	}
+	// convertDocument copies operations. Re-run so a converted 3.1.1
+	// document cannot skip the post-pass; the pass is idempotent.
+	ensureUniqueOperationIDs(res.Document)
 	return res, nil
 }
 

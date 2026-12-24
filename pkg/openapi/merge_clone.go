@@ -24,7 +24,9 @@ func cloneOpenAPIDoc(doc *openapi3.T) *openapi3.T {
 			out.Webhooks[k] = c.pathItem(v)
 		}
 	}
-	return &out
+	cloned := &out
+	copyExplicitNamedRouteIDs(doc, cloned)
+	return cloned
 }
 
 type docCloner struct {

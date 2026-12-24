@@ -27,7 +27,9 @@ func convertDocument(doc *openapi3.T, targetVersion string) *openapi3.T {
 			out.Webhooks[k] = c.pathItem(v)
 		}
 	}
-	return &out
+	converted := &out
+	copyExplicitNamedRouteIDs(doc, converted)
+	return converted
 }
 
 type converter struct {

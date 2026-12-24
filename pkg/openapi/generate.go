@@ -74,6 +74,7 @@ func FromSpecWithOptions(spec *extract.Spec, maxOperations int) GenerateResult {
 			addRoute(doc, route)
 		}
 	}
+	ensureUniqueOperationIDs(doc)
 	return GenerateResult{
 		Document:           doc,
 		TotalOperations:    total,
@@ -180,6 +181,11 @@ func addRoute(doc *openapi3.T, route extract.Route) {
 	}
 
 	item.SetOperation(method, op)
+	if route.Name != "" {
+		markExplicitNamedRoute(doc, canonical, method)
+	} else {
+		unmarkExplicitNamedRoute(doc, canonical, method)
+	}
 }
 
 // isOpenAPI30Method reports whether method is a PathItem field in OpenAPI 3.0.
