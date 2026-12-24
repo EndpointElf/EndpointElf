@@ -1948,8 +1948,18 @@ func specializeTemplateWithPrefix(tmpl, prefix string) (string, specPrefixStatus
 					return b.String(), specPrefixOK
 				}
 				if strings.HasSuffix(prefix, "/") {
+					name, _ := splitWildcardRaw(tmpl[ti+1 : end])
+					if name == "" {
+						return "", specPrefixBroader
+					}
+					// Non-empty remaining prefix already satisfies a
+					// .+ tail, so the leftover suffix may be empty.
 					b.WriteString(rest)
-					b.WriteString(tmpl[ti:])
+					b.WriteByte('{')
+					b.WriteString(name)
+					b.WriteByte(':')
+					b.WriteString(relaxPlusTailAfterPrefix(pat))
+					b.WriteByte('}')
 					return b.String(), specPrefixOK
 				}
 				return "", specPrefixBroader
@@ -2000,8 +2010,26 @@ func paramMatchesAcrossSlashes(pat string) bool {
 	if pat == "" {
 		return false
 	}
-	matches, known := gorillaSegmentMatchesKnown(pat, "a/b")
-	return known && matches
+	matches, known := patternCanMatchSlash(pat)
+	if !known {
+		// Unknown patterns are treated as slash-spanning so we keep
+		// the original template instead of dropping reachable paths.
+		return true
+	}
+	return matches
+}
+
+// relaxPlusTailAfterPrefix widens a .+ unrestricted tail to .* after a
+// non-empty remaining prefix has already consumed at least one character.
+func relaxPlusTailAfterPrefix(pat string) string {
+	switch pat {
+	case ".+":
+		return ".*"
+	case "(?:.)+":
+		return "(?:.)*"
+	default:
+		return pat
+	}
 }
 
 func gorillaTemplateMatchesPath(tmpl, lit string) (matches, known bool) {

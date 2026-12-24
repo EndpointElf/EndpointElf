@@ -30,7 +30,7 @@ func TestIssue89_UnrestrictedSlashTailStillSpecializes(t *testing.T) {
 	kept, warn, ok := intersectPrefixAndPathEq("/items/admin/", "/items/{id:.+}")
 	require.True(t, ok)
 	require.Empty(t, warn)
-	require.Equal(t, "/items/admin/{id:.+}", kept)
+	require.Equal(t, "/items/admin/{id:.*}", kept)
 
 	kept, warn, ok = intersectPrefixAndPathEq("/items/admin/", "/items/{id:.*}")
 	require.True(t, ok)
@@ -40,7 +40,7 @@ func TestIssue89_UnrestrictedSlashTailStillSpecializes(t *testing.T) {
 	kept, warn, ok = intersectPrefixAndPathEq("/items/admin/", "/items/{id:(?:.)+}")
 	require.True(t, ok)
 	require.Empty(t, warn)
-	require.Equal(t, "/items/admin/{id:(?:.)+}", kept)
+	require.Equal(t, "/items/admin/{id:(?:.)*}", kept)
 
 	kept, warn, ok = intersectPrefixAndPathEq("/items/admin/", "/items/{id:(?:.)*}")
 	require.True(t, ok)
@@ -97,6 +97,7 @@ func handle(w http.ResponseWriter, r *http.Request) {
 	got := round4Index(spec)
 	require.Contains(t, got, "GET /items/admin/{id}")
 	require.NotContains(t, got, "GET /items/{id}")
+	require.True(t, gorillaSegmentMatches(round4ParamPattern(got["GET /items/admin/{id}"], "id"), ""))
 	joined := strings.Join(spec.Warnings, "\n")
 	require.NotContains(t, joined, "broader than the prefix guard")
 }
@@ -122,7 +123,7 @@ func TestIssue89_UnknownSegmentMatchIsBroader(t *testing.T) {
 	require.Contains(t, warn, "route is broader than the prefix guard")
 	require.Equal(t, "/items/{id:*}", kept)
 
-	require.False(t, paramMatchesAcrossSlashes(`*`))
+	require.True(t, paramMatchesAcrossSlashes(`*`))
 	_, known := gorillaSegmentMatchesKnown(`*`, "admin")
 	require.False(t, known)
 }
@@ -158,14 +159,17 @@ func TestIssue89_InteriorBeginTextFailsConversion(t *testing.T) {
 	_, ok := regexToGorillaPaths(`^/foo^bar$`, "re")
 	require.False(t, ok)
 
-	_, ok = regexToGorillaPaths(`^/(x|^y)$`, "re")
-	require.False(t, ok)
+	paths, ok, partial := regexToGorillaPathsDetail(`^/(x|^y)$`, "re")
+	require.True(t, ok)
+	require.True(t, partial)
+	require.Equal(t, []string{"/x"}, paths)
+	require.Equal(t, "skipped regex alternative", regexPartialWarn(`^/(x|^y)$`))
 
-	paths, ok := regexToGorillaPaths(`^/foo$`, "re")
+	paths, ok = regexToGorillaPaths(`^/foo$`, "re")
 	require.True(t, ok)
 	require.Equal(t, []string{"/foo"}, paths)
 
-	paths, ok, partial := regexToGorillaPathsDetail(`(?m)^/foo$`, "re")
+	paths, ok, partial = regexToGorillaPathsDetail(`(?m)^/foo$`, "re")
 	require.True(t, ok)
 	require.True(t, partial)
 	require.Equal(t, []string{"/foo{path:.*}"}, paths)
@@ -220,9 +224,10 @@ func handle(w http.ResponseWriter, r *http.Request) {
 }
 `)
 	got := round4Index(spec)
+	require.Contains(t, got, "GET /x")
 	require.NotContains(t, got, "GET /y")
 	joined := strings.Join(spec.Warnings, "\n")
-	require.Contains(t, joined, "could not convert regex MatchString dispatch")
+	require.Contains(t, joined, "skipped regex alternative")
 }
 
 func TestIssue89_NtfyShapesStillConvert(t *testing.T) {

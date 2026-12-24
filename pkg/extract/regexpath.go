@@ -20,6 +20,7 @@ const (
 	reTokParam
 	reTokAlt
 	reTokEnd
+	reTokUnsupported
 )
 
 type reTok struct {
@@ -166,7 +167,9 @@ func tokenizeRegexpAt(re *syntax.Regexp, atStart bool) ([]reTok, bool) {
 		if atStart {
 			return nil, true
 		}
-		return nil, false
+		// Marker so expansion can drop this alternative and keep
+		// siblings. A sequence with no surviving sibling still fails.
+		return []reTok{{kind: reTokUnsupported}}, true
 	case syntax.OpEndLine:
 		// OpEndLine is (?m)$: it also matches before a newline, so it
 		// must not become reTokEnd (which would publish an exact path).
@@ -183,7 +186,7 @@ func tokenizeRegexpAt(re *syntax.Regexp, atStart bool) ([]reTok, bool) {
 			if !ok {
 				return nil, false
 			}
-			if len(toks) > 0 {
+			if toksCanConsume(toks) {
 				at = false
 			}
 			out = append(out, toks...)
@@ -300,6 +303,103 @@ func regexpHasSlash(re *syntax.Regexp) bool {
 	return false
 }
 
+func toksCanConsume(toks []reTok) bool {
+	for _, t := range toks {
+		if tokCanConsume(t) {
+			return true
+		}
+	}
+	return false
+}
+
+func tokCanConsume(t reTok) bool {
+	switch t.kind { //nolint:exhaustive // end and unsupported markers are zero-width
+	case reTokLit:
+		return t.lit != ""
+	case reTokSlash, reTokParam:
+		return true
+	case reTokAlt:
+		for _, alt := range t.alts {
+			if toksCanConsume(alt) {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+// patternCanMatchSlash reports whether pat's language includes a string
+// containing '/'. known is false when the pattern cannot be parsed.
+func patternCanMatchSlash(pat string) (matches, known bool) {
+	if pat == "" {
+		return false, true
+	}
+	re, err := syntax.Parse(ecmaUnicodeEscapesToGo(pat), syntax.Perl)
+	if err != nil {
+		return false, false
+	}
+	return regexpCanMatchRune(re.Simplify(), '/')
+}
+
+func regexpCanMatchRune(re *syntax.Regexp, r rune) (can, known bool) {
+	if re == nil {
+		return false, true
+	}
+	switch re.Op {
+	case syntax.OpNoMatch, syntax.OpEmptyMatch,
+		syntax.OpBeginLine, syntax.OpEndLine,
+		syntax.OpBeginText, syntax.OpEndText,
+		syntax.OpWordBoundary, syntax.OpNoWordBoundary:
+		return false, true
+	case syntax.OpLiteral:
+		for _, rr := range re.Rune {
+			if rr == r {
+				return true, true
+			}
+		}
+		return false, true
+	case syntax.OpCharClass:
+		return charClassContainsRune(re.Rune, r), true
+	case syntax.OpAnyCharNotNL:
+		return r != '\n', true
+	case syntax.OpAnyChar:
+		return true, true
+	case syntax.OpCapture, syntax.OpPlus, syntax.OpStar, syntax.OpQuest, syntax.OpRepeat:
+		if len(re.Sub) == 0 {
+			return false, true
+		}
+		return regexpCanMatchRune(re.Sub[0], r)
+	case syntax.OpConcat, syntax.OpAlternate:
+		unknown := false
+		for _, sub := range re.Sub {
+			can, known := regexpCanMatchRune(sub, r)
+			if can {
+				return true, true
+			}
+			if !known {
+				unknown = true
+			}
+		}
+		if unknown {
+			return false, false
+		}
+		return false, true
+	default:
+		return false, false
+	}
+}
+
+func charClassContainsRune(runes []rune, r rune) bool {
+	for i := 0; i+1 < len(runes); i += 2 {
+		if runes[i] <= r && r <= runes[i+1] {
+			return true
+		}
+	}
+	return false
+}
+
 func regexpHasFoldCase(re *syntax.Regexp) bool {
 	if re == nil {
 		return false
@@ -387,6 +487,9 @@ func toksToGorillaPath(toks []reTok, varName string) (string, bool) {
 		if t.kind == reTokEnd {
 			hasEnd = true
 			continue
+		}
+		if t.kind == reTokUnsupported {
+			return "", false
 		}
 		if t.kind == reTokAlt {
 			return "", false
@@ -587,7 +690,7 @@ func segmentFromToks(toks []reTok) (struct {
 		case reTokParam:
 			dynamic = true
 			pat.WriteString(t.pattern)
-		case reTokSlash, reTokAlt, reTokEnd:
+		case reTokSlash, reTokAlt, reTokEnd, reTokUnsupported:
 			return out, false
 		default:
 			return out, false
