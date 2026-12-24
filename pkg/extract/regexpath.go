@@ -89,14 +89,14 @@ func regexPartialWarn(pattern string) string {
 }
 
 // regexpAnchoredAtStart reports whether every alternative of re is anchored
-// at the start of the string (^ or \A), walking through captures and
-// concatenations and requiring every branch of an alternation to be anchored.
+// at the start of the text (\A or ^ without (?m)). OpBeginLine is excluded
+// because (?m)^ also matches after a newline.
 func regexpAnchoredAtStart(re *syntax.Regexp) bool {
 	if re == nil {
 		return false
 	}
 	switch re.Op { //nolint:exhaustive // only anchors, captures, concatenations and alternations can anchor the start
-	case syntax.OpBeginText, syntax.OpBeginLine:
+	case syntax.OpBeginText:
 		return true
 	case syntax.OpCapture:
 		if len(re.Sub) == 0 {
@@ -134,11 +134,13 @@ func tokenizeRegexp(re *syntax.Regexp) ([]reTok, bool) {
 	case syntax.OpNoMatch:
 		return nil, false
 	case syntax.OpEmptyMatch, syntax.OpBeginLine,
-		syntax.OpBeginText:
+		syntax.OpBeginText, syntax.OpEndLine:
+		// OpEndLine is (?m)$: it also matches before a newline, so it
+		// must not become reTokEnd (which would publish an exact path).
 		return nil, true
 	case syntax.OpWordBoundary, syntax.OpNoWordBoundary:
 		return nil, false
-	case syntax.OpEndLine, syntax.OpEndText:
+	case syntax.OpEndText:
 		return []reTok{{kind: reTokEnd}}, true
 	case syntax.OpConcat:
 		var out []reTok

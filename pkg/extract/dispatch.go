@@ -206,7 +206,11 @@ func (p *Program) expandDispatchRoutes(pkg *packages.Package, handler ast.Expr, 
 		for _, r := range rs {
 			key := r.Method + "\x00" + r.Path
 			if i, ok := seen[key]; ok {
-				routes[i] = mergeRoute(routes[i], r, schemas)
+				merged, warn := mergeRoute(routes[i], r, schemas)
+				routes[i] = merged
+				if warn != "" {
+					p.warnings = append(p.warnings, warn)
+				}
 				continue
 			}
 			seen[key] = len(routes)
@@ -1297,10 +1301,7 @@ func (in *inspector) dispatchFromIf(s *ast.IfStmt, inherited []string) ([]dispat
 	alts := in.parseCond(s.Cond)
 	pathAlts := filterPathAlts(alts)
 	if hasUnconvertedRegex(alts) && len(pathAlts) == 0 {
-		methods := methodsFromAlts(alts)
-		if len(methods) == 0 {
-			methods = inherited
-		}
+		methods := mergeMethodLists(methodsFromAlts(alts), inherited)
 		var nested []dispatchArm
 		var bodyFb []ast.Stmt
 		if s.Body != nil {
@@ -1349,10 +1350,7 @@ func (in *inspector) dispatchFromIf(s *ast.IfStmt, inherited []string) ([]dispat
 		return nil, nil, false
 	}
 
-	methods := methodsFromAlts(alts)
-	if len(methods) == 0 {
-		methods = inherited
-	}
+	methods := mergeMethodLists(methodsFromAlts(alts), inherited)
 	nested, fb, ok := in.collectDispatchFromBody(s.Body, methods)
 	elseArms, elseFb := in.dispatchFromElse(s.Else, inherited)
 	if !ok && len(elseArms) == 0 {
@@ -1821,6 +1819,17 @@ func mergeAlt(a, b condAlt) (condAlt, bool, string) {
 	}
 	out.regexFail = a.regexFail || b.regexFail
 	out.fromRegex = fromRegex
+	if out.prefix != "" && out.pathEq != "" {
+		kept, warn, ok := intersectPrefixAndPathEq(out.prefix, out.pathEq)
+		if !ok {
+			return condAlt{}, false, warn
+		}
+		if warn == "" {
+			out.pathEq = kept
+			out.prefix = ""
+		}
+		return out, true, warn
+	}
 	return out, true, ""
 }
 
@@ -1855,6 +1864,117 @@ func intersectPathEq(a, b condAlt) (kept string, warn string, ok bool, unconvert
 
 func isPathTemplate(path string) bool {
 	return strings.Contains(path, "{")
+}
+
+func intersectPrefixAndPathEq(prefix, pathEq string) (path string, warn string, ok bool) {
+	if prefix == "" {
+		return pathEq, "", true
+	}
+	if pathEq == "" {
+		return prefixToOpenAPI(prefix), "", true
+	}
+	if !isPathTemplate(pathEq) {
+		if strings.HasPrefix(pathEq, prefix) {
+			return pathEq, "", true
+		}
+		return "", "unsatisfiable path and prefix conjunction", false
+	}
+	narrowed, status := specializeTemplateWithPrefix(pathEq, prefix)
+	switch status {
+	case specPrefixUnsat:
+		return "", "unsatisfiable path and prefix conjunction", false
+	case specPrefixBroader:
+		return pathEq, "route is broader than the prefix guard", true
+	case specPrefixOK:
+		if narrowed == "" {
+			return pathEq, "", true
+		}
+		return narrowed, "", true
+	default:
+		return pathEq, "", true
+	}
+}
+
+type specPrefixStatus int
+
+const (
+	specPrefixOK specPrefixStatus = iota
+	specPrefixUnsat
+	specPrefixBroader
+)
+
+func specializeTemplateWithPrefix(tmpl, prefix string) (string, specPrefixStatus) {
+	if tmpl == "" || prefix == "" {
+		return tmpl, specPrefixOK
+	}
+	var b strings.Builder
+	ti, pi := 0, 0
+	for ti < len(tmpl) && pi < len(prefix) {
+		if tmpl[ti] == '{' {
+			end := scanParamEnd(tmpl, ti)
+			if end < 0 {
+				return "", specPrefixBroader
+			}
+			_, pat := splitWildcardRaw(tmpl[ti+1 : end])
+			if paramMatchesAcrossSlashes(pat) {
+				if end+1 != len(tmpl) {
+					return "", specPrefixBroader
+				}
+				rest := prefix[pi:]
+				if rest == "" {
+					b.WriteString(tmpl[ti:])
+					return b.String(), specPrefixOK
+				}
+				if strings.HasSuffix(prefix, "/") {
+					b.WriteString(rest)
+					b.WriteString(tmpl[ti:])
+					return b.String(), specPrefixOK
+				}
+				return "", specPrefixBroader
+			}
+			if strings.Contains(pat, "/") {
+				return "", specPrefixBroader
+			}
+			if prefix[pi] == '/' {
+				return "", specPrefixUnsat
+			}
+			start := pi
+			for pi < len(prefix) && prefix[pi] != '/' {
+				pi++
+			}
+			seg := prefix[start:pi]
+			if pi >= len(prefix) {
+				return "", specPrefixBroader
+			}
+			if !gorillaSegmentMatches(pat, seg) {
+				return "", specPrefixUnsat
+			}
+			b.WriteString(seg)
+			ti = end + 1
+			continue
+		}
+		if prefix[pi] != tmpl[ti] {
+			return "", specPrefixUnsat
+		}
+		b.WriteByte(tmpl[ti])
+		ti++
+		pi++
+	}
+	if pi < len(prefix) {
+		return "", specPrefixUnsat
+	}
+	b.WriteString(tmpl[ti:])
+	return b.String(), specPrefixOK
+}
+
+func paramMatchesAcrossSlashes(pat string) bool {
+	if coversTrailingPathSegments(pat) {
+		return true
+	}
+	if pat == "" {
+		return false
+	}
+	return gorillaSegmentMatches(pat, "a/b")
 }
 
 func gorillaTemplateMatchesPath(tmpl, lit string) (matches, known bool) {
@@ -1985,6 +2105,13 @@ func filterPathAlts(alts []condAlt) []condAlt {
 
 func dispatchPath(alt condAlt) string {
 	if alt.pathEq != "" {
+		if alt.prefix != "" {
+			path, _, ok := intersectPrefixAndPathEq(alt.prefix, alt.pathEq)
+			if !ok {
+				return ""
+			}
+			return path
+		}
 		return alt.pathEq
 	}
 	if alt.prefix != "" {

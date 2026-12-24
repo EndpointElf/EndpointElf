@@ -68,10 +68,14 @@ func (p *Program) Extract(opts Options) (*Spec, error) {
 		}
 	}
 
+	deduped, mergeWarns := dedupRoutes(routes, schemas)
+	if len(mergeWarns) > 0 {
+		p.warnings = append(p.warnings, mergeWarns...)
+	}
 	spec := &Spec{
 		Title:    p.title(),
 		Version:  "1.0.0",
-		Routes:   dedupRoutes(routes, schemas),
+		Routes:   deduped,
 		Schemas:  schemas,
 		Warnings: sortedWarnings(p.warnings),
 	}
@@ -102,10 +106,11 @@ func (p *Program) title() string {
 	return "API"
 }
 
-func dedupRoutes(routes []Route, schemas map[string]*Schema) []Route {
+func dedupRoutes(routes []Route, schemas map[string]*Schema) ([]Route, []string) {
 	type key struct{ method, path string }
 	seen := make(map[key]int, len(routes))
 	var out []Route
+	var warnings []string
 	for _, r := range routes {
 		if r.Path == "" {
 			r.Path = "/"
@@ -113,7 +118,11 @@ func dedupRoutes(routes []Route, schemas map[string]*Schema) []Route {
 		r.Method = strings.ToUpper(r.Method)
 		k := key{r.Method, r.Path}
 		if i, ok := seen[k]; ok {
-			out[i] = mergeRoute(out[i], r, schemas)
+			merged, warn := mergeRoute(out[i], r, schemas)
+			out[i] = merged
+			if warn != "" {
+				warnings = append(warnings, warn)
+			}
 			continue
 		}
 		seen[k] = len(out)
@@ -132,7 +141,7 @@ func dedupRoutes(routes []Route, schemas map[string]*Schema) []Route {
 			out[i].Responses[j].Headers = sortedHeaders(out[i].Responses[j].Headers)
 		}
 	}
-	return out
+	return out, warnings
 }
 
 func sortMethods(methods []string) []string {
@@ -197,7 +206,8 @@ func sortedHeaders(headers []Header) []Header {
 	return out
 }
 
-func mergeRoute(a, b Route, schemas map[string]*Schema) Route {
+func mergeRoute(a, b Route, schemas map[string]*Schema) (Route, string) {
+	warn := independentPathParamUnionWarning(a.Params, b.Params)
 	a.Params = mergeParams(a.Params, b.Params)
 	a.Responses = mergeResponses(a.Responses, b.Responses, schemas)
 	if a.RequestBody == nil {
@@ -216,7 +226,31 @@ func mergeRoute(a, b Route, schemas map[string]*Schema) Route {
 		a.Framework = b.Framework
 	}
 	a.MethodDefaulted = a.MethodDefaulted && b.MethodDefaulted
-	return a
+	return a, warn
+}
+
+const independentPathParamUnionMsg = "warning: merged routes constrain multiple path parameters together; per-parameter union may accept combinations no branch accepts"
+
+func independentPathParamUnionWarning(a, b []Param) string {
+	src := make(map[string]string)
+	for _, p := range b {
+		if p.In == InPath && p.Pattern != "" {
+			src[p.Name] = p.Pattern
+		}
+	}
+	n := 0
+	for _, p := range a {
+		if p.In != InPath || p.Pattern == "" {
+			continue
+		}
+		if s, ok := src[p.Name]; ok && s != p.Pattern {
+			n++
+			if n >= 2 {
+				return independentPathParamUnionMsg
+			}
+		}
+	}
+	return ""
 }
 
 func methodOrder(m string) int {
