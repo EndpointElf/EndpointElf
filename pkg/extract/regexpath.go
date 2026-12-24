@@ -20,6 +20,8 @@ const (
 	reTokParam
 	reTokAlt
 	reTokEnd
+	reTokBegin
+	reTokUnsupported
 )
 
 type reTok struct {
@@ -51,13 +53,13 @@ func regexToGorillaPathsDetail(pattern, varName string) (paths []string, ok bool
 	if !tokOK {
 		return nil, false, false
 	}
-	expanded, expOK := expandRegexpToks(toks, maxRegexPathExpand)
+	expanded, expOK, dropped := expandRegexpToks(toks, maxRegexPathExpand)
 	if !expOK {
-		return nil, false, false
+		return nil, false, dropped
 	}
 	out := make([]string, 0, len(expanded))
 	seen := make(map[string]bool, len(expanded))
-	skipped := false
+	skipped := dropped
 	for _, seq := range expanded {
 		p, pok := toksToGorillaPath(seq, varName)
 		if !pok || p == "" {
@@ -77,20 +79,27 @@ func regexToGorillaPathsDetail(pattern, varName string) (paths []string, ok bool
 	if len(out) == 0 {
 		return nil, false, skipped || unanchored
 	}
-	return out, true, skipped || unanchored
+	return out, true, skipped || unanchored || regexpHasEndLine(re)
 }
 
 func regexPartialWarn(pattern string) string {
 	re, err := syntax.Parse(pattern, syntax.Perl)
-	if err != nil || regexpAnchoredAtStart(re) {
+	if err != nil {
 		return "skipped regex alternative"
 	}
-	return "regex not anchored at start"
+	if !regexpAnchoredAtStart(re) {
+		return "regex not anchored at start"
+	}
+	if regexpHasEndLine(re) {
+		return "regex uses multiline end assertion"
+	}
+	return "skipped regex alternative"
 }
 
 // regexpAnchoredAtStart reports whether every alternative of re is anchored
 // at the start of the text (\A or ^ without (?m)). OpBeginLine is excluded
-// because (?m)^ also matches after a newline.
+// because (?m)^ also matches after a newline. Empty-able prefixes such as
+// (^)? are skipped so (^)?^/foo$ is treated as anchored.
 func regexpAnchoredAtStart(re *syntax.Regexp) bool {
 	if re == nil {
 		return false
@@ -105,10 +114,16 @@ func regexpAnchoredAtStart(re *syntax.Regexp) bool {
 		return regexpAnchoredAtStart(re.Sub[0])
 	case syntax.OpConcat:
 		for _, sub := range re.Sub {
-			if sub == nil || sub.Op == syntax.OpEmptyMatch {
+			if sub == nil {
 				continue
 			}
-			return regexpAnchoredAtStart(sub)
+			if regexpAnchoredAtStart(sub) {
+				return true
+			}
+			if regexpCanBeEmpty(sub) {
+				continue
+			}
+			return false
 		}
 		return false
 	case syntax.OpAlternate:
@@ -126,6 +141,70 @@ func regexpAnchoredAtStart(re *syntax.Regexp) bool {
 	}
 }
 
+func regexpCanBeEmpty(re *syntax.Regexp) bool {
+	if re == nil {
+		return true
+	}
+	switch re.Op { //nolint:exhaustive // unknown ops are treated as consuming
+	case syntax.OpEmptyMatch,
+		syntax.OpBeginLine, syntax.OpEndLine,
+		syntax.OpBeginText, syntax.OpEndText,
+		syntax.OpWordBoundary, syntax.OpNoWordBoundary:
+		return true
+	case syntax.OpLiteral:
+		return len(re.Rune) == 0
+	case syntax.OpQuest, syntax.OpStar:
+		return true
+	case syntax.OpPlus, syntax.OpCapture:
+		if len(re.Sub) == 0 {
+			return true
+		}
+		return regexpCanBeEmpty(re.Sub[0])
+	case syntax.OpRepeat:
+		if re.Min == 0 {
+			return true
+		}
+		if len(re.Sub) == 0 {
+			return true
+		}
+		return regexpCanBeEmpty(re.Sub[0])
+	case syntax.OpConcat:
+		for _, sub := range re.Sub {
+			if !regexpCanBeEmpty(sub) {
+				return false
+			}
+		}
+		return true
+	case syntax.OpAlternate:
+		if len(re.Sub) == 0 {
+			return true
+		}
+		for _, sub := range re.Sub {
+			if regexpCanBeEmpty(sub) {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+func regexpHasEndLine(re *syntax.Regexp) bool {
+	if re == nil {
+		return false
+	}
+	if re.Op == syntax.OpEndLine {
+		return true
+	}
+	for _, sub := range re.Sub {
+		if regexpHasEndLine(sub) {
+			return true
+		}
+	}
+	return false
+}
+
 func tokenizeRegexp(re *syntax.Regexp) ([]reTok, bool) {
 	if re == nil {
 		return nil, false
@@ -133,8 +212,13 @@ func tokenizeRegexp(re *syntax.Regexp) ([]reTok, bool) {
 	switch re.Op {
 	case syntax.OpNoMatch:
 		return nil, false
-	case syntax.OpEmptyMatch, syntax.OpBeginLine,
-		syntax.OpBeginText, syntax.OpEndLine:
+	case syntax.OpEmptyMatch:
+		return nil, true
+	case syntax.OpBeginText, syntax.OpBeginLine:
+		// Zero-width start assertion. resolveBeginToks decides after
+		// expansion whether it is at the start of that sequence.
+		return []reTok{{kind: reTokBegin}}, true
+	case syntax.OpEndLine:
 		// OpEndLine is (?m)$: it also matches before a newline, so it
 		// must not become reTokEnd (which would publish an exact path).
 		return nil, true
@@ -263,6 +347,111 @@ func regexpHasSlash(re *syntax.Regexp) bool {
 	return false
 }
 
+func toksCanConsume(toks []reTok) bool {
+	for _, t := range toks {
+		if tokCanConsume(t) {
+			return true
+		}
+	}
+	return false
+}
+
+func tokCanConsume(t reTok) bool {
+	switch t.kind { //nolint:exhaustive // begin, end and unsupported markers are zero-width
+	case reTokLit:
+		return t.lit != ""
+	case reTokSlash, reTokParam:
+		return true
+	case reTokAlt:
+		for _, alt := range t.alts {
+			if toksCanConsume(alt) {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+// patternCanMatchSlash reports whether pat's language includes a string
+// containing '/'. known is false when the pattern cannot be parsed.
+//
+// The slash check is a conservative approximation: for concatenations it
+// returns true if any child can match '/', even when surrounding
+// assertions make the whole language empty. The caller then keeps the
+// original template with a broader-route warning.
+func patternCanMatchSlash(pat string) (matches, known bool) {
+	if pat == "" {
+		return false, true
+	}
+	re, err := syntax.Parse(ecmaUnicodeEscapesToGo(pat), syntax.Perl)
+	if err != nil {
+		return false, false
+	}
+	return regexpCanMatchRune(re.Simplify(), '/')
+}
+
+// regexpCanMatchRune reports whether re can match a string containing r.
+// Concatenation is a conservative approximation: true if any child can
+// match r, even when surrounding assertions make the whole language empty.
+func regexpCanMatchRune(re *syntax.Regexp, r rune) (can, known bool) {
+	if re == nil {
+		return false, true
+	}
+	switch re.Op {
+	case syntax.OpNoMatch, syntax.OpEmptyMatch,
+		syntax.OpBeginLine, syntax.OpEndLine,
+		syntax.OpBeginText, syntax.OpEndText,
+		syntax.OpWordBoundary, syntax.OpNoWordBoundary:
+		return false, true
+	case syntax.OpLiteral:
+		for _, rr := range re.Rune {
+			if rr == r {
+				return true, true
+			}
+		}
+		return false, true
+	case syntax.OpCharClass:
+		return charClassContainsRune(re.Rune, r), true
+	case syntax.OpAnyCharNotNL:
+		return r != '\n', true
+	case syntax.OpAnyChar:
+		return true, true
+	case syntax.OpCapture, syntax.OpPlus, syntax.OpStar, syntax.OpQuest, syntax.OpRepeat:
+		if len(re.Sub) == 0 {
+			return false, true
+		}
+		return regexpCanMatchRune(re.Sub[0], r)
+	case syntax.OpConcat, syntax.OpAlternate:
+		unknown := false
+		for _, sub := range re.Sub {
+			can, known := regexpCanMatchRune(sub, r)
+			if can {
+				return true, true
+			}
+			if !known {
+				unknown = true
+			}
+		}
+		if unknown {
+			return false, false
+		}
+		return false, true
+	default:
+		return false, false
+	}
+}
+
+func charClassContainsRune(runes []rune, r rune) bool {
+	for i := 0; i+1 < len(runes); i += 2 {
+		if runes[i] <= r && r <= runes[i+1] {
+			return true
+		}
+	}
+	return false
+}
+
 func regexpHasFoldCase(re *syntax.Regexp) bool {
 	if re == nil {
 		return false
@@ -278,11 +467,19 @@ func regexpHasFoldCase(re *syntax.Regexp) bool {
 	return false
 }
 
-func expandRegexpToks(toks []reTok, limit int) ([][]reTok, bool) {
+// expandRegexpToks enumerates alternative sequences up to limit.
+// Combinations with an interior beginning assertion are dropped before
+// the limit is applied; dropped reports that an alternative was skipped.
+func expandRegexpToks(toks []reTok, limit int) (seqs [][]reTok, ok, dropped bool) {
+	return expandRegexpToksDrop(toks, limit, true)
+}
+
+func expandRegexpToksDrop(toks []reTok, limit int, dropUnsupported bool) ([][]reTok, bool, bool) {
 	if limit <= 0 {
-		return nil, false
+		return nil, false, false
 	}
 	out := [][]reTok{{}}
+	dropped := false
 	for _, t := range toks {
 		if t.kind != reTokAlt {
 			for i := range out {
@@ -293,36 +490,86 @@ func expandRegexpToks(toks []reTok, limit int) ([][]reTok, bool) {
 		if len(t.alts) == 0 {
 			continue
 		}
-		if len(t.alts) > limit {
-			return nil, false
-		}
 		next := make([][]reTok, 0, len(out)*len(t.alts))
 		for _, prefix := range out {
 			for _, alt := range t.alts {
-				expanded, ok := expandRegexpToks(alt, limit)
+				expanded, ok, d := expandRegexpToksDrop(alt, limit, false)
+				dropped = dropped || d
 				if !ok {
-					return nil, false
+					return nil, false, dropped
 				}
 				for _, e := range expanded {
-					if len(next)+1 > limit {
-						return nil, false
-					}
 					combo := make([]reTok, 0, len(prefix)+len(e))
 					combo = append(combo, prefix...)
 					combo = append(combo, e...)
+					if dropUnsupported {
+						combo = resolveBeginToks(combo)
+						if toksHasUnsupported(combo) {
+							dropped = true
+							continue
+						}
+					}
+					if len(next)+1 > limit {
+						return nil, false, dropped
+					}
 					next = append(next, combo)
 				}
 			}
 		}
-		if len(next) == 0 || len(next) > limit {
-			return nil, false
+		if len(next) == 0 {
+			return nil, false, dropped
+		}
+		if len(next) > limit {
+			return nil, false, dropped
 		}
 		out = next
 	}
-	if len(out) > limit {
-		return nil, false
+	if dropUnsupported {
+		kept := make([][]reTok, 0, len(out))
+		for _, seq := range out {
+			seq = resolveBeginToks(seq)
+			if toksHasUnsupported(seq) {
+				dropped = true
+				continue
+			}
+			kept = append(kept, seq)
+		}
+		out = kept
 	}
-	return out, true
+	if len(out) == 0 {
+		return nil, false, dropped
+	}
+	if len(out) > limit {
+		return nil, false, dropped
+	}
+	return out, true, dropped
+}
+
+func resolveBeginToks(toks []reTok) []reTok {
+	consumed := false
+	out := make([]reTok, 0, len(toks))
+	for _, t := range toks {
+		if t.kind == reTokBegin {
+			if consumed {
+				out = append(out, reTok{kind: reTokUnsupported})
+			}
+			continue
+		}
+		if tokCanConsume(t) {
+			consumed = true
+		}
+		out = append(out, t)
+	}
+	return out
+}
+
+func toksHasUnsupported(toks []reTok) bool {
+	for _, t := range toks {
+		if t.kind == reTokUnsupported {
+			return true
+		}
+	}
+	return false
 }
 
 func toksToGorillaPath(toks []reTok, varName string) (string, bool) {
@@ -350,6 +597,12 @@ func toksToGorillaPath(toks []reTok, varName string) (string, bool) {
 		if t.kind == reTokEnd {
 			hasEnd = true
 			continue
+		}
+		if t.kind == reTokBegin {
+			continue
+		}
+		if t.kind == reTokUnsupported {
+			return "", false
 		}
 		if t.kind == reTokAlt {
 			return "", false
@@ -516,7 +769,7 @@ func lastParamAtEnd(seg string) (start, end int, ok bool) {
 
 func coversTrailingPathSegments(pattern string) bool {
 	switch pattern {
-	case ".+", ".*":
+	case ".+", ".*", "(?:.)+", "(?:.)*":
 		return true
 	}
 	return false
@@ -550,7 +803,7 @@ func segmentFromToks(toks []reTok) (struct {
 		case reTokParam:
 			dynamic = true
 			pat.WriteString(t.pattern)
-		case reTokSlash, reTokAlt, reTokEnd:
+		case reTokSlash, reTokAlt, reTokEnd, reTokBegin, reTokUnsupported:
 			return out, false
 		default:
 			return out, false

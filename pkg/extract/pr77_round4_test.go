@@ -209,7 +209,7 @@ func TestPR77R4_RegexToGorillaPaths_MultilineAnchors(t *testing.T) {
 
 	mEnd, eOK, ePartial := regexToGorillaPathsDetail(`^/foo(?m)$`, "re")
 	require.True(t, eOK)
-	require.False(t, ePartial)
+	require.True(t, ePartial)
 	require.Equal(t, []string{"/foo{path:.*}"}, mEnd)
 
 	mBothEnd, bOK, _ := regexToGorillaPathsDetail(`(?m)\A/foo$`, "re")
