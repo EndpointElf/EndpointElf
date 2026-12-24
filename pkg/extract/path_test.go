@@ -71,6 +71,9 @@ func TestOpenAPIPath(t *testing.T) {
 			require.Equal(t, InPath, params[i].In)
 			require.True(t, params[i].Required)
 			require.Equal(t, tc.pats[i], params[i].Pattern)
+			if tc.pats[i] != "" {
+				require.Equal(t, "^(?:"+tc.pats[i]+")$", params[i].Schema.Pattern)
+			}
 		}
 	}
 }

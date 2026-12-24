@@ -327,9 +327,12 @@ func TestExtract_NtfyReal(t *testing.T) {
 	require.False(t, hasStatus(acct, http.StatusUnauthorized))
 	require.False(t, acct.MethodDefaulted)
 
-	for key := range got {
-		require.NotContains(t, key, "{")
-	}
+	require.Contains(t, got, "GET /{topic}")
+	topic := got["GET /{topic}"]
+	require.True(t, hasParam(topic, extract.InPath, "topic"))
+	require.Equal(t, `[-0-9A-Z_a-z]{1,64}`, paramPattern(topic, extract.InPath, "topic"))
+	require.True(t, hasStatus(topic, http.StatusOK))
+	require.False(t, topic.MethodDefaulted)
 
 	assertRouteOrder(t, spec)
 }

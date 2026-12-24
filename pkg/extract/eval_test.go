@@ -104,6 +104,49 @@ func h(http.ResponseWriter, *http.Request) {}
 	}
 }
 
+func TestEvalString_ItoaConcat(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/eval\n\ngo 1.22\n"), 0o644))
+	src := `package main
+
+import "strconv"
+
+const (
+	idPrefix = "d_"
+	idLength = 26
+)
+
+var IDPattern = idPrefix + "[A-Za-z0-9]{" + strconv.Itoa(idLength-len(idPrefix)) + "}"
+var devices = "^/v1/devices/(" + IDPattern + ")$"
+`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "main.go"), []byte(src), 0o644))
+	prog, err := Load([]string{dir})
+	require.NoError(t, err)
+	require.NotEmpty(t, prog.pkgs)
+	pkg := prog.pkgs[0]
+	found := map[string]bool{}
+	for _, file := range pkg.Syntax {
+		ast.Inspect(file, func(n ast.Node) bool {
+			spec, ok := n.(*ast.ValueSpec)
+			if !ok {
+				return true
+			}
+			for i, name := range spec.Names {
+				if i >= len(spec.Values) {
+					continue
+				}
+				s, ok := prog.stringValue(pkg, spec.Values[i])
+				if ok {
+					found[name.Name+"="+s] = true
+				}
+			}
+			return true
+		})
+	}
+	require.True(t, found[`IDPattern=d_[A-Za-z0-9]{24}`], "got %v", keys(found))
+	require.True(t, found[`devices=^/v1/devices/(d_[A-Za-z0-9]{24})$`], "got %v", keys(found))
+}
+
 func keys(m map[string]bool) []string {
 	out := make([]string, 0, len(m))
 	for k := range m {

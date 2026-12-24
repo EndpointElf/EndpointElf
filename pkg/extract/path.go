@@ -102,7 +102,7 @@ func openAPIPathNames(path string, sanitize bool) (string, []Param) {
 
 		sch := &Schema{Type: "string"}
 		if pattern != "" {
-			sch.Pattern = pattern
+			sch.Pattern = anchorSegmentPattern(pattern)
 		}
 		p := Param{
 			Name:     name,
@@ -271,11 +271,28 @@ func mergeParams(dst, src []Param) []Param {
 	for _, p := range src {
 		key := p.In + "\x00" + p.Name
 		if i, ok := seen[key]; ok {
-			if dst[i].Pattern == "" && p.Pattern != "" {
+			if dst[i].Pattern != "" && p.Pattern != "" && dst[i].Pattern != p.Pattern {
+				dst[i].Pattern = combineRegexPatterns(dst[i].Pattern, p.Pattern)
+				if dst[i].Schema != nil {
+					sch := *dst[i].Schema
+					if dst[i].In == InPath {
+						sch.Pattern = anchorSegmentPattern(dst[i].Pattern)
+					} else {
+						// Gorilla header (and query) regexes are substring
+						// matches; keep the union unanchored.
+						sch.Pattern = dst[i].Pattern
+					}
+					dst[i].Schema = &sch
+				}
+			} else if dst[i].Pattern == "" && p.Pattern != "" {
 				dst[i].Pattern = p.Pattern
 			}
 			if dst[i].Schema == nil {
 				dst[i].Schema = p.Schema
+			} else if dst[i].Schema.Pattern == "" && p.Schema != nil && p.Schema.Pattern != "" {
+				sch := *dst[i].Schema
+				sch.Pattern = p.Schema.Pattern
+				dst[i].Schema = &sch
 			}
 			dst[i].Required = dst[i].Required || p.Required
 			continue
@@ -284,4 +301,70 @@ func mergeParams(dst, src []Param) []Param {
 		dst = append(dst, p)
 	}
 	return dst
+}
+
+func combineRegexPatterns(a, b string) string {
+	if a == b {
+		return a
+	}
+	if a == "" {
+		return b
+	}
+	if b == "" {
+		return a
+	}
+	return "(?:" + a + ")|(?:" + b + ")"
+}
+
+func anchorSegmentPattern(pattern string) string {
+	if pattern == "" {
+		return ""
+	}
+	if fullyAnchoredNonCapturing(pattern) {
+		return pattern
+	}
+	return "^(?:" + pattern + ")$"
+}
+
+// fullyAnchoredNonCapturing reports whether pattern is already ^(?:...)$
+// where the group opened after ^ closes immediately before the final $.
+// ^(?:foo)|(?:bar)$ starts with "^(?:" and ends with "$" but is not a
+// single fully-anchored group.
+func fullyAnchoredNonCapturing(pattern string) bool {
+	if !strings.HasPrefix(pattern, "^(?:") || !strings.HasSuffix(pattern, "$") {
+		return false
+	}
+	close := matchingParenClose(pattern, 1)
+	return close == len(pattern)-2
+}
+
+func matchingParenClose(s string, open int) int {
+	if open < 0 || open >= len(s) || s[open] != '(' {
+		return -1
+	}
+	depth := 0
+	i := open
+	for i < len(s) {
+		switch s[i] {
+		case '\\':
+			i += 2
+			continue
+		case '[':
+			end := classEnd(s[i:])
+			if end < 0 {
+				return -1
+			}
+			i += end
+			continue
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 {
+				return i
+			}
+		}
+		i++
+	}
+	return -1
 }

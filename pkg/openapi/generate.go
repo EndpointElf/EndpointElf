@@ -427,7 +427,9 @@ func paramRef(p extract.Param) *openapi3.ParameterRef {
 		if schema == nil {
 			schema = openapi3.NewStringSchema()
 		}
-		schema.Pattern = p.Pattern
+		if schema.Pattern == "" {
+			schema.Pattern = p.Pattern
+		}
 	}
 	in := p.In
 	if in == "" {

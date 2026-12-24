@@ -206,7 +206,11 @@ func (p *Program) expandDispatchRoutes(pkg *packages.Package, handler ast.Expr, 
 		for _, r := range rs {
 			key := r.Method + "\x00" + r.Path
 			if i, ok := seen[key]; ok {
-				routes[i] = mergeRoute(routes[i], r, schemas)
+				merged, warn := mergeRoute(routes[i], r, schemas)
+				routes[i] = merged
+				if warn != "" {
+					p.warnings = append(p.warnings, warn)
+				}
 				continue
 			}
 			seen[key] = len(routes)
@@ -216,7 +220,7 @@ func (p *Program) expandDispatchRoutes(pkg *packages.Package, handler ast.Expr, 
 	for _, arm := range all.arms {
 		add(p.routesFromDispatchArm(host, arm, schemas, opts))
 	}
-	return routes
+	return reconcileSiblingPathParams(routes)
 }
 
 func dispatchVisitKey(h resolvedHandler, methods, neq []string) string {
@@ -1064,7 +1068,7 @@ func (in *inspector) resolveDispatchFollow(call *ast.CallExpr) []resolvedHandler
 
 func (in *inspector) skipDispatchFollow(sc staticCall) bool {
 	switch sc.PkgPath {
-	case pkgNetHTTP, pkgNetURL, pkgEncodingJSON, pkgEncodingXML, pkgFmt, pkgIO, pkgGin, pkgGorillaMux, pkgHttpRouter, pkgStrings:
+	case pkgNetHTTP, pkgNetURL, pkgEncodingJSON, pkgEncodingXML, pkgFmt, pkgIO, pkgGin, pkgGorillaMux, pkgHttpRouter, pkgStrings, pkgRegexp:
 		return true
 	}
 	return isChiPkgPath(sc.PkgPath)
@@ -1296,25 +1300,33 @@ func (in *inspector) dispatchFromIf(s *ast.IfStmt, inherited []string) ([]dispat
 	}
 	alts := in.parseCond(s.Cond)
 	pathAlts := filterPathAlts(alts)
-	if len(pathAlts) > 0 {
-		var arms []dispatchArm
-		for _, alt := range pathAlts {
-			path := dispatchPath(alt)
-			if path == "" {
-				continue
-			}
-			methods := mergeMethodLists(alt.methods, inherited)
-			if isImpossibleMethods(methods) {
-				continue
-			}
-			arms = append(arms, dispatchArm{
-				path:    path,
-				methods: methods,
-				neq:     append([]string(nil), alt.neq...),
+	if hasUnconvertedRegex(alts) && len(pathAlts) == 0 {
+		methods := mergeMethodLists(methodsFromAlts(alts), inherited)
+		var nested []dispatchArm
+		var bodyFb []ast.Stmt
+		if s.Body != nil {
+			got := in.collectDispatchStmts(s.Body.List, methods)
+			nested, bodyFb = got.arms, got.fallback
+		}
+		elseArms, fb := in.dispatchFromElse(s.Else, inherited)
+		arms := append(nested, elseArms...)
+		if len(arms) == 0 && len(bodyFb) > 0 && !isImpossibleMethods(methods) {
+			// No nested dispatch: keep the body as a catch-all so a
+			// fallback-only result is not dropped by collectDispatchDeep.
+			return []dispatchArm{{
+				methods: append([]string(nil), methods...),
 				stmts:   s.Body.List,
 				pos:     s.Pos(),
-			})
+			}}, fb, true
 		}
+		if len(arms) == 0 && len(bodyFb)+len(fb) == 0 {
+			return nil, nil, false
+		}
+		return arms, append(bodyFb, fb...), true
+	}
+	if len(pathAlts) > 0 {
+		extraMethods := methodsFromMethodOnlyAlts(alts)
+		arms := pathDispatchArms(s, pathAlts, extraMethods, inherited)
 		elseArms, fb := in.dispatchFromElse(s.Else, inherited)
 		if len(arms)+len(elseArms) == 0 {
 			return nil, nil, false
@@ -1338,10 +1350,7 @@ func (in *inspector) dispatchFromIf(s *ast.IfStmt, inherited []string) ([]dispat
 		return nil, nil, false
 	}
 
-	methods := methodsFromAlts(alts)
-	if len(methods) == 0 {
-		methods = inherited
-	}
+	methods := mergeMethodLists(methodsFromAlts(alts), inherited)
 	nested, fb, ok := in.collectDispatchFromBody(s.Body, methods)
 	elseArms, elseFb := in.dispatchFromElse(s.Else, inherited)
 	if !ok && len(elseArms) == 0 {
@@ -1355,6 +1364,47 @@ func (in *inspector) dispatchFromIf(s *ast.IfStmt, inherited []string) ([]dispat
 		}}
 	}
 	return append(nested, elseArms...), append(fb, elseFb...), true
+}
+
+func pathDispatchArms(s *ast.IfStmt, pathAlts []condAlt, extraMethods, inherited []string) []dispatchArm {
+	var arms []dispatchArm
+	extra := extraMethods
+	if len(extra) > 0 {
+		extra = mergeMethodLists(extra, inherited)
+	}
+	hasExtra := len(extra) > 0 && !isImpossibleMethods(extra)
+	seenExtra := map[string]bool{}
+	for _, alt := range pathAlts {
+		path := dispatchPath(alt)
+		if path == "" {
+			continue
+		}
+		pathMethods := mergeMethodLists(alt.methods, inherited)
+		if hasExtra && !seenExtra[path] {
+			// Method-only disjuncts are a separate arm so their methods are
+			// combined after default-method resolution. Do not carry this
+			// path disjunct's exclusions onto that union. Keep this arm even
+			// when the path-specific methods are impossible.
+			seenExtra[path] = true
+			arms = append(arms, dispatchArm{
+				path:    path,
+				methods: extra,
+				stmts:   s.Body.List,
+				pos:     s.Pos(),
+			})
+		}
+		if isImpossibleMethods(pathMethods) {
+			continue
+		}
+		arms = append(arms, dispatchArm{
+			path:    path,
+			methods: pathMethods,
+			neq:     append([]string(nil), alt.neq...),
+			stmts:   s.Body.List,
+			pos:     s.Pos(),
+		})
+	}
+	return arms
 }
 
 func (in *inspector) collectDispatchFromBody(body *ast.BlockStmt, inherited []string) ([]dispatchArm, []ast.Stmt, bool) {
@@ -1577,11 +1627,13 @@ func (in *inspector) singlePathNeqIf(s *ast.IfStmt) (string, bool) {
 }
 
 type condAlt struct {
-	methods []string
-	neq     []string
-	pathEq  string
-	pathNeq string
-	prefix  string
+	methods   []string
+	neq       []string
+	pathEq    string
+	pathNeq   string
+	prefix    string
+	regexFail bool
+	fromRegex bool
 }
 
 func (in *inspector) parseCond(expr ast.Expr) []condAlt {
@@ -1593,7 +1645,7 @@ func (in *inspector) parseCond(expr ast.Expr) []condAlt {
 	case *ast.BinaryExpr:
 		switch {
 		case e.Op == token.LAND:
-			return condAnd(in.parseCond(e.X), in.parseCond(e.Y))
+			return in.condAnd(in.parseCond(e.X), in.parseCond(e.Y), e)
 		case e.Op == token.LOR:
 			return append(in.parseCond(e.X), in.parseCond(e.Y)...)
 		case e.Op == token.EQL || e.Op == token.NEQ:
@@ -1612,11 +1664,41 @@ func (in *inspector) parseCond(expr ast.Expr) []condAlt {
 		}
 	case *ast.UnaryExpr:
 		if e.Op == token.NOT {
-			return condNegate(in.parseCond(e.X))
+			inner := in.parseCond(e.X)
+			if regexMultiPath(inner) {
+				in.warnRegexDispatch(e, "negated regex expands to several paths")
+				return []condAlt{{regexFail: true}}
+			}
+			if regexNegationUnsupported(inner) {
+				in.warnRegexDispatch(e, "could not negate compound regex condition")
+				return []condAlt{{regexFail: true}}
+			}
+			return condNegate(inner)
 		}
 	case *ast.CallExpr:
 		if pfx, ok := in.pathHasPrefix(e); ok {
 			return []condAlt{{prefix: pfx}}
+		}
+		if res := in.pathMatchString(e); res.found {
+			if !res.ok {
+				in.warnRegexDispatch(e, res.reason)
+				return []condAlt{{regexFail: true}}
+			}
+			if res.warn != "" {
+				in.warnRegexDispatch(e, res.warn)
+			}
+			out := make([]condAlt, 0, len(res.paths))
+			for _, path := range res.paths {
+				if path == "" {
+					continue
+				}
+				out = append(out, condAlt{pathEq: path, fromRegex: true})
+			}
+			if len(out) == 0 {
+				in.warnRegexDispatch(e, "unsupported regex")
+				return []condAlt{{regexFail: true}}
+			}
+			return out
 		}
 	}
 	return []condAlt{{}}
@@ -1668,17 +1750,20 @@ func (in *inspector) pathHasPrefix(expr ast.Expr) (string, bool) {
 	return s, true
 }
 
-func condAnd(a, b []condAlt) []condAlt {
+func (in *inspector) condAnd(a, b []condAlt, expr ast.Expr) []condAlt {
 	if len(a) == 0 {
-		return b
+		return a
 	}
 	if len(b) == 0 {
-		return a
+		return b
 	}
 	out := make([]condAlt, 0, len(a)*len(b))
 	for _, x := range a {
 		for _, y := range b {
-			m, ok := mergeAlt(x, y)
+			m, ok, warn := mergeAlt(x, y)
+			if warn != "" {
+				in.warnRegexDispatch(expr, warn)
+			}
 			if ok {
 				out = append(out, m)
 			}
@@ -1687,7 +1772,7 @@ func condAnd(a, b []condAlt) []condAlt {
 	return out
 }
 
-func mergeAlt(a, b condAlt) (condAlt, bool) {
+func mergeAlt(a, b condAlt) (condAlt, bool, string) {
 	out := a
 	if len(a.methods) > 0 && len(b.methods) > 0 {
 		out.methods = intersectMethods(a.methods, b.methods)
@@ -1698,10 +1783,27 @@ func mergeAlt(a, b condAlt) (condAlt, bool) {
 		out.methods = append([]string(nil), b.methods...)
 	}
 	out.neq = append(append([]string(nil), a.neq...), b.neq...)
+	fromRegex := a.fromRegex || b.fromRegex
 	if a.pathEq != "" && b.pathEq != "" && a.pathEq != b.pathEq {
-		return condAlt{}, false
-	}
-	if b.pathEq != "" {
+		kept, warn, ok, unconverted := intersectPathEq(a, b)
+		if unconverted {
+			out.pathEq = ""
+			out.fromRegex = true
+			out.regexFail = true
+			if a.prefix != "" && b.prefix != "" && a.prefix != b.prefix {
+				return condAlt{}, false, warn
+			}
+			if b.prefix != "" {
+				out.prefix = b.prefix
+			}
+			return out, true, warn
+		}
+		if !ok {
+			return condAlt{}, false, warn
+		}
+		out.pathEq = kept
+		fromRegex = false
+	} else if b.pathEq != "" {
 		out.pathEq = b.pathEq
 	}
 	if a.pathNeq != "" && b.pathNeq != "" && a.pathNeq != b.pathNeq {
@@ -1710,12 +1812,263 @@ func mergeAlt(a, b condAlt) (condAlt, bool) {
 		out.pathNeq = b.pathNeq
 	}
 	if a.prefix != "" && b.prefix != "" && a.prefix != b.prefix {
-		return condAlt{}, false
+		return condAlt{}, false, ""
 	}
 	if b.prefix != "" {
 		out.prefix = b.prefix
 	}
-	return out, true
+	out.regexFail = a.regexFail || b.regexFail
+	out.fromRegex = fromRegex
+	if out.prefix != "" && out.pathEq != "" {
+		kept, warn, ok := intersectPrefixAndPathEq(out.prefix, out.pathEq)
+		if !ok {
+			return condAlt{}, false, warn
+		}
+		if warn == "" {
+			out.pathEq = kept
+			out.prefix = ""
+		}
+		return out, true, warn
+	}
+	return out, true, ""
+}
+
+func intersectPathEq(a, b condAlt) (kept string, warn string, ok bool, unconverted bool) {
+	aTmpl := isPathTemplate(a.pathEq)
+	bTmpl := isPathTemplate(b.pathEq)
+	switch {
+	case aTmpl && bTmpl:
+		return "", "could not represent regex conjunction", false, true
+	case aTmpl && !bTmpl:
+		matches, known := gorillaTemplateMatchesPath(a.pathEq, b.pathEq)
+		if !known {
+			return b.pathEq, "", true, false
+		}
+		if matches {
+			return b.pathEq, "", true, false
+		}
+		return "", "unsatisfiable path and regex conjunction", false, false
+	case !aTmpl && bTmpl:
+		matches, known := gorillaTemplateMatchesPath(b.pathEq, a.pathEq)
+		if !known {
+			return a.pathEq, "", true, false
+		}
+		if matches {
+			return a.pathEq, "", true, false
+		}
+		return "", "unsatisfiable path and regex conjunction", false, false
+	default:
+		return "", "", false, false
+	}
+}
+
+func isPathTemplate(path string) bool {
+	return strings.Contains(path, "{")
+}
+
+func intersectPrefixAndPathEq(prefix, pathEq string) (path string, warn string, ok bool) {
+	if prefix == "" {
+		return pathEq, "", true
+	}
+	if pathEq == "" {
+		return prefixToOpenAPI(prefix), "", true
+	}
+	if !isPathTemplate(pathEq) {
+		if strings.HasPrefix(pathEq, prefix) {
+			return pathEq, "", true
+		}
+		return "", "unsatisfiable path and prefix conjunction", false
+	}
+	narrowed, status := specializeTemplateWithPrefix(pathEq, prefix)
+	switch status {
+	case specPrefixUnsat:
+		return "", "unsatisfiable path and prefix conjunction", false
+	case specPrefixBroader:
+		return pathEq, "route is broader than the prefix guard", true
+	case specPrefixOK:
+		if narrowed == "" {
+			return pathEq, "", true
+		}
+		return narrowed, "", true
+	default:
+		return pathEq, "", true
+	}
+}
+
+type specPrefixStatus int
+
+const (
+	specPrefixOK specPrefixStatus = iota
+	specPrefixUnsat
+	specPrefixBroader
+)
+
+func specializeTemplateWithPrefix(tmpl, prefix string) (string, specPrefixStatus) {
+	if tmpl == "" || prefix == "" {
+		return tmpl, specPrefixOK
+	}
+	var b strings.Builder
+	ti, pi := 0, 0
+	for ti < len(tmpl) && pi < len(prefix) {
+		if tmpl[ti] == '{' {
+			end := scanParamEnd(tmpl, ti)
+			if end < 0 {
+				return "", specPrefixBroader
+			}
+			_, pat := splitWildcardRaw(tmpl[ti+1 : end])
+			if paramMatchesAcrossSlashes(pat) {
+				if end+1 != len(tmpl) {
+					return "", specPrefixBroader
+				}
+				rest := prefix[pi:]
+				if rest == "" {
+					b.WriteString(tmpl[ti:])
+					return b.String(), specPrefixOK
+				}
+				if strings.HasSuffix(prefix, "/") {
+					b.WriteString(rest)
+					b.WriteString(tmpl[ti:])
+					return b.String(), specPrefixOK
+				}
+				return "", specPrefixBroader
+			}
+			if strings.Contains(pat, "/") {
+				return "", specPrefixBroader
+			}
+			if prefix[pi] == '/' {
+				return "", specPrefixUnsat
+			}
+			start := pi
+			for pi < len(prefix) && prefix[pi] != '/' {
+				pi++
+			}
+			seg := prefix[start:pi]
+			if pi >= len(prefix) {
+				return "", specPrefixBroader
+			}
+			if !gorillaSegmentMatches(pat, seg) {
+				return "", specPrefixUnsat
+			}
+			b.WriteString(seg)
+			ti = end + 1
+			continue
+		}
+		if prefix[pi] != tmpl[ti] {
+			return "", specPrefixUnsat
+		}
+		b.WriteByte(tmpl[ti])
+		ti++
+		pi++
+	}
+	if pi < len(prefix) {
+		return "", specPrefixUnsat
+	}
+	b.WriteString(tmpl[ti:])
+	return b.String(), specPrefixOK
+}
+
+func paramMatchesAcrossSlashes(pat string) bool {
+	if coversTrailingPathSegments(pat) {
+		return true
+	}
+	if pat == "" {
+		return false
+	}
+	return gorillaSegmentMatches(pat, "a/b")
+}
+
+func gorillaTemplateMatchesPath(tmpl, lit string) (matches, known bool) {
+	if tmpl == "" || lit == "" {
+		return false, true
+	}
+	var b strings.Builder
+	b.WriteByte('^')
+	i := 0
+	for i < len(tmpl) {
+		if tmpl[i] == '{' {
+			end := scanParamEnd(tmpl, i)
+			if end < 0 {
+				return false, true
+			}
+			_, pat := splitWildcardRaw(tmpl[i+1 : end])
+			if pat == "" {
+				pat = "[^/]+"
+			}
+			b.WriteString("(?:")
+			b.WriteString(pat)
+			b.WriteString(")")
+			i = end + 1
+			continue
+		}
+		if strings.ContainsRune(`\.+*?()|[]{}^$`, rune(tmpl[i])) {
+			b.WriteByte('\\')
+		}
+		b.WriteByte(tmpl[i])
+		i++
+	}
+	b.WriteByte('$')
+	re, err := regexp.Compile(ecmaUnicodeEscapesToGo(b.String()))
+	if err != nil {
+		return false, false
+	}
+	return re.MatchString(lit), true
+}
+
+// ecmaUnicodeEscapesToGo rewrites ECMAScript \uXXXX escapes to Go \x{XXXX}.
+// A backslash that is itself escaped is left unchanged.
+func ecmaUnicodeEscapesToGo(s string) string {
+	if !strings.Contains(s, `\u`) {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s) + 8)
+	for i := 0; i < len(s); {
+		if s[i] != '\\' {
+			b.WriteByte(s[i])
+			i++
+			continue
+		}
+		if i+1 < len(s) && s[i+1] == '\\' {
+			b.WriteString(`\\`)
+			i += 2
+			continue
+		}
+		if i+5 < len(s) && s[i+1] == 'u' && isHex4(s[i+2:i+6]) {
+			b.WriteString(`\x{`)
+			b.WriteString(s[i+2 : i+6])
+			b.WriteByte('}')
+			i += 6
+			continue
+		}
+		b.WriteByte(s[i])
+		i++
+	}
+	return b.String()
+}
+
+func isHex4(s string) bool {
+	if len(s) != 4 {
+		return false
+	}
+	for i := 0; i < 4; i++ {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
+			return false
+		}
+	}
+	return true
+}
+
+func regexMultiPath(alts []condAlt) bool {
+	if len(alts) <= 1 {
+		return false
+	}
+	for _, a := range alts {
+		if a.fromRegex && a.pathEq != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func condNegate(alts []condAlt) []condAlt {
@@ -1752,6 +2105,13 @@ func filterPathAlts(alts []condAlt) []condAlt {
 
 func dispatchPath(alt condAlt) string {
 	if alt.pathEq != "" {
+		if alt.prefix != "" {
+			path, _, ok := intersectPrefixAndPathEq(alt.prefix, alt.pathEq)
+			if !ok {
+				return ""
+			}
+			return path
+		}
 		return alt.pathEq
 	}
 	if alt.prefix != "" {
@@ -1760,23 +2120,82 @@ func dispatchPath(alt condAlt) string {
 	return ""
 }
 
+func regexNegationUnsupported(alts []condAlt) bool {
+	hasRegex := false
+	for _, a := range alts {
+		if a.fromRegex {
+			hasRegex = true
+			break
+		}
+	}
+	if !hasRegex {
+		return false
+	}
+	if len(alts) != 1 {
+		return true
+	}
+	a := alts[0]
+	simplePath := a.pathEq != "" && len(a.methods) == 0 && len(a.neq) == 0 && a.prefix == "" && a.pathNeq == ""
+	return !simplePath
+}
+
+func methodsFromMethodOnlyAlts(alts []condAlt) []string {
+	var methods []string
+	for _, a := range alts {
+		if a.pathEq != "" || a.prefix != "" || a.pathNeq != "" || a.regexFail {
+			continue
+		}
+		if len(a.methods) == 0 || isImpossibleMethods(a.methods) {
+			continue
+		}
+		kept := subtractMethods(a.methods, a.neq)
+		if len(kept) == 0 || isImpossibleMethods(kept) {
+			continue
+		}
+		methods = append(methods, kept...)
+	}
+	return sortMethods(methods)
+}
+
 func methodsFromAlts(alts []condAlt) []string {
 	if len(alts) == 0 {
 		return nil
 	}
-	var methods []string
-	sawPossible := false
-	for _, a := range alts {
-		if isImpossibleMethods(a.methods) {
-			continue
-		}
-		sawPossible = true
-		methods = append(methods, a.methods...)
+	methods, neq := followConstraintsFromAlts(alts)
+	if isImpossibleMethods(methods) {
+		return methods
 	}
-	if !sawPossible {
-		return impossibleMethodSet()
+	if len(neq) > 0 {
+		base := methods
+		if len(base) == 0 {
+			base = append([]string(nil), standardHTTPMethods...)
+		}
+		out := subtractMethods(base, neq)
+		if len(out) == 0 {
+			return impossibleMethodSet()
+		}
+		return out
+	}
+	if len(methods) == 0 || isFullStandardMethodSet(methods) {
+		return nil
 	}
 	return sortMethods(methods)
+}
+
+func isFullStandardMethodSet(methods []string) bool {
+	if len(methods) != len(standardHTTPMethods) {
+		return false
+	}
+	seen := map[string]bool{}
+	for _, m := range methods {
+		seen[m] = true
+	}
+	for _, m := range standardHTTPMethods {
+		if !seen[m] {
+			return false
+		}
+	}
+	return true
 }
 
 func singlePathNeq(alts []condAlt) (string, bool) {

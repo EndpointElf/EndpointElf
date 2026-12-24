@@ -185,6 +185,28 @@ func (p *Program) evalKnownStringCall(pkg *packages.Package, call *ast.CallExpr,
 		}
 	case p.callIs(pkg, call, sc, pkgFmt, "Sprintf"):
 		return p.evalSprintf(pkg, call, env, visiting, depth)
+	case p.callIs(pkg, call, sc, pkgStrconv, "Itoa"):
+		if len(call.Args) != 1 {
+			return "", false
+		}
+		n, ok := p.evalInt(pkg, call.Args[0], env, visiting, depth+1)
+		if !ok {
+			return "", false
+		}
+		return strconv.Itoa(n), true
+	case p.callIs(pkg, call, sc, pkgStrconv, "FormatInt"):
+		if len(call.Args) != 2 {
+			return "", false
+		}
+		n, ok := p.evalInt(pkg, call.Args[0], env, visiting, depth+1)
+		if !ok {
+			return "", false
+		}
+		base, ok := p.evalInt(pkg, call.Args[1], env, visiting, depth+1)
+		if !ok || base < 2 || base > 36 {
+			return "", false
+		}
+		return strconv.FormatInt(int64(n), base), true
 	}
 	return "", false
 }
@@ -199,6 +221,14 @@ func (p *Program) evalSprintf(pkg *packages.Package, call *ast.CallExpr, env map
 	}
 	args := make([]any, 0, len(call.Args)-1)
 	for _, a := range call.Args[1:] {
+		if isUnsignedIntExpr(pkg, a) {
+			u, ok := p.evalUint64(pkg, a, env, visiting, depth+1)
+			if !ok {
+				return "", false
+			}
+			args = append(args, u)
+			continue
+		}
 		if tv, ok := pkg.TypesInfo.Types[a]; ok && tv.Value != nil {
 			if v := constantGoValue(tv.Value); v != nil {
 				args = append(args, v)
@@ -209,7 +239,7 @@ func (p *Program) evalSprintf(pkg *packages.Package, call *ast.CallExpr, env map
 			args = append(args, s)
 			continue
 		}
-		if n, ok := p.intValue(pkg, a); ok {
+		if n, ok := p.evalInt(pkg, a, env, visiting, depth+1); ok {
 			args = append(args, n)
 			continue
 		}
@@ -358,7 +388,7 @@ func (p *Program) evalHelperStringCall(pkg *packages.Package, call *ast.CallExpr
 	}
 	if fn.Pkg() != nil {
 		switch fn.Pkg().Path() {
-		case pkgStdPath, pkgFilepath, pkgStrings, pkgFmt, pkgFlag, pkgPflag:
+		case pkgStdPath, pkgFilepath, pkgStrings, pkgFmt, pkgFlag, pkgPflag, pkgStrconv:
 			return "", false
 		}
 		if isKingpinPkg(fn.Pkg().Path()) {

@@ -26,6 +26,8 @@ const (
 	pkgStrings      = "strings"
 	pkgFlag         = "flag"
 	pkgPflag        = "github.com/spf13/pflag"
+	pkgRegexp       = "regexp"
+	pkgStrconv      = "strconv"
 )
 
 func unparen(expr ast.Expr) ast.Expr {
