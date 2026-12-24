@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/EndpointElf/EndpointElf/pkg/extract"
 	"github.com/getkin/kin-openapi/openapi3"
 )
 
@@ -44,10 +45,13 @@ import (
 // round trip. Resolved fields (operations, parameters, servers) are kept.
 // Retained aliases whose $ref targets a renamed path (including alias
 // chains) are copy-on-write materialized with the pre-rename operations.
-// Unresolved aliases (Get == nil after a chained $ref) copy the final
-// target's pre-rename fields; if the chain cannot be resolved the $ref
-// is left in place. Uniqueness follows those chains so assignment is
-// independent of loader resolution order.
+// Unresolved aliases (Get == nil after a chained $ref) are resolved to
+// the final target's pre-rename PathItem before the first operation-id
+// change is applied, so the copy keeps every method and path-level field;
+// if the chain cannot be resolved the $ref is left in place. Uniqueness
+// follows those chains so assignment is independent of loader resolution
+// order. Callback/webhook PathItems that $ref #/paths keep that $ref and
+// follow the path's final in-memory operations.
 // doc.Paths itself is updated in place; callers that share the Paths
 // container must clone it first (see uniqueDocument).
 //
@@ -80,13 +84,17 @@ type assignedOperationID struct {
 // not mutated. Inputs referenced by doc.Paths are not mutated.
 //
 // When prefer is set (MergePreserving overlay), a generated trailing-slash
-// operation whose current id is natural+"Slash"*n reclaims natural when
-// that id is free, even if the current id did not collide. A generated
-// operation renamed because its id was kept by a preferred (base-authored)
-// operation may also reclaim a free natural id; see
-// nextMergedGeneratedOperationID. Base-authored ids are never changed
-// except to resolve collisions among themselves or with reserved
-// callback/webhook ids.
+// operation whose current id is a uniqueness suffix of its natural
+// method+path id (Slash and/or numeric) reclaims natural when that id is
+// free, even if the current id did not collide. The natural id is
+// operationID(extract.Route{Method, Path}) with Name unset, matching
+// unnamed generation. An already-natural id is left alone so a literal
+// path segment "slash" (GET /a/slash/ → getASlash) is not mistaken for
+// an allocator suffix. A generated operation renamed because its id was
+// kept by a preferred (base-authored) operation may also reclaim a free
+// natural id; see nextMergedGeneratedOperationID. Base-authored ids are
+// never changed except to resolve collisions among themselves or with
+// reserved callback/webhook ids.
 func assignUniqueOperationIDs(doc *openapi3.T, prefer map[pathMethod]struct{}) {
 	if doc == nil || doc.Paths == nil {
 		return
@@ -131,8 +139,8 @@ func assignUniqueOperationIDs(doc *openapi3.T, prefer map[pathMethod]struct{}) {
 	if prefer != nil {
 		for _, po := range restKept {
 			id := po.op.OperationID
-			natural, ok := slashStrippedNaturalID(po.path, id)
-			if !ok {
+			natural := generatedNaturalOperationID(po.method, po.path)
+			if !isGeneratedUniquenessSuffix(id, natural, po.path) {
 				continue
 			}
 			if _, taken := used[natural]; taken {
@@ -149,7 +157,7 @@ func assignUniqueOperationIDs(doc *openapi3.T, prefer map[pathMethod]struct{}) {
 		_, isBase := prefer[pathMethod{path: po.path, method: po.method}]
 		_, fromBase := baseKept[id]
 		if !isBase && fromBase {
-			next = nextMergedGeneratedOperationID(po.path, id, used)
+			next = nextMergedGeneratedOperationID(po.path, po.method, id, used)
 		} else {
 			next = nextUniqueOperationID(po.path, id, used)
 		}
@@ -169,7 +177,17 @@ func assignUniqueOperationIDs(doc *openapi3.T, prefer map[pathMethod]struct{}) {
 				continue
 			}
 			originalItems[ar.po.path] = orig
-			item = copyPathItemForOperationRename(orig)
+			// Resolve unresolved $ref aliases before copying so the
+			// materialized item keeps every method and path-level field
+			// from the pre-rename target. Applying a rename to a
+			// loader-unresolved PathItem (Ref only) would otherwise
+			// drop POST/parameters/servers and skip later alias
+			// materialization because the path is already in copiedItems.
+			if cp, ok := copyMaterializedAlias(doc, orig, originalItems); ok {
+				item = cp
+			} else {
+				item = copyPathItemForOperationRename(orig)
+			}
 			copiedItems[ar.po.path] = item
 			doc.Paths.Set(ar.po.path, item)
 		}
@@ -178,6 +196,7 @@ func assignUniqueOperationIDs(doc *openapi3.T, prefer map[pathMethod]struct{}) {
 		item.SetOperation(ar.po.method, &opCopy)
 	}
 	materializeRetainedPathAliases(doc, copiedItems, originalItems, originalOps)
+	retargetPathAliasOperations(doc, copiedItems)
 }
 
 // copyPathItemForOperationRename returns a shallow copy of orig with
@@ -245,6 +264,13 @@ func materializeRetainedPathAliases(doc *openapi3.T, renamedPaths, originalItems
 	out := make(map[string]*openapi3.PathItem, len(doc.Webhooks))
 	for _, name := range names {
 		item := doc.Webhooks[name]
+		// A webhook $ref into #/paths is an alias of that path operation,
+		// not an independent location. Keep the $ref and retarget in-memory
+		// operations after rename (see retargetPathAliasOperations).
+		if pathItemAliasesLocalPath(item) {
+			out[name] = item
+			continue
+		}
 		if !shouldMaterializePathAlias(doc, item, renamedPaths, originalOps) {
 			out[name] = item
 			continue
@@ -430,38 +456,41 @@ func pathItemResolvedForOperations(doc *openapi3.T, item *openapi3.PathItem) *op
 
 // collectReservedOperationIDs returns non-empty operationIds of operations
 // that are not doc.Paths operations: callback operations (including nested
-// callbacks and components.callbacks) and webhook operations. Path
-// operation pointers are skipped so a path op does not reserve its own id
-// when a callback $ref resolves to it.
+// callbacks and components.callbacks) and webhook operations.
+//
+// A callback or webhook PathItem whose Ref points into #/paths is an alias
+// of that path operation, not an independent authored id. Its id is not
+// reserved, so a path operation is not renamed merely because an alias
+// points at it; after rename, retargetPathAliasOperations makes the alias
+// follow the path's final id (serialized form keeps the $ref).
+//
+// Inline callback/webhook operations reserve their ids even when the
+// *Operation pointer is also a path operation. Pointer identity alone is
+// not enough to treat a location as an alias: an inline callback that
+// happens to share a pointer still has its own serialized operationId.
 func collectReservedOperationIDs(doc *openapi3.T) map[string]struct{} {
 	used := make(map[string]struct{})
 	if doc == nil {
 		return used
 	}
-	pathOps := make(map[*openapi3.Operation]struct{})
-	for _, po := range collectPathOperations(doc) {
-		if po.op != nil {
-			pathOps[po.op] = struct{}{}
-		}
-	}
 	seenOp := make(map[*openapi3.Operation]struct{})
 	seenCB := make(map[*openapi3.Callback]struct{})
 	seenItem := make(map[*openapi3.PathItem]struct{})
 
-	var walkOp func(*openapi3.Operation)
+	var walkOp func(op *openapi3.Operation, reserve bool)
 	var walkItem func(*openapi3.PathItem)
 	var walkCB func(*openapi3.Callback)
-	walkOp = func(op *openapi3.Operation) {
+	walkOp = func(op *openapi3.Operation, reserve bool) {
 		if op == nil {
 			return
+		}
+		if reserve && op.OperationID != "" {
+			used[op.OperationID] = struct{}{}
 		}
 		if _, ok := seenOp[op]; ok {
 			return
 		}
 		seenOp[op] = struct{}{}
-		if _, isPath := pathOps[op]; !isPath && op.OperationID != "" {
-			used[op.OperationID] = struct{}{}
-		}
 		for _, ref := range op.Callbacks {
 			if ref != nil {
 				walkCB(ref.Value)
@@ -476,8 +505,9 @@ func collectReservedOperationIDs(doc *openapi3.T) map[string]struct{} {
 			return
 		}
 		seenItem[item] = struct{}{}
+		reserve := !pathItemAliasesLocalPath(item)
 		for _, op := range item.Operations() {
-			walkOp(op)
+			walkOp(op, reserve)
 		}
 	}
 	walkCB = func(cb *openapi3.Callback) {
@@ -500,7 +530,7 @@ func collectReservedOperationIDs(doc *openapi3.T) map[string]struct{} {
 				continue
 			}
 			for _, op := range item.Operations() {
-				walkOp(op)
+				walkOp(op, false)
 			}
 		}
 	}
@@ -515,6 +545,218 @@ func collectReservedOperationIDs(doc *openapi3.T) map[string]struct{} {
 		walkItem(item)
 	}
 	return used
+}
+
+// pathItemAliasesLocalPath reports whether item is a $ref alias of a
+// document path (#/paths/...). Callback and webhook aliases of this form
+// follow the referenced path operation rather than reserving a separate id.
+func pathItemAliasesLocalPath(item *openapi3.PathItem) bool {
+	if item == nil || item.Ref == "" {
+		return false
+	}
+	_, ok := localPathFromPointer(item.Ref)
+	return ok
+}
+
+// retargetPathAliasOperations copy-on-write updates callback and webhook
+// PathItems whose $ref points at a renamed (or materialized) path so
+// in-memory operations follow that path's final ids. Ref is kept: kin-openapi
+// marshals a PathItem with non-empty Ref as only {"$ref": ...}, so the
+// serialized form continues to alias the path.
+func retargetPathAliasOperations(doc *openapi3.T, renamedPaths map[string]*openapi3.PathItem) {
+	if doc == nil || len(renamedPaths) == 0 {
+		return
+	}
+	seenItem := make(map[*openapi3.PathItem]*openapi3.PathItem)
+	seenOp := make(map[*openapi3.Operation]*openapi3.Operation)
+	seenCB := make(map[*openapi3.Callback]*openapi3.Callback)
+
+	var fixItem func(*openapi3.PathItem) (*openapi3.PathItem, bool)
+	var fixOp func(*openapi3.Operation) (*openapi3.Operation, bool)
+	var fixCB func(*openapi3.Callback) (*openapi3.Callback, bool)
+
+	fixOp = func(op *openapi3.Operation) (*openapi3.Operation, bool) {
+		if op == nil {
+			return nil, false
+		}
+		if next, ok := seenOp[op]; ok {
+			return next, next != op
+		}
+		seenOp[op] = op
+		if len(op.Callbacks) == 0 {
+			return op, false
+		}
+		changed := false
+		var newMap openapi3.Callbacks
+		for name, ref := range op.Callbacks {
+			if ref == nil || ref.Value == nil {
+				continue
+			}
+			cb, cbChanged := fixCB(ref.Value)
+			if !cbChanged {
+				continue
+			}
+			if newMap == nil {
+				newMap = maps.Clone(op.Callbacks)
+			}
+			cp := *ref
+			cp.Value = cb
+			newMap[name] = &cp
+			changed = true
+		}
+		if !changed {
+			return op, false
+		}
+		out := *op
+		out.Callbacks = newMap
+		seenOp[op] = &out
+		return &out, true
+	}
+
+	fixItem = func(item *openapi3.PathItem) (*openapi3.PathItem, bool) {
+		if item == nil {
+			return nil, false
+		}
+		if next, ok := seenItem[item]; ok {
+			return next, next != item
+		}
+		seenItem[item] = item
+		if path, ok := localPathFromPointer(item.Ref); ok {
+			if target := renamedPaths[path]; target != nil {
+				cp := copyPathItemKeepingRef(item)
+				for method, op := range target.Operations() {
+					cp.SetOperation(method, op)
+				}
+				seenItem[item] = cp
+				return cp, true
+			}
+			return item, false
+		}
+		changed := false
+		next := item
+		for method, op := range item.Operations() {
+			nop, oc := fixOp(op)
+			if !oc {
+				continue
+			}
+			if next == item {
+				next = copyPathItemKeepingRef(item)
+			}
+			next.SetOperation(method, nop)
+			changed = true
+		}
+		seenItem[item] = next
+		return next, changed
+	}
+
+	fixCB = func(cb *openapi3.Callback) (*openapi3.Callback, bool) {
+		if cb == nil {
+			return nil, false
+		}
+		if next, ok := seenCB[cb]; ok {
+			return next, next != cb
+		}
+		seenCB[cb] = cb
+		changed := false
+		var out *openapi3.Callback
+		for _, k := range cb.Keys() {
+			next, itemChanged := fixItem(cb.Value(k))
+			if !itemChanged {
+				continue
+			}
+			if out == nil {
+				out = cloneCallbackShallow(cb)
+			}
+			out.Set(k, next)
+			changed = true
+		}
+		if !changed {
+			return cb, false
+		}
+		seenCB[cb] = out
+		return out, true
+	}
+
+	if doc.Paths != nil {
+		keys := append([]string(nil), doc.Paths.Keys()...)
+		sort.Strings(keys)
+		for _, path := range keys {
+			item := doc.Paths.Value(path)
+			next, changed := fixItem(item)
+			if changed {
+				doc.Paths.Set(path, next)
+			}
+		}
+	}
+	if doc.Components != nil && len(doc.Components.Callbacks) > 0 {
+		names := make([]string, 0, len(doc.Components.Callbacks))
+		for name := range doc.Components.Callbacks {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		changed := false
+		out := maps.Clone(doc.Components.Callbacks)
+		for _, name := range names {
+			ref := out[name]
+			if ref == nil || ref.Value == nil {
+				continue
+			}
+			cb, cbChanged := fixCB(ref.Value)
+			if !cbChanged {
+				continue
+			}
+			cp := *ref
+			cp.Value = cb
+			out[name] = &cp
+			changed = true
+		}
+		if changed {
+			comps := *doc.Components
+			comps.Callbacks = out
+			doc.Components = &comps
+		}
+	}
+	if len(doc.Webhooks) == 0 {
+		return
+	}
+	names := make([]string, 0, len(doc.Webhooks))
+	for name := range doc.Webhooks {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	changed := false
+	out := make(map[string]*openapi3.PathItem, len(doc.Webhooks))
+	for _, name := range names {
+		item := doc.Webhooks[name]
+		next, itemChanged := fixItem(item)
+		if itemChanged {
+			changed = true
+		}
+		out[name] = next
+	}
+	if changed {
+		doc.Webhooks = out
+	}
+}
+
+// copyPathItemKeepingRef is copyPathItemForOperationRename without clearing
+// Ref, used so callback/webhook path aliases keep their $ref on marshal.
+func copyPathItemKeepingRef(orig *openapi3.PathItem) *openapi3.PathItem {
+	cp := *orig
+	if orig.AdditionalOperations != nil {
+		cp.AdditionalOperations = maps.Clone(orig.AdditionalOperations)
+	}
+	return &cp
+}
+
+func cloneCallbackShallow(cb *openapi3.Callback) *openapi3.Callback {
+	out := openapi3.NewCallbackWithCapacity(cb.Len())
+	out.Extensions = cb.Extensions
+	out.Origin = cb.Origin
+	for _, k := range cb.Keys() {
+		out.Set(k, cb.Value(k))
+	}
+	return out
 }
 
 // uniqueDocument returns doc with unique non-empty operationIds. If no
@@ -607,19 +849,22 @@ func nextUniqueOperationID(path, id string, used map[string]struct{}) string {
 // nextMergedGeneratedOperationID chooses a rename for a generated operation
 // in MergePreserving whose current id collided with a base-authored id.
 //
-// If the path has n trailing slashes (n>0) and id is natural+"Slash"*n with
-// natural non-empty — the suffix the generation pass would have appended —
-// the natural id is used when it is free. That restores GET /a/ to getA
-// when generated /a was overridden to fetchA and getASlash is reserved by
-// base. If natural is owned or already assigned, numeric suffixes of the
-// current id are tried (getASlash2, …) so the result is not getASlashSlash.
+// If the current id is a uniqueness suffix of the method+path natural id
+// (Slash and/or numeric), the natural id is used when it is free. That
+// restores GET /a/ to getA when generated /a was overridden to fetchA and
+// getASlash is reserved by base. A generated trailing-slash operation whose
+// current id already is its natural id (GET /a/slash/ → getASlash) is not
+// stripped. If natural is owned or already assigned, numeric suffixes of
+// the current id are tried (getASlash2, …) so the result is not
+// getASlashSlash.
 //
 // Other generated collisions, and all base-authored duplicates, keep
 // nextUniqueOperationID (Slash then numeric). Non-colliding generated
 // trailing-slash operations reclaim a free natural id in
 // assignUniqueOperationIDs when prefer is set.
-func nextMergedGeneratedOperationID(path, id string, used map[string]struct{}) string {
-	if natural, ok := slashStrippedNaturalID(path, id); ok {
+func nextMergedGeneratedOperationID(path, method, id string, used map[string]struct{}) string {
+	natural := generatedNaturalOperationID(method, path)
+	if isGeneratedUniquenessSuffix(id, natural, path) {
 		if _, taken := used[natural]; !taken {
 			return natural
 		}
@@ -637,22 +882,44 @@ func nextNumericOperationID(id string, used map[string]struct{}) string {
 	}
 }
 
-// slashStrippedNaturalID reports the unsuffixed id when path has n>0 trailing
-// slashes and id ends with n copies of "Slash" with a non-empty remainder.
-func slashStrippedNaturalID(path, id string) (string, bool) {
+// generatedNaturalOperationID is the id generation would assign from
+// method+path before the uniqueness pass. Name is omitted: gorilla may set
+// route.Name, but reclaim only restores method+path naturals when the
+// current id is a uniqueness suffix of that natural, so named routes stay.
+func generatedNaturalOperationID(method, path string) string {
+	return operationID(extract.Route{Method: method, Path: path})
+}
+
+// isGeneratedUniquenessSuffix reports whether id is the uniqueness-pass
+// assignment for a generated trailing-slash operation whose natural
+// method+path id is natural: natural+"Slash"*n, natural+"2", …, or
+// natural+"Slash"*n+"2", …. An id equal to natural is not a suffix, so
+// GET /a/slash/ keeping getASlash is not reclaimed to getA.
+func isGeneratedUniquenessSuffix(id, natural, path string) bool {
+	if trailingSlashCount(path) == 0 || natural == "" || id == natural {
+		return false
+	}
+	if !strings.HasPrefix(id, natural) {
+		return false
+	}
+	rest := id[len(natural):]
 	n := trailingSlashCount(path)
-	if n == 0 {
-		return "", false
-	}
 	suffix := strings.Repeat("Slash", n)
-	if !strings.HasSuffix(id, suffix) {
-		return "", false
+	if rest == suffix {
+		return true
 	}
-	natural := strings.TrimSuffix(id, suffix)
-	if natural == "" {
-		return "", false
+	if strings.HasPrefix(rest, suffix) {
+		rest = rest[len(suffix):]
 	}
-	return natural, true
+	return isNumericOperationSuffix(rest)
+}
+
+func isNumericOperationSuffix(s string) bool {
+	if s == "" {
+		return false
+	}
+	n, err := strconv.Atoi(s)
+	return err == nil && n >= 2
 }
 
 // trailingSlashCount returns how many '/' bytes path ends with. The root

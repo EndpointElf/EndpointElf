@@ -35,12 +35,14 @@ import (
 // operations that share an id are resolved in path/method order among
 // themselves using the same Slash-then-numeric rules as
 // ensureUniqueOperationIDs. A generated trailing-slash operation whose
-// current id is natural+"Slash"*n reclaims natural when that id is free
-// and not owned by another operation, even if the current id did not
-// collide (GET /a/ reclaims getA after generated /a was overridden to
-// fetchA). A generated trailing-slash operation renamed because its id
-// collided with a base-authored id uses the same natural-then-numeric
-// rule. Base-authored ids are never taken from another operation.
+// current id is a uniqueness suffix of its method+path natural id
+// reclaims that natural id when it is free and not owned by another
+// operation, even if the current id did not collide (GET /a/ reclaims
+// getA after generated /a was overridden to fetchA). An already-natural
+// id is left alone, so GET /a/slash/ keeps getASlash. A generated
+// trailing-slash operation renamed because its id collided with a
+// base-authored id uses the same natural-then-numeric rule. Base-authored
+// ids are never taken from another operation.
 func MergePreserving(base, generated *openapi3.T) *openapi3.T {
 	if generated == nil {
 		if base == nil {
