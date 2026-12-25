@@ -125,11 +125,14 @@ func MergePreserving(base, generated *openapi3.T) *openapi3.T {
 	if reconcileComponentRequiredWithExamples(&out, base) {
 		rebindLocalComponentRefs(&out)
 	}
-	assignUniqueOperationIDs(&out, baseAuthoredOperations(base, &out))
-	// Retarget after uniqueness so operationId -> path ownership used by
-	// link parameter key rewrites is the final assignment, not a temporary
+	// Compute remaps before uniqueness so rewriteStaleLinkOperationIDs can
+	// resolve ownership pointers through dropped path keys. Retarget still
+	// runs after uniqueness so operationId -> path ownership used by link
+	// parameter key rewrites is the final assignment, not a temporary
 	// generated id that uniqueness will give back to a base-authored op.
-	if remaps := droppedPathKeyRemaps(base.Paths, generated.Paths, out.Paths); len(remaps) > 0 {
+	remaps := droppedPathKeyRemaps(base.Paths, generated.Paths, out.Paths)
+	assignUniqueOperationIDs(&out, baseAuthoredOperations(base, &out), remaps)
+	if len(remaps) > 0 {
 		retargetLocalPathRefs(&out, remaps)
 	}
 	return &out
@@ -196,6 +199,7 @@ func retargetLocalPathRefs(doc *openapi3.T, remaps map[string]string) {
 		return
 	}
 	rt := &pathRefRetarget{
+		doc:     doc,
 		remaps:  remaps,
 		seen:    make(map[*openapi3.Callback]*openapi3.Callback),
 		walking: make(map[*openapi3.Callback]struct{}),
@@ -224,6 +228,7 @@ func retargetLocalPathRefs(doc *openapi3.T, remaps map[string]string) {
 }
 
 type pathRefRetarget struct {
+	doc     *openapi3.T
 	remaps  map[string]string
 	seen    map[*openapi3.Callback]*openapi3.Callback
 	walking map[*openapi3.Callback]struct{}
@@ -314,6 +319,26 @@ func sameDocumentRef(ref string) bool {
 	return ref == "" || strings.HasPrefix(ref, "#")
 }
 
+// jsonPointerTokens returns RFC 6901 tokens for a same-document JSON Pointer
+// ($ref starting with '#'). The URI fragment is percent-decoded first.
+func jsonPointerTokens(ref string) ([]string, bool) {
+	if !strings.HasPrefix(ref, "#") {
+		return nil, false
+	}
+	decoded, err := url.PathUnescape(ref[1:])
+	if err != nil || decoded == "" || decoded[0] != '/' {
+		return nil, false
+	}
+	if decoded == "/" {
+		return []string{""}, true
+	}
+	parts := strings.Split(decoded[1:], "/")
+	for i, p := range parts {
+		parts[i] = unescapeJSONPointerToken(p)
+	}
+	return parts, true
+}
+
 // encodeURIFragmentPath percent-encodes each slash-separated fragment segment
 // so JSON Pointer '/' separators stay literal.
 func encodeURIFragmentPath(s string) string {
@@ -384,7 +409,12 @@ func retargetCallbackRef(ref *openapi3.CallbackRef, rt *pathRefRetarget) *openap
 	nextRef, refChanged := rewriteLocalPathPointer(ref.Ref, rt.remaps)
 	nextVal := ref.Value
 	valChanged := false
-	if ref.Value != nil && sameDocumentRef(ref.Ref) {
+	// Ownership follows the (possibly remapped) $ref chain at every hop,
+	// matching rewriteStaleLinkOperationIDs. pathRemaps rewrite dropped
+	// path keys so a hop through #/paths/~1u~1{uid}/... still resolves.
+	// The Ref string itself is still rewritten when it is a local path
+	// pointer.
+	if ref.Value != nil && !externallyOwnedComponentRef(rt.doc, nextRef, "callbacks", rt.remaps) {
 		nextVal = retargetCallback(ref.Value, rt)
 		valChanged = nextVal != ref.Value
 	}
@@ -429,6 +459,8 @@ func retargetCallback(cb *openapi3.Callback, rt *pathRefRetarget) *openapi3.Call
 		return cb
 	}
 	out := openapi3.NewCallbackWithCapacity(len(nextItems))
+	out.Extensions = cb.Extensions
+	out.Origin = cb.Origin
 	for _, k := range cb.Keys() {
 		out.Set(k, nextItems[k])
 	}
@@ -502,7 +534,9 @@ func retargetResponses(resps *openapi3.Responses, rt *pathRefRetarget) *openapi3
 	if !changed {
 		return resps
 	}
-	out := openapi3.NewResponses()
+	out := openapi3.NewResponsesWithCapacity(len(pairs))
+	out.Extensions = resps.Extensions
+	out.Origin = resps.Origin
 	for _, p := range pairs {
 		out.Set(p.status, p.ref)
 	}
@@ -535,7 +569,7 @@ func retargetResponseRef(ref *openapi3.ResponseRef, rt *pathRefRetarget) *openap
 	nextRef, refChanged := rewriteLocalPathPointer(ref.Ref, rt.remaps)
 	nextVal := ref.Value
 	valChanged := false
-	if ref.Value != nil && sameDocumentRef(ref.Ref) {
+	if ref.Value != nil && !externallyOwnedComponentRef(rt.doc, nextRef, "responses", rt.remaps) {
 		links, changed := retargetLinkMap(ref.Value.Links, rt)
 		if changed {
 			rv := *ref.Value
@@ -583,7 +617,7 @@ func retargetLinkRef(ref *openapi3.LinkRef, rt *pathRefRetarget) *openapi3.LinkR
 	nextRef, refChanged := rewriteLocalPathPointer(ref.Ref, rt.remaps)
 	nextVal := ref.Value
 	valChanged := false
-	if ref.Value != nil && sameDocumentRef(ref.Ref) {
+	if ref.Value != nil && !externallyOwnedComponentRef(rt.doc, nextRef, "links", rt.remaps) {
 		if v, ok := retargetLinkValue(ref.Value, rt); ok {
 			nextVal = v
 			valChanged = true

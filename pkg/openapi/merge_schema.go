@@ -1405,18 +1405,15 @@ func resolveResponseDepth(ref *openapi3.ResponseRef, comps *openapi3.Components,
 }
 
 func localComponentName(ref, section string) (string, bool) {
-	const prefix = "#/components/"
-	if !strings.HasPrefix(ref, prefix) {
+	// RFC 6901 §6: percent-decode the URI fragment first, then unescape
+	// ~1/~0. jsonPointerTokens does both; using it here so ownership
+	// lookups match pointer walks (#/components/links/%4Cocal → Local).
+	tokens, ok := jsonPointerTokens(ref)
+	if !ok || len(tokens) != 3 || tokens[0] != "components" || tokens[1] != section {
 		return "", false
 	}
-	rest := ref[len(prefix):]
-	want := section + "/"
-	if !strings.HasPrefix(rest, want) {
+	if tokens[2] == "" {
 		return "", false
 	}
-	name := rest[len(want):]
-	if name == "" || strings.Contains(name, "/") {
-		return "", false
-	}
-	return unescapeJSONPointerToken(name), true
+	return tokens[2], true
 }

@@ -59,13 +59,16 @@ import (
 // doc.Paths itself is updated in place; callers that share the Paths
 // container must clone it first (see uniqueDocument).
 //
-// Link.operationId is left as authored. Generation never emits Links;
-// merge copies base-authored ones. kin-openapi only checks that a link
-// has operationId or operationRef, not that the id still names an
-// operation, so a rename can make a link silently follow whichever
-// operation kept the original id.
+// After assignment, Link.operationId values that named a path operation's
+// pre-assignment id are rewritten to that operation's final id when the
+// old id is no longer used by any path, callback, or webhook operation.
+// Ambiguous old ids (two operations with the same pre-assignment id that
+// moved to different final ids) are left alone. Generation never emits
+// Links; merge copies base-authored ones and library callers may attach
+// them to a generated document before MergePreserving. Link.operationRef
+// is a path pointer and is not rewritten here.
 func ensureUniqueOperationIDs(doc *openapi3.T) {
-	assignUniqueOperationIDs(doc, nil)
+	assignUniqueOperationIDs(doc, nil, nil)
 }
 
 // pathMethod identifies one operation on a path key in a document.
@@ -104,7 +107,13 @@ type assignedOperationID struct {
 // nextMergedGeneratedOperationID. Base-authored ids are never changed
 // except to resolve collisions among themselves or with reserved
 // callback/webhook ids.
-func assignUniqueOperationIDs(doc *openapi3.T, prefer map[pathMethod]struct{}) {
+//
+// pathRemaps maps dropped path keys to their same-shape canonical keys
+// (see droppedPathKeyRemaps). It is used only so link-ID ownership can
+// resolve same-document pointers through those old keys; $ref strings
+// are not rewritten here. MergePreserving passes remaps computed before
+// uniqueness; ensureUniqueOperationIDs passes nil.
+func assignUniqueOperationIDs(doc *openapi3.T, prefer map[pathMethod]struct{}, pathRemaps map[string]string) {
 	if doc == nil || doc.Paths == nil {
 		return
 	}
@@ -213,6 +222,7 @@ func assignUniqueOperationIDs(doc *openapi3.T, prefer map[pathMethod]struct{}) {
 	}
 	materializeRetainedPathAliases(doc, copiedItems, originalItems, originalOps)
 	retargetPathAliasOperations(doc, copiedItems)
+	rewriteStaleLinkOperationIDs(doc, staleLinkOperationIDMap(assigned, doc), pathRemaps)
 }
 
 // copyPathItemForOperationRename returns a shallow copy of orig with
@@ -622,7 +632,18 @@ func pathKeyFromRefChain(doc *openapi3.T, ref string) (string, bool) {
 // has itself been retargeted, so an outer alias does not keep a
 // pre-retarget snapshot. Ref is kept: kin-openapi marshals a PathItem with
 // non-empty Ref as only {"$ref": ...}, so the serialized form continues to
-// alias the path. Cycles return the in-progress PathItem.
+// alias the path.
+//
+// When an alias closes a cycle, the target is still walking nested
+// callbacks. Rebinding is deferred until that target is finalized so the
+// alias does not snapshot in-progress operations. Placeholder copies are
+// filled in place; serialized $ref values are unchanged.
+//
+// Aliases that copy operations from a pending placeholder (or from an
+// alias of one) are recorded as waiters and finalized transitively once
+// the placeholder is populated. An alias whose own operations are empty
+// still receives the target's final operations when that target is a
+// materialized doc.Paths item.
 func retargetPathAliasOperations(doc *openapi3.T, renamedPaths map[string]*openapi3.PathItem) {
 	if doc == nil || len(renamedPaths) == 0 {
 		return
@@ -630,6 +651,9 @@ func retargetPathAliasOperations(doc *openapi3.T, renamedPaths map[string]*opena
 	seenItem := make(map[*openapi3.PathItem]*openapi3.PathItem)
 	seenOp := make(map[*openapi3.Operation]*openapi3.Operation)
 	seenCB := make(map[*openapi3.Callback]*openapi3.Callback)
+	inProgress := make(map[*openapi3.PathItem]struct{})
+	pending := make(map[*openapi3.PathItem][]*openapi3.PathItem)
+	pendingSet := make(map[*openapi3.PathItem]struct{})
 
 	var fixItem func(*openapi3.PathItem) (*openapi3.PathItem, bool)
 	var fixOp func(*openapi3.Operation) (*openapi3.Operation, bool)
@@ -642,8 +666,11 @@ func retargetPathAliasOperations(doc *openapi3.T, renamedPaths map[string]*opena
 		if next, ok := seenOp[op]; ok {
 			return next, next != op
 		}
-		seenOp[op] = op
+		placeholder := *op
+		seenOp[op] = &placeholder
+		seenOp[&placeholder] = &placeholder
 		if len(op.Callbacks) == 0 {
+			seenOp[op] = op
 			return op, false
 		}
 		changed := false
@@ -665,12 +692,11 @@ func retargetPathAliasOperations(doc *openapi3.T, renamedPaths map[string]*opena
 			changed = true
 		}
 		if !changed {
+			seenOp[op] = op
 			return op, false
 		}
-		out := *op
-		out.Callbacks = newMap
-		seenOp[op] = &out
-		return &out, true
+		placeholder.Callbacks = newMap
+		return &placeholder, true
 	}
 
 	rememberItem := func(orig, next *openapi3.PathItem) {
@@ -680,6 +706,51 @@ func retargetPathAliasOperations(doc *openapi3.T, renamedPaths map[string]*opena
 		}
 	}
 
+	bindAliasOps := func(alias, target *openapi3.PathItem) {
+		if alias == nil || target == nil {
+			return
+		}
+		for method, op := range target.Operations() {
+			alias.SetOperation(method, op)
+		}
+	}
+
+	var bindPending func(key, finalized *openapi3.PathItem)
+	bindPending = func(key, finalized *openapi3.PathItem) {
+		waiters := pending[key]
+		delete(pending, key)
+		delete(pendingSet, key)
+		if len(waiters) == 0 {
+			return
+		}
+		for _, alias := range waiters {
+			bindAliasOps(alias, finalized)
+			delete(pendingSet, alias)
+			bindPending(alias, finalized)
+		}
+	}
+
+	waitFor := func(key, alias *openapi3.PathItem) {
+		if key == nil || alias == nil {
+			return
+		}
+		pending[key] = append(pending[key], alias)
+		pendingSet[alias] = struct{}{}
+	}
+
+	finishItem := func(orig, next *openapi3.PathItem, changed bool) (*openapi3.PathItem, bool) {
+		delete(inProgress, orig)
+		if next == nil {
+			next = orig
+		}
+		rememberItem(orig, next)
+		bindPending(orig, next)
+		if next != orig {
+			bindPending(next, next)
+		}
+		return next, changed
+	}
+
 	fixItem = func(item *openapi3.PathItem) (*openapi3.PathItem, bool) {
 		if item == nil {
 			return nil, false
@@ -687,45 +758,55 @@ func retargetPathAliasOperations(doc *openapi3.T, renamedPaths map[string]*opena
 		if next, ok := seenItem[item]; ok {
 			return next, next != item
 		}
-		seenItem[item] = item
+		placeholder := copyPathItemKeepingRef(item)
+		seenItem[item] = placeholder
+		seenItem[placeholder] = placeholder
+		inProgress[item] = struct{}{}
 		if path, ok := firstPathKeyInRefChain(doc, item); ok {
 			target := doc.Paths.Value(path)
 			if target == nil {
-				return item, false
+				return finishItem(item, item, false)
 			}
 			fixedTarget, targetChanged := fixItem(target)
+			if _, cycling := inProgress[target]; cycling {
+				waitFor(target, placeholder)
+				return finishItem(item, placeholder, true)
+			}
 			if targetChanged && doc.Paths != nil {
 				doc.Paths.Set(path, fixedTarget)
 			}
 			changed := targetChanged
-			cp := copyPathItemKeepingRef(item)
+			if _, wait := pendingSet[fixedTarget]; wait {
+				waitFor(fixedTarget, placeholder)
+				changed = true
+			}
 			for method, op := range fixedTarget.Operations() {
 				if item.GetOperation(method) != op {
 					changed = true
 				}
-				cp.SetOperation(method, op)
+				placeholder.SetOperation(method, op)
+			}
+			if !pathItemHasOperations(item) && pathItemHasOperations(fixedTarget) {
+				changed = true
 			}
 			if !changed {
-				return item, false
+				return finishItem(item, item, false)
 			}
-			rememberItem(item, cp)
-			return cp, true
+			return finishItem(item, placeholder, true)
 		}
 		changed := false
-		next := item
 		for method, op := range item.Operations() {
 			nop, oc := fixOp(op)
 			if !oc {
 				continue
 			}
-			if next == item {
-				next = copyPathItemKeepingRef(item)
-			}
-			next.SetOperation(method, nop)
+			placeholder.SetOperation(method, nop)
 			changed = true
 		}
-		rememberItem(item, next)
-		return next, changed
+		if !changed {
+			return finishItem(item, item, false)
+		}
+		return finishItem(item, placeholder, true)
 	}
 
 	fixCB = func(cb *openapi3.Callback) (*openapi3.Callback, bool) {
@@ -735,25 +816,23 @@ func retargetPathAliasOperations(doc *openapi3.T, renamedPaths map[string]*opena
 		if next, ok := seenCB[cb]; ok {
 			return next, next != cb
 		}
-		seenCB[cb] = cb
+		placeholder := cloneCallbackShallow(cb)
+		seenCB[cb] = placeholder
+		seenCB[placeholder] = placeholder
 		changed := false
-		var out *openapi3.Callback
 		for _, k := range cb.Keys() {
 			next, itemChanged := fixItem(cb.Value(k))
 			if !itemChanged {
 				continue
 			}
-			if out == nil {
-				out = cloneCallbackShallow(cb)
-			}
-			out.Set(k, next)
+			placeholder.Set(k, next)
 			changed = true
 		}
 		if !changed {
+			seenCB[cb] = cb
 			return cb, false
 		}
-		seenCB[cb] = out
-		return out, true
+		return placeholder, true
 	}
 
 	if doc.Paths != nil {
@@ -836,6 +915,689 @@ func cloneCallbackShallow(cb *openapi3.Callback) *openapi3.Callback {
 		out.Set(k, cb.Value(k))
 	}
 	return out
+}
+
+// staleLinkOperationIDMap maps a path operation's pre-assignment id to its
+// final id when that old id is unambiguous and no longer used by any
+// authored operation in doc. assigned still holds the original Operation
+// pointers (old ids); doc must already have the final assignment.
+func staleLinkOperationIDMap(assigned []assignedOperationID, doc *openapi3.T) map[string]string {
+	if len(assigned) == 0 {
+		return nil
+	}
+	nextByOld := make(map[string]string, len(assigned))
+	ambiguous := make(map[string]struct{})
+	for _, ar := range assigned {
+		if ar.po.op == nil {
+			continue
+		}
+		old := ar.po.op.OperationID
+		if old == "" || old == ar.next {
+			continue
+		}
+		if _, amb := ambiguous[old]; amb {
+			continue
+		}
+		if prev, ok := nextByOld[old]; ok && prev != ar.next {
+			delete(nextByOld, old)
+			ambiguous[old] = struct{}{}
+			continue
+		}
+		nextByOld[old] = ar.next
+	}
+	if len(nextByOld) == 0 {
+		return nil
+	}
+	live := collectLiveOperationIDs(doc)
+	out := make(map[string]string)
+	for old, next := range nextByOld {
+		if next == "" {
+			continue
+		}
+		if _, still := live[old]; still {
+			continue
+		}
+		out[old] = next
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// collectLiveOperationIDs returns non-empty operationIds that still name an
+// operation in doc: path operations plus reserved callback and webhook ids.
+func collectLiveOperationIDs(doc *openapi3.T) map[string]struct{} {
+	live := collectReservedOperationIDs(doc)
+	for _, po := range collectPathOperations(doc) {
+		if po.op != nil && po.op.OperationID != "" {
+			live[po.op.OperationID] = struct{}{}
+		}
+	}
+	return live
+}
+
+// rewriteStaleLinkOperationIDs copy-on-write updates Link.OperationID when
+// mapping has an old->new rewrite. Link objects, Responses, Operations, and
+// PathItems from the caller are not mutated. Link.OperationRef is left as
+// authored. mapping is not mutated.
+//
+// Cycle re-entry through a shared Operation, PathItem, Callback, Response,
+// or Link returns a placeholder that is filled in place once the rewrite
+// finishes, so a callback alias that points back at the object under
+// rewrite observes the final link ids. External $ref sites (Ref non-empty
+// and not starting with #) are left untouched so in-memory Values agree
+// with the serialized reference. A PathItem whose Ref is external is
+// skipped entirely, including resolved operations; local #/paths and
+// #/webhooks aliases still follow the rewrite. Local $refs — both
+// #/components/{section}/... names and same-document pointers that
+// resolve to an inline link, response, or callback — are rewritten
+// through Value so a ref site exposes the same final object as the
+// inline target (via the rewritten-object caches). Chains that reach an
+// external $ref, a cycle, or an unresolvable pointer are externally
+// owned and are not rewritten through. pathRemaps lets ownership resolve
+// pointers through dropped path keys (link-ID rewrite runs before path
+// retarget); stored $ref strings are left unchanged here. Rebuilt
+// Responses keep Extensions and Origin.
+func rewriteStaleLinkOperationIDs(doc *openapi3.T, mapping, pathRemaps map[string]string) {
+	if doc == nil || len(mapping) == 0 {
+		return
+	}
+	w := &linkIDRewriter{
+		doc:        doc,
+		mapping:    mapping,
+		pathRemaps: pathRemaps,
+		seenOp:     make(map[*openapi3.Operation]*openapi3.Operation),
+		seenItem:   make(map[*openapi3.PathItem]*openapi3.PathItem),
+		seenCB:     make(map[*openapi3.Callback]*openapi3.Callback),
+		seenResp:   make(map[*openapi3.Response]*openapi3.Response),
+		seenLink:   make(map[*openapi3.Link]*openapi3.Link),
+	}
+	if doc.Components != nil {
+		links, linksChanged := w.linkMap(doc.Components.Links)
+		resps, respsChanged := w.responseBodyMap(doc.Components.Responses)
+		cbs, cbsChanged := w.callbackMap(doc.Components.Callbacks)
+		if linksChanged || respsChanged || cbsChanged {
+			comps := *doc.Components
+			comps.Links = links
+			comps.Responses = resps
+			comps.Callbacks = cbs
+			doc.Components = &comps
+		}
+	}
+	if doc.Paths != nil {
+		keys := append([]string(nil), doc.Paths.Keys()...)
+		sort.Strings(keys)
+		for _, path := range keys {
+			item := doc.Paths.Value(path)
+			next, changed := w.pathItem(item)
+			if changed {
+				doc.Paths.Set(path, next)
+			}
+		}
+	}
+	if len(doc.Webhooks) == 0 {
+		return
+	}
+	names := make([]string, 0, len(doc.Webhooks))
+	for name := range doc.Webhooks {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	changed := false
+	out := make(map[string]*openapi3.PathItem, len(doc.Webhooks))
+	for _, name := range names {
+		item := doc.Webhooks[name]
+		next, itemChanged := w.pathItem(item)
+		if itemChanged {
+			changed = true
+		}
+		out[name] = next
+	}
+	if changed {
+		doc.Webhooks = out
+	}
+}
+
+type linkIDRewriter struct {
+	doc        *openapi3.T
+	mapping    map[string]string
+	pathRemaps map[string]string
+	seenOp     map[*openapi3.Operation]*openapi3.Operation
+	seenItem   map[*openapi3.PathItem]*openapi3.PathItem
+	seenCB     map[*openapi3.Callback]*openapi3.Callback
+	seenResp   map[*openapi3.Response]*openapi3.Response
+	seenLink   map[*openapi3.Link]*openapi3.Link
+}
+
+func (w *linkIDRewriter) pathItem(item *openapi3.PathItem) (*openapi3.PathItem, bool) {
+	if item == nil {
+		return nil, false
+	}
+	if next, ok := w.seenItem[item]; ok {
+		return next, next != item
+	}
+	if item.Ref != "" && !sameDocumentRef(item.Ref) {
+		return item, false
+	}
+	placeholder := copyPathItemKeepingRef(item)
+	w.seenItem[item] = placeholder
+	w.seenItem[placeholder] = placeholder
+	changed := false
+	for method, op := range item.Operations() {
+		nop, oc := w.operation(op)
+		if !oc {
+			continue
+		}
+		placeholder.SetOperation(method, nop)
+		changed = true
+	}
+	if !changed {
+		w.seenItem[item] = item
+		return item, false
+	}
+	return placeholder, true
+}
+
+func (w *linkIDRewriter) operation(op *openapi3.Operation) (*openapi3.Operation, bool) {
+	if op == nil {
+		return nil, false
+	}
+	if next, ok := w.seenOp[op]; ok {
+		return next, next != op
+	}
+	placeholder := *op
+	w.seenOp[op] = &placeholder
+	w.seenOp[&placeholder] = &placeholder
+	cbs, cbsChanged := w.callbackMap(op.Callbacks)
+	resps, respsChanged := w.responses(op.Responses)
+	if !cbsChanged && !respsChanged {
+		w.seenOp[op] = op
+		return op, false
+	}
+	if cbsChanged {
+		placeholder.Callbacks = cbs
+	}
+	if respsChanged {
+		placeholder.Responses = resps
+	}
+	return &placeholder, true
+}
+
+func (w *linkIDRewriter) callbackMap(cbs openapi3.Callbacks) (openapi3.Callbacks, bool) {
+	if len(cbs) == 0 {
+		return cbs, false
+	}
+	changed := false
+	var out openapi3.Callbacks
+	names := make([]string, 0, len(cbs))
+	for name := range cbs {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		ref := cbs[name]
+		nr, refChanged := w.callbackRef(ref)
+		if !refChanged {
+			continue
+		}
+		if out == nil {
+			out = maps.Clone(cbs)
+		}
+		out[name] = nr
+		changed = true
+	}
+	if !changed {
+		return cbs, false
+	}
+	return out, true
+}
+
+func (w *linkIDRewriter) callbackRef(ref *openapi3.CallbackRef) (*openapi3.CallbackRef, bool) {
+	if ref == nil || ref.Value == nil {
+		return ref, false
+	}
+	if externallyOwnedComponentRef(w.doc, ref.Ref, "callbacks", w.pathRemaps) {
+		return ref, false
+	}
+	cb, changed := w.callback(ref.Value)
+	if !changed {
+		return ref, false
+	}
+	cp := *ref
+	cp.Value = cb
+	return &cp, true
+}
+
+func (w *linkIDRewriter) callback(cb *openapi3.Callback) (*openapi3.Callback, bool) {
+	if cb == nil {
+		return nil, false
+	}
+	if next, ok := w.seenCB[cb]; ok {
+		return next, next != cb
+	}
+	placeholder := cloneCallbackShallow(cb)
+	w.seenCB[cb] = placeholder
+	w.seenCB[placeholder] = placeholder
+	changed := false
+	for _, k := range cb.Keys() {
+		next, itemChanged := w.pathItem(cb.Value(k))
+		if !itemChanged {
+			continue
+		}
+		placeholder.Set(k, next)
+		changed = true
+	}
+	if !changed {
+		w.seenCB[cb] = cb
+		return cb, false
+	}
+	return placeholder, true
+}
+
+func (w *linkIDRewriter) responses(resps *openapi3.Responses) (*openapi3.Responses, bool) {
+	if resps == nil || resps.Len() == 0 {
+		return resps, false
+	}
+	type pair struct {
+		status string
+		ref    *openapi3.ResponseRef
+	}
+	pairs := make([]pair, 0, resps.Len())
+	changed := false
+	for status, ref := range resps.Map() {
+		nr, refChanged := w.responseRef(ref)
+		if refChanged {
+			changed = true
+		}
+		pairs = append(pairs, pair{status, nr})
+	}
+	if !changed {
+		return resps, false
+	}
+	out := openapi3.NewResponsesWithCapacity(len(pairs))
+	out.Extensions = resps.Extensions
+	out.Origin = resps.Origin
+	for _, p := range pairs {
+		out.Set(p.status, p.ref)
+	}
+	return out, true
+}
+
+func (w *linkIDRewriter) responseBodyMap(resps openapi3.ResponseBodies) (openapi3.ResponseBodies, bool) {
+	if len(resps) == 0 {
+		return resps, false
+	}
+	changed := false
+	out := make(openapi3.ResponseBodies, len(resps))
+	names := make([]string, 0, len(resps))
+	for name := range resps {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		nr, refChanged := w.responseRef(resps[name])
+		out[name] = nr
+		if refChanged {
+			changed = true
+		}
+	}
+	if !changed {
+		return resps, false
+	}
+	return out, true
+}
+
+func (w *linkIDRewriter) responseRef(ref *openapi3.ResponseRef) (*openapi3.ResponseRef, bool) {
+	if ref == nil || ref.Value == nil {
+		return ref, false
+	}
+	if externallyOwnedComponentRef(w.doc, ref.Ref, "responses", w.pathRemaps) {
+		return ref, false
+	}
+	resp, changed := w.response(ref.Value)
+	if !changed {
+		return ref, false
+	}
+	cp := *ref
+	cp.Value = resp
+	return &cp, true
+}
+
+func (w *linkIDRewriter) response(resp *openapi3.Response) (*openapi3.Response, bool) {
+	if resp == nil {
+		return nil, false
+	}
+	if next, ok := w.seenResp[resp]; ok {
+		return next, next != resp
+	}
+	placeholder := *resp
+	w.seenResp[resp] = &placeholder
+	w.seenResp[&placeholder] = &placeholder
+	links, changed := w.linkMap(resp.Links)
+	if !changed {
+		w.seenResp[resp] = resp
+		return resp, false
+	}
+	placeholder.Links = links
+	return &placeholder, true
+}
+
+func (w *linkIDRewriter) linkMap(links openapi3.Links) (openapi3.Links, bool) {
+	if len(links) == 0 {
+		return links, false
+	}
+	changed := false
+	out := make(openapi3.Links, len(links))
+	names := make([]string, 0, len(links))
+	for name := range links {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		nr, refChanged := w.linkRef(links[name])
+		out[name] = nr
+		if refChanged {
+			changed = true
+		}
+	}
+	if !changed {
+		return links, false
+	}
+	return out, true
+}
+
+func (w *linkIDRewriter) linkRef(ref *openapi3.LinkRef) (*openapi3.LinkRef, bool) {
+	if ref == nil || ref.Value == nil {
+		return ref, false
+	}
+	if externallyOwnedComponentRef(w.doc, ref.Ref, "links", w.pathRemaps) {
+		return ref, false
+	}
+	next, changed := w.link(ref.Value)
+	if !changed {
+		return ref, false
+	}
+	cp := *ref
+	cp.Value = next
+	return &cp, true
+}
+
+func (w *linkIDRewriter) link(l *openapi3.Link) (*openapi3.Link, bool) {
+	if l == nil {
+		return nil, false
+	}
+	if next, ok := w.seenLink[l]; ok {
+		return next, next != l
+	}
+	placeholder := *l
+	w.seenLink[l] = &placeholder
+	w.seenLink[&placeholder] = &placeholder
+	nextID, ok := w.mapping[l.OperationID]
+	if !ok {
+		w.seenLink[l] = l
+		return l, false
+	}
+	placeholder.OperationID = nextID
+	return &placeholder, true
+}
+
+// externallyOwnedComponentRef reports whether ref is not a locally owned
+// definition. An empty ref (inline) is local. A non-same-document $ref is
+// external. A same-document $ref is external when following hops — through
+// #/components/{section}/... names, or same-document pointers that resolve
+// to a link, response, or callback — reaches a non-same-document $ref, a
+// cycle, or a pointer that cannot be resolved in doc. A same-document
+// pointer outside components that resolves to an inline object of the
+// requested section is local.
+//
+// pathRemaps, when set, rewrites dropped path keys at every hop so a
+// pointer through #/paths/~1u~1{uid}/... still resolves after that key
+// has been canonicalized to /u/{id}. URI fragments are percent-decoded
+// before component lookup (RFC 6901 §6). Walking through a response or
+// callback follows that object's full $ref chain, not only the first hop.
+func externallyOwnedComponentRef(doc *openapi3.T, ref, section string, pathRemaps map[string]string) bool {
+	if ref == "" {
+		return false
+	}
+	if !sameDocumentRef(ref) {
+		return true
+	}
+	o := &refOwnership{
+		doc:        doc,
+		pathRemaps: pathRemaps,
+		seen:       make(map[string]struct{}),
+	}
+	return o.externallyOwned(ref, section)
+}
+
+type refOwnership struct {
+	doc        *openapi3.T
+	pathRemaps map[string]string
+	seen       map[string]struct{}
+	walkResp   map[*openapi3.ResponseRef]struct{}
+	walkCB     map[*openapi3.CallbackRef]struct{}
+}
+
+func (o *refOwnership) externallyOwned(ref, section string) bool {
+	cur := ref
+	for cur != "" {
+		if !sameDocumentRef(cur) {
+			return true
+		}
+		if _, loop := o.seen[cur]; loop {
+			return true
+		}
+		o.seen[cur] = struct{}{}
+		next, ok := o.nextComponentRef(cur, section)
+		if !ok {
+			return true
+		}
+		cur = next
+	}
+	return false
+}
+
+func (o *refOwnership) nextComponentRef(ref, section string) (string, bool) {
+	if name, ok := localComponentName(ref, section); ok {
+		if o.doc == nil || o.doc.Components == nil {
+			return "", false
+		}
+		switch section {
+		case "links":
+			if r := o.doc.Components.Links[name]; r != nil {
+				return r.Ref, true
+			}
+		case "responses":
+			if r := o.doc.Components.Responses[name]; r != nil {
+				return r.Ref, true
+			}
+		case "callbacks":
+			if r := o.doc.Components.Callbacks[name]; r != nil {
+				return r.Ref, true
+			}
+		}
+		return "", false
+	}
+	return o.localPointerComponentRef(ref, section)
+}
+
+// localPointerComponentRef resolves a same-document JSON Pointer that is
+// not a bare #/components/{section}/{name} to the $ref of the link,
+// response, or callback at that location. An inline target returns
+// ("", true). Walking through a non-same-document $ref fails so chains
+// that reach external documents stay excluded.
+func (o *refOwnership) localPointerComponentRef(ref, section string) (string, bool) {
+	if o.doc == nil {
+		return "", false
+	}
+	tokens, ok := jsonPointerTokens(ref)
+	if !ok || len(tokens) == 0 {
+		return "", false
+	}
+	switch tokens[0] {
+	case "paths":
+		if o.doc.Paths == nil || len(tokens) < 2 {
+			return "", false
+		}
+		key := tokens[1]
+		if neu, ok := o.pathRemaps[key]; ok {
+			key = neu
+		}
+		return o.walkPathItemComponentRef(o.doc.Paths.Value(key), tokens[2:], section)
+	case "webhooks":
+		if len(tokens) < 2 {
+			return "", false
+		}
+		return o.walkPathItemComponentRef(o.doc.Webhooks[tokens[1]], tokens[2:], section)
+	case "components":
+		return o.walkComponentsPointerRef(o.doc.Components, tokens[1:], section)
+	default:
+		return "", false
+	}
+}
+
+func (o *refOwnership) walkComponentsPointerRef(comps *openapi3.Components, tokens []string, section string) (string, bool) {
+	if comps == nil || len(tokens) < 2 {
+		return "", false
+	}
+	name := tokens[1]
+	rest := tokens[2:]
+	switch tokens[0] {
+	case "links":
+		return o.walkLinkRef(comps.Links[name], rest, section)
+	case "responses":
+		return o.walkResponseRef(comps.Responses[name], rest, section)
+	case "callbacks":
+		return o.walkCallbackRef(comps.Callbacks[name], rest, section)
+	default:
+		return "", false
+	}
+}
+
+func (o *refOwnership) walkPathItemComponentRef(item *openapi3.PathItem, tokens []string, section string) (string, bool) {
+	if item == nil || len(tokens) == 0 {
+		return "", false
+	}
+	if item.Ref != "" && !sameDocumentRef(item.Ref) {
+		return "", false
+	}
+	op := pathItemOperationJSON(item, tokens[0])
+	if op == nil {
+		return "", false
+	}
+	return o.walkOperationComponentRef(op, tokens[1:], section)
+}
+
+func pathItemOperationJSON(item *openapi3.PathItem, key string) *openapi3.Operation {
+	if item == nil {
+		return nil
+	}
+	switch key {
+	case "get":
+		return item.Get
+	case "put":
+		return item.Put
+	case "post":
+		return item.Post
+	case "delete":
+		return item.Delete
+	case "options":
+		return item.Options
+	case "head":
+		return item.Head
+	case "patch":
+		return item.Patch
+	case "trace":
+		return item.Trace
+	case "connect":
+		return item.Connect
+	case "query":
+		return item.Query
+	default:
+		return item.AdditionalOperations[key]
+	}
+}
+
+func (o *refOwnership) walkOperationComponentRef(op *openapi3.Operation, tokens []string, section string) (string, bool) {
+	if op == nil || len(tokens) == 0 {
+		return "", false
+	}
+	switch tokens[0] {
+	case "responses":
+		if op.Responses == nil || len(tokens) < 2 {
+			return "", false
+		}
+		return o.walkResponseRef(op.Responses.Value(tokens[1]), tokens[2:], section)
+	case "callbacks":
+		if len(tokens) < 2 {
+			return "", false
+		}
+		return o.walkCallbackRef(op.Callbacks[tokens[1]], tokens[2:], section)
+	default:
+		return "", false
+	}
+}
+
+func (o *refOwnership) walkResponseRef(ref *openapi3.ResponseRef, tokens []string, section string) (string, bool) {
+	if ref == nil {
+		return "", false
+	}
+	if len(tokens) == 0 {
+		if section != "responses" {
+			return "", false
+		}
+		return ref.Ref, true
+	}
+	if o.walkResp == nil {
+		o.walkResp = make(map[*openapi3.ResponseRef]struct{})
+	}
+	if _, loop := o.walkResp[ref]; loop {
+		return "", false
+	}
+	o.walkResp[ref] = struct{}{}
+	defer delete(o.walkResp, ref)
+	if ref.Ref != "" && o.externallyOwned(ref.Ref, "responses") {
+		return "", false
+	}
+	if ref.Value == nil || tokens[0] != "links" || len(tokens) < 2 {
+		return "", false
+	}
+	return o.walkLinkRef(ref.Value.Links[tokens[1]], tokens[2:], section)
+}
+
+func (o *refOwnership) walkCallbackRef(ref *openapi3.CallbackRef, tokens []string, section string) (string, bool) {
+	if ref == nil {
+		return "", false
+	}
+	if len(tokens) == 0 {
+		if section != "callbacks" {
+			return "", false
+		}
+		return ref.Ref, true
+	}
+	if o.walkCB == nil {
+		o.walkCB = make(map[*openapi3.CallbackRef]struct{})
+	}
+	if _, loop := o.walkCB[ref]; loop {
+		return "", false
+	}
+	o.walkCB[ref] = struct{}{}
+	defer delete(o.walkCB, ref)
+	if ref.Ref != "" && o.externallyOwned(ref.Ref, "callbacks") {
+		return "", false
+	}
+	if ref.Value == nil {
+		return "", false
+	}
+	return o.walkPathItemComponentRef(ref.Value.Value(tokens[0]), tokens[1:], section)
+}
+
+func (o *refOwnership) walkLinkRef(ref *openapi3.LinkRef, tokens []string, section string) (string, bool) {
+	if ref == nil || len(tokens) != 0 || section != "links" {
+		return "", false
+	}
+	return ref.Ref, true
 }
 
 // uniqueDocument returns doc with unique non-empty operationIds. If no
