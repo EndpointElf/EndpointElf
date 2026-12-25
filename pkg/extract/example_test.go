@@ -444,6 +444,52 @@ func TestZeroJSONExampleTimeTime(t *testing.T) {
 	require.Equal(t, map[string]any{"t": "0001-01-01T00:00:00Z"}, v)
 }
 
+func TestZeroStructExampleRequiredPointer(t *testing.T) {
+	t.Parallel()
+	pkg := types.NewPackage("p", "p")
+	child := types.NewNamed(types.NewTypeName(0, pkg, "Child", nil), types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "X", types.Typ[types.Int], false),
+	}, []string{`json:"x"`}), nil)
+	st := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "Child", types.NewPointer(child), false),
+		types.NewField(0, nil, "Name", types.Typ[types.String], false),
+	}, []string{`json:"child"`, `json:"name"`})
+	v, ok := zeroJSONExample(st, "json")
+	require.False(t, ok)
+	require.Nil(t, v)
+
+	omit := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "Child", types.NewPointer(child), false),
+		types.NewField(0, nil, "Name", types.Typ[types.String], false),
+	}, []string{`json:"child,omitempty"`, `json:"name"`})
+	v, ok = zeroJSONExample(omit, "json")
+	require.True(t, ok)
+	require.Equal(t, map[string]any{"name": ""}, v)
+}
+
+func TestZeroStructExampleFlattenEmbed(t *testing.T) {
+	t.Parallel()
+	inner := types.NewNamed(types.NewTypeName(0, nil, "R2Inner", nil), types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "X", types.Typ[types.Int], false),
+		types.NewField(0, nil, "Y", types.Typ[types.String], false),
+	}, []string{`json:"x"`, `json:"y"`}), nil)
+	outer := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "R2Inner", inner, true),
+		types.NewField(0, nil, "Z", types.Typ[types.Bool], false),
+	}, []string{"", `json:"z"`})
+	v, ok := zeroJSONExample(outer, "json")
+	require.True(t, ok)
+	require.Equal(t, map[string]any{"x": 0, "y": "", "z": false}, v)
+
+	tagged := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "R2Inner", inner, true),
+		types.NewField(0, nil, "Z", types.Typ[types.Bool], false),
+	}, []string{`json:"inner"`, `json:"z"`})
+	v, ok = zeroJSONExample(tagged, "json")
+	require.True(t, ok)
+	require.Equal(t, map[string]any{"inner": map[string]any{"x": 0, "y": ""}, "z": false}, v)
+}
+
 func TestJSONOmitemptyOmitsZero(t *testing.T) {
 	t.Parallel()
 	require.True(t, jsonOmitemptyOmitsZero(types.Typ[types.Int]))

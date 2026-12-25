@@ -101,6 +101,36 @@ type TimeOmit struct {
 	T time.Time `json:"t,omitempty"`
 }
 
+type R2BudgetStruct struct {
+	A [600]int
+	B [600]int
+}
+
+type R2OmitBudget struct {
+	A [600]int `json:"a"`
+	B [600]int `json:"b,omitempty"`
+}
+
+type R2Inner struct {
+	X int    `json:"x"`
+	Y string `json:"y"`
+}
+
+type R2Outer struct {
+	R2Inner
+	Z bool `json:"z"`
+}
+
+type R2TaggedOuter struct {
+	R2Inner `json:"inner"`
+	Z       bool `json:"z"`
+}
+
+type R2OmitPtrBox struct {
+	Child *Child `json:"child,omitempty"`
+	Name  string `json:"name"`
+}
+
 const big = uint64(1) << 63
 
 func main() {
@@ -178,6 +208,20 @@ func main() {
 	mux.HandleFunc("GET /list-shift-nil", listShiftNil)
 	mux.HandleFunc("GET /list-shift-small", listShiftSmall)
 	mux.HandleFunc("GET /shared-array-budget", sharedArrayBudget)
+	mux.HandleFunc("GET /shared-array-budget-ok", sharedArrayBudgetOK)
+	mux.HandleFunc("GET /map-budget-skip", mapBudgetSkip)
+	mux.HandleFunc("GET /map-budget-exact", mapBudgetExact)
+	mux.HandleFunc("GET /map-budget-unresolved", mapBudgetUnresolved)
+	mux.HandleFunc("GET /struct-budget-empty", structBudgetEmpty)
+	mux.HandleFunc("GET /struct-budget-fields", structBudgetFields)
+	mux.HandleFunc("GET /struct-budget-omit", structBudgetOmit)
+	mux.HandleFunc("GET /partial-array", partialArray)
+	mux.HandleFunc("GET /partial-array-in-map", partialArrayInMap)
+	mux.HandleFunc("GET /partial-slice", partialSlice)
+	mux.HandleFunc("GET /zero-ptr-child-arr", zeroPtrChildArr)
+	mux.HandleFunc("GET /zero-omit-ptr-arr", zeroOmitPtrArr)
+	mux.HandleFunc("GET /zero-embed", zeroEmbed)
+	mux.HandleFunc("GET /zero-embed-tagged", zeroEmbedTagged)
 	mux.HandleFunc("GET /zero-time-array", zeroTimeArray)
 	mux.HandleFunc("GET /zero-time-in-map", zeroTimeInMap)
 	mux.HandleFunc("GET /zero-duration-in-map", zeroDurationInMap)
@@ -571,7 +615,78 @@ func listShiftSmall(w http.ResponseWriter, r *http.Request) {
 
 func sharedArrayBudget(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode([][1024]int{{}, {}})
+	json.NewEncoder(w).Encode([][600]int{{}, {}})
+}
+
+func sharedArrayBudgetOK(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode([][500]int{{}, {}})
+}
+
+func mapBudgetSkip(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"a": [600]int{}, "b": [600]int{}})
+}
+
+func mapBudgetExact(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"a": [1022]int{}})
+}
+
+func mapBudgetUnresolved(w http.ResponseWriter, r *http.Request) {
+	code := 1
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"ok": true, "big": [4]int{}, "skip": code})
+}
+
+func structBudgetEmpty(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"s": []R2BudgetStruct{{}}})
+}
+
+func structBudgetFields(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"s": R2BudgetStruct{A: [600]int{}, B: [600]int{}}})
+}
+
+func structBudgetOmit(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"s": R2OmitBudget{A: [600]int{}, B: [600]int{}}})
+}
+
+func partialArray(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode([4]int{1, 2})
+}
+
+func partialArrayInMap(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"a": [4]int{1, 2}})
+}
+
+func partialSlice(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode([]int{1, 2})
+}
+
+func zeroPtrChildArr(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"p": [2]PtrChildBox{}})
+}
+
+func zeroOmitPtrArr(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"p": [2]R2OmitPtrBox{}})
+}
+
+func zeroEmbed(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"o": [2]R2Outer{}})
+}
+
+func zeroEmbedTagged(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"o": [2]R2TaggedOuter{}})
 }
 
 func zeroTimeArray(w http.ResponseWriter, r *http.Request) {

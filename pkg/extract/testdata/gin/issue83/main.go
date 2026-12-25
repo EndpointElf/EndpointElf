@@ -95,6 +95,36 @@ type TimeOmit struct {
 	T time.Time `json:"t,omitempty"`
 }
 
+type R2BudgetStruct struct {
+	A [600]int
+	B [600]int
+}
+
+type R2OmitBudget struct {
+	A [600]int `json:"a"`
+	B [600]int `json:"b,omitempty"`
+}
+
+type R2Inner struct {
+	X int    `json:"x"`
+	Y string `json:"y"`
+}
+
+type R2Outer struct {
+	R2Inner
+	Z bool `json:"z"`
+}
+
+type R2TaggedOuter struct {
+	R2Inner `json:"inner"`
+	Z       bool `json:"z"`
+}
+
+type R2OmitPtrBox struct {
+	Child *Child `json:"child,omitempty"`
+	Name  string `json:"name"`
+}
+
 func main() {
 	r := gin.New()
 	r.GET("/albums", limited)
@@ -165,6 +195,20 @@ func main() {
 	r.GET("/list-shift-nil", listShiftNil)
 	r.GET("/list-shift-small", listShiftSmall)
 	r.GET("/shared-array-budget", sharedArrayBudget)
+	r.GET("/shared-array-budget-ok", sharedArrayBudgetOK)
+	r.GET("/map-budget-skip", mapBudgetSkip)
+	r.GET("/map-budget-exact", mapBudgetExact)
+	r.GET("/map-budget-unresolved", mapBudgetUnresolved)
+	r.GET("/struct-budget-empty", structBudgetEmpty)
+	r.GET("/struct-budget-fields", structBudgetFields)
+	r.GET("/struct-budget-omit", structBudgetOmit)
+	r.GET("/partial-array", partialArray)
+	r.GET("/partial-array-in-map", partialArrayInMap)
+	r.GET("/partial-slice", partialSlice)
+	r.GET("/zero-ptr-child-arr", zeroPtrChildArr)
+	r.GET("/zero-omit-ptr-arr", zeroOmitPtrArr)
+	r.GET("/zero-embed", zeroEmbed)
+	r.GET("/zero-embed-tagged", zeroEmbedTagged)
 	r.GET("/zero-time-array", zeroTimeArray)
 	r.GET("/zero-time-in-map", zeroTimeInMap)
 	r.GET("/zero-duration-in-map", zeroDurationInMap)
@@ -471,7 +515,64 @@ func listShiftSmall(c *gin.Context) {
 }
 
 func sharedArrayBudget(c *gin.Context) {
-	c.JSON(http.StatusOK, [][1024]int{{}, {}})
+	c.JSON(http.StatusOK, [][600]int{{}, {}})
+}
+
+func sharedArrayBudgetOK(c *gin.Context) {
+	c.JSON(http.StatusOK, [][500]int{{}, {}})
+}
+
+func mapBudgetSkip(c *gin.Context) {
+	c.JSON(http.StatusOK, gin.H{"a": [600]int{}, "b": [600]int{}})
+}
+
+func mapBudgetExact(c *gin.Context) {
+	c.JSON(http.StatusOK, gin.H{"a": [1022]int{}})
+}
+
+func mapBudgetUnresolved(c *gin.Context) {
+	code := 1
+	c.JSON(http.StatusOK, gin.H{"ok": true, "big": [4]int{}, "skip": code})
+}
+
+func structBudgetEmpty(c *gin.Context) {
+	c.JSON(http.StatusOK, gin.H{"s": []R2BudgetStruct{{}}})
+}
+
+func structBudgetFields(c *gin.Context) {
+	c.JSON(http.StatusOK, gin.H{"s": R2BudgetStruct{A: [600]int{}, B: [600]int{}}})
+}
+
+func structBudgetOmit(c *gin.Context) {
+	c.JSON(http.StatusOK, gin.H{"s": R2OmitBudget{A: [600]int{}, B: [600]int{}}})
+}
+
+func partialArray(c *gin.Context) {
+	c.JSON(http.StatusOK, [4]int{1, 2})
+}
+
+func partialArrayInMap(c *gin.Context) {
+	c.JSON(http.StatusOK, gin.H{"a": [4]int{1, 2}})
+}
+
+func partialSlice(c *gin.Context) {
+	c.JSON(http.StatusOK, []int{1, 2})
+}
+
+func zeroPtrChildArr(c *gin.Context) {
+	c.JSON(http.StatusOK, gin.H{"p": [2]PtrChildBox{}})
+}
+
+func zeroOmitPtrArr(c *gin.Context) {
+	c.JSON(http.StatusOK, gin.H{"p": [2]R2OmitPtrBox{}})
+}
+
+func zeroEmbed(c *gin.Context) {
+	c.JSON(http.StatusOK, gin.H{"o": [2]R2Outer{}})
+}
+
+func zeroEmbedTagged(c *gin.Context) {
+	c.JSON(http.StatusOK, gin.H{"o": [2]R2TaggedOuter{}})
 }
 
 func zeroTimeArray(c *gin.Context) {

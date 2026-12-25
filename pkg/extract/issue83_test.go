@@ -766,11 +766,27 @@ func assertIssue83ReviewRound6(t *testing.T, spec *extract.Spec) {
 
 	t.Run("shared-budget", func(t *testing.T) {
 		// Finding 3: nested empty array literals share one budget. Two
-		// [1024]int{} elements would be ~2048 zeros if each reset to 1024.
+		// [600]int{} elements are 1+601+601=1203 nodes with sharing, but
+		// each array alone (601) fits in 1024, so this omits only if the
+		// budget is shared. Two [500]int{} elements are 1003 and stay.
 		shared := responseByStatus(got["GET /shared-array-budget"], http.StatusOK)
 		require.NotNil(t, shared)
 		requireAbsentExample(t, shared.Body)
 		requireYAMLPathOmitsEmptyArrayExample(t, yaml, "/shared-array-budget")
+
+		ok500 := responseByStatus(got["GET /shared-array-budget-ok"], http.StatusOK)
+		require.NotNil(t, ok500)
+		require.NotNil(t, ok500.Body)
+		got500, ok := ok500.Body.Example.([]any)
+		require.True(t, ok)
+		require.Len(t, got500, 2)
+		for i := 0; i < 2; i++ {
+			arr, ok := got500[i].([]any)
+			require.True(t, ok)
+			require.Len(t, arr, 500)
+			require.Equal(t, 0, arr[0])
+			require.Equal(t, 0, arr[499])
+		}
 	})
 
 	t.Run("zero-time", func(t *testing.T) {
@@ -799,6 +815,123 @@ func assertIssue83ReviewRound6(t *testing.T, spec *extract.Spec) {
 			map[string]any{"t": zeroTime},
 			map[string]any{},
 		}, gap.Body.Example)
+	})
+
+	assertOpenAPIValid(t, spec)
+}
+
+func TestExtract_GinIssue83ReviewRound7(t *testing.T) {
+	start := time.Now()
+	spec := mustExtract(t, "gin/issue83", extract.Options{Engine: "gin"})
+	require.Less(t, time.Since(start), 10*time.Second, "round 7 examples must stay bounded by the shared node budget")
+	assertIssue83ReviewRound7(t, spec)
+}
+
+func TestExtract_StdlibIssue83ReviewRound7(t *testing.T) {
+	start := time.Now()
+	spec := mustExtract(t, "stdlib/issue83", extract.Options{Engine: "stdlib"})
+	require.Less(t, time.Since(start), 10*time.Second, "round 7 examples must stay bounded by the shared node budget")
+	assertIssue83ReviewRound7(t, spec)
+}
+
+func assertIssue83ReviewRound7(t *testing.T, spec *extract.Spec) {
+	t.Helper()
+	got := indexRoutes(spec)
+	yaml := marshalSpecYAML(t, spec)
+
+	t.Run("budget-propagation", func(t *testing.T) {
+		// Finding 1: converting a later map/struct field that exhausts the
+		// shared budget omits the enclosing example. Skipping that field
+		// would publish a partial object. An unresolved variable is still
+		// dropped. Exactly 1024 nodes must still be emitted.
+		skip := responseByStatus(got["GET /map-budget-skip"], http.StatusOK)
+		require.NotNil(t, skip)
+		requireAbsentExample(t, skip.Body)
+		requireYAMLPathOmitsEmptyArrayExample(t, yaml, "/map-budget-skip")
+
+		exact := responseByStatus(got["GET /map-budget-exact"], http.StatusOK)
+		require.NotNil(t, exact)
+		require.NotNil(t, exact.Body)
+		gotExact, ok := exact.Body.Example.(map[string]any)
+		require.True(t, ok)
+		a, ok := gotExact["a"].([]any)
+		require.True(t, ok)
+		require.Len(t, a, 1022)
+		require.Equal(t, 0, a[0])
+		require.Equal(t, 0, a[1021])
+
+		unresolved := responseByStatus(got["GET /map-budget-unresolved"], http.StatusOK)
+		require.NotNil(t, unresolved)
+		require.NotNil(t, unresolved.Body)
+		require.Equal(t, map[string]any{"ok": true, "big": []any{0, 0, 0, 0}}, unresolved.Body.Example)
+
+		empty := responseByStatus(got["GET /struct-budget-empty"], http.StatusOK)
+		require.NotNil(t, empty)
+		requireAbsentExample(t, empty.Body)
+		requireYAMLPathOmitsEmptyArrayExample(t, yaml, "/struct-budget-empty")
+
+		fields := responseByStatus(got["GET /struct-budget-fields"], http.StatusOK)
+		require.NotNil(t, fields)
+		requireAbsentExample(t, fields.Body)
+
+		omit := responseByStatus(got["GET /struct-budget-omit"], http.StatusOK)
+		require.NotNil(t, omit)
+		requireAbsentExample(t, omit.Body)
+	})
+
+	t.Run("partial-array", func(t *testing.T) {
+		// Finding 2: [4]int{1, 2} JSON-encodes as [1,2,0,0], including
+		// nested in a map. []int{1, 2} stays [1, 2].
+		arr := responseByStatus(got["GET /partial-array"], http.StatusOK)
+		require.NotNil(t, arr)
+		require.NotNil(t, arr.Body)
+		require.Equal(t, []any{1, 2, 0, 0}, arr.Body.Example)
+
+		inMap := responseByStatus(got["GET /partial-array-in-map"], http.StatusOK)
+		require.NotNil(t, inMap)
+		require.NotNil(t, inMap.Body)
+		require.Equal(t, map[string]any{"a": []any{1, 2, 0, 0}}, inMap.Body.Example)
+
+		sl := responseByStatus(got["GET /partial-slice"], http.StatusOK)
+		require.NotNil(t, sl)
+		require.NotNil(t, sl.Body)
+		require.Equal(t, []any{1, 2}, sl.Body.Example)
+	})
+
+	t.Run("zero-required-ptr", func(t *testing.T) {
+		// Finding 3: a zero struct whose required pointer field cannot be
+		// JSON null against a non-nullable $ref omits the enclosing example.
+		// omitempty pointer fields stay skipped.
+		ptr := responseByStatus(got["GET /zero-ptr-child-arr"], http.StatusOK)
+		require.NotNil(t, ptr)
+		requireAbsentExample(t, ptr.Body)
+		requireYAMLPathOmitsEmptyArrayExample(t, yaml, "/zero-ptr-child-arr")
+
+		omit := responseByStatus(got["GET /zero-omit-ptr-arr"], http.StatusOK)
+		require.NotNil(t, omit)
+		require.NotNil(t, omit.Body)
+		require.Equal(t, map[string]any{
+			"p": []any{
+				map[string]any{"name": ""},
+				map[string]any{"name": ""},
+			},
+		}, omit.Body.Example)
+	})
+
+	t.Run("zero-embed", func(t *testing.T) {
+		// Finding 4: untagged embedded structs flatten in zero-filled
+		// elements. json:"name" embeddings stay nested.
+		flat := responseByStatus(got["GET /zero-embed"], http.StatusOK)
+		require.NotNil(t, flat)
+		require.NotNil(t, flat.Body)
+		elem := map[string]any{"x": 0, "y": "", "z": false}
+		require.Equal(t, map[string]any{"o": []any{elem, elem}}, flat.Body.Example)
+
+		tagged := responseByStatus(got["GET /zero-embed-tagged"], http.StatusOK)
+		require.NotNil(t, tagged)
+		require.NotNil(t, tagged.Body)
+		nested := map[string]any{"inner": map[string]any{"x": 0, "y": ""}, "z": false}
+		require.Equal(t, map[string]any{"o": []any{nested, nested}}, tagged.Body.Example)
 	})
 
 	assertOpenAPIValid(t, spec)

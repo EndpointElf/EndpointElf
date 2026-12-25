@@ -18,50 +18,49 @@ func (p *Program) exampleFromExpr(pkg *packages.Package, expr ast.Expr) any {
 }
 
 func (p *Program) exampleFromExprTag(pkg *packages.Package, expr ast.Expr, tag string) any {
-	left := maxExampleNodes
-	return p.exampleFromExprTagN(pkg, expr, tag, &left)
+	return p.exampleFromExprTagN(pkg, expr, tag, newExampleBudget())
 }
 
-func (p *Program) exampleFromExprTagN(pkg *packages.Package, expr ast.Expr, tag string, left *int) any {
+func (p *Program) exampleFromExprTagN(pkg *packages.Package, expr ast.Expr, tag string, b *exampleBudget) any {
 	if expr == nil {
 		return nil
 	}
 	if pkg != nil && pkg.TypesInfo != nil {
 		if tv, ok := pkg.TypesInfo.Types[expr]; ok && tv.Value != nil {
 			if v := typedConstantValue(tv.Value, tv.Type); v != nil {
-				return chargeExampleNode(left, v)
+				return chargeExampleNode(b, v)
 			}
 		}
 	}
 	switch e := expr.(type) {
 	case *ast.BasicLit:
 		if v := basicLitValue(e); v != nil {
-			return chargeExampleNode(left, v)
+			return chargeExampleNode(b, v)
 		}
 		return nil
 	case *ast.Ident:
 		switch e.Name {
 		case "true":
-			return chargeExampleNode(left, true)
+			return chargeExampleNode(b, true)
 		case "false":
-			return chargeExampleNode(left, false)
+			return chargeExampleNode(b, false)
 		case "nil":
-			return chargeExampleNode(left, nil)
+			return chargeExampleNode(b, nil)
 		}
 		if pkg != nil && pkg.TypesInfo != nil {
 			if obj := pkg.TypesInfo.ObjectOf(e); obj != nil {
 				if c, ok := obj.(*types.Const); ok && c.Val() != nil {
 					if v := typedConstantValue(c.Val(), c.Type()); v != nil {
-						return chargeExampleNode(left, v)
+						return chargeExampleNode(b, v)
 					}
 				}
 			}
 		}
 		if s, ok := p.stringValue(pkg, e); ok {
-			return chargeExampleNode(left, s)
+			return chargeExampleNode(b, s)
 		}
 		if n, ok := p.exampleIntValue(pkg, e); ok {
-			return chargeExampleNode(left, n)
+			return chargeExampleNode(b, n)
 		}
 	case *ast.SelectorExpr:
 		// Qualified constants such as http.StatusTooManyRequests. Variables
@@ -70,49 +69,75 @@ func (p *Program) exampleFromExprTagN(pkg *packages.Package, expr ast.Expr, tag 
 			if obj := pkg.TypesInfo.ObjectOf(e.Sel); obj != nil {
 				if c, ok := obj.(*types.Const); ok && c.Val() != nil {
 					if v := typedConstantValue(c.Val(), c.Type()); v != nil {
-						return chargeExampleNode(left, v)
+						return chargeExampleNode(b, v)
 					}
 				}
 			}
 		}
 	case *ast.UnaryExpr:
 		if e.Op == token.AND || e.Op == token.ADD {
-			return p.exampleFromExprTagN(pkg, e.X, tag, left)
+			return p.exampleFromExprTagN(pkg, e.X, tag, b)
 		}
 		if e.Op == token.SUB {
 			if n, ok := p.exampleIntValue(pkg, e); ok {
-				return chargeExampleNode(left, n)
+				return chargeExampleNode(b, n)
 			}
-			return negateNumericExample(p.exampleFromExprTagN(pkg, e.X, tag, left))
+			return negateNumericExample(p.exampleFromExprTagN(pkg, e.X, tag, b))
 		}
 	case *ast.ParenExpr:
-		return p.exampleFromExprTagN(pkg, e.X, tag, left)
+		return p.exampleFromExprTagN(pkg, e.X, tag, b)
 	case *ast.CompositeLit:
-		return p.exampleFromCompositeN(pkg, e, tag, left)
+		return p.exampleFromCompositeN(pkg, e, tag, b)
 	case *ast.CallExpr:
 		// []byte("...")
 		if isByteSliceConv(e) && len(e.Args) == 1 {
-			return p.exampleFromExprTagN(pkg, e.Args[0], tag, left)
+			return p.exampleFromExprTagN(pkg, e.Args[0], tag, b)
 		}
 	}
 	return nil
 }
 
-// chargeExampleNode spends one node from the shared example budget. A nil
-// left pointer is treated as exhausted so callers cannot bypass the cap.
+// exampleBudget is the shared JSON example node budget for one top-level
+// example. exhausted is set only when a charge fails, not when left reaches 0
+// after the last successful node. A nil budget is treated as exhausted so
+// callers cannot bypass the cap.
+type exampleBudget struct {
+	left      int
+	exhausted bool
+}
+
+func newExampleBudget() *exampleBudget {
+	return &exampleBudget{left: maxExampleNodes}
+}
+
+func (b *exampleBudget) failed() bool {
+	return b == nil || b.exhausted
+}
+
+func (b *exampleBudget) fail() {
+	if b != nil {
+		b.exhausted = true
+		b.left = 0
+	}
+}
+
+// chargeExampleNode spends one node from the shared example budget.
 // v is returned unchanged, including 0, false, "", and JSON null.
-func chargeExampleNode(left *int, v any) any {
-	if !takeExampleNode(left) {
+func chargeExampleNode(b *exampleBudget, v any) any {
+	if !takeExampleNode(b) {
 		return nil
 	}
 	return v
 }
 
-func takeExampleNode(left *int) bool {
-	if left == nil || *left <= 0 {
+func takeExampleNode(b *exampleBudget) bool {
+	if b == nil || b.left <= 0 {
+		if b != nil {
+			b.exhausted = true
+		}
 		return false
 	}
-	*left--
+	b.left--
 	return true
 }
 
@@ -258,7 +283,7 @@ func negateNumericExample(v any) any {
 	}
 }
 
-func (p *Program) exampleFromCompositeN(pkg *packages.Package, lit *ast.CompositeLit, tag string, left *int) any {
+func (p *Program) exampleFromCompositeN(pkg *packages.Package, lit *ast.CompositeLit, tag string, b *exampleBudget) any {
 	t := p.typeOf(pkg, lit)
 	if t == nil && lit.Type != nil {
 		t = p.typeOf(pkg, lit.Type)
@@ -267,26 +292,26 @@ func (p *Program) exampleFromCompositeN(pkg *packages.Package, lit *ast.Composit
 
 	switch ut := underlying(t).(type) {
 	case *types.Map:
-		return p.exampleFromMapLitN(pkg, lit, tag, ut.Elem(), left)
+		return p.exampleFromMapLitN(pkg, lit, tag, ut.Elem(), b)
 	case *types.Slice:
-		return p.exampleFromListLitN(pkg, lit, tag, ut.Elem(), left)
+		return p.exampleFromListLitN(pkg, lit, tag, ut.Elem(), b)
 	case *types.Array:
-		return p.exampleFromListLitN(pkg, lit, tag, ut.Elem(), left)
+		return p.exampleFromListLitN(pkg, lit, tag, ut.Elem(), b)
 	case *types.Struct:
-		return p.exampleFromStructLitN(pkg, lit, ut, tag, left)
+		return p.exampleFromStructLitN(pkg, lit, ut, tag, b)
 	}
 	// Untyped composite: treat keyed elts as object, otherwise as array.
 	if len(lit.Elts) > 0 {
 		if _, ok := lit.Elts[0].(*ast.KeyValueExpr); ok {
-			return p.exampleFromMapLitN(pkg, lit, tag, nil, left)
+			return p.exampleFromMapLitN(pkg, lit, tag, nil, b)
 		}
-		return p.exampleFromListLitN(pkg, lit, tag, nil, left)
+		return p.exampleFromListLitN(pkg, lit, tag, nil, b)
 	}
 	return nil
 }
 
-func (p *Program) exampleFromMapLitN(pkg *packages.Package, lit *ast.CompositeLit, tag string, elem types.Type, left *int) any {
-	if !takeExampleNode(left) {
+func (p *Program) exampleFromMapLitN(pkg *packages.Package, lit *ast.CompositeLit, tag string, elem types.Type, b *exampleBudget) any {
+	if !takeExampleNode(b) {
 		return nil
 	}
 	out := map[string]any{}
@@ -306,15 +331,22 @@ func (p *Program) exampleFromMapLitN(pkg *packages.Package, lit *ast.CompositeLi
 		}
 		if isNilValue(pkg, kv.Value) {
 			if typeAcceptsJSONNull(elem) {
-				if !takeExampleNode(left) {
+				if !takeExampleNode(b) {
 					return nil
 				}
 				out[key] = nil
 			}
 			continue
 		}
-		if v := p.exampleFromExprTagN(pkg, kv.Value, tag, left); v != nil {
+		v := p.exampleFromExprTagN(pkg, kv.Value, tag, b)
+		if v != nil {
 			out[key] = v
+			continue
+		}
+		if b.failed() {
+			// Budget exhaustion omits the enclosing example. An unresolved
+			// variable is still dropped as an ordinary unknown value.
+			return nil
 		}
 	}
 	if len(out) == 0 {
@@ -326,30 +358,31 @@ func (p *Program) exampleFromMapLitN(pkg *packages.Package, lit *ast.CompositeLi
 	return out
 }
 
-func (p *Program) exampleFromListLitN(pkg *packages.Package, lit *ast.CompositeLit, tag string, elem types.Type, left *int) any {
+func (p *Program) exampleFromListLitN(pkg *packages.Package, lit *ast.CompositeLit, tag string, elem types.Type, b *exampleBudget) any {
 	for _, elt := range lit.Elts {
 		if _, ok := elt.(*ast.KeyValueExpr); ok {
-			return p.exampleFromKeyedListLitN(pkg, lit, tag, elem, left)
+			return p.exampleFromKeyedListLitN(pkg, lit, tag, elem, b)
 		}
 	}
+	// [4]int{1, 2} JSON-encodes as [1,2,0,0]. Route fixed arrays shorter than
+	// their declared length through the keyed zero-fill path before charging
+	// the unkeyed list container. []int{1, 2} and [0]int{} stay as written.
+	if n, ok := p.arrayLitLen(pkg, lit); ok && n > 0 && len(lit.Elts) < n {
+		return p.exampleFromKeyedListLitN(pkg, lit, tag, elem, b)
+	}
 	if len(lit.Elts) == 0 {
-		// [4]int{} JSON-encodes as [0,0,0,0]; route positive-length arrays
-		// through the zero-fill path (still bounded by maxExampleNodes).
-		if n, ok := p.arrayLitLen(pkg, lit); ok && n > 0 {
-			return p.exampleFromKeyedListLitN(pkg, lit, tag, elem, left)
-		}
 		// []int{} and [0]int{} stay example: [].
-		if !takeExampleNode(left) {
+		if !takeExampleNode(b) {
 			return nil
 		}
 		return []any{}
 	}
-	if !takeExampleNode(left) {
+	if !takeExampleNode(b) {
 		return nil
 	}
 	var out []any
 	for _, elt := range lit.Elts {
-		v, ok := p.listElemExampleN(pkg, elt, tag, elem, left)
+		v, ok := p.listElemExampleN(pkg, elt, tag, elem, b)
 		if !ok {
 			// An unrepresentable element would shift later positions if
 			// skipped. Drop the enclosing list, matching the keyed path.
@@ -370,7 +403,7 @@ func (p *Program) exampleFromListLitN(pkg *packages.Package, lit *ast.CompositeL
 // One budget is shared across a top-level example and every nested literal.
 // Each JSON node costs 1: scalars, null, empty lists/maps, struct/map/array
 // containers, and each array/list element. A standalone [N]int{} therefore
-// costs N+1. Nested empty arrays such as [][1024]int{{}, {}} share the same
+// costs N+1. Nested empty arrays such as [][600]int{{}, {}} share the same
 // 1024-node budget rather than resetting per literal.
 const maxExampleNodes = 1024
 
@@ -379,8 +412,8 @@ const maxExampleNodes = 1024
 // be represented without emitting invalid JSON null, or the length exceeds
 // maxExampleNodes, the example is omitted (untyped nil, not a typed-nil slice
 // that would serialize as example: []). Explicit and zero-filled elements share
-// left; the array/slice container itself costs one node.
-func (p *Program) exampleFromKeyedListLitN(pkg *packages.Package, lit *ast.CompositeLit, tag string, elem types.Type, left *int) any {
+// the budget; the array/slice container itself costs one node.
+func (p *Program) exampleFromKeyedListLitN(pkg *packages.Package, lit *ast.CompositeLit, tag string, elem types.Type, b *exampleBudget) any {
 	next := 0
 	maxIdx := -1
 	vals := map[int]any{}
@@ -395,7 +428,7 @@ func (p *Program) exampleFromKeyedListLitN(pkg *packages.Package, lit *ast.Compo
 			idx = n
 			val = kv.Value
 		}
-		v, ok := p.listElemExampleN(pkg, val, tag, elem, left)
+		v, ok := p.listElemExampleN(pkg, val, tag, elem, b)
 		if !ok {
 			return nil
 		}
@@ -418,7 +451,7 @@ func (p *Program) exampleFromKeyedListLitN(pkg *packages.Package, lit *ast.Compo
 	if length <= 0 {
 		return nil
 	}
-	if !takeExampleNode(left) {
+	if !takeExampleNode(b) {
 		return nil
 	}
 	out := make([]any, length)
@@ -427,7 +460,7 @@ func (p *Program) exampleFromKeyedListLitN(pkg *packages.Package, lit *ast.Compo
 			out[i] = v
 			continue
 		}
-		z, ok := zeroJSONExampleN(elem, tag, left)
+		z, ok := zeroJSONExampleN(elem, tag, b)
 		if !ok {
 			return nil
 		}
@@ -436,17 +469,17 @@ func (p *Program) exampleFromKeyedListLitN(pkg *packages.Package, lit *ast.Compo
 	return out
 }
 
-func (p *Program) listElemExampleN(pkg *packages.Package, val ast.Expr, tag string, elem types.Type, left *int) (any, bool) {
+func (p *Program) listElemExampleN(pkg *packages.Package, val ast.Expr, tag string, elem types.Type, b *exampleBudget) (any, bool) {
 	if isNilValue(pkg, val) {
 		if typeAcceptsJSONNull(elem) || elem == nil {
-			if !takeExampleNode(left) {
+			if !takeExampleNode(b) {
 				return nil, false
 			}
 			return nil, true
 		}
 		return nil, false
 	}
-	v := p.exampleFromExprTagN(pkg, val, tag, left)
+	v := p.exampleFromExprTagN(pkg, val, tag, b)
 	if v == nil {
 		return nil, false
 	}
@@ -493,16 +526,20 @@ func (p *Program) arrayLitLen(pkg *packages.Package, lit *ast.CompositeLit) (int
 }
 
 func zeroJSONExample(t types.Type, tag string) (any, bool) {
-	left := maxExampleNodes
-	return zeroJSONExampleN(t, tag, &left)
+	return zeroJSONExampleN(t, tag, newExampleBudget())
 }
 
-func zeroJSONExampleN(t types.Type, tag string, left *int) (any, bool) {
-	if left == nil || *left <= 0 {
+func zeroJSONExampleN(t types.Type, tag string, b *exampleBudget) (any, bool) {
+	if b == nil || b.left <= 0 {
+		if b != nil {
+			b.exhausted = true
+		}
 		return nil, false
 	}
 	if t == nil {
-		*left--
+		if !takeExampleNode(b) {
+			return nil, false
+		}
 		return nil, true
 	}
 	if tag == "" {
@@ -514,7 +551,9 @@ func zeroJSONExampleN(t types.Type, tag string, left *int) (any, bool) {
 		// Check the named type before unwrapping. time.Duration is int64 and
 		// already yields 0 via the basic-integer path.
 		if isNamedTimeTime(named) {
-			*left--
+			if !takeExampleNode(b) {
+				return nil, false
+			}
 			return zeroTimeJSON, true
 		}
 		t = named.Underlying()
@@ -525,16 +564,24 @@ func zeroJSONExampleN(t types.Type, tag string, left *int) (any, bool) {
 		info := ut.Info()
 		switch {
 		case info&types.IsBoolean != 0:
-			*left--
+			if !takeExampleNode(b) {
+				return nil, false
+			}
 			return false, true
 		case info&types.IsString != 0:
-			*left--
+			if !takeExampleNode(b) {
+				return nil, false
+			}
 			return "", true
 		case info&types.IsInteger != 0:
-			*left--
+			if !takeExampleNode(b) {
+				return nil, false
+			}
 			return 0, true
 		case info&types.IsFloat != 0:
-			*left--
+			if !takeExampleNode(b) {
+				return nil, false
+			}
 			if ut.Kind() == types.Float32 {
 				return float32(0), true
 			}
@@ -544,46 +591,55 @@ func zeroJSONExampleN(t types.Type, tag string, left *int) (any, bool) {
 		}
 	case *types.Pointer:
 		if typeAcceptsJSONNull(ut) {
-			*left--
+			if !takeExampleNode(b) {
+				return nil, false
+			}
 			return nil, true
 		}
 		return nil, false
 	case *types.Interface:
 		if ut.Empty() {
-			*left--
+			if !takeExampleNode(b) {
+				return nil, false
+			}
 			return nil, true
 		}
 		return nil, false
 	case *types.Slice, *types.Map:
 		if typeAcceptsJSONNull(ut) {
-			*left--
+			if !takeExampleNode(b) {
+				return nil, false
+			}
 			return nil, true
 		}
 		return nil, false
 	case *types.Array:
 		n := ut.Len()
-		// n > *left rejects allocation before make. The container then costs
-		// one node (*left--); each element charges itself. [N]int is N+1, not
-		// 2N. Nested [16][16][16][16]struct{} still exhausts the budget:
+		// n > b.left rejects allocation before make. The container then costs
+		// one node; each element charges itself. [N]int is N+1, not 2N.
+		// Nested [16][16][16][16]struct{} still exhausts the budget:
 		// [16]Empty=17, [16]^2=273, [16]^3=4369 > 1024.
-		if n < 0 || n > math.MaxInt || n > int64(*left) {
-			*left = 0
+		if n < 0 || n > math.MaxInt || n > int64(b.left) {
+			b.fail()
 			return nil, false
 		}
-		*left--
+		if !takeExampleNode(b) {
+			return nil, false
+		}
 		out := make([]any, int(n))
 		for i := range out {
-			z, ok := zeroJSONExampleN(ut.Elem(), tag, left)
+			z, ok := zeroJSONExampleN(ut.Elem(), tag, b)
 			if !ok {
-				*left = 0
 				return nil, false
 			}
 			out[i] = z
 		}
 		return out, true
 	case *types.Struct:
-		*left--
-		return zeroStructExampleN(ut, tag, left)
+		if !takeExampleNode(b) {
+			return nil, false
+		}
+		return zeroStructExampleN(ut, tag, b)
 	default:
 		return nil, false
 	}
@@ -600,33 +656,92 @@ func isNamedTimeTime(named *types.Named) bool {
 	return pkg != nil && pkg.Path() == "time"
 }
 
-func zeroStructExampleN(st *types.Struct, tag string, left *int) (any, bool) {
+func zeroStructExampleN(st *types.Struct, tag string, b *exampleBudget) (any, bool) {
 	out := map[string]any{}
 	if st == nil {
 		return out, true
 	}
+	seen := map[string]int{}
+	if !zeroStructFieldsN(st, tag, b, out, seen, 0) {
+		return nil, false
+	}
+	return out, true
+}
+
+func zeroStructFieldsN(st *types.Struct, tag string, b *exampleBudget, out map[string]any, seen map[string]int, depth int) bool {
+	if st == nil {
+		return true
+	}
+	if tag == "" {
+		tag = "json"
+	}
 	for i := 0; i < st.NumFields(); i++ {
 		f := st.Field(i)
-		if !f.Exported() || f.Name() == "XMLName" {
+		if f.Name() == "XMLName" {
+			continue
+		}
+		if !f.Exported() && !f.Embedded() {
 			continue
 		}
 		name, opts := parseFieldTag(st.Tag(i), f.Name(), tag)
 		if name == "-" || opts.omitzero {
 			continue
 		}
+		required := !opts.omitempty && !opts.omitzero && f.Exported()
 		if opts.omitempty && jsonOmitemptyOmitsZero(f.Type()) {
 			continue
 		}
-		z, ok := zeroJSONExampleN(f.Type(), tag, left)
-		if !ok {
-			if left == nil || *left <= 0 {
-				return nil, false
+		// Untagged embedded structs flatten like encoding/json and schema.go
+		// (field.Embedded() && jsonName == field.Name() && isStructLike).
+		// json:"name" embeddings stay nested. Same-depth name conflicts omit
+		// the example rather than publishing the wrong shape.
+		if f.Embedded() && name == f.Name() && isStructLike(f.Type()) {
+			inner := structOf(f.Type())
+			if inner == nil {
+				if required || b.failed() {
+					return false
+				}
+				continue
+			}
+			if !zeroStructFieldsN(inner, tag, b, out, seen, depth+1) {
+				return false
 			}
 			continue
 		}
+		if !f.Exported() {
+			continue
+		}
+		z, ok := zeroJSONExampleN(f.Type(), tag, b)
+		if !ok {
+			if b.failed() || required {
+				return false
+			}
+			continue
+		}
+		if prev, exists := seen[name]; exists {
+			if prev < depth {
+				continue
+			}
+			if prev == depth {
+				return false
+			}
+		}
+		seen[name] = depth
 		out[name] = z
 	}
-	return out, true
+	return true
+}
+
+func structOf(t types.Type) *types.Struct {
+	if t == nil {
+		return nil
+	}
+	t = deref(types.Unalias(t))
+	if named, ok := t.(*types.Named); ok {
+		t = named.Underlying()
+	}
+	st, _ := types.Unalias(t).(*types.Struct)
+	return st
 }
 
 // jsonOmitemptyOmitsZero reports whether encoding/json omitempty drops a zero
@@ -655,11 +770,12 @@ func jsonOmitemptyOmitsZero(t types.Type) bool {
 	}
 }
 
-func (p *Program) exampleFromStructLitN(pkg *packages.Package, lit *ast.CompositeLit, st *types.Struct, tag string, left *int) any {
-	if !takeExampleNode(left) {
+func (p *Program) exampleFromStructLitN(pkg *packages.Package, lit *ast.CompositeLit, st *types.Struct, tag string, b *exampleBudget) any {
+	if !takeExampleNode(b) {
 		return nil
 	}
 	out := map[string]any{}
+	present := map[string]bool{}
 	exported := exportedFields(st)
 	positional := 0
 	for _, elt := range lit.Elts {
@@ -682,6 +798,7 @@ func (p *Program) exampleFromStructLitN(pkg *packages.Package, lit *ast.Composit
 		if field == nil || field.Name() == "XMLName" {
 			continue
 		}
+		present[field.Name()] = true
 		name, opts := parseFieldTag(fieldTag, field.Name(), tag)
 		if name == "-" {
 			continue
@@ -691,16 +808,24 @@ func (p *Program) exampleFromStructLitN(pkg *packages.Package, lit *ast.Composit
 				continue
 			}
 			if typeAcceptsJSONNull(field.Type()) {
-				if !takeExampleNode(left) {
+				if !takeExampleNode(b) {
 					return nil
 				}
 				out[name] = nil
 			}
 			continue
 		}
-		if v := p.exampleFromExprTagN(pkg, val, tag, left); v != nil {
+		v := p.exampleFromExprTagN(pkg, val, tag, b)
+		if v != nil {
 			out[name] = v
+			continue
 		}
+		if b.failed() {
+			return nil
+		}
+	}
+	if !zeroFillMissingStructFields(st, tag, b, out, present) {
+		return nil
 	}
 	if len(out) == 0 {
 		if len(lit.Elts) == 0 {
@@ -709,6 +834,32 @@ func (p *Program) exampleFromStructLitN(pkg *packages.Package, lit *ast.Composit
 		return nil
 	}
 	return out
+}
+
+// zeroFillMissingStructFields adds JSON zeros for required fields that were
+// not present in the struct literal. omitempty/omitzero fields stay omitted,
+// matching encoding/json. A failed charge or unrepresentable required field
+// omits the enclosing example.
+func zeroFillMissingStructFields(st *types.Struct, tag string, b *exampleBudget, out map[string]any, present map[string]bool) bool {
+	if st == nil {
+		return true
+	}
+	for i := 0; i < st.NumFields(); i++ {
+		f := st.Field(i)
+		if !f.Exported() || f.Name() == "XMLName" || present[f.Name()] {
+			continue
+		}
+		name, opts := parseFieldTag(st.Tag(i), f.Name(), tag)
+		if name == "-" || opts.omitempty || opts.omitzero {
+			continue
+		}
+		z, ok := zeroJSONExampleN(f.Type(), tag, b)
+		if !ok {
+			return false
+		}
+		out[name] = z
+	}
+	return true
 }
 
 type structField struct {
