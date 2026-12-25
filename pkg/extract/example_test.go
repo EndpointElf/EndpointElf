@@ -1,6 +1,10 @@
 package extract
 
 import (
+	"encoding/json"
+	"go/constant"
+	"go/token"
+	"go/types"
 	"math"
 	"testing"
 
@@ -130,6 +134,15 @@ func TestExampleMatchesTypes(t *testing.T) {
 		{name: "unconstrained schema keeps string", ex: "x", schema: &Schema{}, want: true},
 		{name: "unconstrained schema keeps object", ex: map[string]any{"a": 1}, schema: &Schema{}, want: true},
 		{name: "mixed values on unconstrained additional", ex: map[string]any{"error": "rate limit exceeded", "code": 429}, schema: &Schema{Type: "object", Additional: &Schema{}}, want: true},
+		{name: "null on unconstrained additional", ex: map[string]any{"data": nil}, schema: &Schema{Type: "object", Additional: &Schema{}}, want: true},
+		{name: "null on nullable string property", ex: map[string]any{"name": nil}, schema: &Schema{Type: "object", Properties: []Prop{{Name: "name", Schema: &Schema{Type: "string", Nullable: true}}}}, want: true},
+		{name: "null on non-nullable string additional", ex: map[string]any{"data": nil}, schema: &Schema{Type: "object", Additional: &Schema{Type: "string"}}, want: false},
+		{name: "uint64 max on integer", ex: uint64(math.MaxUint64), schema: &Schema{Type: "integer"}, want: true},
+		{name: "json.Number integer on integer", ex: json.Number("18446744073709551616"), schema: &Schema{Type: "integer"}, want: true},
+		{name: "json.Number integer on number", ex: json.Number("18446744073709551616"), schema: &Schema{Type: "number"}, want: true},
+		{name: "json.Number integer on string", ex: json.Number("18446744073709551616"), schema: &Schema{Type: "string"}, want: false},
+		{name: "json.Number float on integer", ex: json.Number("1.5"), schema: &Schema{Type: "integer"}, want: false},
+		{name: "json.Number float on number", ex: json.Number("1.5"), schema: &Schema{Type: "number"}, want: true},
 		{name: "string on object additional", ex: map[string]any{"error": "x"}, schema: &Schema{Type: "object", Additional: &Schema{Type: "object"}}, want: false},
 		{name: "string on string additional", ex: map[string]any{"error": "x"}, schema: &Schema{Type: "object", Additional: &Schema{Type: "string"}}, want: true},
 		{name: "int on string additional", ex: map[string]any{"n": 1}, schema: &Schema{Type: "object", Additional: &Schema{Type: "string"}}, want: false},
@@ -277,9 +290,49 @@ func TestNegateNumericExample(t *testing.T) {
 	require.Equal(t, -1, negateNumericExample(1))
 	require.Equal(t, int64(-2), negateNumericExample(int64(2)))
 	require.Equal(t, -1.5, negateNumericExample(1.5))
+	require.Equal(t, float32(-1.5), negateNumericExample(float32(1.5)))
 	require.Nil(t, negateNumericExample("1"))
 	require.Nil(t, negateNumericExample(true))
 	require.Nil(t, negateNumericExample(nil))
+}
+
+func TestConstantValueBigUint(t *testing.T) {
+	t.Parallel()
+	require.Equal(t, int(math.MaxInt64), constantValue(constant.MakeInt64(math.MaxInt64)))
+	require.Equal(t, uint64(math.MaxUint64), constantValue(constant.MakeUint64(math.MaxUint64)))
+	require.Equal(t, uint64(1<<63), constantValue(constant.MakeUint64(1<<63)))
+	tooBig := constant.BinaryOp(constant.MakeUint64(math.MaxUint64), token.ADD, constant.MakeInt64(1))
+	require.Equal(t, json.Number("18446744073709551616"), constantValue(tooBig))
+}
+
+func TestTypedConstantValueFloat32(t *testing.T) {
+	t.Parallel()
+	v := constant.MakeFloat64(float64(float32(0.1)))
+	got := typedConstantValue(v, types.Typ[types.Float32])
+	require.Equal(t, float32(0.1), got)
+	require.IsType(t, float32(0), got)
+
+	named := types.NewNamed(types.NewTypeName(0, nil, "Ratio", nil), types.Typ[types.Float32], nil)
+	got = typedConstantValue(v, named)
+	require.Equal(t, float32(0.1), got)
+
+	as64 := typedConstantValue(v, types.Typ[types.Float64])
+	require.Equal(t, float64(float32(0.1)), as64)
+}
+
+func TestTypeAcceptsJSONNull(t *testing.T) {
+	t.Parallel()
+	require.False(t, typeAcceptsJSONNull(nil))
+	require.True(t, typeAcceptsJSONNull(types.NewInterfaceType(nil, nil)))
+	require.True(t, typeAcceptsJSONNull(types.NewPointer(types.Typ[types.String])))
+	require.False(t, typeAcceptsJSONNull(types.Typ[types.String]))
+	require.False(t, typeAcceptsJSONNull(types.NewSlice(types.Typ[types.String])))
+	require.False(t, typeAcceptsJSONNull(types.NewMap(types.Typ[types.String], types.Typ[types.String])))
+
+	namedPtr := types.NewNamed(types.NewTypeName(0, nil, "StrPtr", nil), types.NewPointer(types.Typ[types.String]), nil)
+	require.True(t, typeAcceptsJSONNull(namedPtr))
+	namedEmpty := types.NewNamed(types.NewTypeName(0, nil, "Any", nil), types.NewInterfaceType(nil, nil), nil)
+	require.True(t, typeAcceptsJSONNull(namedEmpty))
 }
 
 func TestGuessContentType(t *testing.T) {

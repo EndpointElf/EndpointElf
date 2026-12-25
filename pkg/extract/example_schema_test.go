@@ -103,13 +103,19 @@ func isStringExample(ex any) bool {
 	return ok
 }
 
-func assertOpenAPIValid(t *testing.T, spec *extract.Spec) {
+func marshalSpecYAML(t *testing.T, spec *extract.Spec) string {
 	t.Helper()
 	doc := openapi.FromSpec(spec)
 	require.NotNil(t, doc)
 	raw, err := openapi.MarshalYAML(doc)
 	require.NoError(t, err)
-	loaded, err := openapi3.NewLoader().LoadFromData(raw)
+	return string(raw)
+}
+
+func assertOpenAPIValid(t *testing.T, spec *extract.Spec) {
+	t.Helper()
+	raw := marshalSpecYAML(t, spec)
+	loaded, err := openapi3.NewLoader().LoadFromData([]byte(raw))
 	require.NoError(t, err)
 	require.NoError(t, loaded.Validate(context.Background()))
 }

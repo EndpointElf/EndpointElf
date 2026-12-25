@@ -1,6 +1,7 @@
 package extract
 
 import (
+	"encoding/json"
 	"go/ast"
 	"go/constant"
 	"go/token"
@@ -22,7 +23,7 @@ func (p *Program) exampleFromExprTag(pkg *packages.Package, expr ast.Expr, tag s
 	}
 	if pkg != nil && pkg.TypesInfo != nil {
 		if tv, ok := pkg.TypesInfo.Types[expr]; ok && tv.Value != nil {
-			if v := constantValue(tv.Value); v != nil {
+			if v := typedConstantValue(tv.Value, tv.Type); v != nil {
 				return v
 			}
 		}
@@ -42,7 +43,7 @@ func (p *Program) exampleFromExprTag(pkg *packages.Package, expr ast.Expr, tag s
 		if pkg != nil && pkg.TypesInfo != nil {
 			if obj := pkg.TypesInfo.ObjectOf(e); obj != nil {
 				if c, ok := obj.(*types.Const); ok && c.Val() != nil {
-					return constantValue(c.Val())
+					return typedConstantValue(c.Val(), c.Type())
 				}
 			}
 		}
@@ -58,7 +59,7 @@ func (p *Program) exampleFromExprTag(pkg *packages.Package, expr ast.Expr, tag s
 		if pkg != nil && pkg.TypesInfo != nil {
 			if obj := pkg.TypesInfo.ObjectOf(e.Sel); obj != nil {
 				if c, ok := obj.(*types.Const); ok && c.Val() != nil {
-					return constantValue(c.Val())
+					return typedConstantValue(c.Val(), c.Type())
 				}
 			}
 		}
@@ -67,6 +68,9 @@ func (p *Program) exampleFromExprTag(pkg *packages.Package, expr ast.Expr, tag s
 			return p.exampleFromExprTag(pkg, e.X, tag)
 		}
 		if e.Op == token.SUB {
+			if n, ok := p.intValue(pkg, e); ok {
+				return n
+			}
 			return negateNumericExample(p.exampleFromExprTag(pkg, e.X, tag))
 		}
 	case *ast.ParenExpr:
@@ -112,7 +116,7 @@ func (p *Program) exampleFromComposite(pkg *packages.Package, lit *ast.Composite
 
 	switch ut := underlying(t).(type) {
 	case *types.Map:
-		return p.exampleFromMapLit(pkg, lit, tag)
+		return p.exampleFromMapLit(pkg, lit, tag, ut.Elem())
 	case *types.Slice, *types.Array:
 		return p.exampleFromListLit(pkg, lit, tag)
 	case *types.Struct:
@@ -121,14 +125,14 @@ func (p *Program) exampleFromComposite(pkg *packages.Package, lit *ast.Composite
 	// Untyped composite: treat keyed elts as object, otherwise as array.
 	if len(lit.Elts) > 0 {
 		if _, ok := lit.Elts[0].(*ast.KeyValueExpr); ok {
-			return p.exampleFromMapLit(pkg, lit, tag)
+			return p.exampleFromMapLit(pkg, lit, tag, nil)
 		}
 		return p.exampleFromListLit(pkg, lit, tag)
 	}
 	return nil
 }
 
-func (p *Program) exampleFromMapLit(pkg *packages.Package, lit *ast.CompositeLit, tag string) map[string]any {
+func (p *Program) exampleFromMapLit(pkg *packages.Package, lit *ast.CompositeLit, tag string, elem types.Type) map[string]any {
 	out := map[string]any{}
 	for _, elt := range lit.Elts {
 		kv, ok := elt.(*ast.KeyValueExpr)
@@ -142,6 +146,12 @@ func (p *Program) exampleFromMapLit(pkg *packages.Package, lit *ast.CompositeLit
 			}
 		}
 		if key == "" {
+			continue
+		}
+		if isNilIdent(kv.Value) {
+			if typeAcceptsJSONNull(elem) {
+				out[key] = nil
+			}
 			continue
 		}
 		if v := p.exampleFromExprTag(pkg, kv.Value, tag); v != nil {
@@ -196,6 +206,12 @@ func (p *Program) exampleFromStructLit(pkg *packages.Package, lit *ast.Composite
 		}
 		name, _ := parseFieldTag(fieldTag, field.Name(), tag)
 		if name == "-" {
+			continue
+		}
+		if isNilIdent(val) {
+			if typeAcceptsJSONNull(field.Type()) {
+				out[name] = nil
+			}
 			continue
 		}
 		if v := p.exampleFromExprTag(pkg, val, tag); v != nil {
@@ -285,6 +301,30 @@ func basicLitValue(lit *ast.BasicLit) any {
 	return nil
 }
 
+func typedConstantValue(v constant.Value, t types.Type) any {
+	if v == nil {
+		return nil
+	}
+	if isFloat32Type(t) {
+		switch v.Kind() { //nolint:exhaustive // only numeric constants convert to float32
+		case constant.Int, constant.Float:
+			if f, ok := constant.Float64Val(v); ok {
+				return float32(f)
+			}
+		}
+		return nil
+	}
+	return constantValue(v)
+}
+
+func isFloat32Type(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	b, ok := types.Unalias(t).Underlying().(*types.Basic)
+	return ok && b.Kind() == types.Float32
+}
+
 func constantValue(v constant.Value) any {
 	if v == nil {
 		return nil
@@ -298,6 +338,10 @@ func constantValue(v constant.Value) any {
 		if n, ok := constant.Int64Val(v); ok {
 			return int(n)
 		}
+		if n, ok := constant.Uint64Val(v); ok {
+			return n
+		}
+		return json.Number(v.ExactString())
 	case constant.Float:
 		if f, ok := constant.Float64Val(v); ok {
 			return f
@@ -306,6 +350,24 @@ func constantValue(v constant.Value) any {
 		return nil
 	}
 	return nil
+}
+
+// typeAcceptsJSONNull reports whether a Go type's JSON schema accepts null:
+// pointers (schemaOfVisited marks them Nullable) and unconstrained empty
+// interfaces (any / interface{}). Typed slices, maps, and other non-nullable
+// schemas do not.
+func typeAcceptsJSONNull(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	t = types.Unalias(t)
+	if named, ok := t.(*types.Named); ok {
+		t = named.Underlying()
+	}
+	if _, ok := t.(*types.Pointer); ok {
+		return true
+	}
+	return isEmptyInterface(t)
 }
 
 func guessContentType(s string) string {
@@ -341,8 +403,11 @@ func exampleMatches(ex any, schema *Schema, schemas map[string]*Schema) bool {
 }
 
 func exampleMatchesRec(ex any, schema *Schema, schemas map[string]*Schema, depth int) bool {
-	if schema == nil || ex == nil {
+	if schema == nil {
 		return true
+	}
+	if ex == nil {
+		return schemaAllowsNull(schema)
 	}
 	if depth >= maxExampleMatchDepth {
 		return false
@@ -360,6 +425,8 @@ func exampleMatchesRec(ex any, schema *Schema, schemas map[string]*Schema, depth
 		return kind == "" || kind == "boolean"
 	case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64:
 		return kind == "" || kind == "integer" || kind == "number"
+	case json.Number:
+		return jsonNumberExampleMatches(v, kind)
 	case float32:
 		return floatExampleMatches(float64(v), kind)
 	case float64:
@@ -404,6 +471,50 @@ func exampleMatchesRec(ex any, schema *Schema, schemas map[string]*Schema, depth
 	default:
 		return kind == ""
 	}
+}
+
+func schemaAllowsNull(schema *Schema) bool {
+	if schema == nil {
+		return true
+	}
+	if schema.Nullable {
+		return true
+	}
+	return schemaKind(schema) == ""
+}
+
+func jsonNumberExampleMatches(n json.Number, kind string) bool {
+	if kind == "" {
+		return true
+	}
+	s := n.String()
+	if jsonNumberIsInteger(s) {
+		return kind == "integer" || kind == "number"
+	}
+	f, err := n.Float64()
+	if err != nil {
+		return false
+	}
+	return floatExampleMatches(f, kind)
+}
+
+func jsonNumberIsInteger(s string) bool {
+	if s == "" {
+		return false
+	}
+	i := 0
+	if s[0] == '-' {
+		if len(s) == 1 {
+			return false
+		}
+		i = 1
+	}
+	for ; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // floatExampleMatches reports whether a finite float is valid for kind.
