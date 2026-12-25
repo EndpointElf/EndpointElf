@@ -629,19 +629,25 @@ func (w *pathItemAliasRebinder) pathItem(item *openapi3.PathItem) *openapi3.Path
 			w.seenItem[item] = item
 			return item
 		}
+		// Record a stable value before rebinding the target so a
+		// cycle or re-entry returns rather than recursing forever.
+		w.seenItem[item] = item
+		rebound := w.pathItem(target)
+		if rebound == nil {
+			return item
+		}
 		changed := false
 		cp := copyPathItemKeepingRef(item)
-		for method, op := range target.Operations() {
+		for method, op := range rebound.Operations() {
 			if item.GetOperation(method) != op {
 				changed = true
 			}
 			cp.SetOperation(method, op)
 		}
-		if !pathItemHasOperations(item) && pathItemHasOperations(target) {
+		if !pathItemHasOperations(item) && pathItemHasOperations(rebound) {
 			changed = true
 		}
 		if !changed {
-			w.seenItem[item] = item
 			return item
 		}
 		w.seenItem[item] = cp
@@ -747,28 +753,27 @@ func (w *pathItemAliasRebinder) callback(cb *openapi3.Callback) *openapi3.Callba
 	if next, ok := w.seenCB[cb]; ok {
 		return next
 	}
-	w.seenCB[cb] = cb
+	// Publish a stable copy before walking PathItems so a re-entrant
+	// $ref (path operation -> this callback, while this callback's
+	// expression aliases that path) observes the same object that
+	// becomes the final result. Fill the copy in place; do not mutate cb.
+	out := cloneCallbackShallow(cb)
+	w.seenCB[cb] = out
+	w.seenCB[out] = out
 	changed := false
-	nextItems := make(map[string]*openapi3.PathItem, cb.Len())
 	for _, k := range cb.Keys() {
 		item := cb.Value(k)
 		next := w.pathItem(item)
-		nextItems[k] = next
 		if next != item {
 			changed = true
 		}
+		out.Set(k, next)
 	}
 	if !changed {
+		w.seenCB[cb] = cb
+		w.seenCB[out] = cb
 		return cb
 	}
-	out := openapi3.NewCallbackWithCapacity(len(nextItems))
-	out.Extensions = cb.Extensions
-	out.Origin = cb.Origin
-	for _, k := range cb.Keys() {
-		out.Set(k, nextItems[k])
-	}
-	w.seenCB[cb] = out
-	w.seenCB[out] = out
 	return out
 }
 

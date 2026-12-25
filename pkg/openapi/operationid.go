@@ -471,7 +471,10 @@ func lookupPathItemByRef(doc *openapi3.T, ref string, originalItems map[string]*
 // lookupPathItemRef resolves one PathItem $ref hop for ownership and
 // alias rebind: #/paths/{key} (pathRemaps rewrite dropped keys),
 // #/webhooks/{name}, #/components/callbacks/{name}/{expr}, or a nested
-// operation-callback PathItem under paths or webhooks.
+// operation-callback PathItem under paths, webhooks, or
+// components.callbacks. Remaining tokens after a callback expression
+// continue through nested {method}/callbacks/{name}/{expr} segments; a
+// PathItem is returned only when the complete pointer is consumed.
 // #/components/pathItems is unresolvable (kin-openapi has no
 // Components.PathItems).
 func lookupPathItemRef(doc *openapi3.T, ref string, pathRemaps map[string]string) *openapi3.PathItem {
@@ -527,12 +530,20 @@ func pathItemAtComponents(comps *openapi3.Components, tokens []string) *openapi3
 		if ref == nil || ref.Value == nil {
 			return nil
 		}
-		return ref.Value.Value(tokens[2])
+		item := ref.Value.Value(tokens[2])
+		if len(tokens) == 3 {
+			return item
+		}
+		return pathItemAtOperationCallback(item, tokens[3:])
 	default:
 		return nil
 	}
 }
 
+// pathItemAtOperationCallback resolves tokens of the form
+// {method}/callbacks/{name}/{expr} followed by zero or more nested
+// operation-callback segments. A PathItem is returned only when every
+// remaining token is consumed.
 func pathItemAtOperationCallback(item *openapi3.PathItem, tokens []string) *openapi3.PathItem {
 	if item == nil || len(tokens) < 4 || tokens[1] != "callbacks" {
 		return nil
@@ -545,7 +556,11 @@ func pathItemAtOperationCallback(item *openapi3.PathItem, tokens []string) *open
 	if ref == nil || ref.Value == nil {
 		return nil
 	}
-	return ref.Value.Value(tokens[3])
+	next := ref.Value.Value(tokens[3])
+	if len(tokens) == 4 {
+		return next
+	}
+	return pathItemAtOperationCallback(next, tokens[4:])
 }
 
 // followLocalPathItemRefChain walks PathItem $refs until an inline
@@ -1494,7 +1509,11 @@ type refOwnership struct {
 	// be local in one section or path and cyclic in another.
 	active   map[string]struct{}
 	walkResp map[*openapi3.ResponseRef]struct{}
-	walkCB   map[*openapi3.CallbackRef]struct{}
+	// walkPI is the PathItem object chain currently under inspection.
+	// Callback expressions on the same Callback object are distinct
+	// PathItems, so re-entering a Callback at a different expression
+	// is allowed; revisiting the same PathItem is a cycle.
+	walkPI map[*openapi3.PathItem]struct{}
 }
 
 func (o *refOwnership) externallyOwned(ref, section string) bool {
@@ -1604,6 +1623,14 @@ func (o *refOwnership) walkPathItemComponentRef(item *openapi3.PathItem, tokens 
 	if item == nil {
 		return "", false
 	}
+	if o.walkPI == nil {
+		o.walkPI = make(map[*openapi3.PathItem]struct{})
+	}
+	if _, loop := o.walkPI[item]; loop {
+		return "", false
+	}
+	o.walkPI[item] = struct{}{}
+	defer delete(o.walkPI, item)
 	if len(tokens) == 0 {
 		if section != "pathItems" {
 			return "", false
@@ -1707,14 +1734,6 @@ func (o *refOwnership) walkCallbackRef(ref *openapi3.CallbackRef, tokens []strin
 		}
 		return ref.Ref, true
 	}
-	if o.walkCB == nil {
-		o.walkCB = make(map[*openapi3.CallbackRef]struct{})
-	}
-	if _, loop := o.walkCB[ref]; loop {
-		return "", false
-	}
-	o.walkCB[ref] = struct{}{}
-	defer delete(o.walkCB, ref)
 	if ref.Ref != "" && o.externallyOwned(ref.Ref, "callbacks") {
 		return "", false
 	}
