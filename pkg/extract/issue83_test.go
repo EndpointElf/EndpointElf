@@ -1,0 +1,658 @@
+package extract_test
+
+import (
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/EndpointElf/EndpointElf/pkg/extract"
+	"github.com/stretchr/testify/require"
+)
+
+func TestExtract_GinIssue83RateLimitGinH(t *testing.T) {
+	spec := mustExtract(t, "gin/issue83", extract.Options{Engine: "gin"})
+	got := indexRoutes(spec)
+
+	limited := got["GET /albums"]
+	tooMany := responseByStatus(limited, http.StatusTooManyRequests)
+	require.NotNil(t, tooMany)
+	require.NotNil(t, tooMany.Body)
+	require.Equal(t, "application/json", tooMany.Body.ContentType)
+	requireUnconstrainedMapSchema(t, tooMany.Body.Schema)
+	require.Equal(t, map[string]any{
+		"error": "rate limit exceeded",
+		"code":  http.StatusTooManyRequests,
+	}, tooMany.Body.Example)
+
+	mixed := responseByStatus(got["GET /mixed"], http.StatusOK)
+	require.NotNil(t, mixed)
+	require.NotNil(t, mixed.Body)
+	requireUnconstrainedMapSchema(t, mixed.Body.Schema)
+	require.Equal(t, map[string]any{
+		"msg":    "ok",
+		"n":      1,
+		"ok":     true,
+		"off":    false,
+		"nested": map[string]any{"k": "v"},
+		"tags":   []any{"a", 2},
+		"delta":  -3,
+	}, mixed.Body.Example)
+
+	assertOpenAPIValid(t, spec)
+}
+
+func TestExtract_StdlibIssue83MapAnyAndExamples(t *testing.T) {
+	spec := mustExtract(t, "stdlib/issue83", extract.Options{Engine: "stdlib"})
+	got := indexRoutes(spec)
+
+	anyLit := responseByStatus(got["GET /any-map"], http.StatusOK)
+	require.NotNil(t, anyLit)
+	require.NotNil(t, anyLit.Body)
+	requireUnconstrainedMapSchema(t, anyLit.Body.Schema)
+	require.Equal(t, map[string]any{
+		"error": "x",
+		"code":  http.StatusTeapot,
+		"n":     -1,
+	}, anyLit.Body.Example)
+
+	ifaceLit := responseByStatus(got["GET /iface-map"], http.StatusOK)
+	require.NotNil(t, ifaceLit)
+	require.NotNil(t, ifaceLit.Body)
+	requireUnconstrainedMapSchema(t, ifaceLit.Body.Schema)
+	require.Equal(t, map[string]any{"error": "x", "code": 42}, ifaceLit.Body.Example)
+
+	named := responseByStatus(got["GET /named"], http.StatusOK)
+	require.NotNil(t, named)
+	require.NotNil(t, named.Body)
+	requireUnconstrainedMapSchema(t, named.Body.Schema)
+	require.Equal(t, map[string]any{"error": "x", "code": 1}, named.Body.Example)
+
+	strings := responseByStatus(got["GET /strings"], http.StatusOK)
+	require.NotNil(t, strings)
+	require.NotNil(t, strings.Body)
+	require.NotNil(t, strings.Body.Schema)
+	require.Equal(t, "object", strings.Body.Schema.Type)
+	require.NotNil(t, strings.Body.Schema.Additional)
+	require.Equal(t, "string", strings.Body.Schema.Additional.Type)
+	require.Equal(t, map[string]any{"error": "x"}, strings.Body.Example)
+
+	ints := responseByStatus(got["GET /ints"], http.StatusOK)
+	require.NotNil(t, ints)
+	require.NotNil(t, ints.Body)
+	require.NotNil(t, ints.Body.Schema)
+	require.Equal(t, "object", ints.Body.Schema.Type)
+	require.NotNil(t, ints.Body.Schema.Additional)
+	require.Equal(t, "integer", ints.Body.Schema.Additional.Type)
+	require.Equal(t, map[string]any{"n": 1}, ints.Body.Example)
+
+	varMap := responseByStatus(got["GET /var"], http.StatusOK)
+	require.NotNil(t, varMap)
+	require.NotNil(t, varMap.Body)
+	requireUnconstrainedMapSchema(t, varMap.Body.Schema)
+	require.Nil(t, varMap.Body.Example)
+
+	pt := responseByStatus(got["GET /point"], http.StatusOK)
+	require.NotNil(t, pt)
+	require.NotNil(t, pt.Body)
+	require.Equal(t, "Point", pt.Body.Schema.Ref)
+	require.Equal(t, map[string]any{
+		"x":      -1,
+		"y":      2,
+		"method": http.MethodGet,
+		"code":   http.StatusTooManyRequests,
+	}, pt.Body.Example)
+
+	dropped := responseByStatus(got["GET /drop-var"], http.StatusOK)
+	require.NotNil(t, dropped)
+	require.NotNil(t, dropped.Body)
+	requireUnconstrainedMapSchema(t, dropped.Body.Schema)
+	require.Equal(t, map[string]any{"ok": true}, dropped.Body.Example)
+
+	assertOpenAPIValid(t, spec)
+}
+
+func TestExtract_GinIssue83ReviewRound1(t *testing.T) {
+	spec := mustExtract(t, "gin/issue83", extract.Options{Engine: "gin"})
+	got := indexRoutes(spec)
+
+	nullAny := responseByStatus(got["GET /null-any"], http.StatusOK)
+	require.NotNil(t, nullAny)
+	require.NotNil(t, nullAny.Body)
+	requireUnconstrainedMapSchema(t, nullAny.Body.Schema)
+	require.Equal(t, map[string]any{"error": "x", "data": nil}, nullAny.Body.Example)
+
+	nullSlice := responseByStatus(got["GET /null-slice"], http.StatusOK)
+	require.NotNil(t, nullSlice)
+	require.NotNil(t, nullSlice.Body)
+	require.Equal(t, map[string]any{"ok": []any{"a"}}, nullSlice.Body.Example)
+
+	nullPtr := responseByStatus(got["GET /null-ptr"], http.StatusOK)
+	require.NotNil(t, nullPtr)
+	require.NotNil(t, nullPtr.Body)
+	require.Equal(t, "NullBox", nullPtr.Body.Schema.Ref)
+	require.Equal(t, map[string]any{"data": nil, "name": "x"}, nullPtr.Body.Example)
+
+	bigUint := responseByStatus(got["GET /big-uint"], http.StatusOK)
+	require.NotNil(t, bigUint)
+	require.NotNil(t, bigUint.Body)
+	require.Equal(t, map[string]any{
+		"n":   uint64(18446744073709551615),
+		"big": uint64(1 << 63),
+	}, bigUint.Body.Example)
+
+	bigUintMap := responseByStatus(got["GET /big-uint-map"], http.StatusOK)
+	require.NotNil(t, bigUintMap)
+	require.NotNil(t, bigUintMap.Body)
+	require.Equal(t, map[string]any{"m": uint64(9223372036854775808)}, bigUintMap.Body.Example)
+
+	float32s := responseByStatus(got["GET /float32"], http.StatusOK)
+	require.NotNil(t, float32s)
+	require.NotNil(t, float32s.Body)
+	require.Equal(t, map[string]any{
+		"x": float32(0.1),
+		"y": float32(0.1),
+		"z": float32(0.1),
+	}, float32s.Body.Example)
+
+	float32Map := responseByStatus(got["GET /float32-map"], http.StatusOK)
+	require.NotNil(t, float32Map)
+	require.NotNil(t, float32Map.Body)
+	require.Equal(t, map[string]any{"x": float32(0.1)}, float32Map.Body.Example)
+
+	negUint8 := responseByStatus(got["GET /neg-uint8"], http.StatusOK)
+	require.NotNil(t, negUint8)
+	require.NotNil(t, negUint8.Body)
+	require.Equal(t, map[string]any{"n": 255}, negUint8.Body.Example)
+
+	negInt8 := responseByStatus(got["GET /neg-int8"], http.StatusOK)
+	require.NotNil(t, negInt8)
+	require.NotNil(t, negInt8.Body)
+	require.Equal(t, map[string]any{"n": -1}, negInt8.Body.Example)
+
+	negFloat := responseByStatus(got["GET /neg-float"], http.StatusOK)
+	require.NotNil(t, negFloat)
+	require.NotNil(t, negFloat.Body)
+	require.Equal(t, map[string]any{"half": -1.5, "n": -3}, negFloat.Body.Example)
+
+	yaml := marshalSpecYAML(t, spec)
+	require.Contains(t, yaml, "0.1")
+	require.NotContains(t, yaml, "0.10000000149011612")
+	require.NotContains(t, yaml, `"9223372036854775808"`)
+	require.Contains(t, yaml, "18446744073709551615")
+	require.Contains(t, yaml, "data: null")
+
+	assertOpenAPIValid(t, spec)
+}
+
+func TestExtract_StdlibIssue83ReviewRound1(t *testing.T) {
+	spec := mustExtract(t, "stdlib/issue83", extract.Options{Engine: "stdlib"})
+	got := indexRoutes(spec)
+
+	nullAny := responseByStatus(got["GET /null-any"], http.StatusOK)
+	require.NotNil(t, nullAny)
+	require.NotNil(t, nullAny.Body)
+	requireUnconstrainedMapSchema(t, nullAny.Body.Schema)
+	require.Equal(t, map[string]any{"error": "x", "data": nil}, nullAny.Body.Example)
+
+	nullSlice := responseByStatus(got["GET /null-slice"], http.StatusOK)
+	require.NotNil(t, nullSlice)
+	require.NotNil(t, nullSlice.Body)
+	require.Equal(t, map[string]any{"ok": []any{"a"}}, nullSlice.Body.Example)
+
+	nullPtr := responseByStatus(got["GET /null-ptr"], http.StatusOK)
+	require.NotNil(t, nullPtr)
+	require.NotNil(t, nullPtr.Body)
+	require.Equal(t, "NullBox", nullPtr.Body.Schema.Ref)
+	require.Equal(t, map[string]any{"data": nil, "name": "x"}, nullPtr.Body.Example)
+
+	bigUint := responseByStatus(got["GET /big-uint"], http.StatusOK)
+	require.NotNil(t, bigUint)
+	require.NotNil(t, bigUint.Body)
+	require.Equal(t, map[string]any{
+		"n":   uint64(18446744073709551615),
+		"big": uint64(1 << 63),
+	}, bigUint.Body.Example)
+
+	bigUintMap := responseByStatus(got["GET /big-uint-map"], http.StatusOK)
+	require.NotNil(t, bigUintMap)
+	require.NotNil(t, bigUintMap.Body)
+	require.Equal(t, map[string]any{"m": uint64(9223372036854775808)}, bigUintMap.Body.Example)
+
+	float32s := responseByStatus(got["GET /float32"], http.StatusOK)
+	require.NotNil(t, float32s)
+	require.NotNil(t, float32s.Body)
+	require.Equal(t, map[string]any{
+		"x": float32(0.1),
+		"y": float32(0.1),
+		"z": float32(0.1),
+	}, float32s.Body.Example)
+
+	float32Map := responseByStatus(got["GET /float32-map"], http.StatusOK)
+	require.NotNil(t, float32Map)
+	require.NotNil(t, float32Map.Body)
+	require.Equal(t, map[string]any{"x": float32(0.1)}, float32Map.Body.Example)
+
+	negUint8 := responseByStatus(got["GET /neg-uint8"], http.StatusOK)
+	require.NotNil(t, negUint8)
+	require.NotNil(t, negUint8.Body)
+	require.Equal(t, map[string]any{"n": 255}, negUint8.Body.Example)
+
+	negInt8 := responseByStatus(got["GET /neg-int8"], http.StatusOK)
+	require.NotNil(t, negInt8)
+	require.NotNil(t, negInt8.Body)
+	require.Equal(t, map[string]any{"n": -1}, negInt8.Body.Example)
+
+	yaml := marshalSpecYAML(t, spec)
+	require.Contains(t, yaml, "0.1")
+	require.NotContains(t, yaml, "0.10000000149011612")
+	require.Contains(t, yaml, "18446744073709551615")
+	require.Contains(t, yaml, "data: null")
+
+	assertOpenAPIValid(t, spec)
+}
+
+func TestExtract_GinIssue83ReviewRound2(t *testing.T) {
+	spec := mustExtract(t, "gin/issue83", extract.Options{Engine: "gin"})
+	assertIssue83ReviewRound2(t, spec)
+}
+
+func TestExtract_StdlibIssue83ReviewRound2(t *testing.T) {
+	spec := mustExtract(t, "stdlib/issue83", extract.Options{Engine: "stdlib"})
+	assertIssue83ReviewRound2(t, spec)
+}
+
+func assertIssue83ReviewRound2(t *testing.T, spec *extract.Spec) {
+	t.Helper()
+	got := indexRoutes(spec)
+
+	t.Run("neg-local-status", func(t *testing.T) {
+		// Finding 1: -http.StatusOK must not use the spelling-only status fallback
+		// when http is a local struct with StatusOK = 7.
+		negLocal := responseByStatus(got["GET /neg-local-status"], http.StatusOK)
+		require.NotNil(t, negLocal)
+		require.NotNil(t, negLocal.Body)
+		require.Equal(t, map[string]any{"ok": true}, negLocal.Body.Example)
+	})
+
+	t.Run("shadow-nil", func(t *testing.T) {
+		// Finding 2: const nil = "value" is a string, not JSON null.
+		shadow := responseByStatus(got["GET /shadow-nil"], http.StatusOK)
+		require.NotNil(t, shadow)
+		require.NotNil(t, shadow.Body)
+		require.Equal(t, map[string]any{"data": "value", "name": "x"}, shadow.Body.Example)
+
+		shadowStruct := responseByStatus(got["GET /shadow-nil-struct"], http.StatusOK)
+		require.NotNil(t, shadowStruct)
+		require.NotNil(t, shadowStruct.Body)
+		require.Equal(t, map[string]any{"data": "value", "name": "x"}, shadowStruct.Body.Example)
+	})
+
+	t.Run("null-list", func(t *testing.T) {
+		// Finding 3: keep literal nil list elements at their positions.
+		nullList := responseByStatus(got["GET /null-list"], http.StatusOK)
+		require.NotNil(t, nullList)
+		require.NotNil(t, nullList.Body)
+		require.Equal(t, map[string]any{"tags": []any{1, nil, "a"}}, nullList.Body.Example)
+
+		keyed := responseByStatus(got["GET /null-list-keyed"], http.StatusOK)
+		require.NotNil(t, keyed)
+		require.NotNil(t, keyed.Body)
+		require.Equal(t, []any{nil, nil, nil}, keyed.Body.Example)
+	})
+
+	t.Run("omitempty", func(t *testing.T) {
+		// Finding 4: omitempty / omitzero omit nil pointer fields.
+		omit := responseByStatus(got["GET /null-omit"], http.StatusOK)
+		require.NotNil(t, omit)
+		require.NotNil(t, omit.Body)
+		require.Equal(t, map[string]any{"name": "x"}, omit.Body.Example)
+
+		omitzero := responseByStatus(got["GET /null-omitzero"], http.StatusOK)
+		require.NotNil(t, omitzero)
+		require.NotNil(t, omitzero.Body)
+		require.Equal(t, map[string]any{"name": "x"}, omitzero.Body.Example)
+	})
+
+	t.Run("ptr-child", func(t *testing.T) {
+		// Finding 5: omit null when the emitted schema is a non-nullable $ref.
+		ptrMap := responseByStatus(got["GET /ptr-child-map"], http.StatusOK)
+		require.NotNil(t, ptrMap)
+		require.NotNil(t, ptrMap.Body)
+		require.Nil(t, ptrMap.Body.Example)
+
+		ptrMixed := responseByStatus(got["GET /ptr-child-map-mixed"], http.StatusOK)
+		require.NotNil(t, ptrMixed)
+		require.NotNil(t, ptrMixed.Body)
+		require.Equal(t, map[string]any{"ok": map[string]any{"x": 1}}, ptrMixed.Body.Example)
+
+		ptrField := responseByStatus(got["GET /ptr-child-field"], http.StatusOK)
+		require.NotNil(t, ptrField)
+		require.NotNil(t, ptrField.Body)
+		require.Nil(t, ptrField.Body.Example, "nil *Child cannot be emitted as null against a non-nullable $ref; remaining fields miss required child")
+
+		ptrSlice := responseByStatus(got["GET /ptr-child-slice"], http.StatusOK)
+		require.NotNil(t, ptrSlice)
+		require.NotNil(t, ptrSlice.Body)
+		require.Equal(t, []any{map[string]any{"x": 1}}, ptrSlice.Body.Example)
+
+		child := responseByStatus(got["GET /child"], http.StatusOK)
+		require.NotNil(t, child)
+		require.NotNil(t, child.Body)
+		require.Equal(t, "Child", child.Body.Schema.Ref)
+		require.Equal(t, map[string]any{"x": 1}, child.Body.Example)
+		require.NotNil(t, spec.Schemas["Child"])
+		require.False(t, spec.Schemas["Child"].Nullable, "non-pointer Child must stay non-nullable")
+	})
+
+	t.Run("named-any", func(t *testing.T) {
+		// Finding 6: null against a $ref to a nullable component must keep the example.
+		namedAny := responseByStatus(got["GET /named-any"], http.StatusOK)
+		require.NotNil(t, namedAny)
+		require.NotNil(t, namedAny.Body)
+		require.Equal(t, map[string]any{"data": nil, "name": "x"}, namedAny.Body.Example)
+		require.NotNil(t, spec.Schemas["Value"])
+		require.True(t, spec.Schemas["Value"].Nullable)
+
+		namedPtr := responseByStatus(got["GET /named-any-ptr"], http.StatusOK)
+		require.NotNil(t, namedPtr)
+		require.NotNil(t, namedPtr.Body)
+		require.Equal(t, map[string]any{"data": nil}, namedPtr.Body.Example)
+	})
+
+	assertOpenAPIValid(t, spec)
+}
+
+func TestExtract_GinIssue83ReviewRound3(t *testing.T) {
+	spec := mustExtract(t, "gin/issue83", extract.Options{Engine: "gin"})
+	assertIssue83ReviewRound3(t, spec)
+}
+
+func TestExtract_StdlibIssue83ReviewRound3(t *testing.T) {
+	spec := mustExtract(t, "stdlib/issue83", extract.Options{Engine: "stdlib"})
+	assertIssue83ReviewRound3(t, spec)
+}
+
+func assertIssue83ReviewRound3(t *testing.T, spec *extract.Spec) {
+	t.Helper()
+	got := indexRoutes(spec)
+
+	t.Run("local-ident-status", func(t *testing.T) {
+		// Finding 1: local identifiers must not use the spelling-only
+		// httpStatusByName fallback. StatusOK := 7 is omitted; a true
+		// const and -http.StatusOK still evaluate.
+		local := responseByStatus(got["GET /local-ident"], http.StatusOK)
+		require.NotNil(t, local)
+		require.NotNil(t, local.Body)
+		require.Equal(t, map[string]any{"ok": true}, local.Body.Example)
+
+		negLocal := responseByStatus(got["GET /neg-local-ident"], http.StatusOK)
+		require.NotNil(t, negLocal)
+		require.NotNil(t, negLocal.Body)
+		require.Equal(t, map[string]any{"ok": true}, negLocal.Body.Example)
+
+		constLocal := responseByStatus(got["GET /const-local-ident"], http.StatusOK)
+		require.NotNil(t, constLocal)
+		require.NotNil(t, constLocal.Body)
+		require.Equal(t, map[string]any{"n": 7, "ok": true}, constLocal.Body.Example)
+
+		negHTTP := responseByStatus(got["GET /neg-http-status"], http.StatusOK)
+		require.NotNil(t, negHTTP)
+		require.NotNil(t, negHTTP.Body)
+		require.Equal(t, map[string]any{"n": -http.StatusOK, "ok": true}, negHTTP.Body.Example)
+
+		// Round 2: -http.StatusOK where http is a local struct is not a
+		// compile-time constant, so the key stays omitted.
+		negStruct := responseByStatus(got["GET /neg-local-status"], http.StatusOK)
+		require.NotNil(t, negStruct)
+		require.NotNil(t, negStruct.Body)
+		require.Equal(t, map[string]any{"ok": true}, negStruct.Body.Example)
+
+		negUint8 := responseByStatus(got["GET /neg-uint8"], http.StatusOK)
+		require.NotNil(t, negUint8)
+		require.NotNil(t, negUint8.Body)
+		require.Equal(t, map[string]any{"n": 255}, negUint8.Body.Example)
+	})
+
+	t.Run("nested-ptr-null", func(t *testing.T) {
+		// Finding 2: unwrap unnamed pointers so nil **Child is omitted
+		// like nil *Child. Nested pointers to a named empty interface
+		// stay null because that component is nullable.
+		ptrPtr := responseByStatus(got["GET /ptr-ptr-child-map"], http.StatusOK)
+		require.NotNil(t, ptrPtr)
+		require.NotNil(t, ptrPtr.Body)
+		require.Nil(t, ptrPtr.Body.Example)
+
+		namedPtr := responseByStatus(got["GET /ptr-ptr-named-any"], http.StatusOK)
+		require.NotNil(t, namedPtr)
+		require.NotNil(t, namedPtr.Body)
+		require.Equal(t, map[string]any{"data": nil}, namedPtr.Body.Example)
+		require.NotNil(t, spec.Schemas["Value"])
+		require.True(t, spec.Schemas["Value"].Nullable)
+	})
+
+	t.Run("keyed-list", func(t *testing.T) {
+		// Finding 3: keyed composite literals keep implicit positions.
+		keyed := responseByStatus(got["GET /null-list-keyed"], http.StatusOK)
+		require.NotNil(t, keyed)
+		require.NotNil(t, keyed.Body)
+		require.Equal(t, []any{nil, nil, nil}, keyed.Body.Example)
+
+		arr := responseByStatus(got["GET /keyed-array"], http.StatusOK)
+		require.NotNil(t, arr)
+		require.NotNil(t, arr.Body)
+		require.Equal(t, []any{"", "", "c", ""}, arr.Body.Example)
+
+		structs := responseByStatus(got["GET /keyed-struct-slice"], http.StatusOK)
+		require.NotNil(t, structs)
+		require.NotNil(t, structs.Body)
+		require.Equal(t, []any{
+			map[string]any{"x": 1},
+			map[string]any{"x": 0},
+			map[string]any{"x": 0},
+			map[string]any{"x": 4},
+		}, structs.Body.Example)
+
+		order := responseByStatus(got["GET /keyed-out-of-order"], http.StatusOK)
+		require.NotNil(t, order)
+		require.NotNil(t, order.Body)
+		require.Equal(t, []any{0, 2, 0, 5}, order.Body.Example)
+
+		// []*Child{2: nil} cannot emit null against a non-nullable $ref
+		// and cannot fill gaps with a non-null zero, so the example is
+		// omitted rather than truncated.
+		ptrChild := responseByStatus(got["GET /keyed-ptr-child"], http.StatusOK)
+		require.NotNil(t, ptrChild)
+		requireAbsentExample(t, ptrChild.Body)
+
+		inMap := responseByStatus(got["GET /keyed-in-map"], http.StatusOK)
+		require.NotNil(t, inMap)
+		require.NotNil(t, inMap.Body)
+		require.Equal(t, map[string]any{"tags": []any{nil, nil, nil}}, inMap.Body.Example)
+
+		constIdx := responseByStatus(got["GET /keyed-const-index"], http.StatusOK)
+		require.NotNil(t, constIdx)
+		require.NotNil(t, constIdx.Body)
+		require.Equal(t, []any{nil, nil, nil}, constIdx.Body.Example)
+	})
+
+	assertOpenAPIValid(t, spec)
+}
+
+func TestExtract_GinIssue83ReviewRound4(t *testing.T) {
+	start := time.Now()
+	spec := mustExtract(t, "gin/issue83", extract.Options{Engine: "gin"})
+	require.Less(t, time.Since(start), 10*time.Second, "huge sparse/array examples must be omitted without expanding")
+	assertIssue83ReviewRound4(t, spec)
+}
+
+func TestExtract_StdlibIssue83ReviewRound4(t *testing.T) {
+	start := time.Now()
+	spec := mustExtract(t, "stdlib/issue83", extract.Options{Engine: "stdlib"})
+	require.Less(t, time.Since(start), 10*time.Second, "huge sparse/array examples must be omitted without expanding")
+	assertIssue83ReviewRound4(t, spec)
+}
+
+func assertIssue83ReviewRound4(t *testing.T, spec *extract.Spec) {
+	t.Helper()
+	got := indexRoutes(spec)
+
+	t.Run("huge-examples", func(t *testing.T) {
+		// Finding 1: sparse literals and large/nested fixed arrays must not
+		// allocate; the example is omitted (untyped nil, not example: []).
+		yaml := marshalSpecYAML(t, spec)
+		for _, path := range []string{"/huge-sparse", "/huge-array", "/huge-nested", "/huge-in-map", "/keyed-ptr-child"} {
+			resp := responseByStatus(got["GET "+path], http.StatusOK)
+			require.NotNil(t, resp, path)
+			requireAbsentExample(t, resp.Body)
+			requireYAMLPathOmitsEmptyArrayExample(t, yaml, path)
+		}
+
+		mixed := responseByStatus(got["GET /huge-in-map-mixed"], http.StatusOK)
+		require.NotNil(t, mixed)
+		require.NotNil(t, mixed.Body)
+		require.Equal(t, map[string]any{"ok": true}, mixed.Body.Example)
+		require.NotContains(t, openAPIPathYAML(yaml, "/huge-in-map-mixed"), "example: []")
+
+		empty := responseByStatus(got["GET /empty-list"], http.StatusOK)
+		require.NotNil(t, empty)
+		require.NotNil(t, empty.Body)
+		require.Equal(t, []any{}, empty.Body.Example)
+		require.Contains(t, openAPIPathYAML(yaml, "/empty-list"), "example: []")
+
+		// Small keyed literals still expand implicit zeros.
+		keyed := responseByStatus(got["GET /null-list-keyed"], http.StatusOK)
+		require.NotNil(t, keyed)
+		require.NotNil(t, keyed.Body)
+		require.Equal(t, []any{nil, nil, nil}, keyed.Body.Example)
+	})
+
+	t.Run("unsigned-local", func(t *testing.T) {
+		// Finding 2: unsigned evaluation must not use evalInt's spelling
+		// fallback. -uint8(StatusOK) with StatusOK := 7 is omitted, not 56.
+		local := responseByStatus(got["GET /neg-local-uint8"], http.StatusOK)
+		require.NotNil(t, local)
+		require.NotNil(t, local.Body)
+		require.Equal(t, map[string]any{"ok": true}, local.Body.Example)
+
+		constLocal := responseByStatus(got["GET /neg-const-uint8"], http.StatusOK)
+		require.NotNil(t, constLocal)
+		require.NotNil(t, constLocal.Body)
+		require.Equal(t, map[string]any{"n": 7, "ok": true}, constLocal.Body.Example)
+
+		negHTTP := responseByStatus(got["GET /neg-http-uint8"], http.StatusOK)
+		require.NotNil(t, negHTTP)
+		require.NotNil(t, negHTTP.Body)
+		require.Equal(t, map[string]any{"n": 200, "ok": true}, negHTTP.Body.Example)
+
+		negUint8 := responseByStatus(got["GET /neg-uint8"], http.StatusOK)
+		require.NotNil(t, negUint8)
+		require.NotNil(t, negUint8.Body)
+		require.Equal(t, map[string]any{"n": 255}, negUint8.Body.Example)
+	})
+
+	t.Run("omitempty-type", func(t *testing.T) {
+		// Finding 3: omitempty follows encoding/json emptiness, so zero
+		// structs and non-zero-length arrays stay. omitzero still drops any
+		// zero, including arrays.
+		omitArr := responseByStatus(got["GET /keyed-omit-arr"], http.StatusOK)
+		require.NotNil(t, omitArr)
+		require.NotNil(t, omitArr.Body)
+		require.Equal(t, []any{
+			map[string]any{"n": 0, "a": []any{0}},
+			map[string]any{"n": 1, "a": []any{7}},
+		}, omitArr.Body.Example)
+
+		omitStruct := responseByStatus(got["GET /keyed-omit-struct"], http.StatusOK)
+		require.NotNil(t, omitStruct)
+		require.NotNil(t, omitStruct.Body)
+		require.Equal(t, []any{
+			map[string]any{"n": 0, "inner": map[string]any{"x": 0}},
+			map[string]any{"n": 1, "inner": map[string]any{"x": 2}},
+		}, omitStruct.Body.Example)
+
+		omitZero := responseByStatus(got["GET /keyed-omit-zero-arr"], http.StatusOK)
+		require.NotNil(t, omitZero)
+		require.NotNil(t, omitZero.Body)
+		require.Equal(t, []any{
+			map[string]any{"n": 0},
+			map[string]any{"n": 1, "a": []any{7}},
+		}, omitZero.Body.Example)
+
+		omitSlice := responseByStatus(got["GET /keyed-omit-slice"], http.StatusOK)
+		require.NotNil(t, omitSlice)
+		require.NotNil(t, omitSlice.Body)
+		require.Equal(t, []any{
+			map[string]any{"n": 0},
+			map[string]any{"n": 1, "s": []any{7}},
+		}, omitSlice.Body.Example)
+
+		namedArr := responseByStatus(got["GET /keyed-omit-named-arr"], http.StatusOK)
+		require.NotNil(t, namedArr)
+		require.NotNil(t, namedArr.Body)
+		require.Equal(t, []any{
+			map[string]any{"n": 0, "a": []any{0}},
+			map[string]any{"n": 1, "a": []any{7}},
+		}, namedArr.Body.Example)
+
+		namedInt := responseByStatus(got["GET /keyed-omit-named-int"], http.StatusOK)
+		require.NotNil(t, namedInt)
+		require.NotNil(t, namedInt.Body)
+		require.Equal(t, []any{
+			map[string]any{"x": 0},
+			map[string]any{"x": 1},
+		}, namedInt.Body.Example)
+	})
+
+	assertOpenAPIValid(t, spec)
+}
+
+func requireAbsentExample(t *testing.T, body *extract.Body) {
+	t.Helper()
+	require.NotNil(t, body)
+	require.True(t, body.Example == nil, "example must be untyped nil, not a typed-nil slice or map")
+}
+
+func requireYAMLPathOmitsEmptyArrayExample(t *testing.T, raw, path string) {
+	t.Helper()
+	block := openAPIPathYAML(raw, path)
+	require.NotEmpty(t, block, "missing YAML for path %s", path)
+	require.NotContains(t, block, "example: []")
+}
+
+func openAPIPathYAML(raw, path string) string {
+	keys := []string{"  " + path + ":\n", "  \"" + path + "\":\n"}
+	start := -1
+	for _, k := range keys {
+		if i := strings.Index(raw, k); i >= 0 {
+			start = i
+			break
+		}
+	}
+	if start < 0 {
+		return ""
+	}
+	next := len(raw)
+	for _, marker := range []string{"\n  /", "\n  \"/", "\ncomponents:"} {
+		if i := strings.Index(raw[start+1:], marker); i >= 0 {
+			if cand := start + 1 + i; cand < next {
+				next = cand
+			}
+		}
+	}
+	return raw[start:next]
+}
+
+func requireUnconstrainedMapSchema(t *testing.T, s *extract.Schema) {
+	t.Helper()
+	require.NotNil(t, s)
+	require.Equal(t, "object", s.Type)
+	require.Empty(t, s.Ref)
+	require.NotNil(t, s.Additional, "map[string]any should set additionalProperties")
+	require.Empty(t, s.Additional.Type, "empty interface values must not be {type: object}")
+	require.Empty(t, s.Additional.Ref)
+	require.Nil(t, s.Additional.Items)
+	require.Empty(t, s.Additional.Properties)
+	require.Nil(t, s.Additional.Additional)
+	require.True(t, s.Additional.Nullable, "any values must accept JSON null")
+}

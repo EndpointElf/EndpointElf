@@ -1,8 +1,13 @@
 package extract
 
 import (
+	"encoding/json"
+	"go/constant"
+	"go/token"
+	"go/types"
 	"math"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -129,6 +134,25 @@ func TestExampleMatchesTypes(t *testing.T) {
 		{name: "string on array", ex: "a", schema: &Schema{Type: "array", Items: &Schema{Type: "string"}}, want: false},
 		{name: "unconstrained schema keeps string", ex: "x", schema: &Schema{}, want: true},
 		{name: "unconstrained schema keeps object", ex: map[string]any{"a": 1}, schema: &Schema{}, want: true},
+		{name: "mixed values on unconstrained additional", ex: map[string]any{"error": "rate limit exceeded", "code": 429}, schema: &Schema{Type: "object", Additional: &Schema{}}, want: true},
+		{name: "null on unconstrained additional", ex: map[string]any{"data": nil}, schema: &Schema{Type: "object", Additional: &Schema{}}, want: true},
+		{name: "null on nullable string property", ex: map[string]any{"name": nil}, schema: &Schema{Type: "object", Properties: []Prop{{Name: "name", Schema: &Schema{Type: "string", Nullable: true}}}}, want: true},
+		{name: "null on non-nullable string additional", ex: map[string]any{"data": nil}, schema: &Schema{Type: "object", Additional: &Schema{Type: "string"}}, want: false},
+		{name: "null on $ref to nullable component", ex: map[string]any{"data": nil, "name": "x"}, schema: &Schema{Type: "object", Additional: &Schema{Ref: "Value"}}, schemas: map[string]*Schema{"Value": {Nullable: true}}, want: true},
+		{name: "null on $ref to non-nullable component", ex: map[string]any{"data": nil}, schema: &Schema{Type: "object", Additional: &Schema{Ref: "Child"}}, schemas: map[string]*Schema{"Child": {Type: "object", Properties: []Prop{{Name: "x", Schema: &Schema{Type: "integer"}}}}}, want: false},
+		{name: "null on use-site nullable $ref", ex: map[string]any{"data": nil}, schema: &Schema{Type: "object", Additional: &Schema{Ref: "Child", Nullable: true}}, schemas: map[string]*Schema{"Child": {Type: "object"}}, want: true},
+		{name: "uint64 max on integer", ex: uint64(math.MaxUint64), schema: &Schema{Type: "integer"}, want: true},
+		{name: "json.Number integer on integer", ex: json.Number("18446744073709551616"), schema: &Schema{Type: "integer"}, want: true},
+		{name: "json.Number integer on number", ex: json.Number("18446744073709551616"), schema: &Schema{Type: "number"}, want: true},
+		{name: "json.Number integer on string", ex: json.Number("18446744073709551616"), schema: &Schema{Type: "string"}, want: false},
+		{name: "json.Number float on integer", ex: json.Number("1.5"), schema: &Schema{Type: "integer"}, want: false},
+		{name: "json.Number float on number", ex: json.Number("1.5"), schema: &Schema{Type: "number"}, want: true},
+		{name: "string on object additional", ex: map[string]any{"error": "x"}, schema: &Schema{Type: "object", Additional: &Schema{Type: "object"}}, want: false},
+		{name: "string on string additional", ex: map[string]any{"error": "x"}, schema: &Schema{Type: "object", Additional: &Schema{Type: "string"}}, want: true},
+		{name: "int on string additional", ex: map[string]any{"n": 1}, schema: &Schema{Type: "object", Additional: &Schema{Type: "string"}}, want: false},
+		{name: "nested object on unconstrained additional", ex: map[string]any{"nested": map[string]any{"k": "v"}, "tags": []any{"a", 2}}, schema: &Schema{Type: "object", Additional: &Schema{}}, want: true},
+		{name: "array items unconstrained any", ex: []any{"a", 2, true}, schema: &Schema{Type: "array", Items: &Schema{}}, want: true},
+		{name: "array items object rejects string", ex: []any{"a"}, schema: &Schema{Type: "array", Items: &Schema{Type: "object"}}, want: false},
 		{name: "properties imply object", ex: "x", schema: &Schema{Properties: []Prop{{Name: "a", Schema: &Schema{Type: "string"}}}}, want: false},
 		{name: "items imply array", ex: "x", schema: &Schema{Items: &Schema{Type: "string"}}, want: false},
 		{name: "cyclic $ref string", ex: "x", schema: &Schema{Ref: "Loop"}, schemas: map[string]*Schema{"Loop": {Ref: "Loop"}}, want: false},
@@ -265,6 +289,71 @@ func TestMergeBodyRechecksExample(t *testing.T) {
 	})
 }
 
+func TestNegateNumericExample(t *testing.T) {
+	t.Parallel()
+	require.Equal(t, -1, negateNumericExample(1))
+	require.Equal(t, int64(-2), negateNumericExample(int64(2)))
+	require.Equal(t, -1.5, negateNumericExample(1.5))
+	require.Equal(t, float32(-1.5), negateNumericExample(float32(1.5)))
+	require.Nil(t, negateNumericExample("1"))
+	require.Nil(t, negateNumericExample(true))
+	require.Nil(t, negateNumericExample(nil))
+}
+
+func TestConstantValueBigUint(t *testing.T) {
+	t.Parallel()
+	require.Equal(t, int(math.MaxInt64), constantValue(constant.MakeInt64(math.MaxInt64)))
+	require.Equal(t, uint64(math.MaxUint64), constantValue(constant.MakeUint64(math.MaxUint64)))
+	require.Equal(t, uint64(1<<63), constantValue(constant.MakeUint64(1<<63)))
+	tooBig := constant.BinaryOp(constant.MakeUint64(math.MaxUint64), token.ADD, constant.MakeInt64(1))
+	require.Equal(t, json.Number("18446744073709551616"), constantValue(tooBig))
+}
+
+func TestTypedConstantValueFloat32(t *testing.T) {
+	t.Parallel()
+	v := constant.MakeFloat64(float64(float32(0.1)))
+	got := typedConstantValue(v, types.Typ[types.Float32])
+	require.Equal(t, float32(0.1), got)
+	require.IsType(t, float32(0), got)
+
+	named := types.NewNamed(types.NewTypeName(0, nil, "Ratio", nil), types.Typ[types.Float32], nil)
+	got = typedConstantValue(v, named)
+	require.Equal(t, float32(0.1), got)
+
+	as64 := typedConstantValue(v, types.Typ[types.Float64])
+	require.Equal(t, float64(float32(0.1)), as64)
+}
+
+func TestTypeAcceptsJSONNull(t *testing.T) {
+	t.Parallel()
+	require.False(t, typeAcceptsJSONNull(nil))
+	require.True(t, typeAcceptsJSONNull(types.NewInterfaceType(nil, nil)))
+	require.True(t, typeAcceptsJSONNull(types.NewPointer(types.Typ[types.String])))
+	require.False(t, typeAcceptsJSONNull(types.Typ[types.String]))
+	require.False(t, typeAcceptsJSONNull(types.NewSlice(types.Typ[types.String])))
+	require.False(t, typeAcceptsJSONNull(types.NewMap(types.Typ[types.String], types.Typ[types.String])))
+
+	namedPtr := types.NewNamed(types.NewTypeName(0, nil, "StrPtr", nil), types.NewPointer(types.Typ[types.String]), nil)
+	require.True(t, typeAcceptsJSONNull(namedPtr))
+	namedEmpty := types.NewNamed(types.NewTypeName(0, nil, "Any", nil), types.NewInterfaceType(nil, nil), nil)
+	require.True(t, typeAcceptsJSONNull(namedEmpty))
+	require.True(t, typeAcceptsJSONNull(types.NewPointer(namedEmpty)))
+	require.True(t, typeAcceptsJSONNull(types.NewPointer(types.NewPointer(namedEmpty))))
+
+	child := types.NewNamed(
+		types.NewTypeName(0, nil, "Child", nil),
+		types.NewStruct([]*types.Var{types.NewVar(0, nil, "X", types.Typ[types.Int])}, nil),
+		nil,
+	)
+	require.False(t, typeAcceptsJSONNull(child))
+	require.False(t, typeAcceptsJSONNull(types.NewPointer(child)))
+	require.False(t, typeAcceptsJSONNull(types.NewPointer(types.NewPointer(child))))
+	require.False(t, typeAcceptsJSONNull(types.NewPointer(types.NewPointer(types.NewPointer(child)))))
+
+	namedSlice := types.NewNamed(types.NewTypeName(0, nil, "Ints", nil), types.NewSlice(types.Typ[types.Int]), nil)
+	require.True(t, typeAcceptsJSONNull(types.NewPointer(namedSlice)))
+}
+
 func TestGuessContentType(t *testing.T) {
 	t.Parallel()
 	require.Equal(t, "application/json", guessContentType(`{"ok":true}`))
@@ -279,4 +368,57 @@ func TestNormalizeContentType(t *testing.T) {
 	require.Equal(t, "application/json", normalizeContentType("application/json; charset=utf-8"))
 	require.Equal(t, "text/plain", normalizeContentType("text/plain; charset=utf-8"))
 	require.Equal(t, "text/plain", normalizeContentType("Text/Plain"))
+}
+
+func TestZeroJSONExampleBudget(t *testing.T) {
+	t.Parallel()
+	start := time.Now()
+	v, ok := zeroJSONExample(types.NewArray(types.Typ[types.Int], 1<<30), "json")
+	require.False(t, ok)
+	require.Nil(t, v)
+	require.Less(t, time.Since(start), 200*time.Millisecond)
+
+	start = time.Now()
+	v, ok = zeroJSONExample(types.NewArray(types.Typ[types.Int], 1<<20), "json")
+	require.False(t, ok)
+	require.Nil(t, v)
+	require.Less(t, time.Since(start), 200*time.Millisecond)
+
+	nested := types.NewArray(types.NewArray(types.NewArray(types.Typ[types.Int], 100), 100), 100)
+	start = time.Now()
+	v, ok = zeroJSONExample(nested, "json")
+	require.False(t, ok)
+	require.Nil(t, v)
+	require.Less(t, time.Since(start), 200*time.Millisecond)
+
+	small, ok := zeroJSONExample(types.NewArray(types.Typ[types.Int], 4), "json")
+	require.True(t, ok)
+	require.Equal(t, []any{0, 0, 0, 0}, small)
+}
+
+func TestJSONOmitemptyOmitsZero(t *testing.T) {
+	t.Parallel()
+	require.True(t, jsonOmitemptyOmitsZero(types.Typ[types.Int]))
+	require.True(t, jsonOmitemptyOmitsZero(types.Typ[types.String]))
+	require.True(t, jsonOmitemptyOmitsZero(types.Typ[types.Bool]))
+	require.True(t, jsonOmitemptyOmitsZero(types.Typ[types.Float64]))
+	require.True(t, jsonOmitemptyOmitsZero(types.NewSlice(types.Typ[types.Int])))
+	require.True(t, jsonOmitemptyOmitsZero(types.NewMap(types.Typ[types.String], types.Typ[types.Int])))
+	require.True(t, jsonOmitemptyOmitsZero(types.NewPointer(types.Typ[types.Int])))
+	require.True(t, jsonOmitemptyOmitsZero(types.NewInterfaceType(nil, nil)))
+	require.True(t, jsonOmitemptyOmitsZero(types.NewArray(types.Typ[types.Int], 0)))
+	require.False(t, jsonOmitemptyOmitsZero(types.NewArray(types.Typ[types.Int], 1)))
+	require.False(t, jsonOmitemptyOmitsZero(types.NewStruct(nil, nil)))
+
+	pkg := types.NewPackage("p", "p")
+	namedArr := types.NewNamed(types.NewTypeName(0, pkg, "NamedArr", nil), types.NewArray(types.Typ[types.Int], 1), nil)
+	require.False(t, jsonOmitemptyOmitsZero(namedArr))
+
+	namedInt := types.NewNamed(types.NewTypeName(0, pkg, "NamedInt", nil), types.Typ[types.Int], nil)
+	require.True(t, jsonOmitemptyOmitsZero(namedInt))
+
+	st := types.NewStruct([]*types.Var{types.NewField(0, pkg, "X", types.Typ[types.Int], false)}, []string{`json:"x"`})
+	namedSt := types.NewNamed(types.NewTypeName(0, pkg, "Child", nil), st, nil)
+	require.False(t, jsonOmitemptyOmitsZero(namedSt))
+	require.False(t, jsonOmitemptyOmitsZero(types.NewArray(namedSt, 1)))
 }

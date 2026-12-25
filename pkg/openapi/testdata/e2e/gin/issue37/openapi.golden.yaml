@@ -67,8 +67,7 @@ paths:
               schema:
                 type: object
                 additionalProperties:
-                  type: object
-              example: {}
+                  nullable: true
         "400":
           description: Bad Request
 components:

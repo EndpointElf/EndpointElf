@@ -51,7 +51,11 @@ func (p *Program) schemaOfVisited(t types.Type, schemas map[string]*Schema, visi
 		return schemaFromBasic(t)
 	case *types.Interface:
 		if t.Empty() {
-			return &Schema{Type: "object"}
+			// any / interface{} can hold any JSON value, including null.
+			// Mapping it to {type: object} makes map[string]any (and gin.H)
+			// additionalProperties reject strings and numbers. OAS 3.0
+			// still requires nullable to accept JSON null.
+			return &Schema{Nullable: true}
 		}
 		return &Schema{Type: "object"}
 	case *types.Named:
