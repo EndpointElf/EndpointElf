@@ -1034,3 +1034,270 @@ func TestMergePreserving_PathParamRetargetRewritesLocalComponentLinkRefChain(t *
 	require.Same(t, local, generated.Components.Links["Local"].Value)
 	require.NoError(t, merged.Validate(context.Background()))
 }
+
+func TestMergePreserving_PathParamRetargetFollowsOwnershipHopsThroughDroppedPath(t *testing.T) {
+	idParam := extract.Param{Name: "id", In: extract.InPath, Required: true, Schema: &extract.Schema{Type: "string"}}
+	generated := FromSpec(&extract.Spec{
+		Title:   "gen",
+		Version: "1.0.0",
+		Routes: []extract.Route{
+			{Method: http.MethodGet, Path: "/u/{id}", Params: []extract.Param{idParam}},
+		},
+	})
+
+	const oldOpRef = "#/paths/~1u~1{uid}/get"
+	const newOpRef = "#/paths/~1u~1{id}/get"
+	desc := "ok"
+	respLink := &openapi3.Link{OperationRef: oldOpRef}
+	resp := &openapi3.Response{
+		Description: &desc,
+		Links:       openapi3.Links{"self": {Value: respLink}},
+	}
+	cbTarget := issue84Op("cbOp")
+	cbLink := &openapi3.Link{OperationRef: oldOpRef}
+	cbTarget.Responses.Value("200").Value.Links = openapi3.Links{"self": {Value: cbLink}}
+	cb := openapi3.NewCallback(openapi3.WithCallback("/hook", &openapi3.PathItem{Post: cbTarget}))
+
+	baseOp := issue84Op("fetchU")
+	baseOp.Responses.Set("200", &openapi3.ResponseRef{Value: resp})
+	baseOp.Callbacks = openapi3.Callbacks{"on": {Value: cb}}
+	base := issue84Doc(map[string]*openapi3.PathItem{
+		"/u/{uid}": {Get: baseOp, Parameters: openapi3.Parameters{reviewPathParam("uid")}},
+	})
+	base.Components = &openapi3.Components{
+		Responses: openapi3.ResponseBodies{
+			"B":      {Ref: "#/paths/~1u~1{uid}/get/responses/200", Value: resp},
+			"A":      {Ref: "#/components/responses/B", Value: resp},
+			"Ext":    {Ref: "https://example.com/resp.yaml#/Ext", Value: resp},
+			"ViaExt": {Ref: "#/components/responses/Ext", Value: resp},
+		},
+		Links: openapi3.Links{
+			"B":      {Ref: "#/paths/~1u~1{uid}/get/responses/200/links/self", Value: respLink},
+			"A":      {Ref: "#/components/links/B", Value: respLink},
+			"Ext":    {Ref: "https://example.com/links.yaml#/Ext", Value: respLink},
+			"ViaExt": {Ref: "#/components/links/Ext", Value: respLink},
+		},
+		Callbacks: openapi3.Callbacks{
+			"B":      {Ref: "#/paths/~1u~1{uid}/get/callbacks/on", Value: cb},
+			"A":      {Ref: "#/components/callbacks/B", Value: cb},
+			"Ext":    {Ref: "https://example.com/cb.yaml#/Ext", Value: cb},
+			"ViaExt": {Ref: "#/components/callbacks/Ext", Value: cb},
+		},
+	}
+
+	merged := MergePreserving(base, generated)
+	require.Equal(t, "fetchU", merged.Paths.Value("/u/{id}").Get.OperationID)
+
+	gotB := merged.Components.Responses["B"]
+	require.Equal(t, "#/paths/~1u~1{id}/get/responses/200", gotB.Ref)
+	require.Equal(t, newOpRef, gotB.Value.Links["self"].Value.OperationRef)
+	gotA := merged.Components.Responses["A"]
+	require.Equal(t, "#/components/responses/B", gotA.Ref)
+	require.Equal(t, newOpRef, gotA.Value.Links["self"].Value.OperationRef)
+	require.Equal(t, "https://example.com/resp.yaml#/Ext", merged.Components.Responses["Ext"].Ref)
+	require.Equal(t, oldOpRef, merged.Components.Responses["Ext"].Value.Links["self"].Value.OperationRef)
+	require.Equal(t, "#/components/responses/Ext", merged.Components.Responses["ViaExt"].Ref)
+	require.Equal(t, oldOpRef, merged.Components.Responses["ViaExt"].Value.Links["self"].Value.OperationRef)
+
+	gotLinkB := merged.Components.Links["B"]
+	require.Equal(t, "#/paths/~1u~1{id}/get/responses/200/links/self", gotLinkB.Ref)
+	require.Equal(t, newOpRef, gotLinkB.Value.OperationRef)
+	gotLinkA := merged.Components.Links["A"]
+	require.Equal(t, "#/components/links/B", gotLinkA.Ref)
+	require.Equal(t, newOpRef, gotLinkA.Value.OperationRef)
+	require.Equal(t, oldOpRef, merged.Components.Links["ViaExt"].Value.OperationRef)
+	require.Equal(t, "#/components/links/Ext", merged.Components.Links["ViaExt"].Ref)
+
+	gotCbB := merged.Components.Callbacks["B"]
+	require.Equal(t, "#/paths/~1u~1{id}/get/callbacks/on", gotCbB.Ref)
+	require.Equal(t, newOpRef, gotCbB.Value.Value("/hook").Post.Responses.Value("200").Value.Links["self"].Value.OperationRef)
+	gotCbA := merged.Components.Callbacks["A"]
+	require.Equal(t, "#/components/callbacks/B", gotCbA.Ref)
+	require.Equal(t, newOpRef, gotCbA.Value.Value("/hook").Post.Responses.Value("200").Value.Links["self"].Value.OperationRef)
+	require.Equal(t, oldOpRef, merged.Components.Callbacks["ViaExt"].Value.Value("/hook").Post.Responses.Value("200").Value.Links["self"].Value.OperationRef)
+	require.Equal(t, "#/components/callbacks/Ext", merged.Components.Callbacks["ViaExt"].Ref)
+
+	require.Equal(t, oldOpRef, respLink.OperationRef)
+	require.Equal(t, oldOpRef, cbLink.OperationRef)
+	require.Equal(t, "#/paths/~1u~1{uid}/get/responses/200", base.Components.Responses["B"].Ref)
+	require.Equal(t, "#/components/responses/B", base.Components.Responses["A"].Ref)
+	require.Same(t, resp, base.Components.Responses["A"].Value)
+	require.Same(t, respLink, base.Components.Links["A"].Value)
+	require.Same(t, cb, base.Components.Callbacks["A"].Value)
+	require.NoError(t, merged.Validate(context.Background()))
+}
+
+func TestMergePreserving_PathParamRetargetDecodesComponentURIFragment(t *testing.T) {
+	idParam := extract.Param{Name: "id", In: extract.InPath, Required: true, Schema: &extract.Schema{Type: "string"}}
+	generated := FromSpec(&extract.Spec{
+		Title:   "gen",
+		Version: "1.0.0",
+		Routes: []extract.Route{
+			{Method: http.MethodGet, Path: "/u/{id}", Params: []extract.Param{idParam}},
+		},
+	})
+
+	const oldOpRef = "#/paths/~1u~1{uid}/get"
+	const newOpRef = "#/paths/~1u~1{id}/get"
+	desc := "ok"
+	local := &openapi3.Link{OperationRef: oldOpRef}
+	resp := &openapi3.Response{
+		Description: &desc,
+		Links:       openapi3.Links{"self": {Value: local}},
+	}
+	cbTarget := issue84Op("cbOp")
+	cbTarget.Responses.Value("200").Value.Links = openapi3.Links{"self": {Value: local}}
+	cb := openapi3.NewCallback(openapi3.WithCallback("/hook", &openapi3.PathItem{Post: cbTarget}))
+
+	generated.Components.Links = openapi3.Links{
+		"Local": {Value: local},
+		"Alias": {Ref: "#/components/links/%4Cocal", Value: local},
+	}
+	generated.Components.Responses = openapi3.ResponseBodies{
+		"Local": {Value: resp},
+		"Alias": {Ref: "#/components/responses/%4Cocal", Value: resp},
+	}
+	generated.Components.Callbacks = openapi3.Callbacks{
+		"Local": {Value: cb},
+		"Alias": {Ref: "#/components/callbacks/%4Cocal", Value: cb},
+	}
+
+	base := issue84Doc(map[string]*openapi3.PathItem{
+		"/u/{uid}": {Get: issue84Op("fetchU"), Parameters: openapi3.Parameters{reviewPathParam("uid")}},
+	})
+
+	merged := MergePreserving(base, generated)
+	require.Equal(t, "fetchU", merged.Paths.Value("/u/{id}").Get.OperationID)
+
+	require.Equal(t, newOpRef, merged.Components.Links["Local"].Value.OperationRef)
+	require.Equal(t, newOpRef, merged.Components.Links["Alias"].Value.OperationRef)
+	require.Equal(t, "#/components/links/%4Cocal", merged.Components.Links["Alias"].Ref)
+
+	require.Equal(t, newOpRef, merged.Components.Responses["Local"].Value.Links["self"].Value.OperationRef)
+	require.Equal(t, newOpRef, merged.Components.Responses["Alias"].Value.Links["self"].Value.OperationRef)
+	require.Equal(t, "#/components/responses/%4Cocal", merged.Components.Responses["Alias"].Ref)
+
+	require.Equal(t, newOpRef, merged.Components.Callbacks["Local"].Value.Value("/hook").Post.Responses.Value("200").Value.Links["self"].Value.OperationRef)
+	require.Equal(t, newOpRef, merged.Components.Callbacks["Alias"].Value.Value("/hook").Post.Responses.Value("200").Value.Links["self"].Value.OperationRef)
+	require.Equal(t, "#/components/callbacks/%4Cocal", merged.Components.Callbacks["Alias"].Ref)
+
+	require.Equal(t, oldOpRef, local.OperationRef)
+	require.Same(t, local, generated.Components.Links["Local"].Value)
+	require.Equal(t, "#/components/links/%4Cocal", generated.Components.Links["Alias"].Ref)
+	require.Equal(t, "#/components/responses/%4Cocal", generated.Components.Responses["Alias"].Ref)
+	require.Equal(t, "#/components/callbacks/%4Cocal", generated.Components.Callbacks["Alias"].Ref)
+	require.NoError(t, merged.Validate(context.Background()))
+}
+
+func TestMergePreserving_SkipsLinkAliasThroughExternalResponseOrCallbackChain(t *testing.T) {
+	generated, base := reclaimGetASlashDocs(t)
+
+	desc := "ok"
+	respLink := &openapi3.Link{OperationID: "getASlash"}
+	resp := &openapi3.Response{
+		Description: &desc,
+		Links:       openapi3.Links{"l": {Value: respLink}},
+	}
+	cbTarget := issue84Op("cbOp")
+	cbLink := attachResponseLink(cbTarget, "l", "getASlash")
+	cb := openapi3.NewCallback(openapi3.WithCallback("/hook", &openapi3.PathItem{Post: cbTarget}))
+
+	generated.Components.Responses = openapi3.ResponseBodies{
+		"R":    {Ref: "./ext.yaml#/Resp", Value: resp},
+		"Wrap": {Ref: "#/components/responses/R", Value: resp},
+	}
+	generated.Components.Callbacks = openapi3.Callbacks{
+		"C":    {Ref: "./ext.yaml#/Cb", Value: cb},
+		"Wrap": {Ref: "#/components/callbacks/C", Value: cb},
+	}
+	generated.Components.Links = openapi3.Links{
+		"Alias":   {Ref: "#/components/responses/Wrap/links/l", Value: respLink},
+		"CbAlias": {Ref: "#/components/callbacks/Wrap/~1hook/post/responses/200/links/l", Value: cbLink},
+	}
+
+	merged := MergePreserving(base, generated)
+	require.Equal(t, "getA", merged.Paths.Value("/a/").Get.OperationID)
+
+	require.Equal(t, "getASlash", merged.Components.Responses["R"].Value.Links["l"].Value.OperationID)
+	require.Equal(t, "getASlash", merged.Components.Responses["Wrap"].Value.Links["l"].Value.OperationID)
+	require.Equal(t, "getASlash", merged.Components.Links["Alias"].Value.OperationID)
+	require.Equal(t, "./ext.yaml#/Resp", merged.Components.Responses["R"].Ref)
+	require.Equal(t, "#/components/responses/R", merged.Components.Responses["Wrap"].Ref)
+	require.Equal(t, "#/components/responses/Wrap/links/l", merged.Components.Links["Alias"].Ref)
+
+	require.Equal(t, "getASlash", merged.Components.Callbacks["C"].Value.Value("/hook").Post.Responses.Value("200").Value.Links["l"].Value.OperationID)
+	require.Equal(t, "getASlash", merged.Components.Callbacks["Wrap"].Value.Value("/hook").Post.Responses.Value("200").Value.Links["l"].Value.OperationID)
+	require.Equal(t, "getASlash", merged.Components.Links["CbAlias"].Value.OperationID)
+	require.Equal(t, "./ext.yaml#/Cb", merged.Components.Callbacks["C"].Ref)
+	require.Equal(t, "#/components/callbacks/C", merged.Components.Callbacks["Wrap"].Ref)
+	require.Equal(t, "#/components/callbacks/Wrap/~1hook/post/responses/200/links/l", merged.Components.Links["CbAlias"].Ref)
+
+	require.Equal(t, "getASlash", respLink.OperationID)
+	require.Equal(t, "getASlash", cbLink.OperationID)
+	require.Same(t, resp, generated.Components.Responses["R"].Value)
+	require.Same(t, cb, generated.Components.Callbacks["C"].Value)
+	require.NoError(t, merged.Validate(context.Background()))
+}
+
+func TestMergePreserving_RewritesLinkAliasThroughDroppedPathKey(t *testing.T) {
+	idParam := extract.Param{Name: "id", In: extract.InPath, Required: true, Schema: &extract.Schema{Type: "string"}}
+	generated := FromSpec(&extract.Spec{
+		Title:   "gen",
+		Version: "1.0.0",
+		Routes: []extract.Route{
+			{Method: http.MethodGet, Path: "/a"},
+			{Method: http.MethodGet, Path: "/a/"},
+			{Method: http.MethodGet, Path: "/u/{id}", Params: []extract.Param{idParam}},
+		},
+	})
+	require.Equal(t, "getA", generated.Paths.Value("/a").Get.OperationID)
+	require.Equal(t, "getASlash", generated.Paths.Value("/a/").Get.OperationID)
+	require.Equal(t, "getUId", generated.Paths.Value("/u/{id}").Get.OperationID)
+
+	baseOp := issue84Op("getU")
+	inline := attachResponseLink(baseOp, "next", "getASlash")
+	extLink := &openapi3.Link{OperationID: "getASlash"}
+	baseOp.Responses.Value("200").Value.Links["ext"] = &openapi3.LinkRef{
+		Ref:   "https://example.com/links.yaml#/Ext",
+		Value: extLink,
+	}
+	base := issue84Doc(map[string]*openapi3.PathItem{
+		"/a":       {Get: issue84Op("fetchA")},
+		"/u/{uid}": {Get: baseOp, Parameters: openapi3.Parameters{reviewPathParam("uid")}},
+	})
+	base.Components = &openapi3.Components{
+		Links: openapi3.Links{
+			"Alias": {
+				Ref:   "#/paths/~1u~1{uid}/get/responses/200/links/next",
+				Value: inline,
+			},
+			"ExtAlias": {
+				Ref:   "#/paths/~1u~1{uid}/get/responses/200/links/ext",
+				Value: extLink,
+			},
+		},
+	}
+
+	merged := MergePreserving(base, generated)
+	require.Equal(t, "fetchA", merged.Paths.Value("/a").Get.OperationID)
+	require.Equal(t, "getA", merged.Paths.Value("/a/").Get.OperationID)
+	require.Equal(t, "getU", merged.Paths.Value("/u/{id}").Get.OperationID)
+
+	gotInline := merged.Paths.Value("/u/{id}").Get.Responses.Value("200").Value.Links["next"]
+	require.Equal(t, "getA", gotInline.Value.OperationID)
+	gotAlias := merged.Components.Links["Alias"]
+	require.Equal(t, "#/paths/~1u~1{id}/get/responses/200/links/next", gotAlias.Ref)
+	require.Equal(t, "getA", gotAlias.Value.OperationID)
+	require.Same(t, gotInline.Value, gotAlias.Value)
+
+	gotExt := merged.Components.Links["ExtAlias"]
+	require.Equal(t, "#/paths/~1u~1{id}/get/responses/200/links/ext", gotExt.Ref)
+	require.Equal(t, "getASlash", gotExt.Value.OperationID)
+	require.Equal(t, "https://example.com/links.yaml#/Ext", merged.Paths.Value("/u/{id}").Get.Responses.Value("200").Value.Links["ext"].Ref)
+
+	require.Equal(t, "getASlash", inline.OperationID)
+	require.Equal(t, "getASlash", extLink.OperationID)
+	require.Equal(t, "#/paths/~1u~1{uid}/get/responses/200/links/next", base.Components.Links["Alias"].Ref)
+	require.Same(t, inline, base.Components.Links["Alias"].Value)
+	require.NoError(t, merged.Validate(context.Background()))
+}
