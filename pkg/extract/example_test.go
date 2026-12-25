@@ -396,6 +396,24 @@ func TestZeroJSONExampleBudget(t *testing.T) {
 	require.Equal(t, []any{0, 0, 0, 0}, small)
 }
 
+func TestZeroJSONExampleContainerBudget(t *testing.T) {
+	t.Parallel()
+	empty := types.NewStruct(nil, nil)
+	nested := types.NewArray(types.NewArray(types.NewArray(types.NewArray(empty, 16), 16), 16), 16)
+	start := time.Now()
+	v, ok := zeroJSONExample(nested, "json")
+	require.False(t, ok)
+	require.Nil(t, v)
+	require.Less(t, time.Since(start), 200*time.Millisecond)
+
+	small, ok := zeroJSONExample(types.NewArray(types.NewArray(empty, 2), 2), "json")
+	require.True(t, ok)
+	require.Equal(t, []any{
+		[]any{map[string]any{}, map[string]any{}},
+		[]any{map[string]any{}, map[string]any{}},
+	}, small)
+}
+
 func TestJSONOmitemptyOmitsZero(t *testing.T) {
 	t.Parallel()
 	require.True(t, jsonOmitemptyOmitsZero(types.Typ[types.Int]))

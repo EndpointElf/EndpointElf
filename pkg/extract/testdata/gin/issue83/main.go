@@ -40,6 +40,8 @@ type NamedArr [1]int
 
 type NamedZeroInt int
 
+type Empty struct{}
+
 type HugeBox struct {
 	N int                `json:"n"`
 	A [100][100][100]int `json:"a"`
@@ -130,6 +132,12 @@ func main() {
 	r.GET("/keyed-omit-slice", keyedOmitSlice)
 	r.GET("/keyed-omit-named-arr", keyedOmitNamedArr)
 	r.GET("/keyed-omit-named-int", keyedOmitNamedInt)
+	r.GET("/huge-empty-structs", hugeEmptyStructs)
+	r.GET("/small-empty-structs", smallEmptyStructs)
+	r.GET("/empty-array", emptyArray)
+	r.GET("/empty-array-in-map", emptyArrayInMap)
+	r.GET("/zero-array", zeroArray)
+	r.GET("/huge-empty-array", hugeEmptyArray)
 	r.Run()
 }
 
@@ -373,4 +381,28 @@ func keyedOmitNamedArr(c *gin.Context) {
 
 func keyedOmitNamedInt(c *gin.Context) {
 	c.JSON(http.StatusOK, []OmitNamedInt{1: {X: 1}})
+}
+
+func hugeEmptyStructs(c *gin.Context) {
+	c.JSON(http.StatusOK, [][16][16][16][16]Empty{1: {}})
+}
+
+func smallEmptyStructs(c *gin.Context) {
+	c.JSON(http.StatusOK, [2][2]Empty{})
+}
+
+func emptyArray(c *gin.Context) {
+	c.JSON(http.StatusOK, [4]int{})
+}
+
+func emptyArrayInMap(c *gin.Context) {
+	c.JSON(http.StatusOK, gin.H{"a": [4]int{}})
+}
+
+func zeroArray(c *gin.Context) {
+	c.JSON(http.StatusOK, [0]int{})
+}
+
+func hugeEmptyArray(c *gin.Context) {
+	c.JSON(http.StatusOK, [1 << 20]int{})
 }

@@ -607,6 +607,78 @@ func assertIssue83ReviewRound4(t *testing.T, spec *extract.Spec) {
 	assertOpenAPIValid(t, spec)
 }
 
+func TestExtract_GinIssue83ReviewRound5(t *testing.T) {
+	start := time.Now()
+	spec := mustExtract(t, "gin/issue83", extract.Options{Engine: "gin"})
+	require.Less(t, time.Since(start), 10*time.Second, "container-only nested empty structs must be omitted without expanding")
+	assertIssue83ReviewRound5(t, spec)
+}
+
+func TestExtract_StdlibIssue83ReviewRound5(t *testing.T) {
+	start := time.Now()
+	spec := mustExtract(t, "stdlib/issue83", extract.Options{Engine: "stdlib"})
+	require.Less(t, time.Since(start), 10*time.Second, "container-only nested empty structs must be omitted without expanding")
+	assertIssue83ReviewRound5(t, spec)
+}
+
+func assertIssue83ReviewRound5(t *testing.T, spec *extract.Spec) {
+	t.Helper()
+	got := indexRoutes(spec)
+	yaml := marshalSpecYAML(t, spec)
+
+	t.Run("container-budget", func(t *testing.T) {
+		// Finding 1: nested arrays of empty structs count against the node
+		// budget. A gap-filled [][16]^4 Empty exceeds 1024 nodes and is
+		// omitted (untyped nil, not example: []). A small nested type stays.
+		huge := responseByStatus(got["GET /huge-empty-structs"], http.StatusOK)
+		require.NotNil(t, huge)
+		requireAbsentExample(t, huge.Body)
+		requireYAMLPathOmitsEmptyArrayExample(t, yaml, "/huge-empty-structs")
+
+		small := responseByStatus(got["GET /small-empty-structs"], http.StatusOK)
+		require.NotNil(t, small)
+		require.NotNil(t, small.Body)
+		require.Equal(t, []any{
+			[]any{map[string]any{}, map[string]any{}},
+			[]any{map[string]any{}, map[string]any{}},
+		}, small.Body.Example)
+	})
+
+	t.Run("empty-array-literal", func(t *testing.T) {
+		// Finding 2: [4]int{} JSON-encodes as [0,0,0,0], including when nested
+		// in a map. []int{} and [0]int{} stay []. A huge empty fixed array is
+		// omitted rather than allocated.
+		arr := responseByStatus(got["GET /empty-array"], http.StatusOK)
+		require.NotNil(t, arr)
+		require.NotNil(t, arr.Body)
+		require.Equal(t, []any{0, 0, 0, 0}, arr.Body.Example)
+
+		inMap := responseByStatus(got["GET /empty-array-in-map"], http.StatusOK)
+		require.NotNil(t, inMap)
+		require.NotNil(t, inMap.Body)
+		require.Equal(t, map[string]any{"a": []any{0, 0, 0, 0}}, inMap.Body.Example)
+
+		empty := responseByStatus(got["GET /empty-list"], http.StatusOK)
+		require.NotNil(t, empty)
+		require.NotNil(t, empty.Body)
+		require.Equal(t, []any{}, empty.Body.Example)
+		require.Contains(t, openAPIPathYAML(yaml, "/empty-list"), "example: []")
+
+		zero := responseByStatus(got["GET /zero-array"], http.StatusOK)
+		require.NotNil(t, zero)
+		require.NotNil(t, zero.Body)
+		require.Equal(t, []any{}, zero.Body.Example)
+		require.Contains(t, openAPIPathYAML(yaml, "/zero-array"), "example: []")
+
+		huge := responseByStatus(got["GET /huge-empty-array"], http.StatusOK)
+		require.NotNil(t, huge)
+		requireAbsentExample(t, huge.Body)
+		requireYAMLPathOmitsEmptyArrayExample(t, yaml, "/huge-empty-array")
+	})
+
+	assertOpenAPIValid(t, spec)
+}
+
 func requireAbsentExample(t *testing.T, body *extract.Body) {
 	t.Helper()
 	require.NotNil(t, body)

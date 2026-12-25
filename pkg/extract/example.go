@@ -297,7 +297,12 @@ func (p *Program) exampleFromListLit(pkg *packages.Package, lit *ast.CompositeLi
 		}
 	}
 	if len(lit.Elts) == 0 {
-		// Genuine empty literal ([]int{}): keep example: [], matching master.
+		// [4]int{} JSON-encodes as [0,0,0,0]; route positive-length arrays
+		// through the zero-fill path (still bounded by maxExampleNodes).
+		if n, ok := p.arrayLitLen(pkg, lit); ok && n > 0 {
+			return p.exampleFromKeyedListLit(pkg, lit, tag, elem)
+		}
+		// []int{} and [0]int{} stay example: [].
 		return []any{}
 	}
 	var out []any
@@ -498,6 +503,7 @@ func zeroJSONExampleN(t types.Type, tag string, left *int) (any, bool) {
 			*left = 0
 			return nil, false
 		}
+		*left -= int(n)
 		out := make([]any, int(n))
 		for i := range out {
 			z, ok := zeroJSONExampleN(ut.Elem(), tag, left)
@@ -509,6 +515,7 @@ func zeroJSONExampleN(t types.Type, tag string, left *int) (any, bool) {
 		}
 		return out, true
 	case *types.Struct:
+		*left--
 		return zeroStructExampleN(ut, tag, left)
 	default:
 		return nil, false

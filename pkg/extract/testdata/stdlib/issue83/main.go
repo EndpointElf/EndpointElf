@@ -46,6 +46,8 @@ type NamedArr [1]int
 
 type NamedZeroInt int
 
+type Empty struct{}
+
 type HugeBox struct {
 	N int                `json:"n"`
 	A [100][100][100]int `json:"a"`
@@ -143,6 +145,12 @@ func main() {
 	mux.HandleFunc("GET /keyed-omit-slice", keyedOmitSlice)
 	mux.HandleFunc("GET /keyed-omit-named-arr", keyedOmitNamedArr)
 	mux.HandleFunc("GET /keyed-omit-named-int", keyedOmitNamedInt)
+	mux.HandleFunc("GET /huge-empty-structs", hugeEmptyStructs)
+	mux.HandleFunc("GET /small-empty-structs", smallEmptyStructs)
+	mux.HandleFunc("GET /empty-array", emptyArray)
+	mux.HandleFunc("GET /empty-array-in-map", emptyArrayInMap)
+	mux.HandleFunc("GET /zero-array", zeroArray)
+	mux.HandleFunc("GET /huge-empty-array", hugeEmptyArray)
 	http.ListenAndServe(":8080", mux)
 }
 
@@ -458,4 +466,34 @@ func keyedOmitNamedArr(w http.ResponseWriter, r *http.Request) {
 func keyedOmitNamedInt(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode([]OmitNamedInt{1: {X: 1}})
+}
+
+func hugeEmptyStructs(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode([][16][16][16][16]Empty{1: {}})
+}
+
+func smallEmptyStructs(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode([2][2]Empty{})
+}
+
+func emptyArray(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode([4]int{})
+}
+
+func emptyArrayInMap(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"a": [4]int{}})
+}
+
+func zeroArray(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode([0]int{})
+}
+
+func hugeEmptyArray(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode([1 << 20]int{})
 }
