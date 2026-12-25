@@ -502,7 +502,9 @@ func retargetResponses(resps *openapi3.Responses, rt *pathRefRetarget) *openapi3
 	if !changed {
 		return resps
 	}
-	out := openapi3.NewResponses()
+	out := openapi3.NewResponsesWithCapacity(len(pairs))
+	out.Extensions = resps.Extensions
+	out.Origin = resps.Origin
 	for _, p := range pairs {
 		out.Set(p.status, p.ref)
 	}

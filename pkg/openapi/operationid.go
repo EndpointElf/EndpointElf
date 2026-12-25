@@ -981,14 +981,20 @@ func collectLiveOperationIDs(doc *openapi3.T) map[string]struct{} {
 // finishes, so a callback alias that points back at the object under
 // rewrite observes the final link ids. External $ref sites (Ref non-empty
 // and not starting with #) are left untouched so in-memory Values agree
-// with the serialized reference. Local component $refs are rewritten
-// through Value so a ref site exposes the same final link as the
-// component definition. Rebuilt Responses keep Extensions and Origin.
+// with the serialized reference. A PathItem whose Ref is external is
+// skipped entirely, including resolved operations; local #/paths and
+// #/webhooks aliases still follow the rewrite. Local component $refs are
+// rewritten through Value so a ref site exposes the same final link as
+// the component definition, unless the resolved component chain ends at
+// an external $ref, a cycle, or an unresolvable name — those sites are
+// externally owned and are not rewritten through. Rebuilt Responses keep
+// Extensions and Origin.
 func rewriteStaleLinkOperationIDs(doc *openapi3.T, mapping map[string]string) {
 	if doc == nil || len(mapping) == 0 {
 		return
 	}
 	w := &linkIDRewriter{
+		doc:      doc,
 		mapping:  mapping,
 		seenOp:   make(map[*openapi3.Operation]*openapi3.Operation),
 		seenItem: make(map[*openapi3.PathItem]*openapi3.PathItem),
@@ -1043,6 +1049,7 @@ func rewriteStaleLinkOperationIDs(doc *openapi3.T, mapping map[string]string) {
 }
 
 type linkIDRewriter struct {
+	doc      *openapi3.T
 	mapping  map[string]string
 	seenOp   map[*openapi3.Operation]*openapi3.Operation
 	seenItem map[*openapi3.PathItem]*openapi3.PathItem
@@ -1057,6 +1064,9 @@ func (w *linkIDRewriter) pathItem(item *openapi3.PathItem) (*openapi3.PathItem, 
 	}
 	if next, ok := w.seenItem[item]; ok {
 		return next, next != item
+	}
+	if item.Ref != "" && !sameDocumentRef(item.Ref) {
+		return item, false
 	}
 	placeholder := copyPathItemKeepingRef(item)
 	w.seenItem[item] = placeholder
@@ -1135,7 +1145,7 @@ func (w *linkIDRewriter) callbackRef(ref *openapi3.CallbackRef) (*openapi3.Callb
 	if ref == nil || ref.Value == nil {
 		return ref, false
 	}
-	if !sameDocumentRef(ref.Ref) {
+	if externallyOwnedComponentRef(w.doc, ref.Ref, "callbacks") {
 		return ref, false
 	}
 	cb, changed := w.callback(ref.Value)
@@ -1230,7 +1240,7 @@ func (w *linkIDRewriter) responseRef(ref *openapi3.ResponseRef) (*openapi3.Respo
 	if ref == nil || ref.Value == nil {
 		return ref, false
 	}
-	if !sameDocumentRef(ref.Ref) {
+	if externallyOwnedComponentRef(w.doc, ref.Ref, "responses") {
 		return ref, false
 	}
 	resp, changed := w.response(ref.Value)
@@ -1289,7 +1299,7 @@ func (w *linkIDRewriter) linkRef(ref *openapi3.LinkRef) (*openapi3.LinkRef, bool
 	if ref == nil || ref.Value == nil {
 		return ref, false
 	}
-	if !sameDocumentRef(ref.Ref) {
+	if externallyOwnedComponentRef(w.doc, ref.Ref, "links") {
 		return ref, false
 	}
 	next, changed := w.link(ref.Value)
@@ -1318,6 +1328,59 @@ func (w *linkIDRewriter) link(l *openapi3.Link) (*openapi3.Link, bool) {
 	}
 	placeholder.OperationID = nextID
 	return &placeholder, true
+}
+
+// externallyOwnedComponentRef reports whether ref is not a locally owned
+// component definition. An empty ref (inline) is local. A non-same-document
+// $ref is external. A same-document $ref is external when following
+// #/components/{section}/... hops reaches a non-same-document $ref, a
+// cycle, or a name that cannot be resolved in doc.
+func externallyOwnedComponentRef(doc *openapi3.T, ref, section string) bool {
+	if ref == "" {
+		return false
+	}
+	if !sameDocumentRef(ref) {
+		return true
+	}
+	seen := make(map[string]struct{})
+	cur := ref
+	for cur != "" {
+		if !sameDocumentRef(cur) {
+			return true
+		}
+		if _, loop := seen[cur]; loop {
+			return true
+		}
+		seen[cur] = struct{}{}
+		next, ok := nextComponentRef(doc, cur, section)
+		if !ok {
+			return true
+		}
+		cur = next
+	}
+	return false
+}
+
+func nextComponentRef(doc *openapi3.T, ref, section string) (string, bool) {
+	name, ok := localComponentName(ref, section)
+	if !ok || doc == nil || doc.Components == nil {
+		return "", false
+	}
+	switch section {
+	case "links":
+		if r := doc.Components.Links[name]; r != nil {
+			return r.Ref, true
+		}
+	case "responses":
+		if r := doc.Components.Responses[name]; r != nil {
+			return r.Ref, true
+		}
+	case "callbacks":
+		if r := doc.Components.Callbacks[name]; r != nil {
+			return r.Ref, true
+		}
+	}
+	return "", false
 }
 
 // uniqueDocument returns doc with unique non-empty operationIds. If no

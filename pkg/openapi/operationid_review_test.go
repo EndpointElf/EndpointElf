@@ -375,3 +375,343 @@ func TestMergePreserving_SkipsExternalLinkAndResponseRefs(t *testing.T) {
 	require.Equal(t, "getASlash", generated.Paths.Value("/a/").Get.OperationID)
 	require.NoError(t, merged.Validate(context.Background()))
 }
+
+func reclaimGetASlashDocs(t *testing.T) (generated, base *openapi3.T) {
+	t.Helper()
+	generated = FromSpec(&extract.Spec{
+		Title:   "gen",
+		Version: "1.0.0",
+		Routes: []extract.Route{
+			{Method: http.MethodGet, Path: "/a"},
+			{Method: http.MethodGet, Path: "/a/"},
+		},
+	})
+	require.Equal(t, "getA", generated.Paths.Value("/a").Get.OperationID)
+	require.Equal(t, "getASlash", generated.Paths.Value("/a/").Get.OperationID)
+	base = issue84Doc(map[string]*openapi3.PathItem{
+		"/a": {Get: issue84Op("fetchA")},
+	})
+	return generated, base
+}
+
+func TestMergePreserving_SkipsExternalCallbackPathItemOnLinkRewrite(t *testing.T) {
+	generated, base := reclaimGetASlashDocs(t)
+
+	extTarget := issue84Op("extOp")
+	extLink := attachResponseLink(extTarget, "next", "getASlash")
+	extItem := &openapi3.PathItem{
+		Ref:  "https://example.com/cb.yaml#/paths/~1x",
+		Post: extTarget,
+	}
+	host := issue84Op("cbHost")
+	host.Callbacks = openapi3.Callbacks{
+		"on": {Value: openapi3.NewCallback(openapi3.WithCallback("/hook", extItem))},
+	}
+	generated.Paths.Set("/c", &openapi3.PathItem{Post: host})
+
+	merged := MergePreserving(base, generated)
+	require.Equal(t, "getA", merged.Paths.Value("/a/").Get.OperationID)
+
+	got := merged.Paths.Value("/c").Post.Callbacks["on"].Value.Value("/hook")
+	require.Equal(t, "https://example.com/cb.yaml#/paths/~1x", got.Ref)
+	require.Equal(t, "getASlash", got.Post.Responses.Value("200").Value.Links["next"].Value.OperationID)
+	require.Equal(t, "getASlash", extLink.OperationID)
+	require.Same(t, extItem, generated.Paths.Value("/c").Post.Callbacks["on"].Value.Value("/hook"))
+	require.Same(t, extTarget, generated.Paths.Value("/c").Post.Callbacks["on"].Value.Value("/hook").Post)
+	require.Same(t, extLink, extTarget.Responses.Value("200").Value.Links["next"].Value)
+
+	raw, err := json.Marshal(got)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"$ref":"https://example.com/cb.yaml#/paths/~1x"}`, string(raw))
+	require.NoError(t, merged.Validate(context.Background()))
+}
+
+func TestMergePreserving_RewritesLinksOnLocalCallbackPathAlias(t *testing.T) {
+	generated, base := reclaimGetASlashDocs(t)
+
+	dOp := issue84Op("getD")
+	origLink := attachResponseLink(dOp, "next", "getASlash")
+	generated.Paths.Set("/d", &openapi3.PathItem{Get: dOp})
+
+	alias := &openapi3.PathItem{Ref: "#/paths/~1d", Get: dOp}
+	host := issue84Op("cbHost")
+	host.Callbacks = openapi3.Callbacks{
+		"on": {Value: openapi3.NewCallback(openapi3.WithCallback("/hook", alias))},
+	}
+	generated.Paths.Set("/c", &openapi3.PathItem{Post: host})
+
+	merged := MergePreserving(base, generated)
+	require.Equal(t, "getA", merged.Paths.Value("/a/").Get.OperationID)
+	require.Equal(t, "getA", merged.Paths.Value("/d").Get.Responses.Value("200").Value.Links["next"].Value.OperationID)
+
+	got := merged.Paths.Value("/c").Post.Callbacks["on"].Value.Value("/hook")
+	require.Equal(t, "#/paths/~1d", got.Ref)
+	require.Equal(t, "getA", got.Get.Responses.Value("200").Value.Links["next"].Value.OperationID)
+
+	raw, err := json.Marshal(got)
+	require.NoError(t, err)
+	var asMap map[string]any
+	require.NoError(t, json.Unmarshal(raw, &asMap))
+	require.Equal(t, "#/paths/~1d", asMap["$ref"])
+	require.NotContains(t, asMap, "get")
+
+	require.Equal(t, "getASlash", origLink.OperationID)
+	require.Same(t, origLink, generated.Paths.Value("/d").Get.Responses.Value("200").Value.Links["next"].Value)
+	require.Equal(t, "#/paths/~1d", alias.Ref)
+	require.Same(t, alias, generated.Paths.Value("/c").Post.Callbacks["on"].Value.Value("/hook"))
+	require.NoError(t, merged.Validate(context.Background()))
+}
+
+func TestMergePreserving_PreservesResponsesMetadataOnPathParamRetarget(t *testing.T) {
+	idParam := extract.Param{Name: "id", In: extract.InPath, Required: true, Schema: &extract.Schema{Type: "string"}}
+	generated := FromSpec(&extract.Spec{
+		Title:   "gen",
+		Version: "1.0.0",
+		Routes: []extract.Route{
+			{Method: http.MethodGet, Path: "/u/{id}", Params: []extract.Param{idParam}},
+			{Method: http.MethodGet, Path: "/u/{id}/", Params: []extract.Param{idParam}},
+		},
+	})
+	require.Equal(t, "getUId", generated.Paths.Value("/u/{id}").Get.OperationID)
+	require.Equal(t, "getUIdSlash", generated.Paths.Value("/u/{id}/").Get.OperationID)
+
+	pathParam := func(name string) *openapi3.ParameterRef {
+		return &openapi3.ParameterRef{Value: &openapi3.Parameter{
+			Name:     name,
+			In:       openapi3.ParameterInPath,
+			Required: true,
+			Schema:   &openapi3.SchemaRef{Value: openapi3.NewStringSchema()},
+		}}
+	}
+	origin := &openapi3.Origin{Key: &openapi3.Location{Line: 7, Column: 3}}
+	baseOnly := issue84Op("getBase")
+	baseOnly.Responses.Extensions = map[string]any{"x-foo": "bar"}
+	baseOnly.Responses.Origin = origin
+	origLink := &openapi3.Link{
+		OperationID: "getUIdSlash",
+		Parameters:  map[string]any{"uid": "$request.path.uid"},
+	}
+	baseOnly.Responses.Value("200").Value.Links = openapi3.Links{
+		"toSlash": {Value: origLink},
+	}
+	base := issue84Doc(map[string]*openapi3.PathItem{
+		"/u/{uid}":  {Get: issue84Op("fetchU"), Parameters: openapi3.Parameters{pathParam("uid")}},
+		"/u/{uid}/": {Post: issue84Op("postU"), Parameters: openapi3.Parameters{pathParam("uid")}},
+		"/u/{id}/":  {Post: issue84Op("postU2"), Parameters: openapi3.Parameters{pathParam("id")}},
+		"/base":     {Get: baseOnly},
+	})
+	baseGet := base.Paths.Value("/base").Get
+	baseResps := baseGet.Responses
+
+	merged := MergePreserving(base, generated)
+	ids := operationIDsByEndpoint(merged)
+	require.Equal(t, "fetchU", ids["GET /u/{id}"])
+	require.Equal(t, "getUId", ids["GET /u/{id}/"])
+	require.Equal(t, "postU2", ids["POST /u/{id}/"])
+
+	got := merged.Paths.Value("/base").Get.Responses
+	require.Equal(t, map[string]any{"x-foo": "bar"}, got.Extensions)
+	require.Same(t, origin, got.Origin)
+	gotLink := got.Value("200").Value.Links["toSlash"].Value
+	require.Equal(t, "getUId", gotLink.OperationID)
+	require.Equal(t, map[string]any{"id": "$request.path.uid"}, gotLink.Parameters)
+
+	require.Same(t, baseGet, base.Paths.Value("/base").Get)
+	require.Same(t, baseResps, base.Paths.Value("/base").Get.Responses)
+	require.Equal(t, map[string]any{"x-foo": "bar"}, baseResps.Extensions)
+	require.Same(t, origin, baseResps.Origin)
+	require.Equal(t, "getUIdSlash", origLink.OperationID)
+	require.Equal(t, map[string]any{"uid": "$request.path.uid"}, origLink.Parameters)
+	require.Same(t, origLink, base.Paths.Value("/base").Get.Responses.Value("200").Value.Links["toSlash"].Value)
+	require.Equal(t, "getUIdSlash", generated.Paths.Value("/u/{id}/").Get.OperationID)
+	require.NoError(t, merged.Validate(context.Background()))
+}
+
+func TestMergePreserving_SkipsLocalComponentRefChainToExternalLink(t *testing.T) {
+	generated, base := reclaimGetASlashDocs(t)
+
+	extLink := &openapi3.Link{OperationID: "getASlash"}
+	alias := &openapi3.LinkRef{
+		Ref:   "https://example.com/links.yaml#/components/links/Ext",
+		Value: extLink,
+	}
+	mid := &openapi3.LinkRef{
+		Ref:   "#/components/links/Alias",
+		Value: extLink,
+	}
+	site := &openapi3.LinkRef{
+		Ref:   "#/components/links/Mid",
+		Value: extLink,
+	}
+	generated.Components.Links = openapi3.Links{
+		"Alias": alias,
+		"Mid":   mid,
+	}
+	generated.Paths.Value("/a").Get.Responses.Value("200").Value.Links = openapi3.Links{
+		"viaMid": site,
+	}
+
+	merged := MergePreserving(base, generated)
+	require.Equal(t, "getA", merged.Paths.Value("/a/").Get.OperationID)
+
+	gotAlias := merged.Components.Links["Alias"]
+	require.Equal(t, "https://example.com/links.yaml#/components/links/Ext", gotAlias.Ref)
+	require.Equal(t, "getASlash", gotAlias.Value.OperationID)
+	gotMid := merged.Components.Links["Mid"]
+	require.Equal(t, "#/components/links/Alias", gotMid.Ref)
+	require.Equal(t, "getASlash", gotMid.Value.OperationID)
+	gotSite := merged.Paths.Value("/a").Get.Responses.Value("200").Value.Links["viaMid"]
+	require.Equal(t, "#/components/links/Mid", gotSite.Ref)
+	require.Equal(t, "getASlash", gotSite.Value.OperationID)
+
+	require.Equal(t, "getASlash", extLink.OperationID)
+	require.Same(t, extLink, generated.Components.Links["Alias"].Value)
+	require.Same(t, alias, generated.Components.Links["Alias"])
+	require.Same(t, mid, generated.Components.Links["Mid"])
+	require.Same(t, site, generated.Paths.Value("/a").Get.Responses.Value("200").Value.Links["viaMid"])
+
+	raw, err := json.Marshal(gotAlias)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"$ref":"https://example.com/links.yaml#/components/links/Ext"}`, string(raw))
+	raw, err = json.Marshal(gotMid)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"$ref":"#/components/links/Alias"}`, string(raw))
+	raw, err = json.Marshal(gotSite)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"$ref":"#/components/links/Mid"}`, string(raw))
+	require.NoError(t, merged.Validate(context.Background()))
+}
+
+func TestMergePreserving_RewritesLocalComponentLinkRefChain(t *testing.T) {
+	generated, base := reclaimGetASlashDocs(t)
+
+	local := &openapi3.Link{OperationID: "getASlash"}
+	generated.Components.Links = openapi3.Links{
+		"Local": {Value: local},
+		"Alias": {Ref: "#/components/links/Local", Value: local},
+	}
+	generated.Paths.Value("/a").Get.Responses.Value("200").Value.Links = openapi3.Links{
+		"viaAlias": {Ref: "#/components/links/Alias", Value: local},
+		"viaLocal": {Ref: "#/components/links/Local", Value: local},
+	}
+
+	merged := MergePreserving(base, generated)
+	require.Equal(t, "getA", merged.Paths.Value("/a/").Get.OperationID)
+	require.Equal(t, "getA", merged.Components.Links["Local"].Value.OperationID)
+	require.Equal(t, "getA", merged.Components.Links["Alias"].Value.OperationID)
+	require.Equal(t, "#/components/links/Local", merged.Components.Links["Alias"].Ref)
+	links := merged.Paths.Value("/a").Get.Responses.Value("200").Value.Links
+	require.Equal(t, "getA", links["viaAlias"].Value.OperationID)
+	require.Equal(t, "#/components/links/Alias", links["viaAlias"].Ref)
+	require.Equal(t, "getA", links["viaLocal"].Value.OperationID)
+	require.Equal(t, "#/components/links/Local", links["viaLocal"].Ref)
+
+	require.Equal(t, "getASlash", local.OperationID)
+	require.Same(t, local, generated.Components.Links["Local"].Value)
+	require.Equal(t, "#/components/links/Local", generated.Components.Links["Alias"].Ref)
+	require.NoError(t, merged.Validate(context.Background()))
+}
+
+func TestMergePreserving_SkipsCyclicComponentLinkRefs(t *testing.T) {
+	generated, base := reclaimGetASlashDocs(t)
+
+	link := &openapi3.Link{OperationID: "getASlash"}
+	generated.Components.Links = openapi3.Links{
+		"A": {Ref: "#/components/links/B", Value: link},
+		"B": {Ref: "#/components/links/A", Value: link},
+	}
+	generated.Paths.Value("/a").Get.Responses.Value("200").Value.Links = openapi3.Links{
+		"cycle": {Ref: "#/components/links/A", Value: link},
+	}
+
+	merged := MergePreserving(base, generated)
+	require.Equal(t, "getA", merged.Paths.Value("/a/").Get.OperationID)
+	require.Equal(t, "getASlash", merged.Components.Links["A"].Value.OperationID)
+	require.Equal(t, "getASlash", merged.Components.Links["B"].Value.OperationID)
+	require.Equal(t, "getASlash", merged.Paths.Value("/a").Get.Responses.Value("200").Value.Links["cycle"].Value.OperationID)
+	require.Equal(t, "#/components/links/B", merged.Components.Links["A"].Ref)
+	require.Equal(t, "#/components/links/A", merged.Components.Links["B"].Ref)
+	require.Equal(t, "#/components/links/A", merged.Paths.Value("/a").Get.Responses.Value("200").Value.Links["cycle"].Ref)
+	require.Equal(t, "getASlash", link.OperationID)
+	require.Same(t, link, generated.Components.Links["A"].Value)
+	require.NoError(t, merged.Validate(context.Background()))
+}
+
+func TestMergePreserving_SkipsLocalComponentRefChainToExternalResponse(t *testing.T) {
+	generated, base := reclaimGetASlashDocs(t)
+
+	desc := "ok"
+	extResp := &openapi3.Response{
+		Description: &desc,
+		Links: openapi3.Links{
+			"next": {Value: &openapi3.Link{OperationID: "getASlash"}},
+		},
+	}
+	generated.Components.Responses = openapi3.ResponseBodies{
+		"Alias": {Ref: "https://example.com/resp.yaml#/components/responses/Ext", Value: extResp},
+	}
+	generated.Paths.Value("/a").Get.Responses.Set("201", &openapi3.ResponseRef{
+		Ref:   "#/components/responses/Alias",
+		Value: extResp,
+	})
+
+	merged := MergePreserving(base, generated)
+	require.Equal(t, "getA", merged.Paths.Value("/a/").Get.OperationID)
+
+	gotAlias := merged.Components.Responses["Alias"]
+	require.Equal(t, "https://example.com/resp.yaml#/components/responses/Ext", gotAlias.Ref)
+	require.Equal(t, "getASlash", gotAlias.Value.Links["next"].Value.OperationID)
+	gotSite := merged.Paths.Value("/a").Get.Responses.Value("201")
+	require.Equal(t, "#/components/responses/Alias", gotSite.Ref)
+	require.Equal(t, "getASlash", gotSite.Value.Links["next"].Value.OperationID)
+
+	require.Equal(t, "getASlash", extResp.Links["next"].Value.OperationID)
+	require.Same(t, extResp, generated.Components.Responses["Alias"].Value)
+	require.Same(t, extResp, generated.Paths.Value("/a").Get.Responses.Value("201").Value)
+
+	raw, err := json.Marshal(gotAlias)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"$ref":"https://example.com/resp.yaml#/components/responses/Ext"}`, string(raw))
+	raw, err = json.Marshal(gotSite)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"$ref":"#/components/responses/Alias"}`, string(raw))
+	require.NoError(t, merged.Validate(context.Background()))
+}
+
+func TestMergePreserving_SkipsLocalComponentRefChainToExternalCallback(t *testing.T) {
+	generated, base := reclaimGetASlashDocs(t)
+
+	cbTarget := issue84Op("cbOp")
+	cbLink := attachResponseLink(cbTarget, "next", "getASlash")
+	cb := openapi3.NewCallback(openapi3.WithCallback("/hook", &openapi3.PathItem{Post: cbTarget}))
+	generated.Components.Callbacks = openapi3.Callbacks{
+		"Alias": {Ref: "https://example.com/cb.yaml#/components/callbacks/Ext", Value: cb},
+	}
+	host := issue84Op("cbHost")
+	host.Callbacks = openapi3.Callbacks{
+		"on": {Ref: "#/components/callbacks/Alias", Value: cb},
+	}
+	generated.Paths.Set("/c", &openapi3.PathItem{Post: host})
+
+	merged := MergePreserving(base, generated)
+	require.Equal(t, "getA", merged.Paths.Value("/a/").Get.OperationID)
+
+	gotAlias := merged.Components.Callbacks["Alias"]
+	require.Equal(t, "https://example.com/cb.yaml#/components/callbacks/Ext", gotAlias.Ref)
+	require.Equal(t, "getASlash", gotAlias.Value.Value("/hook").Post.Responses.Value("200").Value.Links["next"].Value.OperationID)
+	gotSite := merged.Paths.Value("/c").Post.Callbacks["on"]
+	require.Equal(t, "#/components/callbacks/Alias", gotSite.Ref)
+	require.Equal(t, "getASlash", gotSite.Value.Value("/hook").Post.Responses.Value("200").Value.Links["next"].Value.OperationID)
+
+	require.Equal(t, "getASlash", cbLink.OperationID)
+	require.Same(t, cb, generated.Components.Callbacks["Alias"].Value)
+	require.Same(t, cb, generated.Paths.Value("/c").Post.Callbacks["on"].Value)
+
+	raw, err := json.Marshal(gotAlias)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"$ref":"https://example.com/cb.yaml#/components/callbacks/Ext"}`, string(raw))
+	raw, err = json.Marshal(gotSite)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"$ref":"#/components/callbacks/Alias"}`, string(raw))
+	require.NoError(t, merged.Validate(context.Background()))
+}
