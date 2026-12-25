@@ -194,6 +194,11 @@ func droppedPathKeyRemaps(base, generated, out *openapi3.Paths) map[string]strin
 	return remaps
 }
 
+// retargetLocalPathRefs rewrites same-document path pointers that still
+// name a dropped path key. After Ref strings and inline operations are
+// updated, locally owned PathItem aliases are rebound so in-memory
+// operations match the retargeted target. External PathItem chains are
+// not rebound.
 func retargetLocalPathRefs(doc *openapi3.T, remaps map[string]string) {
 	if doc == nil || len(remaps) == 0 {
 		return
@@ -225,6 +230,27 @@ func retargetLocalPathRefs(doc *openapi3.T, remaps map[string]string) {
 			}
 		}
 	}
+	if len(doc.Webhooks) > 0 {
+		names := make([]string, 0, len(doc.Webhooks))
+		for name := range doc.Webhooks {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		changed := false
+		out := make(map[string]*openapi3.PathItem, len(doc.Webhooks))
+		for _, name := range names {
+			item := doc.Webhooks[name]
+			next := retargetPathItemRefs(item, rt)
+			if next != item {
+				changed = true
+			}
+			out[name] = next
+		}
+		if changed {
+			doc.Webhooks = out
+		}
+	}
+	rebindLocalPathItemAliases(doc, remaps)
 }
 
 type pathRefRetarget struct {
@@ -473,6 +499,10 @@ func retargetPathItemRefs(item *openapi3.PathItem, rt *pathRefRetarget) *openapi
 		return nil
 	}
 	if item.Ref != "" {
+		// Rewrite the $ref string when it names a dropped path key.
+		// Resolved operations on locally owned aliases are rebound
+		// afterwards (rebindLocalPathItemAliases) so both views expose
+		// the retargeted operation. External chains are left as stored.
 		next, ok := rewriteLocalPathPointer(item.Ref, rt.remaps)
 		if !ok {
 			return item
@@ -497,6 +527,275 @@ func retargetPathItemRefs(item *openapi3.PathItem, rt *pathRefRetarget) *openapi
 		return item
 	}
 	return cp
+}
+
+// rebindLocalPathItemAliases copy-on-write updates callback, webhook, and
+// component-callback PathItems whose $ref chain is locally owned so
+// in-memory operations match the retargeted target. retargetPathItemRefs
+// rewrites local path $ref strings but leaves resolved operations on
+// those aliases, so a caller following the in-memory alias would see
+// pre-retarget parameter keys. Chains that reach an external PathItem,
+// cycle, or unresolvable pointer are not rebound. Stored $ref strings
+// are unchanged except where remaps already rewrote them.
+func rebindLocalPathItemAliases(doc *openapi3.T, remaps map[string]string) {
+	if doc == nil {
+		return
+	}
+	w := &pathItemAliasRebinder{
+		doc:       doc,
+		remaps:    remaps,
+		seenItem:  make(map[*openapi3.PathItem]*openapi3.PathItem),
+		seenOp:    make(map[*openapi3.Operation]*openapi3.Operation),
+		seenCB:    make(map[*openapi3.Callback]*openapi3.Callback),
+		pendingOp: make(map[*openapi3.Operation]*openapi3.Operation),
+	}
+	if doc.Components != nil && len(doc.Components.Callbacks) > 0 {
+		names := make([]string, 0, len(doc.Components.Callbacks))
+		for name := range doc.Components.Callbacks {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		changed := false
+		out := make(openapi3.Callbacks, len(doc.Components.Callbacks))
+		for k, v := range doc.Components.Callbacks {
+			out[k] = v
+		}
+		for _, name := range names {
+			ref := out[name]
+			next := w.callbackRef(ref)
+			if next != ref {
+				out[name] = next
+				changed = true
+			}
+		}
+		if changed {
+			comps := *doc.Components
+			comps.Callbacks = out
+			doc.Components = &comps
+		}
+	}
+	if doc.Paths != nil {
+		for _, path := range append([]string(nil), doc.Paths.Keys()...) {
+			item := doc.Paths.Value(path)
+			if next := w.pathItem(item); next != item {
+				doc.Paths.Set(path, next)
+			}
+		}
+	}
+	if len(doc.Webhooks) == 0 {
+		return
+	}
+	names := make([]string, 0, len(doc.Webhooks))
+	for name := range doc.Webhooks {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	changed := false
+	out := make(map[string]*openapi3.PathItem, len(doc.Webhooks))
+	for _, name := range names {
+		item := doc.Webhooks[name]
+		next := w.pathItem(item)
+		if next != item {
+			changed = true
+		}
+		out[name] = next
+	}
+	if changed {
+		doc.Webhooks = out
+	}
+}
+
+type pathItemAliasRebinder struct {
+	doc      *openapi3.T
+	remaps   map[string]string
+	seenItem map[*openapi3.PathItem]*openapi3.PathItem
+	seenOp   map[*openapi3.Operation]*openapi3.Operation
+	seenCB   map[*openapi3.Callback]*openapi3.Callback
+	// pendingOp is the published shallow copy of an operation that still
+	// needs its callbacks rebound. Re-entrant aliases copy this pointer
+	// from an in-progress PathItem; operation() fills it in place.
+	pendingOp map[*openapi3.Operation]*openapi3.Operation
+}
+
+func (w *pathItemAliasRebinder) pathItem(item *openapi3.PathItem) *openapi3.PathItem {
+	if item == nil {
+		return nil
+	}
+	if next, ok := w.seenItem[item]; ok {
+		return next
+	}
+	if item.Ref != "" {
+		if externallyOwnedComponentRef(w.doc, item.Ref, "pathItems", w.remaps) {
+			w.seenItem[item] = item
+			return item
+		}
+		target := followLocalPathItemRefChain(w.doc, item.Ref, w.remaps)
+		if target == nil || target == item {
+			w.seenItem[item] = item
+			return item
+		}
+		// Publish a shared copy before rebinding the target so a
+		// cycle or re-entry observes the same object that becomes
+		// the final result. Fill the copy in place; do not mutate item.
+		placeholder := copyPathItemKeepingRef(item)
+		w.seenItem[item] = placeholder
+		w.seenItem[placeholder] = placeholder
+		rebound := w.pathItem(target)
+		if rebound == nil {
+			w.seenItem[item] = item
+			w.seenItem[placeholder] = item
+			return item
+		}
+		for method, op := range rebound.Operations() {
+			placeholder.SetOperation(method, op)
+		}
+		return placeholder
+	}
+	// Publish a shared copy and attach operation placeholders before
+	// walking callbacks so a re-entrant alias that copies this item's
+	// operations shares the objects that finish as the final result.
+	placeholder := copyPathItemKeepingRef(item)
+	w.seenItem[item] = placeholder
+	w.seenItem[placeholder] = placeholder
+	ops := item.Operations()
+	for method, op := range ops {
+		placeholder.SetOperation(method, w.publishOperation(op))
+	}
+	changed := false
+	for method, op := range ops {
+		nop := w.operation(op)
+		if nop != op {
+			changed = true
+		}
+		placeholder.SetOperation(method, nop)
+	}
+	if !changed {
+		w.seenItem[item] = item
+		w.seenItem[placeholder] = item
+		return item
+	}
+	return placeholder
+}
+
+// publishOperation records a stable result for op before any callback
+// walk. Operations without callbacks stay the original pointer.
+// Operations with callbacks get a shallow copy that operation() fills
+// in place.
+func (w *pathItemAliasRebinder) publishOperation(op *openapi3.Operation) *openapi3.Operation {
+	if op == nil {
+		return nil
+	}
+	if next, ok := w.seenOp[op]; ok {
+		return next
+	}
+	if len(op.Callbacks) == 0 {
+		w.seenOp[op] = op
+		return op
+	}
+	cp := *op
+	w.seenOp[op] = &cp
+	w.seenOp[&cp] = &cp
+	w.pendingOp[op] = &cp
+	return &cp
+}
+
+func (w *pathItemAliasRebinder) operation(op *openapi3.Operation) *openapi3.Operation {
+	if op == nil {
+		return nil
+	}
+	placeholder := w.publishOperation(op)
+	pending, needFill := w.pendingOp[op]
+	if !needFill {
+		return placeholder
+	}
+	delete(w.pendingOp, op)
+	cbs, changed := w.callbackMap(op.Callbacks)
+	if !changed {
+		w.seenOp[op] = op
+		w.seenOp[pending] = op
+		return op
+	}
+	pending.Callbacks = cbs
+	return pending
+}
+
+func (w *pathItemAliasRebinder) callbackMap(cbs openapi3.Callbacks) (openapi3.Callbacks, bool) {
+	if len(cbs) == 0 {
+		return cbs, false
+	}
+	changed := false
+	var out openapi3.Callbacks
+	names := make([]string, 0, len(cbs))
+	for name := range cbs {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		ref := cbs[name]
+		nr := w.callbackRef(ref)
+		if nr == ref {
+			continue
+		}
+		if out == nil {
+			out = make(openapi3.Callbacks, len(cbs))
+			for k, v := range cbs {
+				out[k] = v
+			}
+		}
+		out[name] = nr
+		changed = true
+	}
+	if !changed {
+		return cbs, false
+	}
+	return out, true
+}
+
+func (w *pathItemAliasRebinder) callbackRef(ref *openapi3.CallbackRef) *openapi3.CallbackRef {
+	if ref == nil || ref.Value == nil {
+		return ref
+	}
+	if externallyOwnedComponentRef(w.doc, ref.Ref, "callbacks", w.remaps) {
+		return ref
+	}
+	cb := w.callback(ref.Value)
+	if cb == ref.Value {
+		return ref
+	}
+	cp := *ref
+	cp.Value = cb
+	return &cp
+}
+
+func (w *pathItemAliasRebinder) callback(cb *openapi3.Callback) *openapi3.Callback {
+	if cb == nil {
+		return nil
+	}
+	if next, ok := w.seenCB[cb]; ok {
+		return next
+	}
+	// Publish a stable copy before walking PathItems so a re-entrant
+	// $ref (path operation -> this callback, while this callback's
+	// expression aliases that path) observes the same object that
+	// becomes the final result. Fill the copy in place; do not mutate cb.
+	out := cloneCallbackShallow(cb)
+	w.seenCB[cb] = out
+	w.seenCB[out] = out
+	changed := false
+	for _, k := range cb.Keys() {
+		item := cb.Value(k)
+		next := w.pathItem(item)
+		if next != item {
+			changed = true
+		}
+		out.Set(k, next)
+	}
+	if !changed {
+		w.seenCB[cb] = cb
+		w.seenCB[out] = cb
+		return cb
+	}
+	return out
 }
 
 func retargetOperationRefs(op *openapi3.Operation, rt *pathRefRetarget) *openapi3.Operation {
