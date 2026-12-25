@@ -2,7 +2,9 @@ package extract_test
 
 import (
 	"net/http"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/EndpointElf/EndpointElf/pkg/extract"
 	"github.com/stretchr/testify/require"
@@ -461,8 +463,7 @@ func assertIssue83ReviewRound3(t *testing.T, spec *extract.Spec) {
 		// omitted rather than truncated.
 		ptrChild := responseByStatus(got["GET /keyed-ptr-child"], http.StatusOK)
 		require.NotNil(t, ptrChild)
-		require.NotNil(t, ptrChild.Body)
-		require.Nil(t, ptrChild.Body.Example)
+		requireAbsentExample(t, ptrChild.Body)
 
 		inMap := responseByStatus(got["GET /keyed-in-map"], http.StatusOK)
 		require.NotNil(t, inMap)
@@ -476,6 +477,170 @@ func assertIssue83ReviewRound3(t *testing.T, spec *extract.Spec) {
 	})
 
 	assertOpenAPIValid(t, spec)
+}
+
+func TestExtract_GinIssue83ReviewRound4(t *testing.T) {
+	start := time.Now()
+	spec := mustExtract(t, "gin/issue83", extract.Options{Engine: "gin"})
+	require.Less(t, time.Since(start), 10*time.Second, "huge sparse/array examples must be omitted without expanding")
+	assertIssue83ReviewRound4(t, spec)
+}
+
+func TestExtract_StdlibIssue83ReviewRound4(t *testing.T) {
+	start := time.Now()
+	spec := mustExtract(t, "stdlib/issue83", extract.Options{Engine: "stdlib"})
+	require.Less(t, time.Since(start), 10*time.Second, "huge sparse/array examples must be omitted without expanding")
+	assertIssue83ReviewRound4(t, spec)
+}
+
+func assertIssue83ReviewRound4(t *testing.T, spec *extract.Spec) {
+	t.Helper()
+	got := indexRoutes(spec)
+
+	t.Run("huge-examples", func(t *testing.T) {
+		// Finding 1: sparse literals and large/nested fixed arrays must not
+		// allocate; the example is omitted (untyped nil, not example: []).
+		yaml := marshalSpecYAML(t, spec)
+		for _, path := range []string{"/huge-sparse", "/huge-array", "/huge-nested", "/huge-in-map", "/keyed-ptr-child"} {
+			resp := responseByStatus(got["GET "+path], http.StatusOK)
+			require.NotNil(t, resp, path)
+			requireAbsentExample(t, resp.Body)
+			requireYAMLPathOmitsEmptyArrayExample(t, yaml, path)
+		}
+
+		mixed := responseByStatus(got["GET /huge-in-map-mixed"], http.StatusOK)
+		require.NotNil(t, mixed)
+		require.NotNil(t, mixed.Body)
+		require.Equal(t, map[string]any{"ok": true}, mixed.Body.Example)
+		require.NotContains(t, openAPIPathYAML(yaml, "/huge-in-map-mixed"), "example: []")
+
+		empty := responseByStatus(got["GET /empty-list"], http.StatusOK)
+		require.NotNil(t, empty)
+		require.NotNil(t, empty.Body)
+		require.Equal(t, []any{}, empty.Body.Example)
+		require.Contains(t, openAPIPathYAML(yaml, "/empty-list"), "example: []")
+
+		// Small keyed literals still expand implicit zeros.
+		keyed := responseByStatus(got["GET /null-list-keyed"], http.StatusOK)
+		require.NotNil(t, keyed)
+		require.NotNil(t, keyed.Body)
+		require.Equal(t, []any{nil, nil, nil}, keyed.Body.Example)
+	})
+
+	t.Run("unsigned-local", func(t *testing.T) {
+		// Finding 2: unsigned evaluation must not use evalInt's spelling
+		// fallback. -uint8(StatusOK) with StatusOK := 7 is omitted, not 56.
+		local := responseByStatus(got["GET /neg-local-uint8"], http.StatusOK)
+		require.NotNil(t, local)
+		require.NotNil(t, local.Body)
+		require.Equal(t, map[string]any{"ok": true}, local.Body.Example)
+
+		constLocal := responseByStatus(got["GET /neg-const-uint8"], http.StatusOK)
+		require.NotNil(t, constLocal)
+		require.NotNil(t, constLocal.Body)
+		require.Equal(t, map[string]any{"n": 7, "ok": true}, constLocal.Body.Example)
+
+		negHTTP := responseByStatus(got["GET /neg-http-uint8"], http.StatusOK)
+		require.NotNil(t, negHTTP)
+		require.NotNil(t, negHTTP.Body)
+		require.Equal(t, map[string]any{"n": 200, "ok": true}, negHTTP.Body.Example)
+
+		negUint8 := responseByStatus(got["GET /neg-uint8"], http.StatusOK)
+		require.NotNil(t, negUint8)
+		require.NotNil(t, negUint8.Body)
+		require.Equal(t, map[string]any{"n": 255}, negUint8.Body.Example)
+	})
+
+	t.Run("omitempty-type", func(t *testing.T) {
+		// Finding 3: omitempty follows encoding/json emptiness, so zero
+		// structs and non-zero-length arrays stay. omitzero still drops any
+		// zero, including arrays.
+		omitArr := responseByStatus(got["GET /keyed-omit-arr"], http.StatusOK)
+		require.NotNil(t, omitArr)
+		require.NotNil(t, omitArr.Body)
+		require.Equal(t, []any{
+			map[string]any{"n": 0, "a": []any{0}},
+			map[string]any{"n": 1, "a": []any{7}},
+		}, omitArr.Body.Example)
+
+		omitStruct := responseByStatus(got["GET /keyed-omit-struct"], http.StatusOK)
+		require.NotNil(t, omitStruct)
+		require.NotNil(t, omitStruct.Body)
+		require.Equal(t, []any{
+			map[string]any{"n": 0, "inner": map[string]any{"x": 0}},
+			map[string]any{"n": 1, "inner": map[string]any{"x": 2}},
+		}, omitStruct.Body.Example)
+
+		omitZero := responseByStatus(got["GET /keyed-omit-zero-arr"], http.StatusOK)
+		require.NotNil(t, omitZero)
+		require.NotNil(t, omitZero.Body)
+		require.Equal(t, []any{
+			map[string]any{"n": 0},
+			map[string]any{"n": 1, "a": []any{7}},
+		}, omitZero.Body.Example)
+
+		omitSlice := responseByStatus(got["GET /keyed-omit-slice"], http.StatusOK)
+		require.NotNil(t, omitSlice)
+		require.NotNil(t, omitSlice.Body)
+		require.Equal(t, []any{
+			map[string]any{"n": 0},
+			map[string]any{"n": 1, "s": []any{7}},
+		}, omitSlice.Body.Example)
+
+		namedArr := responseByStatus(got["GET /keyed-omit-named-arr"], http.StatusOK)
+		require.NotNil(t, namedArr)
+		require.NotNil(t, namedArr.Body)
+		require.Equal(t, []any{
+			map[string]any{"n": 0, "a": []any{0}},
+			map[string]any{"n": 1, "a": []any{7}},
+		}, namedArr.Body.Example)
+
+		namedInt := responseByStatus(got["GET /keyed-omit-named-int"], http.StatusOK)
+		require.NotNil(t, namedInt)
+		require.NotNil(t, namedInt.Body)
+		require.Equal(t, []any{
+			map[string]any{"x": 0},
+			map[string]any{"x": 1},
+		}, namedInt.Body.Example)
+	})
+
+	assertOpenAPIValid(t, spec)
+}
+
+func requireAbsentExample(t *testing.T, body *extract.Body) {
+	t.Helper()
+	require.NotNil(t, body)
+	require.True(t, body.Example == nil, "example must be untyped nil, not a typed-nil slice or map")
+}
+
+func requireYAMLPathOmitsEmptyArrayExample(t *testing.T, raw, path string) {
+	t.Helper()
+	block := openAPIPathYAML(raw, path)
+	require.NotEmpty(t, block, "missing YAML for path %s", path)
+	require.NotContains(t, block, "example: []")
+}
+
+func openAPIPathYAML(raw, path string) string {
+	keys := []string{"  " + path + ":\n", "  \"" + path + "\":\n"}
+	start := -1
+	for _, k := range keys {
+		if i := strings.Index(raw, k); i >= 0 {
+			start = i
+			break
+		}
+	}
+	if start < 0 {
+		return ""
+	}
+	next := len(raw)
+	for _, marker := range []string{"\n  /", "\n  \"/", "\ncomponents:"} {
+		if i := strings.Index(raw[start+1:], marker); i >= 0 {
+			if cand := start + 1 + i; cand < next {
+				next = cand
+			}
+		}
+	}
+	return raw[start:next]
 }
 
 func requireUnconstrainedMapSchema(t *testing.T, s *extract.Schema) {

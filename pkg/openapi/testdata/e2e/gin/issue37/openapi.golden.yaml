@@ -68,7 +68,6 @@ paths:
                 type: object
                 additionalProperties:
                   nullable: true
-              example: {}
         "400":
           description: Bad Request
 components:

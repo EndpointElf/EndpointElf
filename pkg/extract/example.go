@@ -88,9 +88,10 @@ func (p *Program) exampleFromExprTag(pkg *packages.Package, expr ast.Expr, tag s
 
 // exampleIntValue evaluates integers for examples from compile-time constants
 // (TypesInfo) and explicit parameter bindings, including width-aware unsigned
-// negation (-n for a uint8 param -> 255). It does not use evalInt's
-// spelling-only httpStatusByName fallback, which is for response status
-// detection: a local StatusOK := 7 must not become 200.
+// negation (-n for a uint8 param -> 255). It does not use evalInt or
+// evalUint64, whose spelling-only httpStatusByName fallback is for response
+// status detection: a local StatusOK := 7 must not become 200, and
+// -uint8(StatusOK) must not become 56 from -uint8(200).
 func (p *Program) exampleIntValue(pkg *packages.Package, expr ast.Expr) (int, bool) {
 	if expr == nil || pkg == nil {
 		return 0, false
@@ -107,7 +108,7 @@ func (p *Program) exampleIntValue(pkg *packages.Package, expr ast.Expr) (int, bo
 		return applyExprIntType(pkg, expr, n), true
 	}
 	if isUnsignedIntExpr(pkg, expr) {
-		u, ok := p.evalUint64(pkg, expr, nil, nil, 0)
+		u, ok := p.exampleUint64(pkg, expr)
 		if !ok {
 			return 0, false
 		}
@@ -119,6 +120,89 @@ func (p *Program) exampleIntValue(pkg *packages.Package, expr ast.Expr) (int, bo
 			return 0, false
 		}
 		return applyExprIntType(pkg, e, -n), true
+	}
+	return 0, false
+}
+
+// exampleUint64 evaluates unsigned integers for examples from compile-time
+// constants and explicit parameter bindings, with width-aware conversions and
+// negation. Unresolved locals are omitted; evalInt's status-name fallback is
+// not used.
+func (p *Program) exampleUint64(pkg *packages.Package, expr ast.Expr) (uint64, bool) {
+	if expr == nil || pkg == nil {
+		return 0, false
+	}
+	expr = unparen(expr)
+	if u, ok := uint64Const(pkg, expr); ok {
+		return truncateUint(u, exprIntBits(pkg, expr)), true
+	}
+	if n, ok := p.boundIntValue(pkg, expr); ok {
+		return truncateUint(uint64FromInt(n), exprIntBits(pkg, expr)), true
+	}
+	switch e := expr.(type) {
+	case *ast.BasicLit:
+		if e.Kind != token.INT {
+			return 0, false
+		}
+		u, err := strconv.ParseUint(e.Value, 0, 64)
+		if err != nil {
+			return 0, false
+		}
+		return truncateUint(u, exprIntBits(pkg, e)), true
+	case *ast.UnaryExpr:
+		u, ok := p.exampleUint64Operand(pkg, e.X)
+		if !ok {
+			return 0, false
+		}
+		switch {
+		case e.Op == token.SUB:
+			u = 0 - u
+		case e.Op == token.XOR:
+			u = ^u
+		default:
+			return 0, false
+		}
+		return truncateUint(u, exprIntBits(pkg, e)), true
+	case *ast.CallExpr:
+		if !isTypeConversion(pkg, e) || len(e.Args) != 1 {
+			return 0, false
+		}
+		u, ok := p.exampleUint64Operand(pkg, e.Args[0])
+		if !ok {
+			return 0, false
+		}
+		return truncateUint(u, exprIntBits(pkg, e)), true
+	}
+	return 0, false
+}
+
+func (p *Program) exampleUint64Operand(pkg *packages.Package, expr ast.Expr) (uint64, bool) {
+	if expr == nil || pkg == nil {
+		return 0, false
+	}
+	expr = unparen(expr)
+	if isUnsignedIntExpr(pkg, expr) {
+		return p.exampleUint64(pkg, expr)
+	}
+	if u, ok := uint64Const(pkg, expr); ok {
+		return u, true
+	}
+	if pkg.TypesInfo != nil {
+		if tv, ok := pkg.TypesInfo.Types[expr]; ok && tv.Value != nil {
+			if n, ok := constantToInt(tv.Value); ok {
+				return uint64FromInt(n), true
+			}
+		}
+	}
+	if n, ok := p.boundIntValue(pkg, expr); ok {
+		return uint64FromInt(n), true
+	}
+	if e, ok := expr.(*ast.UnaryExpr); ok && e.Op == token.SUB {
+		n, ok := p.exampleIntValue(pkg, e.X)
+		if !ok {
+			return 0, false
+		}
+		return uint64FromInt(applyExprIntType(pkg, e, -n)), true
 	}
 	return 0, false
 }
@@ -171,7 +255,7 @@ func (p *Program) exampleFromComposite(pkg *packages.Package, lit *ast.Composite
 	return nil
 }
 
-func (p *Program) exampleFromMapLit(pkg *packages.Package, lit *ast.CompositeLit, tag string, elem types.Type) map[string]any {
+func (p *Program) exampleFromMapLit(pkg *packages.Package, lit *ast.CompositeLit, tag string, elem types.Type) any {
 	out := map[string]any{}
 	for _, elt := range lit.Elts {
 		kv, ok := elt.(*ast.KeyValueExpr)
@@ -198,16 +282,23 @@ func (p *Program) exampleFromMapLit(pkg *packages.Package, lit *ast.CompositeLit
 		}
 	}
 	if len(out) == 0 {
+		if len(lit.Elts) == 0 {
+			return map[string]any{}
+		}
 		return nil
 	}
 	return out
 }
 
-func (p *Program) exampleFromListLit(pkg *packages.Package, lit *ast.CompositeLit, tag string, elem types.Type) []any {
+func (p *Program) exampleFromListLit(pkg *packages.Package, lit *ast.CompositeLit, tag string, elem types.Type) any {
 	for _, elt := range lit.Elts {
 		if _, ok := elt.(*ast.KeyValueExpr); ok {
 			return p.exampleFromKeyedListLit(pkg, lit, tag, elem)
 		}
+	}
+	if len(lit.Elts) == 0 {
+		// Genuine empty literal ([]int{}): keep example: [], matching master.
+		return []any{}
 	}
 	var out []any
 	for _, elt := range lit.Elts {
@@ -223,11 +314,17 @@ func (p *Program) exampleFromListLit(pkg *packages.Package, lit *ast.CompositeLi
 	return out
 }
 
+// maxExampleNodes bounds JSON example size. Sparse literals such as
+// []int{1<<30: 1} and zero-filling [1<<20]int or [100][100][100]int must not
+// allocate gigabytes; examples that would exceed this node count are omitted.
+const maxExampleNodes = 1024
+
 // exampleFromKeyedListLit preserves explicit indexes and implicit zeros, matching
-// Go composite-literal index rules. If a key is not a constant int, or a slot
-// cannot be represented without emitting invalid JSON null, the whole example
-// is omitted so the document stays valid.
-func (p *Program) exampleFromKeyedListLit(pkg *packages.Package, lit *ast.CompositeLit, tag string, elem types.Type) []any {
+// Go composite-literal index rules. If a key is not a constant int, a slot cannot
+// be represented without emitting invalid JSON null, or the length exceeds
+// maxExampleNodes, the example is omitted (untyped nil, not a typed-nil slice
+// that would serialize as example: []).
+func (p *Program) exampleFromKeyedListLit(pkg *packages.Package, lit *ast.CompositeLit, tag string, elem types.Type) any {
 	next := 0
 	maxIdx := -1
 	vals := map[int]any{}
@@ -252,9 +349,12 @@ func (p *Program) exampleFromKeyedListLit(pkg *packages.Package, lit *ast.Compos
 		}
 		next = idx + 1
 	}
+	if maxIdx >= maxExampleNodes {
+		return nil
+	}
 	length := maxIdx + 1
 	if n, ok := p.arrayLitLen(pkg, lit); ok {
-		if maxIdx >= n {
+		if maxIdx >= n || n > maxExampleNodes {
 			return nil
 		}
 		length = n
@@ -262,13 +362,14 @@ func (p *Program) exampleFromKeyedListLit(pkg *packages.Package, lit *ast.Compos
 	if length <= 0 {
 		return nil
 	}
+	left := maxExampleNodes
 	out := make([]any, length)
 	for i := 0; i < length; i++ {
 		if v, ok := vals[i]; ok {
 			out[i] = v
 			continue
 		}
-		z, ok := zeroJSONExample(elem, tag)
+		z, ok := zeroJSONExampleN(elem, tag, &left)
 		if !ok {
 			return nil
 		}
@@ -331,7 +432,16 @@ func (p *Program) arrayLitLen(pkg *packages.Package, lit *ast.CompositeLit) (int
 }
 
 func zeroJSONExample(t types.Type, tag string) (any, bool) {
+	left := maxExampleNodes
+	return zeroJSONExampleN(t, tag, &left)
+}
+
+func zeroJSONExampleN(t types.Type, tag string, left *int) (any, bool) {
+	if left == nil || *left <= 0 {
+		return nil, false
+	}
 	if t == nil {
+		*left--
 		return nil, true
 	}
 	if tag == "" {
@@ -347,12 +457,16 @@ func zeroJSONExample(t types.Type, tag string) (any, bool) {
 		info := ut.Info()
 		switch {
 		case info&types.IsBoolean != 0:
+			*left--
 			return false, true
 		case info&types.IsString != 0:
+			*left--
 			return "", true
 		case info&types.IsInteger != 0:
+			*left--
 			return 0, true
 		case info&types.IsFloat != 0:
+			*left--
 			if ut.Kind() == types.Float32 {
 				return float32(0), true
 			}
@@ -362,44 +476,49 @@ func zeroJSONExample(t types.Type, tag string) (any, bool) {
 		}
 	case *types.Pointer:
 		if typeAcceptsJSONNull(ut) {
+			*left--
 			return nil, true
 		}
 		return nil, false
 	case *types.Interface:
 		if ut.Empty() {
+			*left--
 			return nil, true
 		}
 		return nil, false
 	case *types.Slice, *types.Map:
 		if typeAcceptsJSONNull(ut) {
+			*left--
 			return nil, true
 		}
 		return nil, false
 	case *types.Array:
 		n := ut.Len()
-		if n < 0 || n > math.MaxInt {
+		if n < 0 || n > math.MaxInt || n > int64(*left) {
+			*left = 0
 			return nil, false
 		}
 		out := make([]any, int(n))
 		for i := range out {
-			z, ok := zeroJSONExample(ut.Elem(), tag)
+			z, ok := zeroJSONExampleN(ut.Elem(), tag, left)
 			if !ok {
+				*left = 0
 				return nil, false
 			}
 			out[i] = z
 		}
 		return out, true
 	case *types.Struct:
-		return zeroStructExample(ut, tag), true
+		return zeroStructExampleN(ut, tag, left)
 	default:
 		return nil, false
 	}
 }
 
-func zeroStructExample(st *types.Struct, tag string) map[string]any {
+func zeroStructExampleN(st *types.Struct, tag string, left *int) (any, bool) {
 	out := map[string]any{}
 	if st == nil {
-		return out
+		return out, true
 	}
 	for i := 0; i < st.NumFields(); i++ {
 		f := st.Field(i)
@@ -407,19 +526,51 @@ func zeroStructExample(st *types.Struct, tag string) map[string]any {
 			continue
 		}
 		name, opts := parseFieldTag(st.Tag(i), f.Name(), tag)
-		if name == "-" || opts.omitempty || opts.omitzero {
+		if name == "-" || opts.omitzero {
 			continue
 		}
-		z, ok := zeroJSONExample(f.Type(), tag)
+		if opts.omitempty && jsonOmitemptyOmitsZero(f.Type()) {
+			continue
+		}
+		z, ok := zeroJSONExampleN(f.Type(), tag, left)
 		if !ok {
+			if left == nil || *left <= 0 {
+				return nil, false
+			}
 			continue
 		}
 		out[name] = z
 	}
-	return out
+	return out, true
 }
 
-func (p *Program) exampleFromStructLit(pkg *packages.Package, lit *ast.CompositeLit, st *types.Struct, tag string) map[string]any {
+// jsonOmitemptyOmitsZero reports whether encoding/json omitempty drops a zero
+// value of t. omitempty omits bool, numeric, string, slice, map, pointer,
+// interface, and zero-length array zeros. It does not omit zero structs or
+// non-zero-length arrays. Named types use their underlying type.
+func jsonOmitemptyOmitsZero(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	t = types.Unalias(t)
+	if named, ok := t.(*types.Named); ok {
+		t = named.Underlying()
+	}
+	t = types.Unalias(t)
+	switch ut := t.(type) {
+	case *types.Basic:
+		info := ut.Info()
+		return info&(types.IsBoolean|types.IsInteger|types.IsFloat|types.IsString) != 0
+	case *types.Slice, *types.Map, *types.Pointer, *types.Interface:
+		return true
+	case *types.Array:
+		return ut.Len() == 0
+	default:
+		return false
+	}
+}
+
+func (p *Program) exampleFromStructLit(pkg *packages.Package, lit *ast.CompositeLit, st *types.Struct, tag string) any {
 	out := map[string]any{}
 	exported := exportedFields(st)
 	positional := 0
@@ -461,6 +612,9 @@ func (p *Program) exampleFromStructLit(pkg *packages.Package, lit *ast.Composite
 		}
 	}
 	if len(out) == 0 {
+		if len(lit.Elts) == 0 {
+			return map[string]any{}
+		}
 		return nil
 	}
 	return out

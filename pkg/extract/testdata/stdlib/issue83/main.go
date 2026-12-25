@@ -42,6 +42,45 @@ type PtrChildBox struct {
 
 type Value interface{}
 
+type NamedArr [1]int
+
+type NamedZeroInt int
+
+type HugeBox struct {
+	N int                `json:"n"`
+	A [100][100][100]int `json:"a"`
+}
+
+type OmitArr struct {
+	N int    `json:"n"`
+	A [1]int `json:"a,omitempty"`
+}
+
+type OmitStruct struct {
+	N     int   `json:"n"`
+	Inner Child `json:"inner,omitempty"`
+}
+
+type OmitZeroArr struct {
+	N int    `json:"n"`
+	A [1]int `json:"a,omitzero"`
+}
+
+type OmitSlice struct {
+	N int   `json:"n"`
+	S []int `json:"s,omitempty"`
+}
+
+type OmitNamedArr struct {
+	N int      `json:"n"`
+	A NamedArr `json:"a,omitempty"`
+}
+
+type OmitNamedInt struct {
+	N NamedZeroInt `json:"n,omitempty"`
+	X int          `json:"x"`
+}
+
 const big = uint64(1) << 63
 
 func main() {
@@ -89,6 +128,21 @@ func main() {
 	mux.HandleFunc("GET /keyed-ptr-child", keyedPtrChild)
 	mux.HandleFunc("GET /keyed-in-map", keyedInMap)
 	mux.HandleFunc("GET /keyed-const-index", keyedConstIndex)
+	mux.HandleFunc("GET /huge-sparse", hugeSparse)
+	mux.HandleFunc("GET /huge-array", hugeArray)
+	mux.HandleFunc("GET /huge-nested", hugeNested)
+	mux.HandleFunc("GET /huge-in-map", hugeInMap)
+	mux.HandleFunc("GET /huge-in-map-mixed", hugeInMapMixed)
+	mux.HandleFunc("GET /empty-list", emptyList)
+	mux.HandleFunc("GET /neg-local-uint8", negLocalUint8)
+	mux.HandleFunc("GET /neg-const-uint8", negConstUint8)
+	mux.HandleFunc("GET /neg-http-uint8", negHTTPUint8)
+	mux.HandleFunc("GET /keyed-omit-arr", keyedOmitArr)
+	mux.HandleFunc("GET /keyed-omit-struct", keyedOmitStruct)
+	mux.HandleFunc("GET /keyed-omit-zero-arr", keyedOmitZeroArr)
+	mux.HandleFunc("GET /keyed-omit-slice", keyedOmitSlice)
+	mux.HandleFunc("GET /keyed-omit-named-arr", keyedOmitNamedArr)
+	mux.HandleFunc("GET /keyed-omit-named-int", keyedOmitNamedInt)
 	http.ListenAndServe(":8080", mux)
 }
 
@@ -327,4 +381,81 @@ func keyedConstIndex(w http.ResponseWriter, r *http.Request) {
 	const i = 2
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode([]any{i: nil})
+}
+
+func hugeSparse(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode([]int{1 << 30: 1})
+}
+
+func hugeArray(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode([1 << 20]int{3: 1})
+}
+
+func hugeNested(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode([]HugeBox{1: {N: 1}})
+}
+
+func hugeInMap(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"tags": []int{1 << 30: 1}})
+}
+
+func hugeInMapMixed(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"ok": true, "tags": []int{1 << 30: 1}})
+}
+
+func emptyList(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode([]int{})
+}
+
+func negLocalUint8(w http.ResponseWriter, r *http.Request) {
+	StatusOK := 7
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"n": -uint8(StatusOK), "ok": true})
+}
+
+func negConstUint8(w http.ResponseWriter, r *http.Request) {
+	const StatusOK = 7
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"n": uint8(StatusOK), "ok": true})
+}
+
+func negHTTPUint8(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"n": uint8(http.StatusOK), "ok": true})
+}
+
+func keyedOmitArr(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode([]OmitArr{1: {N: 1, A: [1]int{7}}})
+}
+
+func keyedOmitStruct(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode([]OmitStruct{1: {N: 1, Inner: Child{X: 2}}})
+}
+
+func keyedOmitZeroArr(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode([]OmitZeroArr{1: {N: 1, A: [1]int{7}}})
+}
+
+func keyedOmitSlice(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode([]OmitSlice{1: {N: 1, S: []int{7}}})
+}
+
+func keyedOmitNamedArr(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode([]OmitNamedArr{1: {N: 1, A: NamedArr{7}}})
+}
+
+func keyedOmitNamedInt(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode([]OmitNamedInt{1: {X: 1}})
 }

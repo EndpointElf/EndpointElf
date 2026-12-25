@@ -36,6 +36,45 @@ type PtrChildBox struct {
 
 type Value interface{}
 
+type NamedArr [1]int
+
+type NamedZeroInt int
+
+type HugeBox struct {
+	N int                `json:"n"`
+	A [100][100][100]int `json:"a"`
+}
+
+type OmitArr struct {
+	N int    `json:"n"`
+	A [1]int `json:"a,omitempty"`
+}
+
+type OmitStruct struct {
+	N     int   `json:"n"`
+	Inner Child `json:"inner,omitempty"`
+}
+
+type OmitZeroArr struct {
+	N int    `json:"n"`
+	A [1]int `json:"a,omitzero"`
+}
+
+type OmitSlice struct {
+	N int   `json:"n"`
+	S []int `json:"s,omitempty"`
+}
+
+type OmitNamedArr struct {
+	N int      `json:"n"`
+	A NamedArr `json:"a,omitempty"`
+}
+
+type OmitNamedInt struct {
+	N NamedZeroInt `json:"n,omitempty"`
+	X int          `json:"x"`
+}
+
 func main() {
 	r := gin.New()
 	r.GET("/albums", limited)
@@ -76,6 +115,21 @@ func main() {
 	r.GET("/keyed-ptr-child", keyedPtrChild)
 	r.GET("/keyed-in-map", keyedInMap)
 	r.GET("/keyed-const-index", keyedConstIndex)
+	r.GET("/huge-sparse", hugeSparse)
+	r.GET("/huge-array", hugeArray)
+	r.GET("/huge-nested", hugeNested)
+	r.GET("/huge-in-map", hugeInMap)
+	r.GET("/huge-in-map-mixed", hugeInMapMixed)
+	r.GET("/empty-list", emptyList)
+	r.GET("/neg-local-uint8", negLocalUint8)
+	r.GET("/neg-const-uint8", negConstUint8)
+	r.GET("/neg-http-uint8", negHTTPUint8)
+	r.GET("/keyed-omit-arr", keyedOmitArr)
+	r.GET("/keyed-omit-struct", keyedOmitStruct)
+	r.GET("/keyed-omit-zero-arr", keyedOmitZeroArr)
+	r.GET("/keyed-omit-slice", keyedOmitSlice)
+	r.GET("/keyed-omit-named-arr", keyedOmitNamedArr)
+	r.GET("/keyed-omit-named-int", keyedOmitNamedInt)
 	r.Run()
 }
 
@@ -257,4 +311,66 @@ func keyedInMap(c *gin.Context) {
 func keyedConstIndex(c *gin.Context) {
 	const i = 2
 	c.JSON(http.StatusOK, []any{i: nil})
+}
+
+func hugeSparse(c *gin.Context) {
+	c.JSON(http.StatusOK, []int{1 << 30: 1})
+}
+
+func hugeArray(c *gin.Context) {
+	c.JSON(http.StatusOK, [1 << 20]int{3: 1})
+}
+
+func hugeNested(c *gin.Context) {
+	c.JSON(http.StatusOK, []HugeBox{1: {N: 1}})
+}
+
+func hugeInMap(c *gin.Context) {
+	c.JSON(http.StatusOK, gin.H{"tags": []int{1 << 30: 1}})
+}
+
+func hugeInMapMixed(c *gin.Context) {
+	c.JSON(http.StatusOK, gin.H{"ok": true, "tags": []int{1 << 30: 1}})
+}
+
+func emptyList(c *gin.Context) {
+	c.JSON(http.StatusOK, []int{})
+}
+
+func negLocalUint8(c *gin.Context) {
+	StatusOK := 7
+	c.JSON(http.StatusOK, gin.H{"n": -uint8(StatusOK), "ok": true})
+}
+
+func negConstUint8(c *gin.Context) {
+	const StatusOK = 7
+	c.JSON(http.StatusOK, gin.H{"n": uint8(StatusOK), "ok": true})
+}
+
+func negHTTPUint8(c *gin.Context) {
+	c.JSON(http.StatusOK, gin.H{"n": uint8(http.StatusOK), "ok": true})
+}
+
+func keyedOmitArr(c *gin.Context) {
+	c.JSON(http.StatusOK, []OmitArr{1: {N: 1, A: [1]int{7}}})
+}
+
+func keyedOmitStruct(c *gin.Context) {
+	c.JSON(http.StatusOK, []OmitStruct{1: {N: 1, Inner: Child{X: 2}}})
+}
+
+func keyedOmitZeroArr(c *gin.Context) {
+	c.JSON(http.StatusOK, []OmitZeroArr{1: {N: 1, A: [1]int{7}}})
+}
+
+func keyedOmitSlice(c *gin.Context) {
+	c.JSON(http.StatusOK, []OmitSlice{1: {N: 1, S: []int{7}}})
+}
+
+func keyedOmitNamedArr(c *gin.Context) {
+	c.JSON(http.StatusOK, []OmitNamedArr{1: {N: 1, A: NamedArr{7}}})
+}
+
+func keyedOmitNamedInt(c *gin.Context) {
+	c.JSON(http.StatusOK, []OmitNamedInt{1: {X: 1}})
 }

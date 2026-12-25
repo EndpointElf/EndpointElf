@@ -7,6 +7,7 @@ import (
 	"go/types"
 	"math"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -367,4 +368,57 @@ func TestNormalizeContentType(t *testing.T) {
 	require.Equal(t, "application/json", normalizeContentType("application/json; charset=utf-8"))
 	require.Equal(t, "text/plain", normalizeContentType("text/plain; charset=utf-8"))
 	require.Equal(t, "text/plain", normalizeContentType("Text/Plain"))
+}
+
+func TestZeroJSONExampleBudget(t *testing.T) {
+	t.Parallel()
+	start := time.Now()
+	v, ok := zeroJSONExample(types.NewArray(types.Typ[types.Int], 1<<30), "json")
+	require.False(t, ok)
+	require.Nil(t, v)
+	require.Less(t, time.Since(start), 200*time.Millisecond)
+
+	start = time.Now()
+	v, ok = zeroJSONExample(types.NewArray(types.Typ[types.Int], 1<<20), "json")
+	require.False(t, ok)
+	require.Nil(t, v)
+	require.Less(t, time.Since(start), 200*time.Millisecond)
+
+	nested := types.NewArray(types.NewArray(types.NewArray(types.Typ[types.Int], 100), 100), 100)
+	start = time.Now()
+	v, ok = zeroJSONExample(nested, "json")
+	require.False(t, ok)
+	require.Nil(t, v)
+	require.Less(t, time.Since(start), 200*time.Millisecond)
+
+	small, ok := zeroJSONExample(types.NewArray(types.Typ[types.Int], 4), "json")
+	require.True(t, ok)
+	require.Equal(t, []any{0, 0, 0, 0}, small)
+}
+
+func TestJSONOmitemptyOmitsZero(t *testing.T) {
+	t.Parallel()
+	require.True(t, jsonOmitemptyOmitsZero(types.Typ[types.Int]))
+	require.True(t, jsonOmitemptyOmitsZero(types.Typ[types.String]))
+	require.True(t, jsonOmitemptyOmitsZero(types.Typ[types.Bool]))
+	require.True(t, jsonOmitemptyOmitsZero(types.Typ[types.Float64]))
+	require.True(t, jsonOmitemptyOmitsZero(types.NewSlice(types.Typ[types.Int])))
+	require.True(t, jsonOmitemptyOmitsZero(types.NewMap(types.Typ[types.String], types.Typ[types.Int])))
+	require.True(t, jsonOmitemptyOmitsZero(types.NewPointer(types.Typ[types.Int])))
+	require.True(t, jsonOmitemptyOmitsZero(types.NewInterfaceType(nil, nil)))
+	require.True(t, jsonOmitemptyOmitsZero(types.NewArray(types.Typ[types.Int], 0)))
+	require.False(t, jsonOmitemptyOmitsZero(types.NewArray(types.Typ[types.Int], 1)))
+	require.False(t, jsonOmitemptyOmitsZero(types.NewStruct(nil, nil)))
+
+	pkg := types.NewPackage("p", "p")
+	namedArr := types.NewNamed(types.NewTypeName(0, pkg, "NamedArr", nil), types.NewArray(types.Typ[types.Int], 1), nil)
+	require.False(t, jsonOmitemptyOmitsZero(namedArr))
+
+	namedInt := types.NewNamed(types.NewTypeName(0, pkg, "NamedInt", nil), types.Typ[types.Int], nil)
+	require.True(t, jsonOmitemptyOmitsZero(namedInt))
+
+	st := types.NewStruct([]*types.Var{types.NewField(0, pkg, "X", types.Typ[types.Int], false)}, []string{`json:"x"`})
+	namedSt := types.NewNamed(types.NewTypeName(0, pkg, "Child", nil), st, nil)
+	require.False(t, jsonOmitemptyOmitsZero(namedSt))
+	require.False(t, jsonOmitemptyOmitsZero(types.NewArray(namedSt, 1)))
 }
