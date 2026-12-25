@@ -983,12 +983,14 @@ func collectLiveOperationIDs(doc *openapi3.T) map[string]struct{} {
 // and not starting with #) are left untouched so in-memory Values agree
 // with the serialized reference. A PathItem whose Ref is external is
 // skipped entirely, including resolved operations; local #/paths and
-// #/webhooks aliases still follow the rewrite. Local component $refs are
-// rewritten through Value so a ref site exposes the same final link as
-// the component definition, unless the resolved component chain ends at
-// an external $ref, a cycle, or an unresolvable name — those sites are
-// externally owned and are not rewritten through. Rebuilt Responses keep
-// Extensions and Origin.
+// #/webhooks aliases still follow the rewrite. Local $refs — both
+// #/components/{section}/... names and same-document pointers that
+// resolve to an inline link, response, or callback — are rewritten
+// through Value so a ref site exposes the same final object as the
+// inline target (via the rewritten-object caches). Chains that reach an
+// external $ref, a cycle, or an unresolvable pointer are externally
+// owned and are not rewritten through. Rebuilt Responses keep Extensions
+// and Origin.
 func rewriteStaleLinkOperationIDs(doc *openapi3.T, mapping map[string]string) {
 	if doc == nil || len(mapping) == 0 {
 		return
@@ -1331,10 +1333,13 @@ func (w *linkIDRewriter) link(l *openapi3.Link) (*openapi3.Link, bool) {
 }
 
 // externallyOwnedComponentRef reports whether ref is not a locally owned
-// component definition. An empty ref (inline) is local. A non-same-document
-// $ref is external. A same-document $ref is external when following
-// #/components/{section}/... hops reaches a non-same-document $ref, a
-// cycle, or a name that cannot be resolved in doc.
+// definition. An empty ref (inline) is local. A non-same-document $ref is
+// external. A same-document $ref is external when following hops — through
+// #/components/{section}/... names, or same-document pointers that resolve
+// to a link, response, or callback — reaches a non-same-document $ref, a
+// cycle, or a pointer that cannot be resolved in doc. A same-document
+// pointer outside components that resolves to an inline object of the
+// requested section is local.
 func externallyOwnedComponentRef(doc *openapi3.T, ref, section string) bool {
 	if ref == "" {
 		return false
@@ -1362,25 +1367,185 @@ func externallyOwnedComponentRef(doc *openapi3.T, ref, section string) bool {
 }
 
 func nextComponentRef(doc *openapi3.T, ref, section string) (string, bool) {
-	name, ok := localComponentName(ref, section)
-	if !ok || doc == nil || doc.Components == nil {
+	if name, ok := localComponentName(ref, section); ok {
+		if doc == nil || doc.Components == nil {
+			return "", false
+		}
+		switch section {
+		case "links":
+			if r := doc.Components.Links[name]; r != nil {
+				return r.Ref, true
+			}
+		case "responses":
+			if r := doc.Components.Responses[name]; r != nil {
+				return r.Ref, true
+			}
+		case "callbacks":
+			if r := doc.Components.Callbacks[name]; r != nil {
+				return r.Ref, true
+			}
+		}
 		return "", false
 	}
-	switch section {
-	case "links":
-		if r := doc.Components.Links[name]; r != nil {
-			return r.Ref, true
-		}
-	case "responses":
-		if r := doc.Components.Responses[name]; r != nil {
-			return r.Ref, true
-		}
-	case "callbacks":
-		if r := doc.Components.Callbacks[name]; r != nil {
-			return r.Ref, true
-		}
+	return localPointerComponentRef(doc, ref, section)
+}
+
+// localPointerComponentRef resolves a same-document JSON Pointer that is
+// not a bare #/components/{section}/{name} to the $ref of the link,
+// response, or callback at that location. An inline target returns
+// ("", true). Walking through a non-same-document $ref fails so chains
+// that reach external documents stay excluded.
+func localPointerComponentRef(doc *openapi3.T, ref, section string) (string, bool) {
+	if doc == nil {
+		return "", false
 	}
-	return "", false
+	tokens, ok := jsonPointerTokens(ref)
+	if !ok || len(tokens) == 0 {
+		return "", false
+	}
+	switch tokens[0] {
+	case "paths":
+		if doc.Paths == nil || len(tokens) < 2 {
+			return "", false
+		}
+		return walkPathItemComponentRef(doc.Paths.Value(tokens[1]), tokens[2:], section)
+	case "webhooks":
+		if len(tokens) < 2 {
+			return "", false
+		}
+		return walkPathItemComponentRef(doc.Webhooks[tokens[1]], tokens[2:], section)
+	case "components":
+		return walkComponentsPointerRef(doc.Components, tokens[1:], section)
+	default:
+		return "", false
+	}
+}
+
+func walkComponentsPointerRef(comps *openapi3.Components, tokens []string, section string) (string, bool) {
+	if comps == nil || len(tokens) < 2 {
+		return "", false
+	}
+	name := tokens[1]
+	rest := tokens[2:]
+	switch tokens[0] {
+	case "links":
+		return walkLinkRef(comps.Links[name], rest, section)
+	case "responses":
+		return walkResponseRef(comps.Responses[name], rest, section)
+	case "callbacks":
+		return walkCallbackRef(comps.Callbacks[name], rest, section)
+	default:
+		return "", false
+	}
+}
+
+func walkPathItemComponentRef(item *openapi3.PathItem, tokens []string, section string) (string, bool) {
+	if item == nil || len(tokens) == 0 {
+		return "", false
+	}
+	if item.Ref != "" && !sameDocumentRef(item.Ref) {
+		return "", false
+	}
+	op := pathItemOperationJSON(item, tokens[0])
+	if op == nil {
+		return "", false
+	}
+	return walkOperationComponentRef(op, tokens[1:], section)
+}
+
+func pathItemOperationJSON(item *openapi3.PathItem, key string) *openapi3.Operation {
+	if item == nil {
+		return nil
+	}
+	switch key {
+	case "get":
+		return item.Get
+	case "put":
+		return item.Put
+	case "post":
+		return item.Post
+	case "delete":
+		return item.Delete
+	case "options":
+		return item.Options
+	case "head":
+		return item.Head
+	case "patch":
+		return item.Patch
+	case "trace":
+		return item.Trace
+	case "connect":
+		return item.Connect
+	case "query":
+		return item.Query
+	default:
+		return item.AdditionalOperations[key]
+	}
+}
+
+func walkOperationComponentRef(op *openapi3.Operation, tokens []string, section string) (string, bool) {
+	if op == nil || len(tokens) == 0 {
+		return "", false
+	}
+	switch tokens[0] {
+	case "responses":
+		if op.Responses == nil || len(tokens) < 2 {
+			return "", false
+		}
+		return walkResponseRef(op.Responses.Value(tokens[1]), tokens[2:], section)
+	case "callbacks":
+		if len(tokens) < 2 {
+			return "", false
+		}
+		return walkCallbackRef(op.Callbacks[tokens[1]], tokens[2:], section)
+	default:
+		return "", false
+	}
+}
+
+func walkResponseRef(ref *openapi3.ResponseRef, tokens []string, section string) (string, bool) {
+	if ref == nil {
+		return "", false
+	}
+	if len(tokens) == 0 {
+		if section != "responses" {
+			return "", false
+		}
+		return ref.Ref, true
+	}
+	if ref.Ref != "" && !sameDocumentRef(ref.Ref) {
+		return "", false
+	}
+	if ref.Value == nil || tokens[0] != "links" || len(tokens) < 2 {
+		return "", false
+	}
+	return walkLinkRef(ref.Value.Links[tokens[1]], tokens[2:], section)
+}
+
+func walkCallbackRef(ref *openapi3.CallbackRef, tokens []string, section string) (string, bool) {
+	if ref == nil {
+		return "", false
+	}
+	if len(tokens) == 0 {
+		if section != "callbacks" {
+			return "", false
+		}
+		return ref.Ref, true
+	}
+	if ref.Ref != "" && !sameDocumentRef(ref.Ref) {
+		return "", false
+	}
+	if ref.Value == nil {
+		return "", false
+	}
+	return walkPathItemComponentRef(ref.Value.Value(tokens[0]), tokens[1:], section)
+}
+
+func walkLinkRef(ref *openapi3.LinkRef, tokens []string, section string) (string, bool) {
+	if ref == nil || len(tokens) != 0 || section != "links" {
+		return "", false
+	}
+	return ref.Ref, true
 }
 
 // uniqueDocument returns doc with unique non-empty operationIds. If no

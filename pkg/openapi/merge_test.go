@@ -1731,9 +1731,12 @@ paths:
 }
 
 func TestRetargetCallback_SharedCallbackUsesRewrittenCopy(t *testing.T) {
+	origin := &openapi3.Origin{Key: &openapi3.Location{Line: 4, Column: 2}}
 	shared := openapi3.NewCallback(openapi3.WithCallback("{$url}", &openapi3.PathItem{
 		Ref: "#/paths/~1files~1{id}",
 	}))
+	shared.Extensions = map[string]any{"x-cb": "v"}
+	shared.Origin = origin
 	rt := &pathRefRetarget{
 		remaps:  map[string]string{"/files/{id}": "/files/{fileID}"},
 		seen:    make(map[*openapi3.Callback]*openapi3.Callback),
@@ -1749,6 +1752,10 @@ func TestRetargetCallback_SharedCallbackUsesRewrittenCopy(t *testing.T) {
 	require.Equal(t, "#/paths/~1files~1{id}", shared.Value("{$url}").Ref, "original callback must stay unrewritten")
 	require.Equal(t, "#/paths/~1files~1{fileID}", out["a"].Value.Value("{$url}").Ref)
 	require.Equal(t, "#/paths/~1files~1{fileID}", out["b"].Value.Value("{$url}").Ref)
+	require.Equal(t, map[string]any{"x-cb": "v"}, out["a"].Value.Extensions)
+	require.Same(t, origin, out["a"].Value.Origin)
+	require.Equal(t, map[string]any{"x-cb": "v"}, shared.Extensions)
+	require.Same(t, origin, shared.Origin)
 	require.Equal(t, out["a"].Value, out["b"].Value, "shared callback must reuse the rewritten copy")
 	require.NotEqual(t, shared, out["a"].Value)
 	require.Equal(t, out["a"].Value, rt.seen[shared], "seen must map the original to the rewritten copy")
