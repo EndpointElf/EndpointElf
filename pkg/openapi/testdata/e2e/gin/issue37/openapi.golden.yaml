@@ -66,8 +66,7 @@ paths:
             application/json:
               schema:
                 type: object
-                additionalProperties:
-                  type: object
+                additionalProperties: {}
               example: {}
         "400":
           description: Bad Request

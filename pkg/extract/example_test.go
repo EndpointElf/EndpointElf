@@ -129,6 +129,13 @@ func TestExampleMatchesTypes(t *testing.T) {
 		{name: "string on array", ex: "a", schema: &Schema{Type: "array", Items: &Schema{Type: "string"}}, want: false},
 		{name: "unconstrained schema keeps string", ex: "x", schema: &Schema{}, want: true},
 		{name: "unconstrained schema keeps object", ex: map[string]any{"a": 1}, schema: &Schema{}, want: true},
+		{name: "mixed values on unconstrained additional", ex: map[string]any{"error": "rate limit exceeded", "code": 429}, schema: &Schema{Type: "object", Additional: &Schema{}}, want: true},
+		{name: "string on object additional", ex: map[string]any{"error": "x"}, schema: &Schema{Type: "object", Additional: &Schema{Type: "object"}}, want: false},
+		{name: "string on string additional", ex: map[string]any{"error": "x"}, schema: &Schema{Type: "object", Additional: &Schema{Type: "string"}}, want: true},
+		{name: "int on string additional", ex: map[string]any{"n": 1}, schema: &Schema{Type: "object", Additional: &Schema{Type: "string"}}, want: false},
+		{name: "nested object on unconstrained additional", ex: map[string]any{"nested": map[string]any{"k": "v"}, "tags": []any{"a", 2}}, schema: &Schema{Type: "object", Additional: &Schema{}}, want: true},
+		{name: "array items unconstrained any", ex: []any{"a", 2, true}, schema: &Schema{Type: "array", Items: &Schema{}}, want: true},
+		{name: "array items object rejects string", ex: []any{"a"}, schema: &Schema{Type: "array", Items: &Schema{Type: "object"}}, want: false},
 		{name: "properties imply object", ex: "x", schema: &Schema{Properties: []Prop{{Name: "a", Schema: &Schema{Type: "string"}}}}, want: false},
 		{name: "items imply array", ex: "x", schema: &Schema{Items: &Schema{Type: "string"}}, want: false},
 		{name: "cyclic $ref string", ex: "x", schema: &Schema{Ref: "Loop"}, schemas: map[string]*Schema{"Loop": {Ref: "Loop"}}, want: false},
@@ -263,6 +270,16 @@ func TestMergeBodyRechecksExample(t *testing.T) {
 		require.Equal(t, "object", got.Schema.Type)
 		require.Nil(t, got.Example)
 	})
+}
+
+func TestNegateNumericExample(t *testing.T) {
+	t.Parallel()
+	require.Equal(t, -1, negateNumericExample(1))
+	require.Equal(t, int64(-2), negateNumericExample(int64(2)))
+	require.Equal(t, -1.5, negateNumericExample(1.5))
+	require.Nil(t, negateNumericExample("1"))
+	require.Nil(t, negateNumericExample(true))
+	require.Nil(t, negateNumericExample(nil))
 }
 
 func TestGuessContentType(t *testing.T) {

@@ -20,6 +20,13 @@ func (p *Program) exampleFromExprTag(pkg *packages.Package, expr ast.Expr, tag s
 	if expr == nil {
 		return nil
 	}
+	if pkg != nil && pkg.TypesInfo != nil {
+		if tv, ok := pkg.TypesInfo.Types[expr]; ok && tv.Value != nil {
+			if v := constantValue(tv.Value); v != nil {
+				return v
+			}
+		}
+	}
 	switch e := expr.(type) {
 	case *ast.BasicLit:
 		return basicLitValue(e)
@@ -32,9 +39,11 @@ func (p *Program) exampleFromExprTag(pkg *packages.Package, expr ast.Expr, tag s
 		case "nil":
 			return nil
 		}
-		if obj := pkg.TypesInfo.ObjectOf(e); obj != nil {
-			if c, ok := obj.(*types.Const); ok && c.Val() != nil {
-				return constantValue(c.Val())
+		if pkg != nil && pkg.TypesInfo != nil {
+			if obj := pkg.TypesInfo.ObjectOf(e); obj != nil {
+				if c, ok := obj.(*types.Const); ok && c.Val() != nil {
+					return constantValue(c.Val())
+				}
 			}
 		}
 		if s, ok := p.stringValue(pkg, e); ok {
@@ -43,9 +52,22 @@ func (p *Program) exampleFromExprTag(pkg *packages.Package, expr ast.Expr, tag s
 		if n, ok := p.intValue(pkg, e); ok {
 			return n
 		}
+	case *ast.SelectorExpr:
+		// Qualified constants such as http.StatusTooManyRequests. Variables
+		// (params.Limit, local vars) are not constant and must stay omitted.
+		if pkg != nil && pkg.TypesInfo != nil {
+			if obj := pkg.TypesInfo.ObjectOf(e.Sel); obj != nil {
+				if c, ok := obj.(*types.Const); ok && c.Val() != nil {
+					return constantValue(c.Val())
+				}
+			}
+		}
 	case *ast.UnaryExpr:
 		if e.Op == token.AND || e.Op == token.ADD {
 			return p.exampleFromExprTag(pkg, e.X, tag)
+		}
+		if e.Op == token.SUB {
+			return negateNumericExample(p.exampleFromExprTag(pkg, e.X, tag))
 		}
 	case *ast.ParenExpr:
 		return p.exampleFromExprTag(pkg, e.X, tag)
@@ -58,6 +80,27 @@ func (p *Program) exampleFromExprTag(pkg *packages.Package, expr ast.Expr, tag s
 		}
 	}
 	return nil
+}
+
+func negateNumericExample(v any) any {
+	switch n := v.(type) {
+	case int:
+		return -n
+	case int8:
+		return -n
+	case int16:
+		return -n
+	case int32:
+		return -n
+	case int64:
+		return -n
+	case float32:
+		return -n
+	case float64:
+		return -n
+	default:
+		return nil
+	}
 }
 
 func (p *Program) exampleFromComposite(pkg *packages.Package, lit *ast.CompositeLit, tag string) any {
@@ -339,7 +382,11 @@ func exampleMatchesRec(ex any, schema *Schema, schemas map[string]*Schema, depth
 			props[p.Name] = p.Schema
 		}
 		for k, child := range v {
-			if !exampleMatchesRec(child, props[k], schemas, depth+1) {
+			childSchema := props[k]
+			if childSchema == nil {
+				childSchema = schema.Additional
+			}
+			if !exampleMatchesRec(child, childSchema, schemas, depth+1) {
 				return false
 			}
 		}
