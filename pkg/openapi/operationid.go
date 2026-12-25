@@ -1509,11 +1509,6 @@ type refOwnership struct {
 	// be local in one section or path and cyclic in another.
 	active   map[string]struct{}
 	walkResp map[*openapi3.ResponseRef]struct{}
-	// walkPI is the PathItem object chain currently under inspection.
-	// Callback expressions on the same Callback object are distinct
-	// PathItems, so re-entering a Callback at a different expression
-	// is allowed; revisiting the same PathItem is a cycle.
-	walkPI map[*openapi3.PathItem]struct{}
 }
 
 func (o *refOwnership) externallyOwned(ref, section string) bool {
@@ -1623,14 +1618,13 @@ func (o *refOwnership) walkPathItemComponentRef(item *openapi3.PathItem, tokens 
 	if item == nil {
 		return "", false
 	}
-	if o.walkPI == nil {
-		o.walkPI = make(map[*openapi3.PathItem]struct{})
-	}
-	if _, loop := o.walkPI[item]; loop {
-		return "", false
-	}
-	o.walkPI[item] = struct{}{}
-	defer delete(o.walkPI, item)
+	// JSON-pointer walks consume tokens at every step, so they terminate
+	// even if the object graph revisits this PathItem (a callback alias
+	// of the enclosing path, or the same pointer nested under itself).
+	// $ref cycles are detected by o.active when following item.Ref;
+	// treating a structural revisit as a cycle would reject a local
+	// enclosing-path alias whose ownership check resolves the same
+	// PathItem already on the pointer walk.
 	if len(tokens) == 0 {
 		if section != "pathItems" {
 			return "", false

@@ -542,11 +542,12 @@ func rebindLocalPathItemAliases(doc *openapi3.T, remaps map[string]string) {
 		return
 	}
 	w := &pathItemAliasRebinder{
-		doc:      doc,
-		remaps:   remaps,
-		seenItem: make(map[*openapi3.PathItem]*openapi3.PathItem),
-		seenOp:   make(map[*openapi3.Operation]*openapi3.Operation),
-		seenCB:   make(map[*openapi3.Callback]*openapi3.Callback),
+		doc:       doc,
+		remaps:    remaps,
+		seenItem:  make(map[*openapi3.PathItem]*openapi3.PathItem),
+		seenOp:    make(map[*openapi3.Operation]*openapi3.Operation),
+		seenCB:    make(map[*openapi3.Callback]*openapi3.Callback),
+		pendingOp: make(map[*openapi3.Operation]*openapi3.Operation),
 	}
 	if doc.Components != nil && len(doc.Components.Callbacks) > 0 {
 		names := make([]string, 0, len(doc.Components.Callbacks))
@@ -610,6 +611,10 @@ type pathItemAliasRebinder struct {
 	seenItem map[*openapi3.PathItem]*openapi3.PathItem
 	seenOp   map[*openapi3.Operation]*openapi3.Operation
 	seenCB   map[*openapi3.Callback]*openapi3.Callback
+	// pendingOp is the published shallow copy of an operation that still
+	// needs its callbacks rebound. Re-entrant aliases copy this pointer
+	// from an in-progress PathItem; operation() fills it in place.
+	pendingOp map[*openapi3.Operation]*openapi3.Operation
 }
 
 func (w *pathItemAliasRebinder) pathItem(item *openapi3.PathItem) *openapi3.PathItem {
@@ -629,73 +634,89 @@ func (w *pathItemAliasRebinder) pathItem(item *openapi3.PathItem) *openapi3.Path
 			w.seenItem[item] = item
 			return item
 		}
-		// Record a stable value before rebinding the target so a
-		// cycle or re-entry returns rather than recursing forever.
-		w.seenItem[item] = item
+		// Publish a shared copy before rebinding the target so a
+		// cycle or re-entry observes the same object that becomes
+		// the final result. Fill the copy in place; do not mutate item.
+		placeholder := copyPathItemKeepingRef(item)
+		w.seenItem[item] = placeholder
+		w.seenItem[placeholder] = placeholder
 		rebound := w.pathItem(target)
 		if rebound == nil {
+			w.seenItem[item] = item
+			w.seenItem[placeholder] = item
 			return item
 		}
-		changed := false
-		cp := copyPathItemKeepingRef(item)
 		for method, op := range rebound.Operations() {
-			if item.GetOperation(method) != op {
-				changed = true
-			}
-			cp.SetOperation(method, op)
+			placeholder.SetOperation(method, op)
 		}
-		if !pathItemHasOperations(item) && pathItemHasOperations(rebound) {
+		return placeholder
+	}
+	// Publish a shared copy and attach operation placeholders before
+	// walking callbacks so a re-entrant alias that copies this item's
+	// operations shares the objects that finish as the final result.
+	placeholder := copyPathItemKeepingRef(item)
+	w.seenItem[item] = placeholder
+	w.seenItem[placeholder] = placeholder
+	ops := item.Operations()
+	for method, op := range ops {
+		placeholder.SetOperation(method, w.publishOperation(op))
+	}
+	changed := false
+	for method, op := range ops {
+		nop := w.operation(op)
+		if nop != op {
 			changed = true
 		}
-		if !changed {
-			return item
-		}
-		w.seenItem[item] = cp
-		w.seenItem[cp] = cp
-		return cp
-	}
-	w.seenItem[item] = item
-	changed := false
-	var cp *openapi3.PathItem
-	for method, op := range item.Operations() {
-		nop := w.operation(op)
-		if nop == op {
-			continue
-		}
-		if cp == nil {
-			cp = copyPathItemKeepingRef(item)
-		}
-		cp.SetOperation(method, nop)
-		changed = true
+		placeholder.SetOperation(method, nop)
 	}
 	if !changed {
+		w.seenItem[item] = item
+		w.seenItem[placeholder] = item
 		return item
 	}
-	w.seenItem[item] = cp
-	w.seenItem[cp] = cp
-	return cp
+	return placeholder
 }
 
-func (w *pathItemAliasRebinder) operation(op *openapi3.Operation) *openapi3.Operation {
+// publishOperation records a stable result for op before any callback
+// walk. Operations without callbacks stay the original pointer.
+// Operations with callbacks get a shallow copy that operation() fills
+// in place.
+func (w *pathItemAliasRebinder) publishOperation(op *openapi3.Operation) *openapi3.Operation {
 	if op == nil {
 		return nil
 	}
 	if next, ok := w.seenOp[op]; ok {
 		return next
 	}
-	w.seenOp[op] = op
 	if len(op.Callbacks) == 0 {
-		return op
-	}
-	cbs, changed := w.callbackMap(op.Callbacks)
-	if !changed {
+		w.seenOp[op] = op
 		return op
 	}
 	cp := *op
-	cp.Callbacks = cbs
 	w.seenOp[op] = &cp
 	w.seenOp[&cp] = &cp
+	w.pendingOp[op] = &cp
 	return &cp
+}
+
+func (w *pathItemAliasRebinder) operation(op *openapi3.Operation) *openapi3.Operation {
+	if op == nil {
+		return nil
+	}
+	placeholder := w.publishOperation(op)
+	pending, needFill := w.pendingOp[op]
+	if !needFill {
+		return placeholder
+	}
+	delete(w.pendingOp, op)
+	cbs, changed := w.callbackMap(op.Callbacks)
+	if !changed {
+		w.seenOp[op] = op
+		w.seenOp[pending] = op
+		return op
+	}
+	pending.Callbacks = cbs
+	return pending
 }
 
 func (w *pathItemAliasRebinder) callbackMap(cbs openapi3.Callbacks) (openapi3.Callbacks, bool) {
