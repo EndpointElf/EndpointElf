@@ -296,7 +296,7 @@ func assertIssue83ReviewRound2(t *testing.T, spec *extract.Spec) {
 		keyed := responseByStatus(got["GET /null-list-keyed"], http.StatusOK)
 		require.NotNil(t, keyed)
 		require.NotNil(t, keyed.Body)
-		require.Equal(t, []any{nil}, keyed.Body.Example)
+		require.Equal(t, []any{nil, nil, nil}, keyed.Body.Example)
 	})
 
 	t.Run("omitempty", func(t *testing.T) {
@@ -356,6 +356,123 @@ func assertIssue83ReviewRound2(t *testing.T, spec *extract.Spec) {
 		require.NotNil(t, namedPtr)
 		require.NotNil(t, namedPtr.Body)
 		require.Equal(t, map[string]any{"data": nil}, namedPtr.Body.Example)
+	})
+
+	assertOpenAPIValid(t, spec)
+}
+
+func TestExtract_GinIssue83ReviewRound3(t *testing.T) {
+	spec := mustExtract(t, "gin/issue83", extract.Options{Engine: "gin"})
+	assertIssue83ReviewRound3(t, spec)
+}
+
+func TestExtract_StdlibIssue83ReviewRound3(t *testing.T) {
+	spec := mustExtract(t, "stdlib/issue83", extract.Options{Engine: "stdlib"})
+	assertIssue83ReviewRound3(t, spec)
+}
+
+func assertIssue83ReviewRound3(t *testing.T, spec *extract.Spec) {
+	t.Helper()
+	got := indexRoutes(spec)
+
+	t.Run("local-ident-status", func(t *testing.T) {
+		// Finding 1: local identifiers must not use the spelling-only
+		// httpStatusByName fallback. StatusOK := 7 is omitted; a true
+		// const and -http.StatusOK still evaluate.
+		local := responseByStatus(got["GET /local-ident"], http.StatusOK)
+		require.NotNil(t, local)
+		require.NotNil(t, local.Body)
+		require.Equal(t, map[string]any{"ok": true}, local.Body.Example)
+
+		negLocal := responseByStatus(got["GET /neg-local-ident"], http.StatusOK)
+		require.NotNil(t, negLocal)
+		require.NotNil(t, negLocal.Body)
+		require.Equal(t, map[string]any{"ok": true}, negLocal.Body.Example)
+
+		constLocal := responseByStatus(got["GET /const-local-ident"], http.StatusOK)
+		require.NotNil(t, constLocal)
+		require.NotNil(t, constLocal.Body)
+		require.Equal(t, map[string]any{"n": 7, "ok": true}, constLocal.Body.Example)
+
+		negHTTP := responseByStatus(got["GET /neg-http-status"], http.StatusOK)
+		require.NotNil(t, negHTTP)
+		require.NotNil(t, negHTTP.Body)
+		require.Equal(t, map[string]any{"n": -http.StatusOK, "ok": true}, negHTTP.Body.Example)
+
+		// Round 2: -http.StatusOK where http is a local struct is not a
+		// compile-time constant, so the key stays omitted.
+		negStruct := responseByStatus(got["GET /neg-local-status"], http.StatusOK)
+		require.NotNil(t, negStruct)
+		require.NotNil(t, negStruct.Body)
+		require.Equal(t, map[string]any{"ok": true}, negStruct.Body.Example)
+
+		negUint8 := responseByStatus(got["GET /neg-uint8"], http.StatusOK)
+		require.NotNil(t, negUint8)
+		require.NotNil(t, negUint8.Body)
+		require.Equal(t, map[string]any{"n": 255}, negUint8.Body.Example)
+	})
+
+	t.Run("nested-ptr-null", func(t *testing.T) {
+		// Finding 2: unwrap unnamed pointers so nil **Child is omitted
+		// like nil *Child. Nested pointers to a named empty interface
+		// stay null because that component is nullable.
+		ptrPtr := responseByStatus(got["GET /ptr-ptr-child-map"], http.StatusOK)
+		require.NotNil(t, ptrPtr)
+		require.NotNil(t, ptrPtr.Body)
+		require.Nil(t, ptrPtr.Body.Example)
+
+		namedPtr := responseByStatus(got["GET /ptr-ptr-named-any"], http.StatusOK)
+		require.NotNil(t, namedPtr)
+		require.NotNil(t, namedPtr.Body)
+		require.Equal(t, map[string]any{"data": nil}, namedPtr.Body.Example)
+		require.NotNil(t, spec.Schemas["Value"])
+		require.True(t, spec.Schemas["Value"].Nullable)
+	})
+
+	t.Run("keyed-list", func(t *testing.T) {
+		// Finding 3: keyed composite literals keep implicit positions.
+		keyed := responseByStatus(got["GET /null-list-keyed"], http.StatusOK)
+		require.NotNil(t, keyed)
+		require.NotNil(t, keyed.Body)
+		require.Equal(t, []any{nil, nil, nil}, keyed.Body.Example)
+
+		arr := responseByStatus(got["GET /keyed-array"], http.StatusOK)
+		require.NotNil(t, arr)
+		require.NotNil(t, arr.Body)
+		require.Equal(t, []any{"", "", "c", ""}, arr.Body.Example)
+
+		structs := responseByStatus(got["GET /keyed-struct-slice"], http.StatusOK)
+		require.NotNil(t, structs)
+		require.NotNil(t, structs.Body)
+		require.Equal(t, []any{
+			map[string]any{"x": 1},
+			map[string]any{"x": 0},
+			map[string]any{"x": 0},
+			map[string]any{"x": 4},
+		}, structs.Body.Example)
+
+		order := responseByStatus(got["GET /keyed-out-of-order"], http.StatusOK)
+		require.NotNil(t, order)
+		require.NotNil(t, order.Body)
+		require.Equal(t, []any{0, 2, 0, 5}, order.Body.Example)
+
+		// []*Child{2: nil} cannot emit null against a non-nullable $ref
+		// and cannot fill gaps with a non-null zero, so the example is
+		// omitted rather than truncated.
+		ptrChild := responseByStatus(got["GET /keyed-ptr-child"], http.StatusOK)
+		require.NotNil(t, ptrChild)
+		require.NotNil(t, ptrChild.Body)
+		require.Nil(t, ptrChild.Body.Example)
+
+		inMap := responseByStatus(got["GET /keyed-in-map"], http.StatusOK)
+		require.NotNil(t, inMap)
+		require.NotNil(t, inMap.Body)
+		require.Equal(t, map[string]any{"tags": []any{nil, nil, nil}}, inMap.Body.Example)
+
+		constIdx := responseByStatus(got["GET /keyed-const-index"], http.StatusOK)
+		require.NotNil(t, constIdx)
+		require.NotNil(t, constIdx.Body)
+		require.Equal(t, []any{nil, nil, nil}, constIdx.Body.Example)
 	})
 
 	assertOpenAPIValid(t, spec)

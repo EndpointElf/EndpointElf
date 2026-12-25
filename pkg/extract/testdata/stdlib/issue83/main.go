@@ -77,6 +77,18 @@ func main() {
 	mux.HandleFunc("GET /child", childValue)
 	mux.HandleFunc("GET /named-any", namedAny)
 	mux.HandleFunc("GET /named-any-ptr", namedAnyPtr)
+	mux.HandleFunc("GET /local-ident", localIdent)
+	mux.HandleFunc("GET /neg-local-ident", negLocalIdent)
+	mux.HandleFunc("GET /const-local-ident", constLocalIdent)
+	mux.HandleFunc("GET /neg-http-status", negHTTPStatus)
+	mux.HandleFunc("GET /ptr-ptr-child-map", ptrPtrChildMap)
+	mux.HandleFunc("GET /ptr-ptr-named-any", ptrPtrNamedAny)
+	mux.HandleFunc("GET /keyed-array", keyedArray)
+	mux.HandleFunc("GET /keyed-struct-slice", keyedStructSlice)
+	mux.HandleFunc("GET /keyed-out-of-order", keyedOutOfOrder)
+	mux.HandleFunc("GET /keyed-ptr-child", keyedPtrChild)
+	mux.HandleFunc("GET /keyed-in-map", keyedInMap)
+	mux.HandleFunc("GET /keyed-const-index", keyedConstIndex)
 	http.ListenAndServe(":8080", mux)
 }
 
@@ -251,4 +263,68 @@ func namedAny(w http.ResponseWriter, r *http.Request) {
 func namedAnyPtr(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]*Value{"data": nil})
+}
+
+func localIdent(w http.ResponseWriter, r *http.Request) {
+	StatusOK := 7
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"n": StatusOK, "ok": true})
+}
+
+func negLocalIdent(w http.ResponseWriter, r *http.Request) {
+	StatusOK := 7
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"n": -StatusOK, "ok": true})
+}
+
+func constLocalIdent(w http.ResponseWriter, r *http.Request) {
+	const StatusOK = 7
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"n": StatusOK, "ok": true})
+}
+
+func negHTTPStatus(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"n": -http.StatusOK, "ok": true})
+}
+
+func ptrPtrChildMap(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]**Child{"data": nil})
+}
+
+func ptrPtrNamedAny(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]**Value{"data": nil})
+}
+
+func keyedArray(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode([4]string{2: "c"})
+}
+
+func keyedStructSlice(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode([]Child{{X: 1}, 3: {X: 4}})
+}
+
+func keyedOutOfOrder(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode([]int{3: 5, 1: 2})
+}
+
+func keyedPtrChild(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode([]*Child{2: nil})
+}
+
+func keyedInMap(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"tags": []any{2: nil}})
+}
+
+func keyedConstIndex(w http.ResponseWriter, r *http.Request) {
+	const i = 2
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode([]any{i: nil})
 }

@@ -50,7 +50,7 @@ func (p *Program) exampleFromExprTag(pkg *packages.Package, expr ast.Expr, tag s
 		if s, ok := p.stringValue(pkg, e); ok {
 			return s
 		}
-		if n, ok := p.intValue(pkg, e); ok {
+		if n, ok := p.exampleIntValue(pkg, e); ok {
 			return n
 		}
 	case *ast.SelectorExpr:
@@ -68,14 +68,8 @@ func (p *Program) exampleFromExprTag(pkg *packages.Package, expr ast.Expr, tag s
 			return p.exampleFromExprTag(pkg, e.X, tag)
 		}
 		if e.Op == token.SUB {
-			// Width-aware unsigned negation (-n for a uint8 param -> 255)
-			// only needs the identifier fast path. Selectors such as
-			// -http.StatusOK, where http is a local struct, must not hit
-			// intValue's spelling-only status fallback.
-			if _, ok := unparen(e.X).(*ast.Ident); ok {
-				if n, ok := p.intValue(pkg, e); ok {
-					return n
-				}
+			if n, ok := p.exampleIntValue(pkg, e); ok {
+				return n
 			}
 			return negateNumericExample(p.exampleFromExprTag(pkg, e.X, tag))
 		}
@@ -90,6 +84,43 @@ func (p *Program) exampleFromExprTag(pkg *packages.Package, expr ast.Expr, tag s
 		}
 	}
 	return nil
+}
+
+// exampleIntValue evaluates integers for examples from compile-time constants
+// (TypesInfo) and explicit parameter bindings, including width-aware unsigned
+// negation (-n for a uint8 param -> 255). It does not use evalInt's
+// spelling-only httpStatusByName fallback, which is for response status
+// detection: a local StatusOK := 7 must not become 200.
+func (p *Program) exampleIntValue(pkg *packages.Package, expr ast.Expr) (int, bool) {
+	if expr == nil || pkg == nil {
+		return 0, false
+	}
+	expr = unparen(expr)
+	if pkg.TypesInfo != nil {
+		if tv, ok := pkg.TypesInfo.Types[expr]; ok && tv.Value != nil {
+			if n, ok := constantToInt(tv.Value); ok {
+				return n, true
+			}
+		}
+	}
+	if n, ok := p.boundIntValue(pkg, expr); ok {
+		return applyExprIntType(pkg, expr, n), true
+	}
+	if isUnsignedIntExpr(pkg, expr) {
+		u, ok := p.evalUint64(pkg, expr, nil, nil, 0)
+		if !ok {
+			return 0, false
+		}
+		return intFromUint64(u), true
+	}
+	if e, ok := expr.(*ast.UnaryExpr); ok && e.Op == token.SUB {
+		n, ok := p.exampleIntValue(pkg, e.X)
+		if !ok {
+			return 0, false
+		}
+		return applyExprIntType(pkg, e, -n), true
+	}
+	return 0, false
 }
 
 func negateNumericExample(v any) any {
@@ -173,23 +204,217 @@ func (p *Program) exampleFromMapLit(pkg *packages.Package, lit *ast.CompositeLit
 }
 
 func (p *Program) exampleFromListLit(pkg *packages.Package, lit *ast.CompositeLit, tag string, elem types.Type) []any {
+	for _, elt := range lit.Elts {
+		if _, ok := elt.(*ast.KeyValueExpr); ok {
+			return p.exampleFromKeyedListLit(pkg, lit, tag, elem)
+		}
+	}
 	var out []any
 	for _, elt := range lit.Elts {
-		if kv, ok := elt.(*ast.KeyValueExpr); ok {
-			elt = kv.Value
-		}
-		if isNilValue(pkg, elt) {
-			if typeAcceptsJSONNull(elem) {
-				out = append(out, nil)
-			}
+		v, ok := p.listElemExample(pkg, elt, tag, elem)
+		if !ok {
 			continue
 		}
-		if v := p.exampleFromExprTag(pkg, elt, tag); v != nil {
-			out = append(out, v)
-		}
+		out = append(out, v)
 	}
 	if len(out) == 0 {
 		return nil
+	}
+	return out
+}
+
+// exampleFromKeyedListLit preserves explicit indexes and implicit zeros, matching
+// Go composite-literal index rules. If a key is not a constant int, or a slot
+// cannot be represented without emitting invalid JSON null, the whole example
+// is omitted so the document stays valid.
+func (p *Program) exampleFromKeyedListLit(pkg *packages.Package, lit *ast.CompositeLit, tag string, elem types.Type) []any {
+	next := 0
+	maxIdx := -1
+	vals := map[int]any{}
+	for _, elt := range lit.Elts {
+		idx := next
+		val := elt
+		if kv, ok := elt.(*ast.KeyValueExpr); ok {
+			n, ok := constIntIndex(pkg, kv.Key)
+			if !ok || n < 0 {
+				return nil
+			}
+			idx = n
+			val = kv.Value
+		}
+		v, ok := p.listElemExample(pkg, val, tag, elem)
+		if !ok {
+			return nil
+		}
+		vals[idx] = v
+		if idx > maxIdx {
+			maxIdx = idx
+		}
+		next = idx + 1
+	}
+	length := maxIdx + 1
+	if n, ok := p.arrayLitLen(pkg, lit); ok {
+		if maxIdx >= n {
+			return nil
+		}
+		length = n
+	}
+	if length <= 0 {
+		return nil
+	}
+	out := make([]any, length)
+	for i := 0; i < length; i++ {
+		if v, ok := vals[i]; ok {
+			out[i] = v
+			continue
+		}
+		z, ok := zeroJSONExample(elem, tag)
+		if !ok {
+			return nil
+		}
+		out[i] = z
+	}
+	return out
+}
+
+func (p *Program) listElemExample(pkg *packages.Package, val ast.Expr, tag string, elem types.Type) (any, bool) {
+	if isNilValue(pkg, val) {
+		if typeAcceptsJSONNull(elem) || elem == nil {
+			return nil, true
+		}
+		return nil, false
+	}
+	v := p.exampleFromExprTag(pkg, val, tag)
+	if v == nil {
+		return nil, false
+	}
+	return v, true
+}
+
+func constIntIndex(pkg *packages.Package, expr ast.Expr) (int, bool) {
+	if expr == nil {
+		return 0, false
+	}
+	expr = unparen(expr)
+	if pkg != nil && pkg.TypesInfo != nil {
+		if tv, ok := pkg.TypesInfo.Types[expr]; ok && tv.Value != nil {
+			return constantToInt(tv.Value)
+		}
+	}
+	if lit, ok := expr.(*ast.BasicLit); ok && lit.Kind == token.INT {
+		n, err := strconv.Atoi(lit.Value)
+		return n, err == nil
+	}
+	return 0, false
+}
+
+func (p *Program) arrayLitLen(pkg *packages.Package, lit *ast.CompositeLit) (int, bool) {
+	if lit == nil {
+		return 0, false
+	}
+	t := p.typeOf(pkg, lit)
+	if t == nil && lit.Type != nil {
+		t = p.typeOf(pkg, lit.Type)
+	}
+	if t == nil {
+		return 0, false
+	}
+	arr, ok := underlying(deref(types.Unalias(t))).(*types.Array)
+	if !ok {
+		return 0, false
+	}
+	n := arr.Len()
+	if n < 0 || n > math.MaxInt {
+		return 0, false
+	}
+	return int(n), true
+}
+
+func zeroJSONExample(t types.Type, tag string) (any, bool) {
+	if t == nil {
+		return nil, true
+	}
+	if tag == "" {
+		tag = "json"
+	}
+	t = types.Unalias(t)
+	if named, ok := t.(*types.Named); ok {
+		t = named.Underlying()
+	}
+	t = types.Unalias(t)
+	switch ut := t.(type) {
+	case *types.Basic:
+		info := ut.Info()
+		switch {
+		case info&types.IsBoolean != 0:
+			return false, true
+		case info&types.IsString != 0:
+			return "", true
+		case info&types.IsInteger != 0:
+			return 0, true
+		case info&types.IsFloat != 0:
+			if ut.Kind() == types.Float32 {
+				return float32(0), true
+			}
+			return 0.0, true
+		default:
+			return nil, false
+		}
+	case *types.Pointer:
+		if typeAcceptsJSONNull(ut) {
+			return nil, true
+		}
+		return nil, false
+	case *types.Interface:
+		if ut.Empty() {
+			return nil, true
+		}
+		return nil, false
+	case *types.Slice, *types.Map:
+		if typeAcceptsJSONNull(ut) {
+			return nil, true
+		}
+		return nil, false
+	case *types.Array:
+		n := ut.Len()
+		if n < 0 || n > math.MaxInt {
+			return nil, false
+		}
+		out := make([]any, int(n))
+		for i := range out {
+			z, ok := zeroJSONExample(ut.Elem(), tag)
+			if !ok {
+				return nil, false
+			}
+			out[i] = z
+		}
+		return out, true
+	case *types.Struct:
+		return zeroStructExample(ut, tag), true
+	default:
+		return nil, false
+	}
+}
+
+func zeroStructExample(st *types.Struct, tag string) map[string]any {
+	out := map[string]any{}
+	if st == nil {
+		return out
+	}
+	for i := 0; i < st.NumFields(); i++ {
+		f := st.Field(i)
+		if !f.Exported() || f.Name() == "XMLName" {
+			continue
+		}
+		name, opts := parseFieldTag(st.Tag(i), f.Name(), tag)
+		if name == "-" || opts.omitempty || opts.omitzero {
+			continue
+		}
+		z, ok := zeroJSONExample(f.Type(), tag)
+		if !ok {
+			continue
+		}
+		out[name] = z
 	}
 	return out
 }
@@ -393,8 +618,13 @@ func typeAcceptsJSONNull(t types.Type) bool {
 // pointerElemAllowsEmittedNull reports whether a nil pointer to elem can
 // appear as JSON null in OpenAPI 3.0. Named structs become $ref components
 // without use-site nullable; named empty interfaces are nullable components.
+// Unnamed pointer wrappers (**Child) are unwrapped so the named-struct rule
+// still applies.
 func pointerElemAllowsEmittedNull(elem types.Type) bool {
-	elem = types.Unalias(elem)
+	elem, cyclic := unwrapUnnamedPointers(elem)
+	if cyclic || elem == nil {
+		return false
+	}
 	named, ok := elem.(*types.Named)
 	if !ok {
 		return true
@@ -416,6 +646,35 @@ func pointerElemAllowsEmittedNull(elem types.Type) bool {
 	default:
 		return true
 	}
+}
+
+const maxPointerUnwrapDepth = 32
+
+// unwrapUnnamedPointers walks through unnamed pointer types (*T, **T) until
+// it reaches a named type or a non-pointer. Named pointer types are left
+// intact so their own nullability rules apply. cyclic is true on a type
+// cycle or if the walk exceeds maxPointerUnwrapDepth.
+func unwrapUnnamedPointers(elem types.Type) (types.Type, bool) {
+	seen := map[types.Type]bool{}
+	for i := 0; i < maxPointerUnwrapDepth; i++ {
+		if elem == nil {
+			return nil, false
+		}
+		elem = types.Unalias(elem)
+		if seen[elem] {
+			return elem, true
+		}
+		seen[elem] = true
+		if _, ok := elem.(*types.Named); ok {
+			return elem, false
+		}
+		ptr, ok := elem.(*types.Pointer)
+		if !ok {
+			return elem, false
+		}
+		elem = ptr.Elem()
+	}
+	return elem, true
 }
 
 // isNilValue reports whether expr is the predeclared nil. TypesInfo.IsNil is

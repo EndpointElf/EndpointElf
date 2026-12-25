@@ -337,6 +337,7 @@ func TestTypeAcceptsJSONNull(t *testing.T) {
 	namedEmpty := types.NewNamed(types.NewTypeName(0, nil, "Any", nil), types.NewInterfaceType(nil, nil), nil)
 	require.True(t, typeAcceptsJSONNull(namedEmpty))
 	require.True(t, typeAcceptsJSONNull(types.NewPointer(namedEmpty)))
+	require.True(t, typeAcceptsJSONNull(types.NewPointer(types.NewPointer(namedEmpty))))
 
 	child := types.NewNamed(
 		types.NewTypeName(0, nil, "Child", nil),
@@ -345,6 +346,8 @@ func TestTypeAcceptsJSONNull(t *testing.T) {
 	)
 	require.False(t, typeAcceptsJSONNull(child))
 	require.False(t, typeAcceptsJSONNull(types.NewPointer(child)))
+	require.False(t, typeAcceptsJSONNull(types.NewPointer(types.NewPointer(child))))
+	require.False(t, typeAcceptsJSONNull(types.NewPointer(types.NewPointer(types.NewPointer(child)))))
 
 	namedSlice := types.NewNamed(types.NewTypeName(0, nil, "Ints", nil), types.NewSlice(types.Typ[types.Int]), nil)
 	require.True(t, typeAcceptsJSONNull(types.NewPointer(namedSlice)))

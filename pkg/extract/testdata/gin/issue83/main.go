@@ -64,6 +64,18 @@ func main() {
 	r.GET("/child", childValue)
 	r.GET("/named-any", namedAny)
 	r.GET("/named-any-ptr", namedAnyPtr)
+	r.GET("/local-ident", localIdent)
+	r.GET("/neg-local-ident", negLocalIdent)
+	r.GET("/const-local-ident", constLocalIdent)
+	r.GET("/neg-http-status", negHTTPStatus)
+	r.GET("/ptr-ptr-child-map", ptrPtrChildMap)
+	r.GET("/ptr-ptr-named-any", ptrPtrNamedAny)
+	r.GET("/keyed-array", keyedArray)
+	r.GET("/keyed-struct-slice", keyedStructSlice)
+	r.GET("/keyed-out-of-order", keyedOutOfOrder)
+	r.GET("/keyed-ptr-child", keyedPtrChild)
+	r.GET("/keyed-in-map", keyedInMap)
+	r.GET("/keyed-const-index", keyedConstIndex)
 	r.Run()
 }
 
@@ -193,4 +205,56 @@ func namedAny(c *gin.Context) {
 
 func namedAnyPtr(c *gin.Context) {
 	c.JSON(http.StatusOK, map[string]*Value{"data": nil})
+}
+
+func localIdent(c *gin.Context) {
+	StatusOK := 7
+	c.JSON(http.StatusOK, gin.H{"n": StatusOK, "ok": true})
+}
+
+func negLocalIdent(c *gin.Context) {
+	StatusOK := 7
+	c.JSON(http.StatusOK, gin.H{"n": -StatusOK, "ok": true})
+}
+
+func constLocalIdent(c *gin.Context) {
+	const StatusOK = 7
+	c.JSON(http.StatusOK, gin.H{"n": StatusOK, "ok": true})
+}
+
+func negHTTPStatus(c *gin.Context) {
+	c.JSON(http.StatusOK, gin.H{"n": -http.StatusOK, "ok": true})
+}
+
+func ptrPtrChildMap(c *gin.Context) {
+	c.JSON(http.StatusOK, map[string]**Child{"data": nil})
+}
+
+func ptrPtrNamedAny(c *gin.Context) {
+	c.JSON(http.StatusOK, map[string]**Value{"data": nil})
+}
+
+func keyedArray(c *gin.Context) {
+	c.JSON(http.StatusOK, [4]string{2: "c"})
+}
+
+func keyedStructSlice(c *gin.Context) {
+	c.JSON(http.StatusOK, []Child{{X: 1}, 3: {X: 4}})
+}
+
+func keyedOutOfOrder(c *gin.Context) {
+	c.JSON(http.StatusOK, []int{3: 5, 1: 2})
+}
+
+func keyedPtrChild(c *gin.Context) {
+	c.JSON(http.StatusOK, []*Child{2: nil})
+}
+
+func keyedInMap(c *gin.Context) {
+	c.JSON(http.StatusOK, gin.H{"tags": []any{2: nil}})
+}
+
+func keyedConstIndex(c *gin.Context) {
+	const i = 2
+	c.JSON(http.StatusOK, []any{i: nil})
 }
