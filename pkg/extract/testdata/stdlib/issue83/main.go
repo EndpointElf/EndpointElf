@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"net/http"
+	"time"
 )
 
 type MyH map[string]any
@@ -83,6 +84,23 @@ type OmitNamedInt struct {
 	X int          `json:"x"`
 }
 
+type OmitArr600 struct {
+	N int      `json:"n"`
+	A [600]int `json:"a,omitempty"`
+}
+
+type OmitArr1020 struct {
+	A [1020]int `json:"a,omitempty"`
+}
+
+type OmitArr1021 struct {
+	A [1021]int `json:"a,omitempty"`
+}
+
+type TimeOmit struct {
+	T time.Time `json:"t,omitempty"`
+}
+
 const big = uint64(1) << 63
 
 func main() {
@@ -151,6 +169,19 @@ func main() {
 	mux.HandleFunc("GET /empty-array-in-map", emptyArrayInMap)
 	mux.HandleFunc("GET /zero-array", zeroArray)
 	mux.HandleFunc("GET /huge-empty-array", hugeEmptyArray)
+	mux.HandleFunc("GET /zero-arr-1023", zeroArr1023)
+	mux.HandleFunc("GET /zero-arr-1024", zeroArr1024)
+	mux.HandleFunc("GET /omit-arr-1020", omitArr1020)
+	mux.HandleFunc("GET /omit-arr-1021", omitArr1021)
+	mux.HandleFunc("GET /omit-arr-600", omitArr600)
+	mux.HandleFunc("GET /list-shift", listShift)
+	mux.HandleFunc("GET /list-shift-nil", listShiftNil)
+	mux.HandleFunc("GET /list-shift-small", listShiftSmall)
+	mux.HandleFunc("GET /shared-array-budget", sharedArrayBudget)
+	mux.HandleFunc("GET /zero-time-array", zeroTimeArray)
+	mux.HandleFunc("GET /zero-time-in-map", zeroTimeInMap)
+	mux.HandleFunc("GET /zero-duration-in-map", zeroDurationInMap)
+	mux.HandleFunc("GET /zero-time-gap", zeroTimeGap)
 	http.ListenAndServe(":8080", mux)
 }
 
@@ -496,4 +527,69 @@ func zeroArray(w http.ResponseWriter, r *http.Request) {
 func hugeEmptyArray(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode([1 << 20]int{})
+}
+
+func zeroArr1023(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode([1023]int{})
+}
+
+func zeroArr1024(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode([1024]int{})
+}
+
+func omitArr1020(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode([]OmitArr1020{1: {}})
+}
+
+func omitArr1021(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode([]OmitArr1021{1: {}})
+}
+
+func omitArr600(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode([]OmitArr600{1: {N: 1}})
+}
+
+func listShift(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode([]any{[1 << 20]int{}, "tail"})
+}
+
+func listShiftNil(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode([]any{nil, "tail"})
+}
+
+func listShiftSmall(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode([]any{[4]int{}, "tail"})
+}
+
+func sharedArrayBudget(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode([][1024]int{{}, {}})
+}
+
+func zeroTimeArray(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode([2]time.Time{})
+}
+
+func zeroTimeInMap(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"t": [2]time.Time{}})
+}
+
+func zeroDurationInMap(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"d": [2]time.Duration{}})
+}
+
+func zeroTimeGap(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode([]TimeOmit{1: {}})
 }

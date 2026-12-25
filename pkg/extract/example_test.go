@@ -394,6 +394,16 @@ func TestZeroJSONExampleBudget(t *testing.T) {
 	small, ok := zeroJSONExample(types.NewArray(types.Typ[types.Int], 4), "json")
 	require.True(t, ok)
 	require.Equal(t, []any{0, 0, 0, 0}, small)
+
+	// Array container costs one node, then each int costs one: [N]int is N+1.
+	// Budget 1024 → [1023]int fits, [1024]int does not.
+	atCap, ok := zeroJSONExample(types.NewArray(types.Typ[types.Int], 1023), "json")
+	require.True(t, ok)
+	require.Len(t, atCap, 1023)
+
+	over, ok := zeroJSONExample(types.NewArray(types.Typ[types.Int], 1024), "json")
+	require.False(t, ok)
+	require.Nil(t, over)
 }
 
 func TestZeroJSONExampleContainerBudget(t *testing.T) {
@@ -412,6 +422,26 @@ func TestZeroJSONExampleContainerBudget(t *testing.T) {
 		[]any{map[string]any{}, map[string]any{}},
 		[]any{map[string]any{}, map[string]any{}},
 	}, small)
+}
+
+func TestZeroJSONExampleTimeTime(t *testing.T) {
+	t.Parallel()
+	pkg := types.NewPackage("time", "time")
+	timeNamed := types.NewNamed(types.NewTypeName(0, pkg, "Time", nil), types.NewStruct(nil, nil), nil)
+	v, ok := zeroJSONExample(timeNamed, "json")
+	require.True(t, ok)
+	require.Equal(t, "0001-01-01T00:00:00Z", v)
+
+	dur := types.NewNamed(types.NewTypeName(0, pkg, "Duration", nil), types.Typ[types.Int64], nil)
+	v, ok = zeroJSONExample(dur, "json")
+	require.True(t, ok)
+	require.Equal(t, 0, v)
+
+	field := types.NewField(0, nil, "T", timeNamed, false)
+	st := types.NewStruct([]*types.Var{field}, []string{`json:"t"`})
+	v, ok = zeroJSONExample(st, "json")
+	require.True(t, ok)
+	require.Equal(t, map[string]any{"t": "0001-01-01T00:00:00Z"}, v)
 }
 
 func TestJSONOmitemptyOmitsZero(t *testing.T) {

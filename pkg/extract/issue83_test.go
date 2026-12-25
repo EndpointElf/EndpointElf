@@ -334,7 +334,10 @@ func assertIssue83ReviewRound2(t *testing.T, spec *extract.Spec) {
 		ptrSlice := responseByStatus(got["GET /ptr-child-slice"], http.StatusOK)
 		require.NotNil(t, ptrSlice)
 		require.NotNil(t, ptrSlice.Body)
-		require.Equal(t, []any{map[string]any{"x": 1}}, ptrSlice.Body.Example)
+		// nil *Child cannot be JSON null against a non-nullable $ref. Skipping
+		// it would shift later positions, so the enclosing list is omitted
+		// (same as the keyed []*Child{2: nil} path).
+		requireAbsentExample(t, ptrSlice.Body)
 
 		child := responseByStatus(got["GET /child"], http.StatusOK)
 		require.NotNil(t, child)
@@ -677,6 +680,156 @@ func assertIssue83ReviewRound5(t *testing.T, spec *extract.Spec) {
 	})
 
 	assertOpenAPIValid(t, spec)
+}
+
+func TestExtract_GinIssue83ReviewRound6(t *testing.T) {
+	start := time.Now()
+	spec := mustExtract(t, "gin/issue83", extract.Options{Engine: "gin"})
+	require.Less(t, time.Since(start), 10*time.Second, "shared example budget must omit oversized nested arrays without expanding")
+	assertIssue83ReviewRound6(t, spec)
+}
+
+func TestExtract_StdlibIssue83ReviewRound6(t *testing.T) {
+	start := time.Now()
+	spec := mustExtract(t, "stdlib/issue83", extract.Options{Engine: "stdlib"})
+	require.Less(t, time.Since(start), 10*time.Second, "shared example budget must omit oversized nested arrays without expanding")
+	assertIssue83ReviewRound6(t, spec)
+}
+
+func assertIssue83ReviewRound6(t *testing.T, spec *extract.Spec) {
+	t.Helper()
+	got := indexRoutes(spec)
+	yaml := marshalSpecYAML(t, spec)
+
+	t.Run("array-budget", func(t *testing.T) {
+		// Finding 1: a scalar array charges one node for the container, then
+		// each element. Standalone [N]int{} costs N+1, so [1023]int{} is
+		// emitted and [1024]int{} is omitted.
+		//
+		// A gap-filled []OmitArrN{1:{}} also charges the explicit {} struct,
+		// the slice container, and the gap struct (N+4), so [1020]int is
+		// emitted and [1021]int is omitted. omitempty keeps the explicit {}
+		// valid so finishBody does not drop the example. [600]int inside a
+		// gap struct (the double-charge repro) is emitted.
+		arr1023 := responseByStatus(got["GET /zero-arr-1023"], http.StatusOK)
+		require.NotNil(t, arr1023)
+		requireZeroIntArrayExample(t, arr1023.Body, 1023)
+
+		arr1024 := responseByStatus(got["GET /zero-arr-1024"], http.StatusOK)
+		require.NotNil(t, arr1024)
+		requireAbsentExample(t, arr1024.Body)
+		requireYAMLPathOmitsEmptyArrayExample(t, yaml, "/zero-arr-1024")
+
+		omit1020 := responseByStatus(got["GET /omit-arr-1020"], http.StatusOK)
+		require.NotNil(t, omit1020)
+		requireOmitArrGapExample(t, omit1020.Body, 1020)
+
+		omit1021 := responseByStatus(got["GET /omit-arr-1021"], http.StatusOK)
+		require.NotNil(t, omit1021)
+		requireAbsentExample(t, omit1021.Body)
+		requireYAMLPathOmitsEmptyArrayExample(t, yaml, "/omit-arr-1021")
+
+		omit600 := responseByStatus(got["GET /omit-arr-600"], http.StatusOK)
+		require.NotNil(t, omit600)
+		require.NotNil(t, omit600.Body)
+		got600, ok := omit600.Body.Example.([]any)
+		require.True(t, ok)
+		require.Len(t, got600, 2)
+		gap600, ok := got600[0].(map[string]any)
+		require.True(t, ok)
+		a600, ok := gap600["a"].([]any)
+		require.True(t, ok)
+		require.Len(t, a600, 600)
+		require.Equal(t, 0, gap600["n"])
+		require.Equal(t, map[string]any{"n": 1}, got600[1])
+	})
+
+	t.Run("list-shift", func(t *testing.T) {
+		// Finding 2: an unrepresentable unkeyed element omits the enclosing
+		// list rather than skipping and shifting later positions. Explicit
+		// nil stays at its index.
+		shift := responseByStatus(got["GET /list-shift"], http.StatusOK)
+		require.NotNil(t, shift)
+		requireAbsentExample(t, shift.Body)
+		requireYAMLPathOmitsEmptyArrayExample(t, yaml, "/list-shift")
+
+		shiftNil := responseByStatus(got["GET /list-shift-nil"], http.StatusOK)
+		require.NotNil(t, shiftNil)
+		require.NotNil(t, shiftNil.Body)
+		require.Equal(t, []any{nil, "tail"}, shiftNil.Body.Example)
+
+		shiftSmall := responseByStatus(got["GET /list-shift-small"], http.StatusOK)
+		require.NotNil(t, shiftSmall)
+		require.NotNil(t, shiftSmall.Body)
+		require.Equal(t, []any{[]any{0, 0, 0, 0}, "tail"}, shiftSmall.Body.Example)
+	})
+
+	t.Run("shared-budget", func(t *testing.T) {
+		// Finding 3: nested empty array literals share one budget. Two
+		// [1024]int{} elements would be ~2048 zeros if each reset to 1024.
+		shared := responseByStatus(got["GET /shared-array-budget"], http.StatusOK)
+		require.NotNil(t, shared)
+		requireAbsentExample(t, shared.Body)
+		requireYAMLPathOmitsEmptyArrayExample(t, yaml, "/shared-array-budget")
+	})
+
+	t.Run("zero-time", func(t *testing.T) {
+		// Finding 4: zero time.Time is the RFC 3339 zero string, including
+		// when filled by zeroJSONExampleN. time.Duration stays 0.
+		zeroTime := "0001-01-01T00:00:00Z"
+		arr := responseByStatus(got["GET /zero-time-array"], http.StatusOK)
+		require.NotNil(t, arr)
+		require.NotNil(t, arr.Body)
+		require.Equal(t, []any{zeroTime, zeroTime}, arr.Body.Example)
+
+		inMap := responseByStatus(got["GET /zero-time-in-map"], http.StatusOK)
+		require.NotNil(t, inMap)
+		require.NotNil(t, inMap.Body)
+		require.Equal(t, map[string]any{"t": []any{zeroTime, zeroTime}}, inMap.Body.Example)
+
+		dur := responseByStatus(got["GET /zero-duration-in-map"], http.StatusOK)
+		require.NotNil(t, dur)
+		require.NotNil(t, dur.Body)
+		require.Equal(t, map[string]any{"d": []any{0, 0}}, dur.Body.Example)
+
+		gap := responseByStatus(got["GET /zero-time-gap"], http.StatusOK)
+		require.NotNil(t, gap)
+		require.NotNil(t, gap.Body)
+		require.Equal(t, []any{
+			map[string]any{"t": zeroTime},
+			map[string]any{},
+		}, gap.Body.Example)
+	})
+
+	assertOpenAPIValid(t, spec)
+}
+
+func requireZeroIntArrayExample(t *testing.T, body *extract.Body, n int) {
+	t.Helper()
+	require.NotNil(t, body)
+	got, ok := body.Example.([]any)
+	require.True(t, ok)
+	require.Len(t, got, n)
+	require.Equal(t, 0, got[0])
+	require.Equal(t, 0, got[n-1])
+}
+
+func requireOmitArrGapExample(t *testing.T, body *extract.Body, n int) {
+	t.Helper()
+	require.NotNil(t, body)
+	got, ok := body.Example.([]any)
+	require.True(t, ok)
+	require.Len(t, got, 2)
+	gap, ok := got[0].(map[string]any)
+	require.True(t, ok)
+	a, ok := gap["a"].([]any)
+	require.True(t, ok)
+	require.Len(t, a, n)
+	require.Equal(t, 0, a[0])
+	require.Equal(t, 0, a[n-1])
+	explicit, ok := got[1].(map[string]any)
+	require.True(t, ok)
+	require.Empty(t, explicit)
 }
 
 func requireAbsentExample(t *testing.T, body *extract.Body) {

@@ -18,40 +18,50 @@ func (p *Program) exampleFromExpr(pkg *packages.Package, expr ast.Expr) any {
 }
 
 func (p *Program) exampleFromExprTag(pkg *packages.Package, expr ast.Expr, tag string) any {
+	left := maxExampleNodes
+	return p.exampleFromExprTagN(pkg, expr, tag, &left)
+}
+
+func (p *Program) exampleFromExprTagN(pkg *packages.Package, expr ast.Expr, tag string, left *int) any {
 	if expr == nil {
 		return nil
 	}
 	if pkg != nil && pkg.TypesInfo != nil {
 		if tv, ok := pkg.TypesInfo.Types[expr]; ok && tv.Value != nil {
 			if v := typedConstantValue(tv.Value, tv.Type); v != nil {
-				return v
+				return chargeExampleNode(left, v)
 			}
 		}
 	}
 	switch e := expr.(type) {
 	case *ast.BasicLit:
-		return basicLitValue(e)
+		if v := basicLitValue(e); v != nil {
+			return chargeExampleNode(left, v)
+		}
+		return nil
 	case *ast.Ident:
 		switch e.Name {
 		case "true":
-			return true
+			return chargeExampleNode(left, true)
 		case "false":
-			return false
+			return chargeExampleNode(left, false)
 		case "nil":
-			return nil
+			return chargeExampleNode(left, nil)
 		}
 		if pkg != nil && pkg.TypesInfo != nil {
 			if obj := pkg.TypesInfo.ObjectOf(e); obj != nil {
 				if c, ok := obj.(*types.Const); ok && c.Val() != nil {
-					return typedConstantValue(c.Val(), c.Type())
+					if v := typedConstantValue(c.Val(), c.Type()); v != nil {
+						return chargeExampleNode(left, v)
+					}
 				}
 			}
 		}
 		if s, ok := p.stringValue(pkg, e); ok {
-			return s
+			return chargeExampleNode(left, s)
 		}
 		if n, ok := p.exampleIntValue(pkg, e); ok {
-			return n
+			return chargeExampleNode(left, n)
 		}
 	case *ast.SelectorExpr:
 		// Qualified constants such as http.StatusTooManyRequests. Variables
@@ -59,31 +69,51 @@ func (p *Program) exampleFromExprTag(pkg *packages.Package, expr ast.Expr, tag s
 		if pkg != nil && pkg.TypesInfo != nil {
 			if obj := pkg.TypesInfo.ObjectOf(e.Sel); obj != nil {
 				if c, ok := obj.(*types.Const); ok && c.Val() != nil {
-					return typedConstantValue(c.Val(), c.Type())
+					if v := typedConstantValue(c.Val(), c.Type()); v != nil {
+						return chargeExampleNode(left, v)
+					}
 				}
 			}
 		}
 	case *ast.UnaryExpr:
 		if e.Op == token.AND || e.Op == token.ADD {
-			return p.exampleFromExprTag(pkg, e.X, tag)
+			return p.exampleFromExprTagN(pkg, e.X, tag, left)
 		}
 		if e.Op == token.SUB {
 			if n, ok := p.exampleIntValue(pkg, e); ok {
-				return n
+				return chargeExampleNode(left, n)
 			}
-			return negateNumericExample(p.exampleFromExprTag(pkg, e.X, tag))
+			return negateNumericExample(p.exampleFromExprTagN(pkg, e.X, tag, left))
 		}
 	case *ast.ParenExpr:
-		return p.exampleFromExprTag(pkg, e.X, tag)
+		return p.exampleFromExprTagN(pkg, e.X, tag, left)
 	case *ast.CompositeLit:
-		return p.exampleFromComposite(pkg, e, tag)
+		return p.exampleFromCompositeN(pkg, e, tag, left)
 	case *ast.CallExpr:
 		// []byte("...")
 		if isByteSliceConv(e) && len(e.Args) == 1 {
-			return p.exampleFromExprTag(pkg, e.Args[0], tag)
+			return p.exampleFromExprTagN(pkg, e.Args[0], tag, left)
 		}
 	}
 	return nil
+}
+
+// chargeExampleNode spends one node from the shared example budget. A nil
+// left pointer is treated as exhausted so callers cannot bypass the cap.
+// v is returned unchanged, including 0, false, "", and JSON null.
+func chargeExampleNode(left *int, v any) any {
+	if !takeExampleNode(left) {
+		return nil
+	}
+	return v
+}
+
+func takeExampleNode(left *int) bool {
+	if left == nil || *left <= 0 {
+		return false
+	}
+	*left--
+	return true
 }
 
 // exampleIntValue evaluates integers for examples from compile-time constants
@@ -228,7 +258,7 @@ func negateNumericExample(v any) any {
 	}
 }
 
-func (p *Program) exampleFromComposite(pkg *packages.Package, lit *ast.CompositeLit, tag string) any {
+func (p *Program) exampleFromCompositeN(pkg *packages.Package, lit *ast.CompositeLit, tag string, left *int) any {
 	t := p.typeOf(pkg, lit)
 	if t == nil && lit.Type != nil {
 		t = p.typeOf(pkg, lit.Type)
@@ -237,25 +267,28 @@ func (p *Program) exampleFromComposite(pkg *packages.Package, lit *ast.Composite
 
 	switch ut := underlying(t).(type) {
 	case *types.Map:
-		return p.exampleFromMapLit(pkg, lit, tag, ut.Elem())
+		return p.exampleFromMapLitN(pkg, lit, tag, ut.Elem(), left)
 	case *types.Slice:
-		return p.exampleFromListLit(pkg, lit, tag, ut.Elem())
+		return p.exampleFromListLitN(pkg, lit, tag, ut.Elem(), left)
 	case *types.Array:
-		return p.exampleFromListLit(pkg, lit, tag, ut.Elem())
+		return p.exampleFromListLitN(pkg, lit, tag, ut.Elem(), left)
 	case *types.Struct:
-		return p.exampleFromStructLit(pkg, lit, ut, tag)
+		return p.exampleFromStructLitN(pkg, lit, ut, tag, left)
 	}
 	// Untyped composite: treat keyed elts as object, otherwise as array.
 	if len(lit.Elts) > 0 {
 		if _, ok := lit.Elts[0].(*ast.KeyValueExpr); ok {
-			return p.exampleFromMapLit(pkg, lit, tag, nil)
+			return p.exampleFromMapLitN(pkg, lit, tag, nil, left)
 		}
-		return p.exampleFromListLit(pkg, lit, tag, nil)
+		return p.exampleFromListLitN(pkg, lit, tag, nil, left)
 	}
 	return nil
 }
 
-func (p *Program) exampleFromMapLit(pkg *packages.Package, lit *ast.CompositeLit, tag string, elem types.Type) any {
+func (p *Program) exampleFromMapLitN(pkg *packages.Package, lit *ast.CompositeLit, tag string, elem types.Type, left *int) any {
+	if !takeExampleNode(left) {
+		return nil
+	}
 	out := map[string]any{}
 	for _, elt := range lit.Elts {
 		kv, ok := elt.(*ast.KeyValueExpr)
@@ -273,11 +306,14 @@ func (p *Program) exampleFromMapLit(pkg *packages.Package, lit *ast.CompositeLit
 		}
 		if isNilValue(pkg, kv.Value) {
 			if typeAcceptsJSONNull(elem) {
+				if !takeExampleNode(left) {
+					return nil
+				}
 				out[key] = nil
 			}
 			continue
 		}
-		if v := p.exampleFromExprTag(pkg, kv.Value, tag); v != nil {
+		if v := p.exampleFromExprTagN(pkg, kv.Value, tag, left); v != nil {
 			out[key] = v
 		}
 	}
@@ -290,26 +326,34 @@ func (p *Program) exampleFromMapLit(pkg *packages.Package, lit *ast.CompositeLit
 	return out
 }
 
-func (p *Program) exampleFromListLit(pkg *packages.Package, lit *ast.CompositeLit, tag string, elem types.Type) any {
+func (p *Program) exampleFromListLitN(pkg *packages.Package, lit *ast.CompositeLit, tag string, elem types.Type, left *int) any {
 	for _, elt := range lit.Elts {
 		if _, ok := elt.(*ast.KeyValueExpr); ok {
-			return p.exampleFromKeyedListLit(pkg, lit, tag, elem)
+			return p.exampleFromKeyedListLitN(pkg, lit, tag, elem, left)
 		}
 	}
 	if len(lit.Elts) == 0 {
 		// [4]int{} JSON-encodes as [0,0,0,0]; route positive-length arrays
 		// through the zero-fill path (still bounded by maxExampleNodes).
 		if n, ok := p.arrayLitLen(pkg, lit); ok && n > 0 {
-			return p.exampleFromKeyedListLit(pkg, lit, tag, elem)
+			return p.exampleFromKeyedListLitN(pkg, lit, tag, elem, left)
 		}
 		// []int{} and [0]int{} stay example: [].
+		if !takeExampleNode(left) {
+			return nil
+		}
 		return []any{}
+	}
+	if !takeExampleNode(left) {
+		return nil
 	}
 	var out []any
 	for _, elt := range lit.Elts {
-		v, ok := p.listElemExample(pkg, elt, tag, elem)
+		v, ok := p.listElemExampleN(pkg, elt, tag, elem, left)
 		if !ok {
-			continue
+			// An unrepresentable element would shift later positions if
+			// skipped. Drop the enclosing list, matching the keyed path.
+			return nil
 		}
 		out = append(out, v)
 	}
@@ -322,14 +366,21 @@ func (p *Program) exampleFromListLit(pkg *packages.Package, lit *ast.CompositeLi
 // maxExampleNodes bounds JSON example size. Sparse literals such as
 // []int{1<<30: 1} and zero-filling [1<<20]int or [100][100][100]int must not
 // allocate gigabytes; examples that would exceed this node count are omitted.
+//
+// One budget is shared across a top-level example and every nested literal.
+// Each JSON node costs 1: scalars, null, empty lists/maps, struct/map/array
+// containers, and each array/list element. A standalone [N]int{} therefore
+// costs N+1. Nested empty arrays such as [][1024]int{{}, {}} share the same
+// 1024-node budget rather than resetting per literal.
 const maxExampleNodes = 1024
 
-// exampleFromKeyedListLit preserves explicit indexes and implicit zeros, matching
+// exampleFromKeyedListLitN preserves explicit indexes and implicit zeros, matching
 // Go composite-literal index rules. If a key is not a constant int, a slot cannot
 // be represented without emitting invalid JSON null, or the length exceeds
 // maxExampleNodes, the example is omitted (untyped nil, not a typed-nil slice
-// that would serialize as example: []).
-func (p *Program) exampleFromKeyedListLit(pkg *packages.Package, lit *ast.CompositeLit, tag string, elem types.Type) any {
+// that would serialize as example: []). Explicit and zero-filled elements share
+// left; the array/slice container itself costs one node.
+func (p *Program) exampleFromKeyedListLitN(pkg *packages.Package, lit *ast.CompositeLit, tag string, elem types.Type, left *int) any {
 	next := 0
 	maxIdx := -1
 	vals := map[int]any{}
@@ -344,7 +395,7 @@ func (p *Program) exampleFromKeyedListLit(pkg *packages.Package, lit *ast.Compos
 			idx = n
 			val = kv.Value
 		}
-		v, ok := p.listElemExample(pkg, val, tag, elem)
+		v, ok := p.listElemExampleN(pkg, val, tag, elem, left)
 		if !ok {
 			return nil
 		}
@@ -367,14 +418,16 @@ func (p *Program) exampleFromKeyedListLit(pkg *packages.Package, lit *ast.Compos
 	if length <= 0 {
 		return nil
 	}
-	left := maxExampleNodes
+	if !takeExampleNode(left) {
+		return nil
+	}
 	out := make([]any, length)
 	for i := 0; i < length; i++ {
 		if v, ok := vals[i]; ok {
 			out[i] = v
 			continue
 		}
-		z, ok := zeroJSONExampleN(elem, tag, &left)
+		z, ok := zeroJSONExampleN(elem, tag, left)
 		if !ok {
 			return nil
 		}
@@ -383,14 +436,17 @@ func (p *Program) exampleFromKeyedListLit(pkg *packages.Package, lit *ast.Compos
 	return out
 }
 
-func (p *Program) listElemExample(pkg *packages.Package, val ast.Expr, tag string, elem types.Type) (any, bool) {
+func (p *Program) listElemExampleN(pkg *packages.Package, val ast.Expr, tag string, elem types.Type, left *int) (any, bool) {
 	if isNilValue(pkg, val) {
 		if typeAcceptsJSONNull(elem) || elem == nil {
+			if !takeExampleNode(left) {
+				return nil, false
+			}
 			return nil, true
 		}
 		return nil, false
 	}
-	v := p.exampleFromExprTag(pkg, val, tag)
+	v := p.exampleFromExprTagN(pkg, val, tag, left)
 	if v == nil {
 		return nil, false
 	}
@@ -454,6 +510,13 @@ func zeroJSONExampleN(t types.Type, tag string, left *int) (any, bool) {
 	}
 	t = types.Unalias(t)
 	if named, ok := t.(*types.Named); ok {
+		// time.Time JSON-encodes as RFC 3339, not as its unexported struct.
+		// Check the named type before unwrapping. time.Duration is int64 and
+		// already yields 0 via the basic-integer path.
+		if isNamedTimeTime(named) {
+			*left--
+			return zeroTimeJSON, true
+		}
 		t = named.Underlying()
 	}
 	t = types.Unalias(t)
@@ -499,11 +562,15 @@ func zeroJSONExampleN(t types.Type, tag string, left *int) (any, bool) {
 		return nil, false
 	case *types.Array:
 		n := ut.Len()
+		// n > *left rejects allocation before make. The container then costs
+		// one node (*left--); each element charges itself. [N]int is N+1, not
+		// 2N. Nested [16][16][16][16]struct{} still exhausts the budget:
+		// [16]Empty=17, [16]^2=273, [16]^3=4369 > 1024.
 		if n < 0 || n > math.MaxInt || n > int64(*left) {
 			*left = 0
 			return nil, false
 		}
-		*left -= int(n)
+		*left--
 		out := make([]any, int(n))
 		for i := range out {
 			z, ok := zeroJSONExampleN(ut.Elem(), tag, left)
@@ -520,6 +587,17 @@ func zeroJSONExampleN(t types.Type, tag string, left *int) (any, bool) {
 	default:
 		return nil, false
 	}
+}
+
+// zeroTimeJSON is encoding/json's encoding of time.Time{}.
+const zeroTimeJSON = "0001-01-01T00:00:00Z"
+
+func isNamedTimeTime(named *types.Named) bool {
+	if named == nil || named.Obj() == nil || named.Obj().Name() != "Time" {
+		return false
+	}
+	pkg := named.Obj().Pkg()
+	return pkg != nil && pkg.Path() == "time"
 }
 
 func zeroStructExampleN(st *types.Struct, tag string, left *int) (any, bool) {
@@ -577,7 +655,10 @@ func jsonOmitemptyOmitsZero(t types.Type) bool {
 	}
 }
 
-func (p *Program) exampleFromStructLit(pkg *packages.Package, lit *ast.CompositeLit, st *types.Struct, tag string) any {
+func (p *Program) exampleFromStructLitN(pkg *packages.Package, lit *ast.CompositeLit, st *types.Struct, tag string, left *int) any {
+	if !takeExampleNode(left) {
+		return nil
+	}
 	out := map[string]any{}
 	exported := exportedFields(st)
 	positional := 0
@@ -610,11 +691,14 @@ func (p *Program) exampleFromStructLit(pkg *packages.Package, lit *ast.Composite
 				continue
 			}
 			if typeAcceptsJSONNull(field.Type()) {
+				if !takeExampleNode(left) {
+					return nil
+				}
 				out[name] = nil
 			}
 			continue
 		}
-		if v := p.exampleFromExprTag(pkg, val, tag); v != nil {
+		if v := p.exampleFromExprTagN(pkg, val, tag, left); v != nil {
 			out[name] = v
 		}
 	}

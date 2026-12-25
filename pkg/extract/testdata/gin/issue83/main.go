@@ -2,6 +2,7 @@ package main
 
 import (
 	"net/http"
+	"time"
 
 	"github.com/gin-gonic/gin"
 )
@@ -77,6 +78,23 @@ type OmitNamedInt struct {
 	X int          `json:"x"`
 }
 
+type OmitArr600 struct {
+	N int      `json:"n"`
+	A [600]int `json:"a,omitempty"`
+}
+
+type OmitArr1020 struct {
+	A [1020]int `json:"a,omitempty"`
+}
+
+type OmitArr1021 struct {
+	A [1021]int `json:"a,omitempty"`
+}
+
+type TimeOmit struct {
+	T time.Time `json:"t,omitempty"`
+}
+
 func main() {
 	r := gin.New()
 	r.GET("/albums", limited)
@@ -138,6 +156,19 @@ func main() {
 	r.GET("/empty-array-in-map", emptyArrayInMap)
 	r.GET("/zero-array", zeroArray)
 	r.GET("/huge-empty-array", hugeEmptyArray)
+	r.GET("/zero-arr-1023", zeroArr1023)
+	r.GET("/zero-arr-1024", zeroArr1024)
+	r.GET("/omit-arr-1020", omitArr1020)
+	r.GET("/omit-arr-1021", omitArr1021)
+	r.GET("/omit-arr-600", omitArr600)
+	r.GET("/list-shift", listShift)
+	r.GET("/list-shift-nil", listShiftNil)
+	r.GET("/list-shift-small", listShiftSmall)
+	r.GET("/shared-array-budget", sharedArrayBudget)
+	r.GET("/zero-time-array", zeroTimeArray)
+	r.GET("/zero-time-in-map", zeroTimeInMap)
+	r.GET("/zero-duration-in-map", zeroDurationInMap)
+	r.GET("/zero-time-gap", zeroTimeGap)
 	r.Run()
 }
 
@@ -405,4 +436,56 @@ func zeroArray(c *gin.Context) {
 
 func hugeEmptyArray(c *gin.Context) {
 	c.JSON(http.StatusOK, [1 << 20]int{})
+}
+
+func zeroArr1023(c *gin.Context) {
+	c.JSON(http.StatusOK, [1023]int{})
+}
+
+func zeroArr1024(c *gin.Context) {
+	c.JSON(http.StatusOK, [1024]int{})
+}
+
+func omitArr1020(c *gin.Context) {
+	c.JSON(http.StatusOK, []OmitArr1020{1: {}})
+}
+
+func omitArr1021(c *gin.Context) {
+	c.JSON(http.StatusOK, []OmitArr1021{1: {}})
+}
+
+func omitArr600(c *gin.Context) {
+	c.JSON(http.StatusOK, []OmitArr600{1: {N: 1}})
+}
+
+func listShift(c *gin.Context) {
+	c.JSON(http.StatusOK, []any{[1 << 20]int{}, "tail"})
+}
+
+func listShiftNil(c *gin.Context) {
+	c.JSON(http.StatusOK, []any{nil, "tail"})
+}
+
+func listShiftSmall(c *gin.Context) {
+	c.JSON(http.StatusOK, []any{[4]int{}, "tail"})
+}
+
+func sharedArrayBudget(c *gin.Context) {
+	c.JSON(http.StatusOK, [][1024]int{{}, {}})
+}
+
+func zeroTimeArray(c *gin.Context) {
+	c.JSON(http.StatusOK, [2]time.Time{})
+}
+
+func zeroTimeInMap(c *gin.Context) {
+	c.JSON(http.StatusOK, gin.H{"t": [2]time.Time{}})
+}
+
+func zeroDurationInMap(c *gin.Context) {
+	c.JSON(http.StatusOK, gin.H{"d": [2]time.Duration{}})
+}
+
+func zeroTimeGap(c *gin.Context) {
+	c.JSON(http.StatusOK, []TimeOmit{1: {}})
 }
