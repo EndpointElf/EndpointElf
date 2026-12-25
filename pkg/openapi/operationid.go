@@ -468,6 +468,113 @@ func lookupPathItemByRef(doc *openapi3.T, ref string, originalItems map[string]*
 	return nil, "", false
 }
 
+// lookupPathItemRef resolves one PathItem $ref hop for ownership and
+// alias rebind: #/paths/{key} (pathRemaps rewrite dropped keys),
+// #/webhooks/{name}, #/components/callbacks/{name}/{expr}, or a nested
+// operation-callback PathItem under paths or webhooks.
+// #/components/pathItems is unresolvable (kin-openapi has no
+// Components.PathItems).
+func lookupPathItemRef(doc *openapi3.T, ref string, pathRemaps map[string]string) *openapi3.PathItem {
+	if doc == nil || !sameDocumentRef(ref) {
+		return nil
+	}
+	tokens, ok := jsonPointerTokens(ref)
+	if !ok || len(tokens) == 0 {
+		return nil
+	}
+	switch tokens[0] {
+	case "paths":
+		if doc.Paths == nil || len(tokens) < 2 {
+			return nil
+		}
+		key := tokens[1]
+		if neu, mapped := pathRemaps[key]; mapped {
+			key = neu
+		}
+		item := doc.Paths.Value(key)
+		if len(tokens) == 2 {
+			return item
+		}
+		return pathItemAtOperationCallback(item, tokens[2:])
+	case "webhooks":
+		if len(tokens) < 2 {
+			return nil
+		}
+		item := doc.Webhooks[tokens[1]]
+		if len(tokens) == 2 {
+			return item
+		}
+		return pathItemAtOperationCallback(item, tokens[2:])
+	case "components":
+		return pathItemAtComponents(doc.Components, tokens[1:])
+	default:
+		return nil
+	}
+}
+
+func pathItemAtComponents(comps *openapi3.Components, tokens []string) *openapi3.PathItem {
+	if comps == nil || len(tokens) < 2 {
+		return nil
+	}
+	switch tokens[0] {
+	case "pathItems":
+		return nil
+	case "callbacks":
+		if len(tokens) < 3 {
+			return nil
+		}
+		ref := comps.Callbacks[tokens[1]]
+		if ref == nil || ref.Value == nil {
+			return nil
+		}
+		return ref.Value.Value(tokens[2])
+	default:
+		return nil
+	}
+}
+
+func pathItemAtOperationCallback(item *openapi3.PathItem, tokens []string) *openapi3.PathItem {
+	if item == nil || len(tokens) < 4 || tokens[1] != "callbacks" {
+		return nil
+	}
+	op := pathItemOperationJSON(item, tokens[0])
+	if op == nil {
+		return nil
+	}
+	ref := op.Callbacks[tokens[2]]
+	if ref == nil || ref.Value == nil {
+		return nil
+	}
+	return ref.Value.Value(tokens[3])
+}
+
+// followLocalPathItemRefChain walks PathItem $refs until an inline
+// PathItem, a cycle, an external hop, or an unresolvable pointer.
+// pathRemaps apply at each #/paths hop.
+func followLocalPathItemRefChain(doc *openapi3.T, ref string, pathRemaps map[string]string) *openapi3.PathItem {
+	if doc == nil || ref == "" {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	cur := ref
+	var item *openapi3.PathItem
+	for cur != "" {
+		if !sameDocumentRef(cur) {
+			return nil
+		}
+		if _, loop := seen[cur]; loop {
+			return nil
+		}
+		seen[cur] = struct{}{}
+		item = lookupPathItemRef(doc, cur, pathRemaps)
+		if item == nil {
+			return nil
+		}
+		cur = item.Ref
+	}
+	return item
+}
+
 // pathItemResolvedForOperations returns item if it has operations, otherwise
 // the last path item in item's $ref chain that does. Used so uniqueness
 // sees aliases that kin-openapi left unresolved (Get == nil).
@@ -987,9 +1094,12 @@ func collectLiveOperationIDs(doc *openapi3.T) map[string]struct{} {
 // finishes, so a callback alias that points back at the object under
 // rewrite observes the final link ids. External $ref sites (Ref non-empty
 // and not starting with #) are left untouched so in-memory Values agree
-// with the serialized reference. A PathItem whose Ref is external is
-// skipped entirely, including resolved operations; local #/paths and
-// #/webhooks aliases still follow the rewrite. Local $refs — both
+// with the serialized reference. A PathItem whose $ref chain is
+// externally owned — a non-same-document hop, a cycle, or an
+// unresolvable local pointer, including aliases that reach an external
+// PathItem through #/paths, #/webhooks, or components.callbacks — is
+// skipped entirely, including resolved operations. Local aliases of
+// local PathItems still follow the rewrite. Local $refs — both
 // #/components/{section}/... names and same-document pointers that
 // resolve to an inline link, response, or callback — are rewritten
 // through Value so a ref site exposes the same final object as the
@@ -1077,7 +1187,7 @@ func (w *linkIDRewriter) pathItem(item *openapi3.PathItem) (*openapi3.PathItem, 
 	if next, ok := w.seenItem[item]; ok {
 		return next, next != item
 	}
-	if item.Ref != "" && !sameDocumentRef(item.Ref) {
+	if externallyOwnedComponentRef(w.doc, item.Ref, "pathItems", w.pathRemaps) {
 		return item, false
 	}
 	placeholder := copyPathItemKeepingRef(item)
@@ -1354,8 +1464,11 @@ func (w *linkIDRewriter) link(l *openapi3.Link) (*openapi3.Link, bool) {
 // pathRemaps, when set, rewrites dropped path keys at every hop so a
 // pointer through #/paths/~1u~1{uid}/... still resolves after that key
 // has been canonicalized to /u/{id}. URI fragments are percent-decoded
-// before component lookup (RFC 6901 §6). Walking through a response or
-// callback follows that object's full $ref chain, not only the first hop.
+// before component lookup (RFC 6901 §6). Walking through a response,
+// callback, or PathItem follows that object's full $ref chain, not only
+// the first hop. PathItem chains walk #/paths, #/webhooks, and
+// components.callbacks (components.pathItems is unresolvable in
+// kin-openapi).
 func externallyOwnedComponentRef(doc *openapi3.T, ref, section string, pathRemaps map[string]string) bool {
 	if ref == "" {
 		return false
@@ -1366,7 +1479,7 @@ func externallyOwnedComponentRef(doc *openapi3.T, ref, section string, pathRemap
 	o := &refOwnership{
 		doc:        doc,
 		pathRemaps: pathRemaps,
-		seen:       make(map[string]struct{}),
+		active:     make(map[string]struct{}),
 	}
 	return o.externallyOwned(ref, section)
 }
@@ -1374,21 +1487,33 @@ func externallyOwnedComponentRef(doc *openapi3.T, ref, section string, pathRemap
 type refOwnership struct {
 	doc        *openapi3.T
 	pathRemaps map[string]string
-	seen       map[string]struct{}
-	walkResp   map[*openapi3.ResponseRef]struct{}
-	walkCB     map[*openapi3.CallbackRef]struct{}
+	// active is the $ref chain currently under inspection. Nested
+	// ownership checks share it so a real cycle is rejected, then pop
+	// their own hops on return so a completed nested check is not
+	// mistaken for a later cycle. Results are not memoized: a hop can
+	// be local in one section or path and cyclic in another.
+	active   map[string]struct{}
+	walkResp map[*openapi3.ResponseRef]struct{}
+	walkCB   map[*openapi3.CallbackRef]struct{}
 }
 
 func (o *refOwnership) externallyOwned(ref, section string) bool {
 	cur := ref
+	var added []string
+	defer func() {
+		for _, r := range added {
+			delete(o.active, r)
+		}
+	}()
 	for cur != "" {
 		if !sameDocumentRef(cur) {
 			return true
 		}
-		if _, loop := o.seen[cur]; loop {
+		if _, loop := o.active[cur]; loop {
 			return true
 		}
-		o.seen[cur] = struct{}{}
+		o.active[cur] = struct{}{}
+		added = append(added, cur)
 		next, ok := o.nextComponentRef(cur, section)
 		if !ok {
 			return true
@@ -1476,10 +1601,16 @@ func (o *refOwnership) walkComponentsPointerRef(comps *openapi3.Components, toke
 }
 
 func (o *refOwnership) walkPathItemComponentRef(item *openapi3.PathItem, tokens []string, section string) (string, bool) {
-	if item == nil || len(tokens) == 0 {
+	if item == nil {
 		return "", false
 	}
-	if item.Ref != "" && !sameDocumentRef(item.Ref) {
+	if len(tokens) == 0 {
+		if section != "pathItems" {
+			return "", false
+		}
+		return item.Ref, true
+	}
+	if item.Ref != "" && o.externallyOwned(item.Ref, "pathItems") {
 		return "", false
 	}
 	op := pathItemOperationJSON(item, tokens[0])
