@@ -250,6 +250,117 @@ func TestExtract_StdlibIssue83ReviewRound1(t *testing.T) {
 	assertOpenAPIValid(t, spec)
 }
 
+func TestExtract_GinIssue83ReviewRound2(t *testing.T) {
+	spec := mustExtract(t, "gin/issue83", extract.Options{Engine: "gin"})
+	assertIssue83ReviewRound2(t, spec)
+}
+
+func TestExtract_StdlibIssue83ReviewRound2(t *testing.T) {
+	spec := mustExtract(t, "stdlib/issue83", extract.Options{Engine: "stdlib"})
+	assertIssue83ReviewRound2(t, spec)
+}
+
+func assertIssue83ReviewRound2(t *testing.T, spec *extract.Spec) {
+	t.Helper()
+	got := indexRoutes(spec)
+
+	t.Run("neg-local-status", func(t *testing.T) {
+		// Finding 1: -http.StatusOK must not use the spelling-only status fallback
+		// when http is a local struct with StatusOK = 7.
+		negLocal := responseByStatus(got["GET /neg-local-status"], http.StatusOK)
+		require.NotNil(t, negLocal)
+		require.NotNil(t, negLocal.Body)
+		require.Equal(t, map[string]any{"ok": true}, negLocal.Body.Example)
+	})
+
+	t.Run("shadow-nil", func(t *testing.T) {
+		// Finding 2: const nil = "value" is a string, not JSON null.
+		shadow := responseByStatus(got["GET /shadow-nil"], http.StatusOK)
+		require.NotNil(t, shadow)
+		require.NotNil(t, shadow.Body)
+		require.Equal(t, map[string]any{"data": "value", "name": "x"}, shadow.Body.Example)
+
+		shadowStruct := responseByStatus(got["GET /shadow-nil-struct"], http.StatusOK)
+		require.NotNil(t, shadowStruct)
+		require.NotNil(t, shadowStruct.Body)
+		require.Equal(t, map[string]any{"data": "value", "name": "x"}, shadowStruct.Body.Example)
+	})
+
+	t.Run("null-list", func(t *testing.T) {
+		// Finding 3: keep literal nil list elements at their positions.
+		nullList := responseByStatus(got["GET /null-list"], http.StatusOK)
+		require.NotNil(t, nullList)
+		require.NotNil(t, nullList.Body)
+		require.Equal(t, map[string]any{"tags": []any{1, nil, "a"}}, nullList.Body.Example)
+
+		keyed := responseByStatus(got["GET /null-list-keyed"], http.StatusOK)
+		require.NotNil(t, keyed)
+		require.NotNil(t, keyed.Body)
+		require.Equal(t, []any{nil}, keyed.Body.Example)
+	})
+
+	t.Run("omitempty", func(t *testing.T) {
+		// Finding 4: omitempty / omitzero omit nil pointer fields.
+		omit := responseByStatus(got["GET /null-omit"], http.StatusOK)
+		require.NotNil(t, omit)
+		require.NotNil(t, omit.Body)
+		require.Equal(t, map[string]any{"name": "x"}, omit.Body.Example)
+
+		omitzero := responseByStatus(got["GET /null-omitzero"], http.StatusOK)
+		require.NotNil(t, omitzero)
+		require.NotNil(t, omitzero.Body)
+		require.Equal(t, map[string]any{"name": "x"}, omitzero.Body.Example)
+	})
+
+	t.Run("ptr-child", func(t *testing.T) {
+		// Finding 5: omit null when the emitted schema is a non-nullable $ref.
+		ptrMap := responseByStatus(got["GET /ptr-child-map"], http.StatusOK)
+		require.NotNil(t, ptrMap)
+		require.NotNil(t, ptrMap.Body)
+		require.Nil(t, ptrMap.Body.Example)
+
+		ptrMixed := responseByStatus(got["GET /ptr-child-map-mixed"], http.StatusOK)
+		require.NotNil(t, ptrMixed)
+		require.NotNil(t, ptrMixed.Body)
+		require.Equal(t, map[string]any{"ok": map[string]any{"x": 1}}, ptrMixed.Body.Example)
+
+		ptrField := responseByStatus(got["GET /ptr-child-field"], http.StatusOK)
+		require.NotNil(t, ptrField)
+		require.NotNil(t, ptrField.Body)
+		require.Nil(t, ptrField.Body.Example, "nil *Child cannot be emitted as null against a non-nullable $ref; remaining fields miss required child")
+
+		ptrSlice := responseByStatus(got["GET /ptr-child-slice"], http.StatusOK)
+		require.NotNil(t, ptrSlice)
+		require.NotNil(t, ptrSlice.Body)
+		require.Equal(t, []any{map[string]any{"x": 1}}, ptrSlice.Body.Example)
+
+		child := responseByStatus(got["GET /child"], http.StatusOK)
+		require.NotNil(t, child)
+		require.NotNil(t, child.Body)
+		require.Equal(t, "Child", child.Body.Schema.Ref)
+		require.Equal(t, map[string]any{"x": 1}, child.Body.Example)
+		require.NotNil(t, spec.Schemas["Child"])
+		require.False(t, spec.Schemas["Child"].Nullable, "non-pointer Child must stay non-nullable")
+	})
+
+	t.Run("named-any", func(t *testing.T) {
+		// Finding 6: null against a $ref to a nullable component must keep the example.
+		namedAny := responseByStatus(got["GET /named-any"], http.StatusOK)
+		require.NotNil(t, namedAny)
+		require.NotNil(t, namedAny.Body)
+		require.Equal(t, map[string]any{"data": nil, "name": "x"}, namedAny.Body.Example)
+		require.NotNil(t, spec.Schemas["Value"])
+		require.True(t, spec.Schemas["Value"].Nullable)
+
+		namedPtr := responseByStatus(got["GET /named-any-ptr"], http.StatusOK)
+		require.NotNil(t, namedPtr)
+		require.NotNil(t, namedPtr.Body)
+		require.Equal(t, map[string]any{"data": nil}, namedPtr.Body.Example)
+	})
+
+	assertOpenAPIValid(t, spec)
+}
+
 func requireUnconstrainedMapSchema(t *testing.T, s *extract.Schema) {
 	t.Helper()
 	require.NotNil(t, s)

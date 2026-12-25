@@ -21,6 +21,27 @@ type NullBox struct {
 	Name string  `json:"name"`
 }
 
+type NullOmit struct {
+	Data *string `json:"data,omitempty"`
+	Name string  `json:"name"`
+}
+
+type NullOmitZero struct {
+	Data *string `json:"data,omitzero"`
+	Name string  `json:"name"`
+}
+
+type Child struct {
+	X int `json:"x"`
+}
+
+type PtrChildBox struct {
+	Child *Child `json:"child"`
+	Name  string `json:"name"`
+}
+
+type Value interface{}
+
 const big = uint64(1) << 63
 
 func main() {
@@ -42,6 +63,20 @@ func main() {
 	mux.HandleFunc("GET /float32-map", float32Map)
 	mux.HandleFunc("GET /neg-uint8", negUint8)
 	mux.HandleFunc("GET /neg-int8", negInt8)
+	mux.HandleFunc("GET /neg-local-status", negLocalStatus)
+	mux.HandleFunc("GET /shadow-nil", shadowNil)
+	mux.HandleFunc("GET /shadow-nil-struct", shadowNilStruct)
+	mux.HandleFunc("GET /null-list", nullList)
+	mux.HandleFunc("GET /null-list-keyed", nullListKeyed)
+	mux.HandleFunc("GET /null-omit", nullOmit)
+	mux.HandleFunc("GET /null-omitzero", nullOmitZero)
+	mux.HandleFunc("GET /ptr-child-map", ptrChildMap)
+	mux.HandleFunc("GET /ptr-child-map-mixed", ptrChildMapMixed)
+	mux.HandleFunc("GET /ptr-child-field", ptrChildField)
+	mux.HandleFunc("GET /ptr-child-slice", ptrChildSlice)
+	mux.HandleFunc("GET /child", childValue)
+	mux.HandleFunc("GET /named-any", namedAny)
+	mux.HandleFunc("GET /named-any-ptr", namedAnyPtr)
 	http.ListenAndServe(":8080", mux)
 }
 
@@ -140,4 +175,80 @@ func negInt8(w http.ResponseWriter, r *http.Request) {
 func replyInt8(w http.ResponseWriter, n int8) {
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]any{"n": -n})
+}
+
+func negLocalStatus(w http.ResponseWriter, r *http.Request) {
+	http := struct{ StatusOK int }{StatusOK: 7}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"n": -http.StatusOK, "ok": true})
+}
+
+func shadowNil(w http.ResponseWriter, r *http.Request) {
+	const nil = "value"
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"data": nil, "name": "x"})
+}
+
+func shadowNilStruct(w http.ResponseWriter, r *http.Request) {
+	const nil = "value"
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(struct {
+		Data any    `json:"data"`
+		Name string `json:"name"`
+	}{Data: nil, Name: "x"})
+}
+
+func nullList(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"tags": []any{1, nil, "a"}})
+}
+
+func nullListKeyed(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode([]any{2: nil})
+}
+
+func nullOmit(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(NullOmit{Data: nil, Name: "x"})
+}
+
+func nullOmitZero(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(NullOmitZero{Data: nil, Name: "x"})
+}
+
+func ptrChildMap(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]*Child{"data": nil})
+}
+
+func ptrChildMapMixed(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]*Child{"data": nil, "ok": {X: 1}})
+}
+
+func ptrChildField(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(PtrChildBox{Child: nil, Name: "x"})
+}
+
+func ptrChildSlice(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode([]*Child{nil, {X: 1}})
+}
+
+func childValue(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(Child{X: 1})
+}
+
+func namedAny(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]Value{"data": nil, "name": "x"})
+}
+
+func namedAnyPtr(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]*Value{"data": nil})
 }

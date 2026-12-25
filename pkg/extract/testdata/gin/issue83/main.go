@@ -15,6 +15,27 @@ type NullBox struct {
 	Name string  `json:"name"`
 }
 
+type NullOmit struct {
+	Data *string `json:"data,omitempty"`
+	Name string  `json:"name"`
+}
+
+type NullOmitZero struct {
+	Data *string `json:"data,omitzero"`
+	Name string  `json:"name"`
+}
+
+type Child struct {
+	X int `json:"x"`
+}
+
+type PtrChildBox struct {
+	Child *Child `json:"child"`
+	Name  string `json:"name"`
+}
+
+type Value interface{}
+
 func main() {
 	r := gin.New()
 	r.GET("/albums", limited)
@@ -29,6 +50,20 @@ func main() {
 	r.GET("/neg-uint8", negUint8)
 	r.GET("/neg-int8", negInt8)
 	r.GET("/neg-float", negFloat)
+	r.GET("/neg-local-status", negLocalStatus)
+	r.GET("/shadow-nil", shadowNil)
+	r.GET("/shadow-nil-struct", shadowNilStruct)
+	r.GET("/null-list", nullList)
+	r.GET("/null-list-keyed", nullListKeyed)
+	r.GET("/null-omit", nullOmit)
+	r.GET("/null-omitzero", nullOmitZero)
+	r.GET("/ptr-child-map", ptrChildMap)
+	r.GET("/ptr-child-map-mixed", ptrChildMapMixed)
+	r.GET("/ptr-child-field", ptrChildField)
+	r.GET("/ptr-child-slice", ptrChildSlice)
+	r.GET("/child", childValue)
+	r.GET("/named-any", namedAny)
+	r.GET("/named-any-ptr", namedAnyPtr)
 	r.Run()
 }
 
@@ -96,4 +131,66 @@ func replyInt8(c *gin.Context, n int8) {
 
 func negFloat(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"half": -1.5, "n": -3})
+}
+
+func negLocalStatus(c *gin.Context) {
+	http := struct{ StatusOK int }{StatusOK: 7}
+	c.JSON(200, gin.H{"n": -http.StatusOK, "ok": true})
+}
+
+func shadowNil(c *gin.Context) {
+	const nil = "value"
+	c.JSON(http.StatusOK, gin.H{"data": nil, "name": "x"})
+}
+
+func shadowNilStruct(c *gin.Context) {
+	const nil = "value"
+	c.JSON(http.StatusOK, struct {
+		Data any    `json:"data"`
+		Name string `json:"name"`
+	}{Data: nil, Name: "x"})
+}
+
+func nullList(c *gin.Context) {
+	c.JSON(http.StatusOK, gin.H{"tags": []any{1, nil, "a"}})
+}
+
+func nullListKeyed(c *gin.Context) {
+	c.JSON(http.StatusOK, []any{2: nil})
+}
+
+func nullOmit(c *gin.Context) {
+	c.JSON(http.StatusOK, NullOmit{Data: nil, Name: "x"})
+}
+
+func nullOmitZero(c *gin.Context) {
+	c.JSON(http.StatusOK, NullOmitZero{Data: nil, Name: "x"})
+}
+
+func ptrChildMap(c *gin.Context) {
+	c.JSON(http.StatusOK, map[string]*Child{"data": nil})
+}
+
+func ptrChildMapMixed(c *gin.Context) {
+	c.JSON(http.StatusOK, map[string]*Child{"data": nil, "ok": {X: 1}})
+}
+
+func ptrChildField(c *gin.Context) {
+	c.JSON(http.StatusOK, PtrChildBox{Child: nil, Name: "x"})
+}
+
+func ptrChildSlice(c *gin.Context) {
+	c.JSON(http.StatusOK, []*Child{nil, {X: 1}})
+}
+
+func childValue(c *gin.Context) {
+	c.JSON(http.StatusOK, Child{X: 1})
+}
+
+func namedAny(c *gin.Context) {
+	c.JSON(http.StatusOK, map[string]Value{"data": nil, "name": "x"})
+}
+
+func namedAnyPtr(c *gin.Context) {
+	c.JSON(http.StatusOK, map[string]*Value{"data": nil})
 }

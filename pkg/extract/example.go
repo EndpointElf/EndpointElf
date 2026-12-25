@@ -68,8 +68,14 @@ func (p *Program) exampleFromExprTag(pkg *packages.Package, expr ast.Expr, tag s
 			return p.exampleFromExprTag(pkg, e.X, tag)
 		}
 		if e.Op == token.SUB {
-			if n, ok := p.intValue(pkg, e); ok {
-				return n
+			// Width-aware unsigned negation (-n for a uint8 param -> 255)
+			// only needs the identifier fast path. Selectors such as
+			// -http.StatusOK, where http is a local struct, must not hit
+			// intValue's spelling-only status fallback.
+			if _, ok := unparen(e.X).(*ast.Ident); ok {
+				if n, ok := p.intValue(pkg, e); ok {
+					return n
+				}
 			}
 			return negateNumericExample(p.exampleFromExprTag(pkg, e.X, tag))
 		}
@@ -117,8 +123,10 @@ func (p *Program) exampleFromComposite(pkg *packages.Package, lit *ast.Composite
 	switch ut := underlying(t).(type) {
 	case *types.Map:
 		return p.exampleFromMapLit(pkg, lit, tag, ut.Elem())
-	case *types.Slice, *types.Array:
-		return p.exampleFromListLit(pkg, lit, tag)
+	case *types.Slice:
+		return p.exampleFromListLit(pkg, lit, tag, ut.Elem())
+	case *types.Array:
+		return p.exampleFromListLit(pkg, lit, tag, ut.Elem())
 	case *types.Struct:
 		return p.exampleFromStructLit(pkg, lit, ut, tag)
 	}
@@ -127,7 +135,7 @@ func (p *Program) exampleFromComposite(pkg *packages.Package, lit *ast.Composite
 		if _, ok := lit.Elts[0].(*ast.KeyValueExpr); ok {
 			return p.exampleFromMapLit(pkg, lit, tag, nil)
 		}
-		return p.exampleFromListLit(pkg, lit, tag)
+		return p.exampleFromListLit(pkg, lit, tag, nil)
 	}
 	return nil
 }
@@ -148,7 +156,7 @@ func (p *Program) exampleFromMapLit(pkg *packages.Package, lit *ast.CompositeLit
 		if key == "" {
 			continue
 		}
-		if isNilIdent(kv.Value) {
+		if isNilValue(pkg, kv.Value) {
 			if typeAcceptsJSONNull(elem) {
 				out[key] = nil
 			}
@@ -164,11 +172,17 @@ func (p *Program) exampleFromMapLit(pkg *packages.Package, lit *ast.CompositeLit
 	return out
 }
 
-func (p *Program) exampleFromListLit(pkg *packages.Package, lit *ast.CompositeLit, tag string) []any {
+func (p *Program) exampleFromListLit(pkg *packages.Package, lit *ast.CompositeLit, tag string, elem types.Type) []any {
 	var out []any
 	for _, elt := range lit.Elts {
 		if kv, ok := elt.(*ast.KeyValueExpr); ok {
 			elt = kv.Value
+		}
+		if isNilValue(pkg, elt) {
+			if typeAcceptsJSONNull(elem) {
+				out = append(out, nil)
+			}
+			continue
 		}
 		if v := p.exampleFromExprTag(pkg, elt, tag); v != nil {
 			out = append(out, v)
@@ -204,11 +218,14 @@ func (p *Program) exampleFromStructLit(pkg *packages.Package, lit *ast.Composite
 		if field == nil || field.Name() == "XMLName" {
 			continue
 		}
-		name, _ := parseFieldTag(fieldTag, field.Name(), tag)
+		name, opts := parseFieldTag(fieldTag, field.Name(), tag)
 		if name == "-" {
 			continue
 		}
-		if isNilIdent(val) {
+		if isNilValue(pkg, val) {
+			if opts.omitempty || opts.omitzero {
+				continue
+			}
 			if typeAcceptsJSONNull(field.Type()) {
 				out[name] = nil
 			}
@@ -352,10 +369,13 @@ func constantValue(v constant.Value) any {
 	return nil
 }
 
-// typeAcceptsJSONNull reports whether a Go type's JSON schema accepts null:
-// pointers (schemaOfVisited marks them Nullable) and unconstrained empty
-// interfaces (any / interface{}). Typed slices, maps, and other non-nullable
-// schemas do not.
+// typeAcceptsJSONNull reports whether a Go type can appear as JSON null in an
+// emitted OpenAPI 3.0 example. Empty interfaces (any / interface{}) accept
+// null. Pointers accept null when the serialized schema is nullable.
+//
+// OpenAPI 3.0 writes a bare $ref for named components and drops use-site
+// Nullable, so a pointer to a named struct is not treated as nullable unless
+// the referenced component itself is (a named empty interface).
 func typeAcceptsJSONNull(t types.Type) bool {
 	if t == nil {
 		return false
@@ -364,10 +384,58 @@ func typeAcceptsJSONNull(t types.Type) bool {
 	if named, ok := t.(*types.Named); ok {
 		t = named.Underlying()
 	}
-	if _, ok := t.(*types.Pointer); ok {
-		return true
+	if ptr, ok := t.(*types.Pointer); ok {
+		return pointerElemAllowsEmittedNull(ptr.Elem())
 	}
 	return isEmptyInterface(t)
+}
+
+// pointerElemAllowsEmittedNull reports whether a nil pointer to elem can
+// appear as JSON null in OpenAPI 3.0. Named structs become $ref components
+// without use-site nullable; named empty interfaces are nullable components.
+func pointerElemAllowsEmittedNull(elem types.Type) bool {
+	elem = types.Unalias(elem)
+	named, ok := elem.(*types.Named)
+	if !ok {
+		return true
+	}
+	if named.Obj() != nil {
+		pkgPath := ""
+		if named.Obj().Pkg() != nil {
+			pkgPath = named.Obj().Pkg().Path()
+		}
+		if wellKnownSchema(pkgPath, named.Obj().Name()) != nil {
+			return true
+		}
+	}
+	switch u := named.Underlying().(type) {
+	case *types.Struct:
+		return false
+	case *types.Interface:
+		return u.Empty()
+	default:
+		return true
+	}
+}
+
+// isNilValue reports whether expr is the predeclared nil. TypesInfo.IsNil is
+// used when available so a shadowed const nil is not treated as JSON null.
+func isNilValue(pkg *packages.Package, expr ast.Expr) bool {
+	if expr == nil {
+		return false
+	}
+	if pkg != nil && pkg.TypesInfo != nil {
+		if tv, ok := pkg.TypesInfo.Types[expr]; ok {
+			return tv.IsNil()
+		}
+		if u := unparen(expr); u != expr {
+			if tv, ok := pkg.TypesInfo.Types[u]; ok {
+				return tv.IsNil()
+			}
+		}
+		return false
+	}
+	return isNilIdent(expr)
 }
 
 func guessContentType(s string) string {
@@ -407,7 +475,7 @@ func exampleMatchesRec(ex any, schema *Schema, schemas map[string]*Schema, depth
 		return true
 	}
 	if ex == nil {
-		return schemaAllowsNull(schema)
+		return schemaAllowsNull(schema, schemas)
 	}
 	if depth >= maxExampleMatchDepth {
 		return false
@@ -473,7 +541,14 @@ func exampleMatchesRec(ex any, schema *Schema, schemas map[string]*Schema, depth
 	}
 }
 
-func schemaAllowsNull(schema *Schema) bool {
+func schemaAllowsNull(schema *Schema, schemas map[string]*Schema) bool {
+	if schema == nil {
+		return true
+	}
+	if schema.Nullable {
+		return true
+	}
+	schema = resolveSchemaRef(schema, schemas)
 	if schema == nil {
 		return true
 	}

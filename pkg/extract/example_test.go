@@ -137,6 +137,9 @@ func TestExampleMatchesTypes(t *testing.T) {
 		{name: "null on unconstrained additional", ex: map[string]any{"data": nil}, schema: &Schema{Type: "object", Additional: &Schema{}}, want: true},
 		{name: "null on nullable string property", ex: map[string]any{"name": nil}, schema: &Schema{Type: "object", Properties: []Prop{{Name: "name", Schema: &Schema{Type: "string", Nullable: true}}}}, want: true},
 		{name: "null on non-nullable string additional", ex: map[string]any{"data": nil}, schema: &Schema{Type: "object", Additional: &Schema{Type: "string"}}, want: false},
+		{name: "null on $ref to nullable component", ex: map[string]any{"data": nil, "name": "x"}, schema: &Schema{Type: "object", Additional: &Schema{Ref: "Value"}}, schemas: map[string]*Schema{"Value": {Nullable: true}}, want: true},
+		{name: "null on $ref to non-nullable component", ex: map[string]any{"data": nil}, schema: &Schema{Type: "object", Additional: &Schema{Ref: "Child"}}, schemas: map[string]*Schema{"Child": {Type: "object", Properties: []Prop{{Name: "x", Schema: &Schema{Type: "integer"}}}}}, want: false},
+		{name: "null on use-site nullable $ref", ex: map[string]any{"data": nil}, schema: &Schema{Type: "object", Additional: &Schema{Ref: "Child", Nullable: true}}, schemas: map[string]*Schema{"Child": {Type: "object"}}, want: true},
 		{name: "uint64 max on integer", ex: uint64(math.MaxUint64), schema: &Schema{Type: "integer"}, want: true},
 		{name: "json.Number integer on integer", ex: json.Number("18446744073709551616"), schema: &Schema{Type: "integer"}, want: true},
 		{name: "json.Number integer on number", ex: json.Number("18446744073709551616"), schema: &Schema{Type: "number"}, want: true},
@@ -333,6 +336,18 @@ func TestTypeAcceptsJSONNull(t *testing.T) {
 	require.True(t, typeAcceptsJSONNull(namedPtr))
 	namedEmpty := types.NewNamed(types.NewTypeName(0, nil, "Any", nil), types.NewInterfaceType(nil, nil), nil)
 	require.True(t, typeAcceptsJSONNull(namedEmpty))
+	require.True(t, typeAcceptsJSONNull(types.NewPointer(namedEmpty)))
+
+	child := types.NewNamed(
+		types.NewTypeName(0, nil, "Child", nil),
+		types.NewStruct([]*types.Var{types.NewVar(0, nil, "X", types.Typ[types.Int])}, nil),
+		nil,
+	)
+	require.False(t, typeAcceptsJSONNull(child))
+	require.False(t, typeAcceptsJSONNull(types.NewPointer(child)))
+
+	namedSlice := types.NewNamed(types.NewTypeName(0, nil, "Ints", nil), types.NewSlice(types.Typ[types.Int]), nil)
+	require.True(t, typeAcceptsJSONNull(types.NewPointer(namedSlice)))
 }
 
 func TestGuessContentType(t *testing.T) {
