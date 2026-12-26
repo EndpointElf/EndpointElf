@@ -43,5 +43,28 @@ func TestExtract_StdlibIssue113JSONOmit(t *testing.T) {
 	require.Equal(t, map[string]any{"c": map[string]any{"a": []any{1}}, "n": 1}, example("/omit-struct-nonzero-array"))
 	require.Equal(t, map[string]any{"n": 1}, example("/omit-struct-zero-time"))
 
+	require.Equal(t, map[string]any{"n": 1}, example("/omit-iszero-value"))
+	require.Equal(t, map[string]any{"n": 1}, example("/omit-iszero-ptr"))
+	require.Equal(t, map[string]any{"n": 1}, example("/omit-iszero-ptr-field"))
+	require.Equal(t, map[string]any{"n": 1}, example("/omit-time-zero"))
+	// time.Date is unresolved by the example evaluator, so the field is
+	// omitted as an unknown value rather than kept as a non-zero time.
+	require.Equal(t, map[string]any{"n": 1}, example("/omit-time-nonzero"))
+	require.Equal(t, map[string]any{"n": 1}, example("/omit-arr-zero"))
+	require.Equal(t, map[string]any{"a": []any{1, 0}, "n": 1}, example("/omit-arr-nonzero"))
+	require.Equal(t, map[string]any{"n": 1}, example("/omit-nil-ptr-conv"))
+	require.Equal(t, map[string]any{"n": 1}, example("/omit-nil-ptr-conv-paren"))
+	require.Equal(t, map[string]any{"n": 1}, example("/omit-nil-slice-conv"))
+	require.Equal(t, map[string]any{"n": 1}, example("/omit-nil-map-conv"))
+	require.Equal(t, map[string]any{"c": map[string]any{"i": nil, "x": 1}, "n": 1}, example("/omit-typed-nil-iface"))
+	require.Equal(t, map[string]any{"n": 1}, example("/omit-nil-iface-conv"))
+	require.Equal(t, map[string]any{"n": 1}, example("/omit-ident-empty"))
+	require.Equal(t, map[string]any{"n": 1}, example("/omit-ident-empty-pkg"))
+	require.Equal(t, map[string]any{"c": map[string]any{"s": "hi"}, "n": 1}, example("/omit-ident-hello"))
+	require.Equal(t, map[string]any{"c": map[string]any{"s": "hi"}, "n": 1}, example("/omit-ident-hello-pkg"))
+	require.Equal(t, map[string]any{"n": 1}, example("/omit-blank-positional"))
+	require.Equal(t, map[string]any{"n": 1}, example("/omit-blank-keyed"))
+	require.Equal(t, map[string]any{"c": map[string]any{"x": 0, "y": 1}, "n": 1}, example("/omit-unexported-nonzero"))
+
 	assertOpenAPIValid(t, spec)
 }

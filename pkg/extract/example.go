@@ -1006,9 +1006,10 @@ func jsonOmitemptyOmitsZero(t types.Type) bool {
 // nilness only (already handled by isNilValue), so a populated interface
 // holding 0 or a non-nil pointer to an empty struct is kept. Struct
 // omitzero uses the AST so a non-nil empty slice or map inside the
-// struct is not treated as a Go zero value.
-func explicitJSONOmits(pkg *packages.Package, expr ast.Expr, v any, t types.Type, opts jsonOpts) bool {
-	if opts.omitzero && jsonFieldIsZero(pkg, expr, v, t) {
+// struct is not treated as a Go zero value. p may be nil; scalar identifier
+// resolution then falls back to constants and literals.
+func explicitJSONOmits(p *Program, pkg *packages.Package, expr ast.Expr, v any, t types.Type, opts jsonOpts) bool {
+	if opts.omitzero && jsonFieldIsZero(p, pkg, expr, v, t) {
 		return true
 	}
 	if opts.omitempty && jsonOmitemptyOmitsValue(v, t) {
@@ -1040,18 +1041,85 @@ func jsonUnderlying(t types.Type) types.Type {
 	return types.Unalias(t)
 }
 
-func jsonFieldIsZero(pkg *packages.Package, expr ast.Expr, v any, t types.Type) bool {
-	if _, ok := jsonUnderlying(t).(*types.Struct); ok {
-		return jsonExprIsZero(pkg, expr, t)
+func jsonFieldIsZero(p *Program, pkg *packages.Package, expr ast.Expr, v any, t types.Type) bool {
+	// encoding/json consults IsZero only on the field whose tag has
+	// omitzero, not on nested members. A custom IsZero cannot be executed
+	// here, so the field follows the unresolved-value policy: omit it
+	// rather than publish a structurally inferred result. That can also
+	// exclude a field whose IsZero() would return false. time.Time and
+	// *time.Time keep their existing known zero handling.
+	if jsonOmitZeroUsesCustomIsZero(t) {
+		return true
+	}
+	switch jsonUnderlying(t).(type) {
+	case *types.Struct, *types.Array:
+		return jsonExprIsZero(p, pkg, expr, t)
 	}
 	return jsonExampleIsZero(v, t)
 }
 
+// jsonOmitZeroUsesCustomIsZero reports whether encoding/json would consult
+// an IsZero() bool method on a field of type t tagged omitzero.
+// See encoding/json encode.go: interface implementing isZeroer; pointer
+// implementing isZeroer; value implementing isZeroer; or pointer-to-value
+// implementing isZeroer (pointer-receiver methods count).
+func jsonOmitZeroUsesCustomIsZero(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	t = types.Unalias(t)
+	if isJSONTimeTimeField(t) {
+		return false
+	}
+	return jsonTypeImplementsIsZeroer(t)
+}
+
+func isJSONTimeTimeField(t types.Type) bool {
+	t = types.Unalias(t)
+	if named, ok := t.(*types.Named); ok {
+		return isNamedTimeTime(named)
+	}
+	ptr, ok := t.(*types.Pointer)
+	if !ok {
+		return false
+	}
+	named, ok := types.Unalias(ptr.Elem()).(*types.Named)
+	return ok && isNamedTimeTime(named)
+}
+
+func jsonTypeImplementsIsZeroer(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	t = types.Unalias(t)
+	if jsonMethodSetHasIsZero(t) {
+		return true
+	}
+	return jsonMethodSetHasIsZero(types.NewPointer(t))
+}
+
+func jsonMethodSetHasIsZero(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	sel := types.NewMethodSet(t).Lookup(nil, "IsZero")
+	if sel == nil {
+		return false
+	}
+	sig, ok := sel.Type().(*types.Signature)
+	if !ok || sig.Params().Len() != 0 || sig.Results().Len() != 1 {
+		return false
+	}
+	b, ok := sig.Results().At(0).Type().Underlying().(*types.Basic)
+	return ok && b.Kind() == types.Bool
+}
+
 // jsonExprIsZero reports whether expr is the Go zero value of t.
 // Composite-literal slices and maps are non-nil even when empty, so they
-// are not zero. Unspecified struct fields are zero. Nil is zero.
-func jsonExprIsZero(pkg *packages.Package, expr ast.Expr, t types.Type) bool {
-	if expr == nil || isNilValue(pkg, expr) {
+// are not zero. Unspecified struct fields are zero. Nil is zero. p may be
+// nil; scalar identifier resolution then uses only constants and literals.
+func jsonExprIsZero(p *Program, pkg *packages.Package, expr ast.Expr, t types.Type) bool {
+	if expr == nil || jsonExprIsNil(pkg, expr, t) {
 		return true
 	}
 	expr = unparen(expr)
@@ -1065,19 +1133,20 @@ func jsonExprIsZero(pkg *packages.Package, expr ast.Expr, t types.Type) bool {
 	}
 	switch ut := t.(type) {
 	case *types.Basic:
-		return basicExprIsZero(pkg, expr)
+		return basicExprIsZero(p, pkg, expr)
 	case *types.Pointer, *types.Interface, *types.Slice, *types.Map:
 		return false
 	case *types.Array:
-		return arrayExprIsZero(pkg, expr, ut)
+		return arrayExprIsZero(p, pkg, expr, ut)
 	case *types.Struct:
-		return structExprIsZero(pkg, expr, ut)
+		return structExprIsZero(p, pkg, expr, ut)
 	default:
 		return false
 	}
 }
 
-func basicExprIsZero(pkg *packages.Package, expr ast.Expr) bool {
+func basicExprIsZero(p *Program, pkg *packages.Package, expr ast.Expr) bool {
+	expr = unparen(expr)
 	if pkg != nil && pkg.TypesInfo != nil && expr != nil {
 		if tv, ok := pkg.TypesInfo.Types[expr]; ok && tv.Value != nil {
 			return constantIsZero(tv.Value)
@@ -1087,10 +1156,26 @@ func basicExprIsZero(pkg *packages.Package, expr ast.Expr) bool {
 	case *ast.BasicLit:
 		return isJSONEmptyValue(basicLitValue(e))
 	case *ast.Ident:
-		return e.Name == "false"
+		if e.Name == "false" {
+			return true
+		}
+		if e.Name == "true" {
+			return false
+		}
 	case *ast.UnaryExpr:
 		if e.Op == token.ADD || e.Op == token.SUB {
-			return basicExprIsZero(pkg, e.X)
+			return basicExprIsZero(p, pkg, e.X)
+		}
+	}
+	// Typed scalar evaluation for identifiers (empty := ""). Do not charge
+	// the example node budget; this is only a zero decision. A nil Program
+	// keeps the constant/literal behavior above.
+	if p != nil {
+		if s, ok := p.stringValue(pkg, expr); ok {
+			return s == ""
+		}
+		if n, ok := p.exampleIntValue(pkg, expr); ok {
+			return n == 0
 		}
 	}
 	return false
@@ -1114,7 +1199,7 @@ func constantIsZero(v constant.Value) bool {
 	}
 }
 
-func arrayExprIsZero(pkg *packages.Package, expr ast.Expr, arr *types.Array) bool {
+func arrayExprIsZero(p *Program, pkg *packages.Package, expr ast.Expr, arr *types.Array) bool {
 	if arr == nil {
 		return false
 	}
@@ -1128,14 +1213,14 @@ func arrayExprIsZero(pkg *packages.Package, expr ast.Expr, arr *types.Array) boo
 		if kv, ok := elt.(*ast.KeyValueExpr); ok {
 			val = kv.Value
 		}
-		if !jsonExprIsZero(pkg, val, elem) {
+		if !jsonExprIsZero(p, pkg, val, elem) {
 			return false
 		}
 	}
 	return true
 }
 
-func structExprIsZero(pkg *packages.Package, expr ast.Expr, st *types.Struct) bool {
+func structExprIsZero(p *Program, pkg *packages.Package, expr ast.Expr, st *types.Struct) bool {
 	if st == nil {
 		return true
 	}
@@ -1146,11 +1231,16 @@ func structExprIsZero(pkg *packages.Package, expr ast.Expr, st *types.Struct) bo
 	vals := structLitFieldExprs(lit, st)
 	for i := 0; i < st.NumFields(); i++ {
 		f := st.Field(i)
+		if f.Name() == "_" {
+			// Blank fields are discarded; they do not participate in the
+			// Go zero value. Non-blank unexported fields still do.
+			continue
+		}
 		val, ok := vals[f.Name()]
 		if !ok {
 			continue
 		}
-		if !jsonExprIsZero(pkg, val, f.Type()) {
+		if !jsonExprIsZero(p, pkg, val, f.Type()) {
 			return false
 		}
 	}
@@ -1382,11 +1472,23 @@ func (p *Program) writeStructLitField(pkg *packages.Package, val ast.Expr, field
 		delete(out, name)
 		return true
 	}
+	// An interface holding a typed nil pointer encodes as JSON null and is
+	// not omitted by omitempty. isNilValue stays false for (*int)(nil) so
+	// that omitempty on an interface field does not drop it.
+	if isInterfaceType(fieldType) && jsonInterfaceHoldsTypedNil(pkg, val) {
+		if typeAcceptsJSONNull(fieldType) {
+			if !takeExampleNode(b) {
+				return false
+			}
+			out[name] = nil
+			return true
+		}
+	}
 	v := p.exampleFromExprTagN(pkg, val, tag, b)
 	if b.failed() {
 		return false
 	}
-	if v == nil || explicitJSONOmits(pkg, val, v, fieldType, opts) {
+	if v == nil || explicitJSONOmits(p, pkg, val, v, fieldType, opts) {
 		delete(out, name)
 		return true
 	}
@@ -1743,6 +1845,109 @@ func unwrapUnnamedPointers(elem types.Type) (types.Type, bool) {
 		elem = ptr.Elem()
 	}
 	return elem, true
+}
+
+// jsonExprIsNil reports whether expr is a nil value of field type t for
+// omitzero's Go-zero check. Nil-preserving conversions such as (*int)(nil),
+// []T(nil), and map[K]V(nil) (and parenthesized forms) are nil of the
+// conversion's type; TypesInfo.IsNil is false for those conversions. An
+// interface holding a typed nil pointer — any((*int)(nil)) or (*int)(nil)
+// converted to an interface — is not a nil interface. A conversion of a
+// nil interface to an interface is nil.
+//
+// This recognition is scoped to the zero check rather than isNilValue.
+// isNilValue also drives JSON null emission; treating (*int)(nil) as nil
+// on an interface field would make omitempty drop a typed-nil interface
+// value that encoding/json keeps as null.
+func jsonExprIsNil(pkg *packages.Package, expr ast.Expr, t types.Type) bool {
+	if isInterfaceType(t) {
+		return isNilInterfaceExpr(pkg, expr)
+	}
+	if isNillableRefType(t) {
+		return isNilOrNilConv(pkg, expr)
+	}
+	return isNilValue(pkg, expr)
+}
+
+func isInterfaceType(t types.Type) bool {
+	_, ok := jsonUnderlying(t).(*types.Interface)
+	return ok
+}
+
+func isNillableRefType(t types.Type) bool {
+	switch jsonUnderlying(t).(type) {
+	case *types.Pointer, *types.Slice, *types.Map, *types.Chan, *types.Signature:
+		return true
+	default:
+		return false
+	}
+}
+
+func isNilOrNilConv(pkg *packages.Package, expr ast.Expr) bool {
+	if isNilValue(pkg, expr) {
+		return true
+	}
+	return isNilPreservingConv(pkg, expr)
+}
+
+func isNilPreservingConv(pkg *packages.Package, expr ast.Expr) bool {
+	expr = unparen(expr)
+	call, ok := expr.(*ast.CallExpr)
+	if !ok || len(call.Args) != 1 || !isTypeConversion(pkg, call) {
+		return false
+	}
+	target := convTargetType(pkg, call)
+	if !isNillableRefType(target) {
+		return false
+	}
+	return isNilOrNilConv(pkg, call.Args[0])
+}
+
+func isNilInterfaceExpr(pkg *packages.Package, expr ast.Expr) bool {
+	expr = unparen(expr)
+	if isNilValue(pkg, expr) {
+		return true
+	}
+	call, ok := expr.(*ast.CallExpr)
+	if !ok || len(call.Args) != 1 || !isTypeConversion(pkg, call) {
+		return false
+	}
+	if !isInterfaceType(convTargetType(pkg, call)) {
+		return false
+	}
+	return isNilInterfaceExpr(pkg, call.Args[0])
+}
+
+// jsonInterfaceHoldsTypedNil reports whether expr is a non-nil interface
+// value that boxes a nil pointer, slice, map, chan, or func, such as
+// (*int)(nil) or any((*int)(nil)). encoding/json encodes that as null.
+func jsonInterfaceHoldsTypedNil(pkg *packages.Package, expr ast.Expr) bool {
+	expr = unparen(expr)
+	if isNilPreservingConv(pkg, expr) {
+		return true
+	}
+	call, ok := expr.(*ast.CallExpr)
+	if !ok || len(call.Args) != 1 || !isTypeConversion(pkg, call) {
+		return false
+	}
+	if !isInterfaceType(convTargetType(pkg, call)) {
+		return false
+	}
+	return jsonInterfaceHoldsTypedNil(pkg, call.Args[0])
+}
+
+func convTargetType(pkg *packages.Package, call *ast.CallExpr) types.Type {
+	if pkg == nil || pkg.TypesInfo == nil || call == nil {
+		return nil
+	}
+	fun := unparen(call.Fun)
+	if tv, ok := pkg.TypesInfo.Types[fun]; ok && tv.IsType() {
+		return tv.Type
+	}
+	if t := pkg.TypesInfo.TypeOf(fun); t != nil {
+		return t
+	}
+	return pkg.TypesInfo.TypeOf(call)
 }
 
 // isNilValue reports whether expr is the predeclared nil. TypesInfo.IsNil is
