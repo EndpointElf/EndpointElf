@@ -320,6 +320,60 @@ type R5ShadowOuterRev struct {
 	R5ShadowA
 }
 
+// R6XMLInner keeps x optional in the JSON-tagged schema so a flattened XML
+// example is not dropped for a missing required x. json:"renamed,omitempty"
+// on the embed is an explicit JSON name (JSON stays nested) but is optional
+// so finishBody keeps the XML example, which has no "renamed" key.
+type R6XMLInner struct {
+	X int `xml:"x,omitempty" json:"x,omitempty"`
+}
+
+type R6XMLJsonRename struct {
+	R6XMLInner `json:"renamed,omitempty"`
+	N          int `xml:"n" json:"n,omitempty"`
+}
+
+type R6Shallow struct {
+	X int `json:"x,omitempty"`
+}
+
+type R6ShallowOZ struct {
+	X int `json:"x,omitzero"`
+}
+
+type R6Deep struct {
+	X int `json:"x"`
+}
+
+type R6Mid struct {
+	R6Deep
+}
+
+type R6OmitOuter struct {
+	*R6Shallow
+	R6Mid
+}
+
+type R6OmitOuterRev struct {
+	R6Mid
+	*R6Shallow
+}
+
+type R6OmitValOuter struct {
+	R6Shallow
+	R6Mid
+}
+
+type R6OZOuter struct {
+	*R6ShallowOZ
+	R6Mid
+}
+
+type R6OZOuterRev struct {
+	R6Mid
+	*R6ShallowOZ
+}
+
 func main() {
 	r := gin.New()
 	r.GET("/albums", limited)
@@ -429,6 +483,15 @@ func main() {
 	r.GET("/r5-nil-ptr-shadow", r5NilPtrShadow)
 	r.GET("/r5-nil-ptr-shadow-map", r5NilPtrShadowMap)
 	r.GET("/r5-nil-ptr-shadow-rev", r5NilPtrShadowRev)
+	r.GET("/r6-xml-json-rename", r6XMLJsonRename)
+	r.GET("/r6-json-rename", r6JSONRename)
+	r.GET("/r6-omit-empty-dom", r6OmitEmptyDom)
+	r.GET("/r6-omit-empty-dom-map", r6OmitEmptyDomMap)
+	r.GET("/r6-omit-empty-dom-rev", r6OmitEmptyDomRev)
+	r.GET("/r6-omit-empty-val", r6OmitEmptyVal)
+	r.GET("/r6-omit-zero-dom", r6OmitZeroDom)
+	r.GET("/r6-omit-zero-dom-map", r6OmitZeroDomMap)
+	r.GET("/r6-omit-zero-dom-rev", r6OmitZeroDomRev)
 	r.Run()
 }
 
@@ -891,4 +954,42 @@ func r5NilPtrShadowMap(c *gin.Context) {
 
 func r5NilPtrShadowRev(c *gin.Context) {
 	c.JSON(http.StatusOK, map[string]any{"o": R5ShadowOuterRev{}})
+}
+
+func r6XMLJsonRename(c *gin.Context) {
+	c.Header("Content-Type", "application/xml")
+	enc := xml.NewEncoder(c.Writer)
+	enc.Encode(R6XMLJsonRename{})
+}
+
+func r6JSONRename(c *gin.Context) {
+	c.JSON(http.StatusOK, R6XMLJsonRename{})
+}
+
+func r6OmitEmptyDom(c *gin.Context) {
+	c.JSON(http.StatusOK, [1]R6OmitOuter{})
+}
+
+func r6OmitEmptyDomMap(c *gin.Context) {
+	c.JSON(http.StatusOK, map[string]any{"o": R6OmitOuter{}})
+}
+
+func r6OmitEmptyDomRev(c *gin.Context) {
+	c.JSON(http.StatusOK, map[string]any{"o": R6OmitOuterRev{}})
+}
+
+func r6OmitEmptyVal(c *gin.Context) {
+	c.JSON(http.StatusOK, map[string]any{"o": R6OmitValOuter{}})
+}
+
+func r6OmitZeroDom(c *gin.Context) {
+	c.JSON(http.StatusOK, [1]R6OZOuter{})
+}
+
+func r6OmitZeroDomMap(c *gin.Context) {
+	c.JSON(http.StatusOK, map[string]any{"o": R6OZOuter{}})
+}
+
+func r6OmitZeroDomRev(c *gin.Context) {
+	c.JSON(http.StatusOK, map[string]any{"o": R6OZOuterRev{}})
 }
