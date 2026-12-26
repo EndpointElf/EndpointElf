@@ -1223,6 +1223,66 @@ func assertIssue83ReviewRound11(t *testing.T, spec *extract.Spec) {
 	assertOpenAPIValid(t, spec)
 }
 
+func TestExtract_GinIssue83ReviewRound12(t *testing.T) {
+	spec := mustExtract(t, "gin/issue83", extract.Options{Engine: "gin"})
+	assertIssue83ReviewRound12(t, spec)
+}
+
+func TestExtract_StdlibIssue83ReviewRound12(t *testing.T) {
+	spec := mustExtract(t, "stdlib/issue83", extract.Options{Engine: "stdlib"})
+	assertIssue83ReviewRound12(t, spec)
+}
+
+func assertIssue83ReviewRound12(t *testing.T, spec *extract.Spec) {
+	t.Helper()
+	got := indexRoutes(spec)
+
+	t.Run("xml-json-tag-fallback", func(t *testing.T) {
+		// json:"renamed,omitempty" and json:"-" must not apply in XML.
+		// encoding/xml of R7JSONTagOnly{} includes Renamed, Skip, and Plain.
+		xmlBody := responseByStatus(got["GET /r7-xml-json-tag-fallback"], http.StatusOK)
+		require.NotNil(t, xmlBody)
+		require.NotNil(t, xmlBody.Body)
+		require.Equal(t, "application/xml", xmlBody.Body.ContentType)
+		require.Equal(t, map[string]any{"Renamed": 0, "Skip": 0, "Plain": 0}, xmlBody.Body.Example)
+
+		// Composite-literal path: S{} inside map[string]any.
+		lit := responseByStatus(got["GET /r7-xml-json-tag-lit"], http.StatusOK)
+		require.NotNil(t, lit)
+		require.NotNil(t, lit.Body)
+		require.Equal(t, "application/xml", lit.Body.ContentType)
+		require.Equal(t, map[string]any{
+			"s": map[string]any{"Renamed": 0, "Skip": 0, "Plain": 0},
+		}, lit.Body.Example)
+
+		// JSON control: omitempty drops renamed; json:"-" drops Skip.
+		jsonBody := responseByStatus(got["GET /r7-json-tag-fallback"], http.StatusOK)
+		require.NotNil(t, jsonBody)
+		require.NotNil(t, jsonBody.Body)
+		require.Equal(t, map[string]any{"Plain": 0}, jsonBody.Body.Example)
+	})
+
+	t.Run("xml-json-omit-dominance", func(t *testing.T) {
+		// json:"x,omitempty" on nil *Shallow must not suppress Deep.X xml:"x".
+		xmlDom := responseByStatus(got["GET /r7-xml-json-omit-dom"], http.StatusOK)
+		require.NotNil(t, xmlDom)
+		require.NotNil(t, xmlDom.Body)
+		require.Equal(t, "application/xml", xmlDom.Body.ContentType)
+		require.Equal(t, map[string]any{"x": 0}, xmlDom.Body.Example)
+
+		// JSON control: parseFieldTag still maps xml:"x" to JSON name "x",
+		// so Shallow's omitempty dominates and the zero example is {}.
+		// Schema required includes "x" (Deep.X has no json omitempty), so
+		// finishBody drops the example.
+		jsonDom := responseByStatus(got["GET /r7-json-omit-dom"], http.StatusOK)
+		require.NotNil(t, jsonDom)
+		require.NotNil(t, jsonDom.Body)
+		requireAbsentExample(t, jsonDom.Body)
+	})
+
+	assertOpenAPIValid(t, spec)
+}
+
 func requireZeroIntArrayExample(t *testing.T, body *extract.Body, n int) {
 	t.Helper()
 	require.NotNil(t, body)

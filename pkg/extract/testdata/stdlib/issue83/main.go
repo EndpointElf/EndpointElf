@@ -380,6 +380,35 @@ type R6OZOuterRev struct {
 	*R6ShallowOZ
 }
 
+// R7JSONTagOnly has json-only rename/omitempty and json:"-". encoding/xml
+// of the zero value is <R7JSONTagOnly><Renamed>0</Renamed><Skip>0</Skip><Plain>0</Plain></R7JSONTagOnly>.
+// Plain has no json omitempty, so the JSON-tagged schema still requires it
+// and finishBody keeps the XML example.
+type R7JSONTagOnly struct {
+	Renamed int `json:"renamed,omitempty"`
+	Skip    int `json:"-"`
+	Plain   int
+}
+
+type R7Shallow struct {
+	X int `json:"x,omitempty"`
+}
+
+type R7Deep struct {
+	X int `xml:"x"`
+}
+
+type R7Mid struct {
+	R7Deep
+}
+
+// R7XMLDomOuter: nil *R7Shallow's json:"x,omitempty" must not suppress
+// R7Deep.X xml:"x". encoding/xml of the zero value is <R7XMLDomOuter><x>0</x></R7XMLDomOuter>.
+type R7XMLDomOuter struct {
+	*R7Shallow
+	R7Mid
+}
+
 const big = uint64(1) << 63
 
 func main() {
@@ -505,6 +534,11 @@ func main() {
 	mux.HandleFunc("GET /r6-omit-zero-dom", r6OmitZeroDom)
 	mux.HandleFunc("GET /r6-omit-zero-dom-map", r6OmitZeroDomMap)
 	mux.HandleFunc("GET /r6-omit-zero-dom-rev", r6OmitZeroDomRev)
+	mux.HandleFunc("GET /r7-xml-json-tag-fallback", r7XMLJSONTagFallback)
+	mux.HandleFunc("GET /r7-json-tag-fallback", r7JSONTagFallback)
+	mux.HandleFunc("GET /r7-xml-json-tag-lit", r7XMLJSONTagLit)
+	mux.HandleFunc("GET /r7-xml-json-omit-dom", r7XMLJSONOmitDom)
+	mux.HandleFunc("GET /r7-json-omit-dom", r7JSONOmitDom)
 	http.ListenAndServe(":8080", mux)
 }
 
@@ -1138,4 +1172,32 @@ func r6OmitZeroDomMap(w http.ResponseWriter, r *http.Request) {
 func r6OmitZeroDomRev(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]any{"o": R6OZOuterRev{}})
+}
+
+func r7XMLJSONTagFallback(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/xml")
+	enc := xml.NewEncoder(w)
+	enc.Encode(R7JSONTagOnly{})
+}
+
+func r7JSONTagFallback(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(R7JSONTagOnly{})
+}
+
+func r7XMLJSONTagLit(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/xml")
+	enc := xml.NewEncoder(w)
+	enc.Encode(map[string]any{"s": R7JSONTagOnly{}})
+}
+
+func r7XMLJSONOmitDom(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/xml")
+	enc := xml.NewEncoder(w)
+	enc.Encode(R7XMLDomOuter{})
+}
+
+func r7JSONOmitDom(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(R7XMLDomOuter{})
 }

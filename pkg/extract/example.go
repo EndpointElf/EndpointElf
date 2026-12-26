@@ -669,6 +669,20 @@ func isNamedTimeTime(named *types.Named) bool {
 	return pkg != nil && pkg.Path() == "time"
 }
 
+// fieldNameForExampleTag returns the example field name and omit options
+// for tagKey. XML and form use only that mode's own tag (or the Go field
+// name with no options), matching fieldNameForSchemaTag. JSON ("" or
+// "json") keeps parseFieldTag, including its xml fallback. A skipped
+// field ("-") returns name "-" so callers keep the existing name == "-"
+// check.
+func fieldNameForExampleTag(tag, fieldName, tagKey string) (string, jsonOpts) {
+	name, opts, skip := fieldNameForSchemaTag(tag, fieldName, tagKey)
+	if skip {
+		return "-", opts
+	}
+	return name, opts
+}
+
 func zeroStructExampleN(st *types.Struct, tag string, b *exampleBudget) (any, bool) {
 	out := map[string]any{}
 	if st == nil {
@@ -692,11 +706,14 @@ func zeroStructExampleN(st *types.Struct, tag string, b *exampleBudget) (any, bo
 // zero structs and non-zero-length arrays are still filled, but those
 // omitted named fields still join dominance: a winner suppresses later
 // deeper writes and deletes an earlier value without writing its own.
-// json:"-" is ignored entirely. emit is false when walking a nil embedded
-// pointer: promoted names still join conflict detection, but values are not
-// written and nil pointers are never expanded into zeros. visiting stops
-// recursive nil-pointer type walks; value embeddings still use embed
-// visit/depth limits.
+// A field whose mode tag is "-" is ignored entirely. JSON uses
+// parseFieldTag (json:"-", or xml:"-" when json is absent). XML and form
+// use only their own tag, so json:"-" does not skip a field in those
+// modes. emit is false when walking a nil embedded pointer: promoted
+// names still join conflict detection, but values are not written and
+// nil pointers are never expanded into zeros. visiting stops recursive
+// nil-pointer type walks; value embeddings still use embed visit/depth
+// limits.
 func zeroStructFieldsN(st *types.Struct, tag string, b *exampleBudget, out map[string]any, seen map[string]int, present map[string]bool, depth int, visiting map[*types.Struct]bool, emit bool) bool {
 	if st == nil {
 		return true
@@ -731,7 +748,7 @@ func zeroStructFieldsN(st *types.Struct, tag string, b *exampleBudget, out map[s
 			// represented by that value). Skip filling.
 			continue
 		}
-		name, opts := parseFieldTag(st.Tag(i), f.Name(), tag)
+		name, opts := fieldNameForExampleTag(st.Tag(i), f.Name(), tag)
 		if name == "-" {
 			continue
 		}
@@ -945,7 +962,7 @@ func (p *Program) exampleFromStructLitN(pkg *packages.Package, lit *ast.Composit
 			continue
 		}
 		present[field.Name()] = true
-		name, opts := parseFieldTag(fieldTag, field.Name(), tag)
+		name, opts := fieldNameForExampleTag(fieldTag, field.Name(), tag)
 		if name == "-" {
 			continue
 		}
@@ -1017,7 +1034,7 @@ func notePresentJSONNames(st *types.Struct, tag string, present map[string]bool,
 		if !present[f.Name()] {
 			continue
 		}
-		name, _ := parseFieldTag(st.Tag(i), f.Name(), tag)
+		name, _ := fieldNameForExampleTag(st.Tag(i), f.Name(), tag)
 		if name == "-" {
 			continue
 		}

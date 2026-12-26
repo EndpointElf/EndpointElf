@@ -3,6 +3,7 @@ package extract
 import (
 	"encoding/json"
 	"encoding/xml"
+	"go/ast"
 	"go/constant"
 	"go/token"
 	"go/types"
@@ -53,6 +54,46 @@ func TestFieldNameForSchemaTagXML(t *testing.T) {
 	name, _, skip = fieldNameForSchemaTag(`json:"json_name"`, "Name", "json")
 	require.Equal(t, "json_name", name)
 	require.False(t, skip)
+}
+
+func TestFieldNameForExampleTag(t *testing.T) {
+	t.Parallel()
+	name, opts := fieldNameForExampleTag(`json:"renamed,omitempty"`, "Renamed", "xml")
+	require.Equal(t, "Renamed", name)
+	require.False(t, opts.omitempty)
+	require.False(t, opts.omitzero)
+
+	name, opts = fieldNameForExampleTag(`json:"-"`, "Skip", "xml")
+	require.Equal(t, "Skip", name)
+	require.False(t, opts.omitempty)
+
+	name, opts = fieldNameForExampleTag(`xml:"-"`, "Secret", "xml")
+	require.Equal(t, "-", name)
+	require.False(t, opts.omitempty)
+
+	name, opts = fieldNameForExampleTag(`json:"renamed,omitempty" xml:"xml_name,omitempty"`, "Renamed", "xml")
+	require.Equal(t, "xml_name", name)
+	require.True(t, opts.omitempty)
+
+	name, opts = fieldNameForExampleTag(`json:"renamed,omitempty"`, "Renamed", "form")
+	require.Equal(t, "Renamed", name)
+	require.False(t, opts.omitempty)
+
+	name, opts = fieldNameForExampleTag(`json:"-"`, "Skip", "form")
+	require.Equal(t, "Skip", name)
+
+	name, opts = fieldNameForExampleTag(`form:"-"`, "Skip", "form")
+	require.Equal(t, "-", name)
+
+	name, opts = fieldNameForExampleTag(`json:"renamed,omitempty"`, "Renamed", "json")
+	require.Equal(t, "renamed", name)
+	require.True(t, opts.omitempty)
+
+	name, opts = fieldNameForExampleTag(`json:"-"`, "Skip", "json")
+	require.Equal(t, "-", name)
+
+	name, opts = fieldNameForExampleTag(`json:"-"`, "Skip", "")
+	require.Equal(t, "-", name)
 }
 
 func TestExampleMatchesDropsPartialObjects(t *testing.T) {
@@ -608,11 +649,12 @@ func TestZeroStructExampleXMLJSONRenameDoesNotBlockFlatten(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, map[string]any{}, v)
 
-	// Form uses the same mode-specific name as XML: json:"renamed" must
-	// not keep the embedding nested.
+	// Form uses the same flattening rule as XML: json:"renamed" must not
+	// keep the embedding nested. Inner.X has only xml:",omitempty", so form
+	// falls back to the Go field name with no options and emits X.
 	v, ok = zeroJSONExample(outer, "form")
 	require.True(t, ok)
-	require.Equal(t, map[string]any{}, v)
+	require.Equal(t, map[string]any{"X": 0}, v)
 
 	// JSON control: json:"renamed" is an explicit name and stays nested.
 	type JSONInner struct {
@@ -641,6 +683,176 @@ func TestZeroStructExampleXMLJSONRenameDoesNotBlockFlatten(t *testing.T) {
 	v, ok = zeroJSONExample(xmlNamed, "xml")
 	require.True(t, ok)
 	require.Equal(t, map[string]any{}, v)
+}
+
+func TestZeroStructExampleXMLIgnoresJSONTags(t *testing.T) {
+	t.Parallel()
+	// A json-only rename/omitempty and json:"-" must not apply in XML or form.
+	// encoding/xml of S{} is <S><Renamed>0</Renamed><Skip>0</Skip><Plain>0</Plain></S>.
+	type S struct {
+		Renamed int `json:"renamed,omitempty"`
+		Skip    int `json:"-"`
+		Plain   int
+	}
+	enc, err := xml.Marshal(S{})
+	require.NoError(t, err)
+	require.Equal(t, "<S><Renamed>0</Renamed><Skip>0</Skip><Plain>0</Plain></S>", string(enc))
+
+	st := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "Renamed", types.Typ[types.Int], false),
+		types.NewField(0, nil, "Skip", types.Typ[types.Int], false),
+		types.NewField(0, nil, "Plain", types.Typ[types.Int], false),
+	}, []string{`json:"renamed,omitempty"`, `json:"-"`, ""})
+	wantXML := map[string]any{"Renamed": 0, "Skip": 0, "Plain": 0}
+	for _, mode := range []string{"xml", "form"} {
+		v, ok := zeroJSONExample(st, mode)
+		require.True(t, ok, mode)
+		require.Equal(t, wantXML, v, mode)
+	}
+
+	// JSON control: omitempty drops Renamed, json:"-" drops Skip.
+	js, err := json.Marshal(S{})
+	require.NoError(t, err)
+	require.JSONEq(t, `{"Plain":0}`, string(js))
+	v, ok := zeroJSONExample(st, "json")
+	require.True(t, ok)
+	require.Equal(t, map[string]any{"Plain": 0}, v)
+
+	// xml:"-" still skips in XML; json:"-" does not.
+	xmlSkip := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "Hidden", types.Typ[types.Int], false),
+		types.NewField(0, nil, "Visible", types.Typ[types.Int], false),
+	}, []string{`xml:"-"`, ""})
+	v, ok = zeroJSONExample(xmlSkip, "xml")
+	require.True(t, ok)
+	require.Equal(t, map[string]any{"Visible": 0}, v)
+
+	// Dominance: nil *Shallow's json:"x,omitempty" must not suppress Deep.X
+	// xml:"x". encoding/xml of Outer{} is <Outer><x>0</x></Outer>.
+	type Shallow struct {
+		X int `json:"x,omitempty"`
+	}
+	type Deep struct {
+		X int `xml:"x"`
+	}
+	type Mid struct {
+		Deep
+	}
+	type Outer struct {
+		*Shallow
+		Mid
+	}
+	enc, err = xml.Marshal(Outer{})
+	require.NoError(t, err)
+	require.Equal(t, "<Outer><x>0</x></Outer>", string(enc))
+
+	shallow := types.NewNamed(types.NewTypeName(0, nil, "Shallow", nil), types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "X", types.Typ[types.Int], false),
+	}, []string{`json:"x,omitempty"`}), nil)
+	deep := types.NewNamed(types.NewTypeName(0, nil, "Deep", nil), types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "X", types.Typ[types.Int], false),
+	}, []string{`xml:"x"`}), nil)
+	mid := types.NewNamed(types.NewTypeName(0, nil, "Mid", nil), types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "Deep", deep, true),
+	}, []string{""}), nil)
+	outer := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "Shallow", types.NewPointer(shallow), true),
+		types.NewField(0, nil, "Mid", mid, true),
+	}, []string{"", ""})
+	v, ok = zeroJSONExample(outer, "xml")
+	require.True(t, ok)
+	require.Equal(t, map[string]any{"x": 0}, v)
+
+	// Form ignores xml:"x", so both fields are Go name X and the nil
+	// *Shallow still dominates. A form:"x" on Deep is the form analogue.
+	v, ok = zeroJSONExample(outer, "form")
+	require.True(t, ok)
+	require.Equal(t, map[string]any{}, v)
+
+	deepForm := types.NewNamed(types.NewTypeName(0, nil, "DeepForm", nil), types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "X", types.Typ[types.Int], false),
+	}, []string{`form:"x"`}), nil)
+	midForm := types.NewNamed(types.NewTypeName(0, nil, "MidForm", nil), types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "DeepForm", deepForm, true),
+	}, []string{""}), nil)
+	outerForm := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "Shallow", types.NewPointer(shallow), true),
+		types.NewField(0, nil, "MidForm", midForm, true),
+	}, []string{"", ""})
+	v, ok = zeroJSONExample(outerForm, "form")
+	require.True(t, ok)
+	require.Equal(t, map[string]any{"x": 0}, v)
+
+	// JSON control of the same Outer: json omitempty on Shallow.X still
+	// dominates Deep.X once parseFieldTag maps xml:"x" to JSON name "x".
+	v, ok = zeroJSONExample(outer, "json")
+	require.True(t, ok)
+	require.Equal(t, map[string]any{}, v)
+}
+
+func TestExampleFromStructLitXMLIgnoresJSONTags(t *testing.T) {
+	t.Parallel()
+	st := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "Renamed", types.Typ[types.Int], false),
+		types.NewField(0, nil, "Skip", types.Typ[types.Int], false),
+		types.NewField(0, nil, "Plain", types.Typ[types.Int], false),
+	}, []string{`json:"renamed,omitempty"`, `json:"-"`, ""})
+	p := &Program{}
+	empty := &ast.CompositeLit{}
+	wantXML := map[string]any{"Renamed": 0, "Skip": 0, "Plain": 0}
+	for _, mode := range []string{"xml", "form"} {
+		v := p.exampleFromStructLitN(nil, empty, st, mode, newExampleBudget())
+		require.Equal(t, wantXML, v, mode)
+	}
+
+	// S{Skip: 1} inside a composite literal still emits Skip in XML/form.
+	keyed := &ast.CompositeLit{
+		Elts: []ast.Expr{
+			&ast.KeyValueExpr{
+				Key:   ast.NewIdent("Skip"),
+				Value: &ast.BasicLit{Kind: token.INT, Value: "1"},
+			},
+		},
+	}
+	wantKeyed := map[string]any{"Renamed": 0, "Skip": 1, "Plain": 0}
+	for _, mode := range []string{"xml", "form"} {
+		v := p.exampleFromStructLitN(nil, keyed, st, mode, newExampleBudget())
+		require.Equal(t, wantKeyed, v, mode)
+	}
+
+	// JSON control: empty S{} omits renamed and Skip; keyed Skip is json:"-"
+	// and is not written.
+	v := p.exampleFromStructLitN(nil, empty, st, "json", newExampleBudget())
+	require.Equal(t, map[string]any{"Plain": 0}, v)
+	v = p.exampleFromStructLitN(nil, keyed, st, "json", newExampleBudget())
+	require.Equal(t, map[string]any{"Plain": 0}, v)
+
+	renamed := &ast.CompositeLit{
+		Elts: []ast.Expr{
+			&ast.KeyValueExpr{
+				Key:   ast.NewIdent("Renamed"),
+				Value: &ast.BasicLit{Kind: token.INT, Value: "5"},
+			},
+		},
+	}
+	v = p.exampleFromStructLitN(nil, renamed, st, "json", newExampleBudget())
+	require.Equal(t, map[string]any{"renamed": 5, "Plain": 0}, v)
+	v = p.exampleFromStructLitN(nil, renamed, st, "xml", newExampleBudget())
+	require.Equal(t, map[string]any{"Renamed": 5, "Skip": 0, "Plain": 0}, v)
+
+	// notePresentJSONNames: a present json:"-" field in XML records the Go
+	// name at depth 0 so a flattened inner field cannot overwrite it.
+	inner := types.NewNamed(types.NewTypeName(0, nil, "Inner", nil), types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "Skip", types.Typ[types.Int], false),
+	}, []string{`xml:"Skip"`}), nil)
+	outer := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "Skip", types.Typ[types.Int], false),
+		types.NewField(0, nil, "Inner", inner, true),
+	}, []string{`json:"-"`, ""})
+	out := map[string]any{"Skip": 5}
+	ok := zeroFillMissingStructFields(outer, "xml", newExampleBudget(), out, map[string]bool{"Skip": true})
+	require.True(t, ok)
+	require.Equal(t, map[string]any{"Skip": 5}, out)
 }
 
 func TestNonJSONEmbedFlattens(t *testing.T) {
