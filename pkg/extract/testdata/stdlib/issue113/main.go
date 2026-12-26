@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"time"
+
+	"github.com/EndpointElf/EndpointElf/pkg/extract/testdata/stdlib/issue113/ext"
 )
 
 type Empty struct{}
@@ -309,6 +311,23 @@ func (s *ptrRecvSlice) MarshalJSON() ([]byte, error) {
 	return []byte(`"ptr"`), nil
 }
 
+type nilTextSlice []int
+
+func (s nilTextSlice) MarshalText() ([]byte, error) {
+	return []byte("not-null"), nil
+}
+
+type Named struct {
+	Name string `json:"name"`
+}
+
+type NamedResult struct {
+	Name string `json:"name,omitempty"`
+	N    int    `json:"n"`
+}
+
+var pkgInst = Named{Name: "pkg"}
+
 var emptyPkg = ""
 var helloPkg = "hi"
 
@@ -372,6 +391,29 @@ func main() {
 	mux.HandleFunc("GET /omit-iface-nil-slice-ptr-recv", omitIfaceNilSlicePtrRecv)
 	mux.HandleFunc("GET /omit-iface-nil-chan", omitIfaceNilChan)
 	mux.HandleFunc("GET /omit-iface-nil-func", omitIfaceNilFunc)
+	mux.HandleFunc("GET /omit-selector-field-receivers", omitSelectorFieldReceivers)
+	mux.HandleFunc("GET /omit-selector-pkg-inst", omitSelectorPkgInst)
+	mux.HandleFunc("GET /omit-selector-ext-inst", omitSelectorExtInst)
+	mux.HandleFunc("GET /omit-selector-pkg-var", omitSelectorPkgVar)
+	mux.HandleFunc("GET /omit-iface-nil-slice-marshaler-ident", omitIfaceNilSliceMarshalerIdent)
+	mux.HandleFunc("GET /omit-iface-nil-text-marshaler-ident", omitIfaceNilTextMarshalerIdent)
+	mux.HandleFunc("GET /omit-iface-nil-slice-ident", omitIfaceNilSliceIdent)
+	mux.HandleFunc("GET /omit-struct-iface-named-const", omitStructIfaceNamedConst)
+	mux.HandleFunc("GET /omit-struct-iface-named-false", omitStructIfaceNamedFalse)
+	mux.HandleFunc("GET /omit-struct-iface-pkg-const", omitStructIfacePkgConst)
+	mux.HandleFunc("GET /omit-struct-iface-pkg-false", omitStructIfacePkgFalse)
+	mux.HandleFunc("GET /omit-unmutated-struct", omitUnmutatedStruct)
+	mux.HandleFunc("GET /omit-mutated-field", omitMutatedField)
+	mux.HandleFunc("GET /omit-reassigned-struct", omitReassignedStruct)
+	mux.HandleFunc("GET /omit-mut-then-reassign", omitMutThenReassign)
+	mux.HandleFunc("GET /omit-reassign-then-mut", omitReassignThenMut)
+	mux.HandleFunc("GET /omit-mut-after-use", omitMutAfterUse)
+	mux.HandleFunc("GET /omit-ptr-field-write", omitPtrFieldWrite)
+	mux.HandleFunc("GET /omit-star-assign", omitStarAssign)
+	mux.HandleFunc("GET /omit-slice-index-mut", omitSliceIndexMut)
+	mux.HandleFunc("GET /omit-map-index-mut", omitMapIndexMut)
+	mux.HandleFunc("GET /omit-inc-member", omitIncMember)
+	mux.HandleFunc("GET /omit-addr-passed", omitAddrPassed)
 	http.ListenAndServe(":8080", mux)
 }
 
@@ -659,4 +701,156 @@ func omitIfaceNilChan(w http.ResponseWriter, r *http.Request) {
 func omitIfaceNilFunc(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(OmitIfaceReq{I: (func())(nil), N: 1})
+}
+
+func omitSelectorFieldReceivers(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	var a, b Named
+	a.Name = "first"
+	b.Name = "second"
+	json.NewEncoder(w).Encode(NamedResult{Name: a.Name, N: 1})
+}
+
+func omitSelectorPkgInst(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(NamedResult{Name: pkgInst.Name, N: 1})
+}
+
+func omitSelectorExtInst(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(NamedResult{Name: ext.PkgInst.Name, N: 1})
+}
+
+func omitSelectorPkgVar(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(NamedResult{Name: ext.PkgName, N: 1})
+}
+
+func omitIfaceNilSliceMarshalerIdent(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	var s nilJSONSlice = nil
+	json.NewEncoder(w).Encode(OmitIfaceReq{I: s, N: 1})
+}
+
+func omitIfaceNilTextMarshalerIdent(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	var s nilTextSlice = nil
+	json.NewEncoder(w).Encode(OmitIfaceReq{I: s, N: 1})
+}
+
+func omitIfaceNilSliceIdent(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	var s []int = nil
+	json.NewEncoder(w).Encode(OmitIfaceReq{I: s, N: 1})
+}
+
+func omitStructIfaceNamedConst(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	const zero = 0
+	json.NewEncoder(w).Encode(OmitStructIface{C: ChildIface{I: zero}, N: 1})
+}
+
+func omitStructIfaceNamedFalse(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	const cfalse = false
+	json.NewEncoder(w).Encode(OmitStructIface{C: ChildIface{I: cfalse}, N: 1})
+}
+
+func omitStructIfacePkgConst(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(OmitStructIface{C: ChildIface{I: ext.Zero}, N: 1})
+}
+
+func omitStructIfacePkgFalse(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(OmitStructIface{C: ChildIface{I: ext.CFalse}, N: 1})
+}
+
+func omitUnmutatedStruct(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	c := ChildInt{X: 1}
+	json.NewEncoder(w).Encode(OmitChildInt{C: c, N: 1})
+}
+
+func omitMutatedField(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	c := ChildInt{X: 1}
+	c.X = 2
+	json.NewEncoder(w).Encode(OmitChildInt{C: c, N: 1})
+}
+
+func omitReassignedStruct(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	c := ChildInt{X: 1}
+	c = ChildInt{X: 2}
+	json.NewEncoder(w).Encode(OmitChildInt{C: c, N: 1})
+}
+
+func omitMutThenReassign(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	c := ChildInt{X: 1}
+	c.X = 2
+	c = ChildInt{X: 3}
+	json.NewEncoder(w).Encode(OmitChildInt{C: c, N: 1})
+}
+
+func omitReassignThenMut(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	c := ChildInt{X: 1}
+	c = ChildInt{X: 2}
+	c.X = 3
+	json.NewEncoder(w).Encode(OmitChildInt{C: c, N: 1})
+}
+
+func omitMutAfterUse(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	c := ChildInt{X: 1}
+	json.NewEncoder(w).Encode(OmitChildInt{C: c, N: 1})
+	c.X = 2
+}
+
+func omitPtrFieldWrite(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	c := ChildInt{X: 1}
+	p := &c
+	p.X = 2
+	json.NewEncoder(w).Encode(OmitChildInt{C: c, N: 1})
+}
+
+func omitStarAssign(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	c := ChildInt{X: 1}
+	p := &c
+	*p = ChildInt{X: 2}
+	json.NewEncoder(w).Encode(OmitChildInt{C: c, N: 1})
+}
+
+func omitSliceIndexMut(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	s := []int{1}
+	s[0] = 2
+	json.NewEncoder(w).Encode(OmitStructSlice{C: ChildSlice{Xs: s}, N: 1})
+}
+
+func omitMapIndexMut(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	m := map[string]int{"a": 1}
+	m["a"] = 2
+	json.NewEncoder(w).Encode(OmitStructMap{C: ChildMap{M: m}, N: 1})
+}
+
+func omitIncMember(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	c := ChildInt{X: 1}
+	c.X++
+	json.NewEncoder(w).Encode(OmitChildInt{C: c, N: 1})
+}
+
+func touchChild(c *ChildInt) {}
+
+func omitAddrPassed(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	c := ChildInt{X: 1}
+	touchChild(&c)
+	json.NewEncoder(w).Encode(OmitChildInt{C: c, N: 1})
 }

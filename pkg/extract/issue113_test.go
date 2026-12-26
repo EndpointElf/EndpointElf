@@ -91,5 +91,38 @@ func TestExtract_StdlibIssue113JSONOmit(t *testing.T) {
 	require.Nil(t, example("/omit-iface-nil-chan"))
 	require.Nil(t, example("/omit-iface-nil-func"))
 
+	// Instance-field selectors share one *types.Var; do not publish a
+	// value from a different receiver. Package-level vars still resolve.
+	require.Equal(t, map[string]any{"n": 1}, example("/omit-selector-field-receivers"))
+	require.Equal(t, map[string]any{"n": 1}, example("/omit-selector-pkg-inst"))
+	require.Equal(t, map[string]any{"n": 1}, example("/omit-selector-ext-inst"))
+	require.Equal(t, map[string]any{"name": "frompkg", "n": 1}, example("/omit-selector-pkg-var"))
+
+	// Following a nil initializer must keep the variable's concrete type
+	// so custom marshaling is not published as JSON null.
+	require.Nil(t, example("/omit-iface-nil-slice-marshaler-ident"))
+	require.Nil(t, example("/omit-iface-nil-text-marshaler-ident"))
+	require.Equal(t, map[string]any{"i": nil, "n": 1}, example("/omit-iface-nil-slice-ident"))
+
+	require.Equal(t, map[string]any{"c": map[string]any{"i": 0}, "n": 1}, example("/omit-struct-iface-named-const"))
+	require.Equal(t, map[string]any{"c": map[string]any{"i": false}, "n": 1}, example("/omit-struct-iface-named-false"))
+	require.Equal(t, map[string]any{"c": map[string]any{"i": 0}, "n": 1}, example("/omit-struct-iface-pkg-const"))
+	require.Equal(t, map[string]any{"c": map[string]any{"i": false}, "n": 1}, example("/omit-struct-iface-pkg-false"))
+
+	// Unmutated aggregates still resolve; mutations leave them unresolved
+	// rather than publishing stale initial contents.
+	require.Equal(t, map[string]any{"c": map[string]any{"x": 1}, "n": 1}, example("/omit-unmutated-struct"))
+	require.Equal(t, map[string]any{"n": 1}, example("/omit-mutated-field"))
+	require.Equal(t, map[string]any{"c": map[string]any{"x": 2}, "n": 1}, example("/omit-reassigned-struct"))
+	require.Equal(t, map[string]any{"c": map[string]any{"x": 3}, "n": 1}, example("/omit-mut-then-reassign"))
+	require.Equal(t, map[string]any{"n": 1}, example("/omit-reassign-then-mut"))
+	require.Equal(t, map[string]any{"c": map[string]any{"x": 1}, "n": 1}, example("/omit-mut-after-use"))
+	require.Equal(t, map[string]any{"n": 1}, example("/omit-ptr-field-write"))
+	require.Equal(t, map[string]any{"n": 1}, example("/omit-star-assign"))
+	require.Equal(t, map[string]any{"n": 1}, example("/omit-slice-index-mut"))
+	require.Equal(t, map[string]any{"n": 1}, example("/omit-map-index-mut"))
+	require.Equal(t, map[string]any{"n": 1}, example("/omit-inc-member"))
+	require.Equal(t, map[string]any{"n": 1}, example("/omit-addr-passed"))
+
 	assertOpenAPIValid(t, spec)
 }

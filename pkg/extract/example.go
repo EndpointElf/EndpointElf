@@ -1180,6 +1180,15 @@ func jsonExprIsZeroN(p *Program, pkg *packages.Package, expr ast.Expr, t types.T
 			visiting = map[types.Object]bool{}
 		}
 		visiting[obj] = true
+		if isInterfaceType(t) && (isNilValue(pkg, rhs) || isNilOrNilConv(pkg, rhs)) {
+			// Following a nil initializer must keep the variable's declared
+			// type: boxing a concrete nil (nil slice, map, pointer) yields a
+			// non-nil interface. A nil interface variable is still zero.
+			if ot := obj.Type(); ot != nil && !isInterfaceType(ot) {
+				delete(visiting, obj)
+				return false
+			}
+		}
 		z := jsonExprIsZeroN(p, pkg, rhs, t, visiting, depth+1)
 		delete(visiting, obj)
 		return z
@@ -1232,11 +1241,22 @@ func jsonVarInit(p *Program, pkg *packages.Package, expr ast.Expr) (types.Object
 	if obj == nil {
 		return nil, nil, false
 	}
-	if _, isVar := obj.(*types.Var); !isVar {
+	v, isVar := obj.(*types.Var)
+	if !isVar {
+		return nil, nil, false
+	}
+	// Instance field selectors share one *types.Var across every receiver,
+	// so varInits cannot tell a.Name from b.Name. Prefer unresolved over a
+	// wrong value. Package-level variables selected from another package
+	// (pkg.VarName) are not fields and still resolve.
+	if v.IsField() {
 		return nil, nil, false
 	}
 	rhs, ok := p.varInitAt(obj, pos)
 	if !ok || rhs == nil {
+		return nil, nil, false
+	}
+	if p.aggregateMutated(obj, pos) {
 		return nil, nil, false
 	}
 	return obj, rhs, true
@@ -1316,10 +1336,43 @@ func jsonIfaceExprProvenNonNil(pkg *packages.Package, expr ast.Expr) bool {
 		}
 		expr = unparen(call.Args[0])
 	}
+	if expr == nil {
+		return false
+	}
+	if pkg != nil && pkg.TypesInfo != nil {
+		if tv, ok := pkg.TypesInfo.Types[expr]; ok {
+			if tv.Value != nil {
+				// Named constants, qualified constants, and constant
+				// expressions boxed into an interface are non-nil.
+				return true
+			}
+			if tv.IsNil() {
+				return false
+			}
+		}
+		switch e := expr.(type) {
+		case *ast.Ident:
+			if e.Name == "true" || e.Name == "false" {
+				return true
+			}
+			if obj := pkg.TypesInfo.ObjectOf(e); obj != nil {
+				if _, ok := obj.(*types.Const); ok {
+					return true
+				}
+			}
+			return false
+		case *ast.SelectorExpr:
+			if obj := pkg.TypesInfo.ObjectOf(e.Sel); obj != nil {
+				if _, ok := obj.(*types.Const); ok {
+					return true
+				}
+			}
+		}
+	}
 	if id, ok := expr.(*ast.Ident); ok {
 		return id.Name == "true" || id.Name == "false"
 	}
-	return expr != nil
+	return true
 }
 
 func basicExprIsZero(p *Program, pkg *packages.Package, expr ast.Expr) bool {
@@ -1587,6 +1640,7 @@ func (p *Program) fillStructLitFields(pkg *packages.Package, lit *ast.CompositeL
 			continue
 		}
 		present[field.Name()] = true
+		orig := val
 		val = jsonResolveExpr(p, pkg, val)
 		if embedFlattens(field, fieldTag, tag) {
 			inner := structOf(field.Type())
@@ -1631,7 +1685,7 @@ func (p *Program) fillStructLitFields(pkg *packages.Package, lit *ast.CompositeL
 		if name == "-" {
 			continue
 		}
-		if !p.writeStructLitField(pkg, val, field.Type(), name, opts, tag, b, out, seen, depth, unresolved) {
+		if !p.writeStructLitField(pkg, val, orig, field.Type(), name, opts, tag, b, out, seen, depth, unresolved) {
 			return false
 		}
 	}
@@ -1642,11 +1696,32 @@ func (p *Program) fillStructLitFields(pkg *packages.Package, lit *ast.CompositeL
 // A shallower owner of name is left unchanged. When this field wins but
 // emits nothing, a previously written promoted value is deleted, matching
 // zeroStructFieldsN for omitted winners.
-func (p *Program) writeStructLitField(pkg *packages.Package, val ast.Expr, fieldType types.Type, name string, opts jsonOpts, tag string, b *exampleBudget, out map[string]any, seen map[string]int, depth int, unresolved *bool) bool {
+func (p *Program) writeStructLitField(pkg *packages.Package, val ast.Expr, orig ast.Expr, fieldType types.Type, name string, opts jsonOpts, tag string, b *exampleBudget, out map[string]any, seen map[string]int, depth int, unresolved *bool) bool {
 	if !jsonNameWrite(seen, name, depth) {
 		return true
 	}
 	if isNilValue(pkg, val) {
+		if v := jsonExprVar(pkg, orig); v != nil && isInterfaceType(fieldType) && !isInterfaceType(v.Type()) {
+			// jsonResolveExpr followed a nil initializer and lost the
+			// variable's concrete type. Check custom marshaling before
+			// inferring JSON null: a named nil slice/map with a value
+			// MarshalJSON/MarshalText is not null, and chan/func cannot
+			// be represented. A plain []int nil boxed in an interface
+			// still emits null. omitempty does not drop a non-nil
+			// interface that holds a typed nil.
+			if jsonNilTypeEmitsJSONNull(v.Type()) && typeAcceptsJSONNull(fieldType) {
+				if !takeExampleNode(b) {
+					return false
+				}
+				out[name] = nil
+				return true
+			}
+			delete(out, name)
+			if unresolved != nil {
+				*unresolved = true
+			}
+			return true
+		}
 		if opts.omitempty || opts.omitzero {
 			delete(out, name)
 			return true
@@ -2108,18 +2183,50 @@ func jsonInterfaceHoldsTypedNil(pkg *packages.Package, expr ast.Expr) bool {
 // implements json.Marshaler or encoding.TextMarshaler. Chan, func, and other
 // types encoding/json rejects are not treated as null.
 func jsonBoxedNilEmitsJSONNull(pkg *packages.Package, expr ast.Expr) bool {
-	dyn := jsonBoxedNilDynamicType(pkg, expr)
-	if dyn == nil {
+	return jsonNilTypeEmitsJSONNull(jsonBoxedNilDynamicType(pkg, expr))
+}
+
+// jsonNilTypeEmitsJSONNull reports whether encoding/json would write JSON
+// null for a nil value of t boxed in an interface. Nil pointers always
+// encode as null. Nil slices and maps encode as null unless the type's
+// value method set implements json.Marshaler or encoding.TextMarshaler.
+// Chan, func, and other types encoding/json rejects are not treated as null.
+func jsonNilTypeEmitsJSONNull(t types.Type) bool {
+	if t == nil {
 		return false
 	}
-	switch jsonUnderlying(dyn).(type) {
+	switch jsonUnderlying(t).(type) {
 	case *types.Pointer:
 		return true
 	case *types.Slice, *types.Map:
-		return !jsonTypeHasValueMarshaler(dyn)
+		return !jsonTypeHasValueMarshaler(t)
 	default:
 		return false
 	}
+}
+
+func jsonExprVar(pkg *packages.Package, expr ast.Expr) *types.Var {
+	if pkg == nil || pkg.TypesInfo == nil || expr == nil {
+		return nil
+	}
+	expr = unparen(expr)
+	var obj types.Object
+	switch e := expr.(type) {
+	case *ast.Ident:
+		if e.Name == "nil" || e.Name == "true" || e.Name == "false" {
+			return nil
+		}
+		obj = pkg.TypesInfo.ObjectOf(e)
+	case *ast.SelectorExpr:
+		obj = pkg.TypesInfo.ObjectOf(e.Sel)
+	default:
+		return nil
+	}
+	v, ok := obj.(*types.Var)
+	if !ok || v.IsField() {
+		return nil
+	}
+	return v
 }
 
 func jsonBoxedNilDynamicType(pkg *packages.Package, expr ast.Expr) types.Type {

@@ -79,6 +79,13 @@ type Program struct {
 	warnings     []string
 	flagDefaults map[types.Object]string
 	varInits     map[types.Object][]varInit
+	// varMuts records field, index, pointer, and address-taken writes
+	// against a variable so JSON examples can refuse stale aggregate
+	// contents after a mutation.
+	varMuts map[types.Object][]varMut
+	// funcRanges maps function bodies so mutation checks can tell same-
+	// function writes from writes in other functions.
+	funcRanges []funcRange
 	// ctorDeclPkgs caches same-module imported packages loaded on demand so
 	// query-wrapper constructor bodies can be inspected. findFuncDecl, pkgOf,
 	// and route detection still use p.pkgs (analyzed roots) only.
@@ -113,6 +120,15 @@ type Program struct {
 type varInit struct {
 	expr ast.Expr
 	pos  token.Pos
+}
+
+type varMut struct {
+	pos token.Pos
+	fn  token.Pos
+}
+
+type funcRange struct {
+	start, end, fn token.Pos
 }
 
 type gorillaMW struct {
@@ -235,6 +251,7 @@ func LoadWithOptions(paths []string, opts Options) (*Program, error) {
 		opts:                opts,
 		flagDefaults:        make(map[types.Object]string),
 		varInits:            make(map[types.Object][]varInit),
+		varMuts:             make(map[types.Object][]varMut),
 		ctorDeclPkgs:        make(map[string]*packages.Package),
 		ctorLoadFailed:      make(map[string]bool),
 		ctorDeclCache:       make(map[*types.Func]ctorDeclHit),
