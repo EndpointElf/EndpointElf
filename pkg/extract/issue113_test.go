@@ -64,7 +64,32 @@ func TestExtract_StdlibIssue113JSONOmit(t *testing.T) {
 	require.Equal(t, map[string]any{"c": map[string]any{"s": "hi"}, "n": 1}, example("/omit-ident-hello-pkg"))
 	require.Equal(t, map[string]any{"n": 1}, example("/omit-blank-positional"))
 	require.Equal(t, map[string]any{"n": 1}, example("/omit-blank-keyed"))
-	require.Equal(t, map[string]any{"c": map[string]any{"x": 0, "y": 1}, "n": 1}, example("/omit-unexported-nonzero"))
+	require.Equal(t, map[string]any{"c": map[string]any{"x": 0}, "n": 1}, example("/omit-unexported-nonzero"))
+
+	require.Equal(t, map[string]any{"c": map[string]any{"x": 1}, "n": 1}, example("/omit-iszero-defined-bool"))
+	// AliasBool = bool still implements IsZero() bool; custom IsZero cannot
+	// be executed, so omitzero follows the unresolved-value policy.
+	require.Equal(t, map[string]any{"n": 1}, example("/omit-iszero-alias-bool"))
+
+	require.Equal(t, map[string]any{"n": 1}, example("/omit-ident-nil-ptr"))
+	require.Equal(t, map[string]any{"c": map[string]any{"xs": []any{}}, "n": 1}, example("/omit-ident-empty-slice"))
+	require.Equal(t, map[string]any{"c": map[string]any{"p": map[string]any{}}, "n": 1}, example("/omit-ident-non-nil-ptr"))
+	require.Equal(t, map[string]any{"n": 1}, example("/omit-ident-unresolved-int"))
+
+	require.Equal(t, map[string]any{"c": map[string]any{}, "n": 1}, example("/omit-pos-unexported-zero-name"))
+	require.Equal(t, map[string]any{"c": map[string]any{"name": "x"}, "n": 1}, example("/omit-pos-unexported-keyed"))
+	require.Equal(t, map[string]any{"c": map[string]any{"a": "e", "name": "x"}, "n": 1}, example("/omit-embed-unexported-pos"))
+
+	require.Equal(t, map[string]any{"i": nil, "n": 1}, example("/omit-iface-nil-slice"))
+	// Required I cannot be represented (MarshalJSON on a boxed nil slice/map,
+	// or an unsupported chan/func). The example is omitted rather than
+	// publishing a false JSON null.
+	require.Nil(t, example("/omit-iface-nil-slice-marshaler"))
+	require.Nil(t, example("/omit-iface-nil-map-marshaler"))
+	require.Equal(t, map[string]any{"i": nil, "n": 1}, example("/omit-iface-nil-ptr-marshaler"))
+	require.Equal(t, map[string]any{"i": nil, "n": 1}, example("/omit-iface-nil-slice-ptr-recv"))
+	require.Nil(t, example("/omit-iface-nil-chan"))
+	require.Nil(t, example("/omit-iface-nil-func"))
 
 	assertOpenAPIValid(t, spec)
 }

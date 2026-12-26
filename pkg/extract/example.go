@@ -1099,32 +1099,96 @@ func jsonTypeImplementsIsZeroer(t types.Type) bool {
 }
 
 func jsonMethodSetHasIsZero(t types.Type) bool {
+	return jsonMethodSetHasResults(t, "IsZero", types.Typ[types.Bool])
+}
+
+// jsonMethodSetHasResults reports whether t's method set has a zero-argument
+// method named name whose result types are identical to results after Unalias.
+// Defined types (type Flag bool) are not identical to the predeclared type
+// they wrap; aliases (type AliasBool = bool) are.
+func jsonMethodSetHasResults(t types.Type, name string, results ...types.Type) bool {
 	if t == nil {
 		return false
 	}
-	sel := types.NewMethodSet(t).Lookup(nil, "IsZero")
+	sel := types.NewMethodSet(t).Lookup(nil, name)
 	if sel == nil {
 		return false
 	}
 	sig, ok := sel.Type().(*types.Signature)
-	if !ok || sig.Params().Len() != 0 || sig.Results().Len() != 1 {
+	if !ok || sig.Params().Len() != 0 || sig.Results().Len() != len(results) {
 		return false
 	}
-	b, ok := sig.Results().At(0).Type().Underlying().(*types.Basic)
-	return ok && b.Kind() == types.Bool
+	for i, want := range results {
+		if !types.Identical(types.Unalias(sig.Results().At(i).Type()), types.Unalias(want)) {
+			return false
+		}
+	}
+	return true
 }
 
-// jsonExprIsZero reports whether expr is the Go zero value of t.
+func jsonByteSliceAndErrorResults() []types.Type {
+	return []types.Type{
+		types.NewSlice(types.Typ[types.Byte]),
+		types.Universe.Lookup("error").Type(),
+	}
+}
+
+// jsonTypeHasValueMarshaler reports whether t's value method set implements
+// json.Marshaler or encoding.TextMarshaler. Pointer-receiver methods are not
+// included; encoding/json does not call them for a value boxed in an
+// interface (interface.Elem is not addressable).
+func jsonTypeHasValueMarshaler(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	t = types.Unalias(t)
+	results := jsonByteSliceAndErrorResults()
+	return jsonMethodSetHasResults(t, "MarshalJSON", results...) ||
+		jsonMethodSetHasResults(t, "MarshalText", results...)
+}
+
+// jsonExprIsZero reports whether expr is the Go zero value of t, or cannot
+// be decided. omitzero omits unless the value is proven non-zero: unknown
+// members (unresolved identifiers, calls, and other forms the AST check
+// cannot evaluate) are treated as zero so the enclosing omitzero field is
+// omitted rather than published from a partial inference.
+//
 // Composite-literal slices and maps are non-nil even when empty, so they
-// are not zero. Unspecified struct fields are zero. Nil is zero. p may be
-// nil; scalar identifier resolution then uses only constants and literals.
+// are not zero. Unspecified struct fields are zero. Nil is zero. Identifiers
+// are resolved through var initializers when p is non-nil so xs := []int{}
+// and p := (*int)(nil) can be decided. Unresolved scalars follow the same
+// unknown rule as unresolved nillable members.
 func jsonExprIsZero(p *Program, pkg *packages.Package, expr ast.Expr, t types.Type) bool {
-	if expr == nil || jsonExprIsNil(pkg, expr, t) {
+	return jsonExprIsZeroN(p, pkg, expr, t, nil, 0)
+}
+
+const maxJSONZeroResolveDepth = 16
+
+func jsonExprIsZeroN(p *Program, pkg *packages.Package, expr ast.Expr, t types.Type, visiting map[types.Object]bool, depth int) bool {
+	if expr == nil {
 		return true
 	}
 	expr = unparen(expr)
+	if depth > maxJSONZeroResolveDepth {
+		return true
+	}
+	if obj, rhs, ok := jsonVarInit(p, pkg, expr); ok {
+		if visiting[obj] {
+			return true
+		}
+		if visiting == nil {
+			visiting = map[types.Object]bool{}
+		}
+		visiting[obj] = true
+		z := jsonExprIsZeroN(p, pkg, rhs, t, visiting, depth+1)
+		delete(visiting, obj)
+		return z
+	}
+	if jsonExprIsNil(pkg, expr, t) {
+		return true
+	}
 	if t == nil {
-		return false
+		return true
 	}
 	t = types.Unalias(t)
 	if named, ok := t.(*types.Named); ok {
@@ -1134,15 +1198,128 @@ func jsonExprIsZero(p *Program, pkg *packages.Package, expr ast.Expr, t types.Ty
 	switch ut := t.(type) {
 	case *types.Basic:
 		return basicExprIsZero(p, pkg, expr)
-	case *types.Pointer, *types.Interface, *types.Slice, *types.Map:
-		return false
+	case *types.Pointer, *types.Interface, *types.Slice, *types.Map, *types.Chan, *types.Signature:
+		return !jsonExprProvenNonNil(pkg, expr, ut)
 	case *types.Array:
 		return arrayExprIsZero(p, pkg, expr, ut)
 	case *types.Struct:
 		return structExprIsZero(p, pkg, expr, ut)
 	default:
+		return true
+	}
+}
+
+func jsonVarInit(p *Program, pkg *packages.Package, expr ast.Expr) (types.Object, ast.Expr, bool) {
+	if p == nil || pkg == nil || pkg.TypesInfo == nil {
+		return nil, nil, false
+	}
+	expr = unparen(expr)
+	var obj types.Object
+	var pos token.Pos
+	switch e := expr.(type) {
+	case *ast.Ident:
+		if e.Name == "nil" || e.Name == "true" || e.Name == "false" {
+			return nil, nil, false
+		}
+		obj = pkg.TypesInfo.ObjectOf(e)
+		pos = e.Pos()
+	case *ast.SelectorExpr:
+		obj = pkg.TypesInfo.ObjectOf(e.Sel)
+		pos = e.Sel.Pos()
+	default:
+		return nil, nil, false
+	}
+	if obj == nil {
+		return nil, nil, false
+	}
+	if _, isVar := obj.(*types.Var); !isVar {
+		return nil, nil, false
+	}
+	rhs, ok := p.varInitAt(obj, pos)
+	if !ok || rhs == nil {
+		return nil, nil, false
+	}
+	return obj, rhs, true
+}
+
+func jsonResolveExpr(p *Program, pkg *packages.Package, expr ast.Expr) ast.Expr {
+	if p == nil || pkg == nil {
+		return expr
+	}
+	seen := map[types.Object]bool{}
+	for i := 0; i < maxJSONZeroResolveDepth; i++ {
+		obj, rhs, ok := jsonVarInit(p, pkg, expr)
+		if !ok || seen[obj] {
+			return expr
+		}
+		seen[obj] = true
+		expr = rhs
+	}
+	return expr
+}
+
+// jsonExprProvenNonNil reports whether expr is a form that cannot be the
+// nil value of t: &x, &T{}, new(T), make(...), a composite literal, or a
+// value boxed in an interface.
+func jsonExprProvenNonNil(pkg *packages.Package, expr ast.Expr, t types.Type) bool {
+	expr = unparen(expr)
+	switch jsonUnderlying(t).(type) {
+	case *types.Pointer:
+		return jsonExprIsAddrOrNew(pkg, expr)
+	case *types.Slice, *types.Map:
+		return compositeLitOf(expr) != nil || jsonExprIsBuiltinCall(pkg, expr, "make")
+	case *types.Interface:
+		return jsonIfaceExprProvenNonNil(pkg, expr)
+	case *types.Chan:
+		return jsonExprIsBuiltinCall(pkg, expr, "make")
+	default:
 		return false
 	}
+}
+
+func jsonExprIsAddrOrNew(pkg *packages.Package, expr ast.Expr) bool {
+	expr = unparen(expr)
+	if u, ok := expr.(*ast.UnaryExpr); ok && u.Op == token.AND {
+		return true
+	}
+	return jsonExprIsBuiltinCall(pkg, expr, "new")
+}
+
+func jsonExprIsBuiltinCall(pkg *packages.Package, expr ast.Expr, name string) bool {
+	call, ok := unparen(expr).(*ast.CallExpr)
+	if !ok {
+		return false
+	}
+	fun := unparen(call.Fun)
+	id, ok := fun.(*ast.Ident)
+	if !ok || id.Name != name {
+		return false
+	}
+	if pkg == nil || pkg.TypesInfo == nil {
+		return true
+	}
+	obj := pkg.TypesInfo.ObjectOf(id)
+	return obj != nil && obj == types.Universe.Lookup(name)
+}
+
+func jsonIfaceExprProvenNonNil(pkg *packages.Package, expr ast.Expr) bool {
+	expr = unparen(expr)
+	for {
+		call, ok := expr.(*ast.CallExpr)
+		if !ok || len(call.Args) != 1 || !isTypeConversion(pkg, call) {
+			break
+		}
+		if !isInterfaceType(convTargetType(pkg, call)) {
+			// Concrete conversion such as (*int)(nil) or int(0) boxes a
+			// dynamic type, so the interface value is non-nil.
+			return true
+		}
+		expr = unparen(call.Args[0])
+	}
+	if id, ok := expr.(*ast.Ident); ok {
+		return id.Name == "true" || id.Name == "false"
+	}
+	return expr != nil
 }
 
 func basicExprIsZero(p *Program, pkg *packages.Package, expr ast.Expr) bool {
@@ -1178,7 +1355,8 @@ func basicExprIsZero(p *Program, pkg *packages.Package, expr ast.Expr) bool {
 			return n == 0
 		}
 	}
-	return false
+	// Cannot decide: omitzero treats unknown scalars as zero.
+	return true
 }
 
 func constantIsZero(v constant.Value) bool {
@@ -1201,11 +1379,11 @@ func constantIsZero(v constant.Value) bool {
 
 func arrayExprIsZero(p *Program, pkg *packages.Package, expr ast.Expr, arr *types.Array) bool {
 	if arr == nil {
-		return false
+		return true
 	}
 	lit := compositeLitOf(expr)
 	if lit == nil {
-		return false
+		return true
 	}
 	elem := arr.Elem()
 	for _, elt := range lit.Elts {
@@ -1226,7 +1404,7 @@ func structExprIsZero(p *Program, pkg *packages.Package, expr ast.Expr, st *type
 	}
 	lit := compositeLitOf(expr)
 	if lit == nil {
-		return false
+		return true
 	}
 	vals := structLitFieldExprs(lit, st)
 	for i := 0; i < st.NumFields(); i++ {
@@ -1344,42 +1522,49 @@ func (p *Program) exampleFromStructLitN(pkg *packages.Package, lit *ast.Composit
 	out := map[string]any{}
 	present := map[string]bool{}
 	seen := map[string]int{}
-	if !p.fillStructLitFields(pkg, lit, st, tag, b, out, seen, present, 0) {
+	unresolved := false
+	if !p.fillStructLitFields(pkg, lit, st, tag, b, out, seen, present, 0, &unresolved) {
 		return nil
 	}
 	if !zeroStructFieldsN(st, tag, b, out, seen, present, 0, nil, true) {
 		return nil
 	}
 	if len(out) == 0 {
-		if len(lit.Elts) == 0 || presentOnlyFlattenedEmbeds(st, tag, present) {
-			return map[string]any{}
+		if unresolved {
+			return nil
 		}
-		return nil
+		return map[string]any{}
 	}
 	return out
 }
 
 // fillStructLitFields writes present composite-literal fields into out.
-// Own non-flattening JSON names are claimed at depth before walking
-// present flattened embeddings, so an outer field (present or unset)
-// dominates equal-depth promoted conflicts. A present embedded struct
-// that flattens is inlined: its literal's keys merge into out at
-// depth+1 (promoted names), unset inner fields are zero-filled, and an
-// explicit nil embedded pointer contributes no promoted values.
-// json:"Inner" stays nested. Same-depth name conflicts that no
-// shallower field resolves return false so the enclosing example is
-// omitted. A winning explicit field that emits nothing (nil with
-// omitempty/omitzero, a nil that is not written, an omitempty/omitzero
-// zero, or an unrepresentable non-required value) deletes any previously
-// written value for that name.
-func (p *Program) fillStructLitFields(pkg *packages.Package, lit *ast.CompositeLit, st *types.Struct, tag string, b *exampleBudget, out map[string]any, seen map[string]int, present map[string]bool, depth int) bool {
+// Positional elements are indexed over every struct field (including
+// unexported and blank fields), matching structLitFieldExprs; a field is
+// skipped for JSON output only when it is neither exported nor a
+// flattening embedding (embedFlattens, not merely Embedded). Keyed
+// unexported non-embedded fields are counted as present for the parent's
+// zero value but are not written. Own non-flattening JSON names are
+// claimed at depth before walking present flattened embeddings, so an
+// outer field (present or unset) dominates equal-depth promoted
+// conflicts. A present embedded struct that flattens is inlined: its
+// literal's keys merge into out at depth+1 (promoted names), unset inner
+// fields are zero-filled, and an explicit nil embedded pointer
+// contributes no promoted values. json:"Inner" stays nested. Same-depth
+// name conflicts that no shallower field resolves return false so the
+// enclosing example is omitted. A winning explicit field that emits
+// nothing (nil with omitempty/omitzero, a nil that is not written, an
+// omitempty/omitzero zero, or an unrepresentable non-required value)
+// deletes any previously written value for that name. unresolved records
+// required fields whose values could not be represented, so an empty
+// result omits the example rather than publishing {}.
+func (p *Program) fillStructLitFields(pkg *packages.Package, lit *ast.CompositeLit, st *types.Struct, tag string, b *exampleBudget, out map[string]any, seen map[string]int, present map[string]bool, depth int, unresolved *bool) bool {
 	if st == nil || lit == nil {
 		return true
 	}
 	if !noteOwnJSONNames(st, tag, seen, depth) {
 		return false
 	}
-	exported := exportedFields(st)
 	positional := 0
 	for _, elt := range lit.Elts {
 		var field *types.Var
@@ -1391,17 +1576,18 @@ func (p *Program) fillStructLitFields(pkg *packages.Package, lit *ast.CompositeL
 			field, fieldTag = fieldByName(st, name)
 		} else {
 			val = elt
-			if positional >= len(exported) {
+			if positional >= st.NumFields() {
 				continue
 			}
-			field = exported[positional].field
-			fieldTag = exported[positional].tag
+			field = st.Field(positional)
+			fieldTag = st.Tag(positional)
 			positional++
 		}
 		if field == nil || field.Name() == "XMLName" {
 			continue
 		}
 		present[field.Name()] = true
+		val = jsonResolveExpr(p, pkg, val)
 		if embedFlattens(field, fieldTag, tag) {
 			inner := structOf(field.Type())
 			if inner == nil {
@@ -1419,7 +1605,7 @@ func (p *Program) fillStructLitFields(pkg *packages.Package, lit *ast.CompositeL
 			innerLit := compositeLitOf(val)
 			if innerLit != nil {
 				innerPresent := map[string]bool{}
-				if !p.fillStructLitFields(pkg, innerLit, inner, tag, b, out, seen, innerPresent, depth+1) {
+				if !p.fillStructLitFields(pkg, innerLit, inner, tag, b, out, seen, innerPresent, depth+1, unresolved) {
 					return false
 				}
 				if !zeroStructFieldsN(inner, tag, b, out, seen, innerPresent, depth+1, nil, true) {
@@ -1438,11 +1624,14 @@ func (p *Program) fillStructLitFields(pkg *packages.Package, lit *ast.CompositeL
 			}
 			continue
 		}
+		if !field.Exported() {
+			continue
+		}
 		name, opts := fieldNameForExampleTag(fieldTag, field.Name(), tag)
 		if name == "-" {
 			continue
 		}
-		if !p.writeStructLitField(pkg, val, field.Type(), name, opts, tag, b, out, seen, depth) {
+		if !p.writeStructLitField(pkg, val, field.Type(), name, opts, tag, b, out, seen, depth, unresolved) {
 			return false
 		}
 	}
@@ -1453,7 +1642,7 @@ func (p *Program) fillStructLitFields(pkg *packages.Package, lit *ast.CompositeL
 // A shallower owner of name is left unchanged. When this field wins but
 // emits nothing, a previously written promoted value is deleted, matching
 // zeroStructFieldsN for omitted winners.
-func (p *Program) writeStructLitField(pkg *packages.Package, val ast.Expr, fieldType types.Type, name string, opts jsonOpts, tag string, b *exampleBudget, out map[string]any, seen map[string]int, depth int) bool {
+func (p *Program) writeStructLitField(pkg *packages.Package, val ast.Expr, fieldType types.Type, name string, opts jsonOpts, tag string, b *exampleBudget, out map[string]any, seen map[string]int, depth int, unresolved *bool) bool {
 	if !jsonNameWrite(seen, name, depth) {
 		return true
 	}
@@ -1475,14 +1664,24 @@ func (p *Program) writeStructLitField(pkg *packages.Package, val ast.Expr, field
 	// An interface holding a typed nil pointer encodes as JSON null and is
 	// not omitted by omitempty. isNilValue stays false for (*int)(nil) so
 	// that omitempty on an interface field does not drop it.
+	// Boxed nil slices and maps with json.Marshaler / encoding.TextMarshaler
+	// (value methods) are left unresolved: encoding/json would call those
+	// methods rather than emit null. Chan and func values are unsupported.
+	// Ordinary nil pointers still encode as null, including when the pointer
+	// type has marshaling methods.
 	if isInterfaceType(fieldType) && jsonInterfaceHoldsTypedNil(pkg, val) {
-		if typeAcceptsJSONNull(fieldType) {
+		if jsonBoxedNilEmitsJSONNull(pkg, val) && typeAcceptsJSONNull(fieldType) {
 			if !takeExampleNode(b) {
 				return false
 			}
 			out[name] = nil
 			return true
 		}
+		delete(out, name)
+		if unresolved != nil {
+			*unresolved = true
+		}
+		return true
 	}
 	v := p.exampleFromExprTagN(pkg, val, tag, b)
 	if b.failed() {
@@ -1490,6 +1689,9 @@ func (p *Program) writeStructLitField(pkg *packages.Package, val ast.Expr, field
 	}
 	if v == nil || explicitJSONOmits(p, pkg, val, v, fieldType, opts) {
 		delete(out, name)
+		if v == nil && !opts.omitempty && !opts.omitzero && unresolved != nil {
+			*unresolved = true
+		}
 		return true
 	}
 	out[name] = v
@@ -1508,27 +1710,6 @@ func compositeLitOf(expr ast.Expr) *ast.CompositeLit {
 	}
 	lit, _ := expr.(*ast.CompositeLit)
 	return lit
-}
-
-// presentOnlyFlattenedEmbeds reports whether every present field is an
-// embedded struct that flattens. POuter{Inner: nil} then yields {} rather
-// than omitting the example.
-func presentOnlyFlattenedEmbeds(st *types.Struct, tag string, present map[string]bool) bool {
-	if st == nil || len(present) == 0 {
-		return false
-	}
-	found := false
-	for i := 0; i < st.NumFields(); i++ {
-		f := st.Field(i)
-		if !present[f.Name()] {
-			continue
-		}
-		if !embedFlattens(f, st.Tag(i), tag) {
-			return false
-		}
-		found = true
-	}
-	return found
 }
 
 // zeroFillMissingStructFields adds JSON zeros for fields that were not
@@ -1634,23 +1815,6 @@ func notePromotedJSONNames(st *types.Struct, tag string, seen map[string]int, de
 		}
 	}
 	return true
-}
-
-type structField struct {
-	field *types.Var
-	tag   string
-}
-
-func exportedFields(st *types.Struct) []structField {
-	var out []structField
-	for i := 0; i < st.NumFields(); i++ {
-		f := st.Field(i)
-		if !f.Exported() || f.Name() == "XMLName" {
-			continue
-		}
-		out = append(out, structField{field: f, tag: st.Tag(i)})
-	}
-	return out
 }
 
 func fieldByName(st *types.Struct, name string) (*types.Var, string) {
@@ -1920,7 +2084,8 @@ func isNilInterfaceExpr(pkg *packages.Package, expr ast.Expr) bool {
 
 // jsonInterfaceHoldsTypedNil reports whether expr is a non-nil interface
 // value that boxes a nil pointer, slice, map, chan, or func, such as
-// (*int)(nil) or any((*int)(nil)). encoding/json encodes that as null.
+// (*int)(nil) or any((*int)(nil)). encoding/json encodes ordinary typed
+// nils as null; jsonBoxedNilEmitsJSONNull reports when that is safe.
 func jsonInterfaceHoldsTypedNil(pkg *packages.Package, expr ast.Expr) bool {
 	expr = unparen(expr)
 	if isNilPreservingConv(pkg, expr) {
@@ -1934,6 +2099,49 @@ func jsonInterfaceHoldsTypedNil(pkg *packages.Package, expr ast.Expr) bool {
 		return false
 	}
 	return jsonInterfaceHoldsTypedNil(pkg, call.Args[0])
+}
+
+// jsonBoxedNilEmitsJSONNull reports whether encoding/json would write JSON
+// null for the typed-nil value boxed by expr. Nil pointers always encode as
+// null, including when the pointer type has marshaling methods. Nil slices
+// and maps encode as null unless the dynamic type's value method set
+// implements json.Marshaler or encoding.TextMarshaler. Chan, func, and other
+// types encoding/json rejects are not treated as null.
+func jsonBoxedNilEmitsJSONNull(pkg *packages.Package, expr ast.Expr) bool {
+	dyn := jsonBoxedNilDynamicType(pkg, expr)
+	if dyn == nil {
+		return false
+	}
+	switch jsonUnderlying(dyn).(type) {
+	case *types.Pointer:
+		return true
+	case *types.Slice, *types.Map:
+		return !jsonTypeHasValueMarshaler(dyn)
+	default:
+		return false
+	}
+}
+
+func jsonBoxedNilDynamicType(pkg *packages.Package, expr ast.Expr) types.Type {
+	expr = unparen(expr)
+	var last types.Type
+	for expr != nil {
+		call, ok := expr.(*ast.CallExpr)
+		if !ok || len(call.Args) != 1 || !isTypeConversion(pkg, call) {
+			break
+		}
+		target := convTargetType(pkg, call)
+		if target == nil {
+			break
+		}
+		last = target
+		if isInterfaceType(target) {
+			expr = unparen(call.Args[0])
+			continue
+		}
+		return target
+	}
+	return last
 }
 
 func convTargetType(pkg *packages.Package, call *ast.CallExpr) types.Type {
