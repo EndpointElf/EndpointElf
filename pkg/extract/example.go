@@ -1000,17 +1000,182 @@ func jsonOmitemptyOmitsZero(t types.Type) bool {
 	}
 }
 
-// explicitJSONOmits reports whether encoding/json would drop v for a field
-// of type t tagged omitempty or omitzero. The decision uses the evaluated
-// example value so an explicit non-zero stays.
-func explicitJSONOmits(v any, t types.Type, opts jsonOpts) bool {
-	if opts.omitzero {
-		return jsonExampleIsZero(v, t)
+// explicitJSONOmits reports whether encoding/json would drop this field
+// value for omitempty or omitzero. The options combine with OR: omit if
+// either predicate succeeds. Interface and pointer omitempty follows
+// nilness only (already handled by isNilValue), so a populated interface
+// holding 0 or a non-nil pointer to an empty struct is kept. Struct
+// omitzero uses the AST so a non-nil empty slice or map inside the
+// struct is not treated as a Go zero value.
+func explicitJSONOmits(pkg *packages.Package, expr ast.Expr, v any, t types.Type, opts jsonOpts) bool {
+	if opts.omitzero && jsonFieldIsZero(pkg, expr, v, t) {
+		return true
 	}
-	if opts.omitempty {
-		return jsonOmitemptyOmitsZero(t) && isJSONEmptyValue(v)
+	if opts.omitempty && jsonOmitemptyOmitsValue(v, t) {
+		return true
 	}
 	return false
+}
+
+// jsonOmitemptyOmitsValue reports whether encoding/json omitempty drops v
+// for a field of type t. Interface and pointer fields are omitted only
+// when nil; that case is handled before evaluation, so a populated
+// interface or pointer is kept even if the inner JSON looks empty.
+func jsonOmitemptyOmitsValue(v any, t types.Type) bool {
+	switch jsonUnderlying(t).(type) {
+	case *types.Pointer, *types.Interface:
+		return false
+	}
+	return jsonOmitemptyOmitsZero(t) && isJSONEmptyValue(v)
+}
+
+func jsonUnderlying(t types.Type) types.Type {
+	if t == nil {
+		return nil
+	}
+	t = types.Unalias(t)
+	if named, ok := t.(*types.Named); ok {
+		t = named.Underlying()
+	}
+	return types.Unalias(t)
+}
+
+func jsonFieldIsZero(pkg *packages.Package, expr ast.Expr, v any, t types.Type) bool {
+	if _, ok := jsonUnderlying(t).(*types.Struct); ok {
+		return jsonExprIsZero(pkg, expr, t)
+	}
+	return jsonExampleIsZero(v, t)
+}
+
+// jsonExprIsZero reports whether expr is the Go zero value of t.
+// Composite-literal slices and maps are non-nil even when empty, so they
+// are not zero. Unspecified struct fields are zero. Nil is zero.
+func jsonExprIsZero(pkg *packages.Package, expr ast.Expr, t types.Type) bool {
+	if expr == nil || isNilValue(pkg, expr) {
+		return true
+	}
+	expr = unparen(expr)
+	if t == nil {
+		return false
+	}
+	t = types.Unalias(t)
+	if named, ok := t.(*types.Named); ok {
+		t = named.Underlying()
+		t = types.Unalias(t)
+	}
+	switch ut := t.(type) {
+	case *types.Basic:
+		return basicExprIsZero(pkg, expr)
+	case *types.Pointer, *types.Interface, *types.Slice, *types.Map:
+		return false
+	case *types.Array:
+		return arrayExprIsZero(pkg, expr, ut)
+	case *types.Struct:
+		return structExprIsZero(pkg, expr, ut)
+	default:
+		return false
+	}
+}
+
+func basicExprIsZero(pkg *packages.Package, expr ast.Expr) bool {
+	if pkg != nil && pkg.TypesInfo != nil && expr != nil {
+		if tv, ok := pkg.TypesInfo.Types[expr]; ok && tv.Value != nil {
+			return constantIsZero(tv.Value)
+		}
+	}
+	switch e := expr.(type) {
+	case *ast.BasicLit:
+		return isJSONEmptyValue(basicLitValue(e))
+	case *ast.Ident:
+		return e.Name == "false"
+	case *ast.UnaryExpr:
+		if e.Op == token.ADD || e.Op == token.SUB {
+			return basicExprIsZero(pkg, e.X)
+		}
+	}
+	return false
+}
+
+func constantIsZero(v constant.Value) bool {
+	if v == nil {
+		return false
+	}
+	switch v.Kind() {
+	case constant.Bool:
+		return !constant.BoolVal(v)
+	case constant.String:
+		return constant.StringVal(v) == ""
+	case constant.Int, constant.Float:
+		return constant.Sign(v) == 0
+	case constant.Unknown, constant.Complex:
+		return false
+	default:
+		return false
+	}
+}
+
+func arrayExprIsZero(pkg *packages.Package, expr ast.Expr, arr *types.Array) bool {
+	if arr == nil {
+		return false
+	}
+	lit := compositeLitOf(expr)
+	if lit == nil {
+		return false
+	}
+	elem := arr.Elem()
+	for _, elt := range lit.Elts {
+		val := elt
+		if kv, ok := elt.(*ast.KeyValueExpr); ok {
+			val = kv.Value
+		}
+		if !jsonExprIsZero(pkg, val, elem) {
+			return false
+		}
+	}
+	return true
+}
+
+func structExprIsZero(pkg *packages.Package, expr ast.Expr, st *types.Struct) bool {
+	if st == nil {
+		return true
+	}
+	lit := compositeLitOf(expr)
+	if lit == nil {
+		return false
+	}
+	vals := structLitFieldExprs(lit, st)
+	for i := 0; i < st.NumFields(); i++ {
+		f := st.Field(i)
+		val, ok := vals[f.Name()]
+		if !ok {
+			continue
+		}
+		if !jsonExprIsZero(pkg, val, f.Type()) {
+			return false
+		}
+	}
+	return true
+}
+
+func structLitFieldExprs(lit *ast.CompositeLit, st *types.Struct) map[string]ast.Expr {
+	out := map[string]ast.Expr{}
+	if lit == nil || st == nil {
+		return out
+	}
+	positional := 0
+	for _, elt := range lit.Elts {
+		if kv, ok := elt.(*ast.KeyValueExpr); ok {
+			if name := identName(kv.Key); name != "" {
+				out[name] = kv.Value
+			}
+			continue
+		}
+		if positional < st.NumFields() {
+			out[st.Field(positional).Name()] = elt
+			positional++
+		}
+	}
+	return out
 }
 
 func jsonExampleIsZero(v any, t types.Type) bool {
@@ -1030,19 +1195,9 @@ func jsonExampleIsZero(v any, t types.Type) bool {
 	case *types.Slice, *types.Map, *types.Pointer, *types.Interface:
 		return false
 	case *types.Struct:
-		m, ok := v.(map[string]any)
-		if !ok {
-			return false
-		}
-		for _, e := range m {
-			if e == nil {
-				continue
-			}
-			if !isJSONEmptyValue(e) {
-				return false
-			}
-		}
-		return true
+		// Struct zero-ness is decided from the AST in jsonExprIsZero so
+		// nil versus empty collections are not lost after evaluation.
+		return false
 	}
 	return isJSONEmptyValue(v)
 }
@@ -1231,7 +1386,7 @@ func (p *Program) writeStructLitField(pkg *packages.Package, val ast.Expr, field
 	if b.failed() {
 		return false
 	}
-	if v == nil || explicitJSONOmits(v, fieldType, opts) {
+	if v == nil || explicitJSONOmits(pkg, val, v, fieldType, opts) {
 		delete(out, name)
 		return true
 	}

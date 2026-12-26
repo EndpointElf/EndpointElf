@@ -1695,3 +1695,193 @@ func TestJSONOmitemptyOmitsZero(t *testing.T) {
 	require.False(t, jsonOmitemptyOmitsZero(namedSt))
 	require.False(t, jsonOmitemptyOmitsZero(types.NewArray(namedSt, 1)))
 }
+
+func TestExplicitJSONOmitsInterfaceAndPointer(t *testing.T) {
+	t.Parallel()
+	iface := types.NewInterfaceType(nil, nil)
+	empty := types.NewNamed(types.NewTypeName(0, nil, "Empty", nil), types.NewStruct(nil, nil), nil)
+	ptr := types.NewPointer(empty)
+	omit := jsonOpts{omitempty: true}
+
+	require.False(t, jsonOmitemptyOmitsValue(0, iface))
+	require.False(t, jsonOmitemptyOmitsValue(false, iface))
+	require.False(t, jsonOmitemptyOmitsValue("", iface))
+	require.False(t, jsonOmitemptyOmitsValue(map[string]any{}, ptr))
+	require.True(t, jsonOmitemptyOmitsValue(0, types.Typ[types.Int]))
+	require.True(t, jsonOmitemptyOmitsValue(false, types.Typ[types.Bool]))
+	require.True(t, jsonOmitemptyOmitsValue("", types.Typ[types.String]))
+	require.True(t, jsonOmitemptyOmitsValue([]any{}, types.NewSlice(types.Typ[types.String])))
+
+	require.False(t, explicitJSONOmits(nil, &ast.BasicLit{Kind: token.INT, Value: "0"}, 0, iface, omit))
+	require.False(t, explicitJSONOmits(nil, &ast.CompositeLit{}, map[string]any{}, ptr, omit))
+	require.True(t, explicitJSONOmits(nil, &ast.BasicLit{Kind: token.INT, Value: "0"}, 0, types.Typ[types.Int], omit))
+}
+
+func TestExplicitJSONOmitsOmitemptyAndOmitzeroOR(t *testing.T) {
+	t.Parallel()
+	slice := types.NewSlice(types.Typ[types.String])
+	m := types.NewMap(types.Typ[types.String], types.Typ[types.Int])
+	both := jsonOpts{omitempty: true, omitzero: true}
+	emptySlice := &ast.CompositeLit{Type: &ast.ArrayType{Elt: ast.NewIdent("string")}}
+	emptyMap := &ast.CompositeLit{Type: &ast.MapType{Key: ast.NewIdent("string"), Value: ast.NewIdent("int")}}
+
+	require.True(t, explicitJSONOmits(nil, emptySlice, []any{}, slice, both))
+	require.False(t, explicitJSONOmits(nil, emptySlice, []any{}, slice, jsonOpts{omitzero: true}))
+	require.True(t, explicitJSONOmits(nil, emptySlice, []any{}, slice, jsonOpts{omitempty: true}))
+	require.True(t, explicitJSONOmits(nil, emptyMap, map[string]any{}, m, both))
+	require.False(t, explicitJSONOmits(nil, emptyMap, map[string]any{}, m, jsonOpts{omitzero: true}))
+}
+
+func TestJSONExprIsZeroStructCollections(t *testing.T) {
+	t.Parallel()
+	child := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "Xs", types.NewSlice(types.Typ[types.Int]), false),
+	}, []string{`json:"xs"`})
+	emptySlice := &ast.CompositeLit{Type: &ast.ArrayType{Elt: ast.NewIdent("int")}}
+	require.False(t, jsonExprIsZero(nil, &ast.CompositeLit{
+		Elts: []ast.Expr{&ast.KeyValueExpr{Key: ast.NewIdent("Xs"), Value: emptySlice}},
+	}, child))
+	require.True(t, jsonExprIsZero(nil, &ast.CompositeLit{
+		Elts: []ast.Expr{&ast.KeyValueExpr{Key: ast.NewIdent("Xs"), Value: ast.NewIdent("nil")}},
+	}, child))
+	require.True(t, jsonExprIsZero(nil, &ast.CompositeLit{}, child))
+
+	childM := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "M", types.NewMap(types.Typ[types.String], types.Typ[types.Int]), false),
+	}, []string{`json:"m"`})
+	emptyMap := &ast.CompositeLit{Type: &ast.MapType{Key: ast.NewIdent("string"), Value: ast.NewIdent("int")}}
+	require.False(t, jsonExprIsZero(nil, &ast.CompositeLit{
+		Elts: []ast.Expr{&ast.KeyValueExpr{Key: ast.NewIdent("M"), Value: emptyMap}},
+	}, childM))
+	require.True(t, jsonExprIsZero(nil, &ast.CompositeLit{
+		Elts: []ast.Expr{&ast.KeyValueExpr{Key: ast.NewIdent("M"), Value: ast.NewIdent("nil")}},
+	}, childM))
+
+	inner := types.NewNamed(types.NewTypeName(0, nil, "Inner", nil), child, nil)
+	nested := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "Inner", inner, false),
+	}, []string{`json:"inner"`})
+	require.False(t, jsonExprIsZero(nil, &ast.CompositeLit{
+		Elts: []ast.Expr{&ast.KeyValueExpr{
+			Key: ast.NewIdent("Inner"),
+			Value: &ast.CompositeLit{
+				Elts: []ast.Expr{&ast.KeyValueExpr{Key: ast.NewIdent("Xs"), Value: emptySlice}},
+			},
+		}},
+	}, nested))
+	require.True(t, jsonExprIsZero(nil, &ast.CompositeLit{
+		Elts: []ast.Expr{&ast.KeyValueExpr{Key: ast.NewIdent("Inner"), Value: &ast.CompositeLit{}}},
+	}, nested))
+
+	empty := types.NewNamed(types.NewTypeName(0, nil, "Empty", nil), types.NewStruct(nil, nil), nil)
+	childP := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "P", types.NewPointer(empty), false),
+	}, []string{`json:"p"`})
+	require.False(t, jsonExprIsZero(nil, &ast.CompositeLit{
+		Elts: []ast.Expr{&ast.KeyValueExpr{
+			Key:   ast.NewIdent("P"),
+			Value: &ast.UnaryExpr{Op: token.AND, X: &ast.CompositeLit{}},
+		}},
+	}, childP))
+	require.True(t, jsonExprIsZero(nil, &ast.CompositeLit{
+		Elts: []ast.Expr{&ast.KeyValueExpr{Key: ast.NewIdent("P"), Value: ast.NewIdent("nil")}},
+	}, childP))
+
+	childI := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "I", types.NewInterfaceType(nil, nil), false),
+	}, []string{`json:"i"`})
+	require.False(t, jsonExprIsZero(nil, &ast.CompositeLit{
+		Elts: []ast.Expr{&ast.KeyValueExpr{Key: ast.NewIdent("I"), Value: &ast.BasicLit{Kind: token.INT, Value: "0"}}},
+	}, childI))
+	require.True(t, jsonExprIsZero(nil, &ast.CompositeLit{
+		Elts: []ast.Expr{&ast.KeyValueExpr{Key: ast.NewIdent("I"), Value: ast.NewIdent("nil")}},
+	}, childI))
+
+	childA := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "A", types.NewArray(types.Typ[types.Int], 1), false),
+	}, []string{`json:"a"`})
+	require.True(t, jsonExprIsZero(nil, &ast.CompositeLit{
+		Elts: []ast.Expr{&ast.KeyValueExpr{Key: ast.NewIdent("A"), Value: &ast.CompositeLit{}}},
+	}, childA))
+	require.False(t, jsonExprIsZero(nil, &ast.CompositeLit{
+		Elts: []ast.Expr{&ast.KeyValueExpr{
+			Key:   ast.NewIdent("A"),
+			Value: &ast.CompositeLit{Elts: []ast.Expr{&ast.BasicLit{Kind: token.INT, Value: "1"}}},
+		}},
+	}, childA))
+
+	timePkg := types.NewPackage("time", "time")
+	timeNamed := types.NewNamed(types.NewTypeName(0, timePkg, "Time", nil), types.NewStruct(nil, nil), nil)
+	childT := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "T", timeNamed, false),
+	}, []string{`json:"t"`})
+	require.True(t, jsonExprIsZero(nil, &ast.CompositeLit{
+		Elts: []ast.Expr{&ast.KeyValueExpr{Key: ast.NewIdent("T"), Value: &ast.CompositeLit{}}},
+	}, childT))
+}
+
+func TestExampleFromStructLitOmitemptyInterface(t *testing.T) {
+	t.Parallel()
+	type S struct {
+		I any `json:"i,omitempty"`
+		N int `json:"n"`
+	}
+	enc, err := json.Marshal(S{I: 0, N: 1})
+	require.NoError(t, err)
+	require.JSONEq(t, `{"i":0,"n":1}`, string(enc))
+	enc, err = json.Marshal(S{I: nil, N: 1})
+	require.NoError(t, err)
+	require.JSONEq(t, `{"n":1}`, string(enc))
+	enc, err = json.Marshal(struct {
+		X int `json:"x,omitempty"`
+		N int `json:"n"`
+	}{X: 0, N: 1})
+	require.NoError(t, err)
+	require.JSONEq(t, `{"n":1}`, string(enc))
+
+	iface := types.NewInterfaceType(nil, nil)
+	st := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "I", iface, false),
+		types.NewField(0, nil, "N", types.Typ[types.Int], false),
+	}, []string{`json:"i,omitempty"`, `json:"n"`})
+	p := &Program{}
+	v := p.exampleFromStructLitN(nil, &ast.CompositeLit{
+		Elts: []ast.Expr{
+			&ast.KeyValueExpr{Key: ast.NewIdent("I"), Value: &ast.BasicLit{Kind: token.INT, Value: "0"}},
+			&ast.KeyValueExpr{Key: ast.NewIdent("N"), Value: &ast.BasicLit{Kind: token.INT, Value: "1"}},
+		},
+	}, st, "json", newExampleBudget())
+	require.Equal(t, map[string]any{"i": 0, "n": 1}, v)
+
+	v = p.exampleFromStructLitN(nil, &ast.CompositeLit{
+		Elts: []ast.Expr{
+			&ast.KeyValueExpr{Key: ast.NewIdent("I"), Value: ast.NewIdent("nil")},
+			&ast.KeyValueExpr{Key: ast.NewIdent("N"), Value: &ast.BasicLit{Kind: token.INT, Value: "1"}},
+		},
+	}, st, "json", newExampleBudget())
+	require.Equal(t, map[string]any{"n": 1}, v)
+
+	scalar := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "X", types.Typ[types.Int], false),
+		types.NewField(0, nil, "N", types.Typ[types.Int], false),
+	}, []string{`json:"x,omitempty"`, `json:"n"`})
+	v = p.exampleFromStructLitN(nil, &ast.CompositeLit{
+		Elts: []ast.Expr{
+			&ast.KeyValueExpr{Key: ast.NewIdent("X"), Value: &ast.BasicLit{Kind: token.INT, Value: "0"}},
+			&ast.KeyValueExpr{Key: ast.NewIdent("N"), Value: &ast.BasicLit{Kind: token.INT, Value: "1"}},
+		},
+	}, scalar, "json", newExampleBudget())
+	require.Equal(t, map[string]any{"n": 1}, v)
+
+	ptr := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "P", types.NewPointer(types.Typ[types.Int]), false),
+		types.NewField(0, nil, "N", types.Typ[types.Int], false),
+	}, []string{`json:"p,omitempty"`, `json:"n"`})
+	v = p.exampleFromStructLitN(nil, &ast.CompositeLit{
+		Elts: []ast.Expr{
+			&ast.KeyValueExpr{Key: ast.NewIdent("P"), Value: ast.NewIdent("nil")},
+			&ast.KeyValueExpr{Key: ast.NewIdent("N"), Value: &ast.BasicLit{Kind: token.INT, Value: "1"}},
+		},
+	}, ptr, "json", newExampleBudget())
+	require.Equal(t, map[string]any{"n": 1}, v)
+}
