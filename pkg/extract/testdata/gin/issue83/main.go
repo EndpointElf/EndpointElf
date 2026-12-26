@@ -2,6 +2,7 @@ package main
 
 import (
 	"net/http"
+	"time"
 
 	"github.com/gin-gonic/gin"
 )
@@ -40,6 +41,8 @@ type NamedArr [1]int
 
 type NamedZeroInt int
 
+type Empty struct{}
+
 type HugeBox struct {
 	N int                `json:"n"`
 	A [100][100][100]int `json:"a"`
@@ -73,6 +76,207 @@ type OmitNamedArr struct {
 type OmitNamedInt struct {
 	N NamedZeroInt `json:"n,omitempty"`
 	X int          `json:"x"`
+}
+
+type OmitArr600 struct {
+	N int      `json:"n"`
+	A [600]int `json:"a,omitempty"`
+}
+
+type OmitArr1020 struct {
+	A [1020]int `json:"a,omitempty"`
+}
+
+type OmitArr1021 struct {
+	A [1021]int `json:"a,omitempty"`
+}
+
+type TimeOmit struct {
+	T time.Time `json:"t,omitempty"`
+}
+
+type R2BudgetStruct struct {
+	A [600]int
+	B [600]int
+}
+
+type R2OmitBudget struct {
+	A [600]int `json:"a"`
+	B [600]int `json:"b,omitempty"`
+}
+
+type R2Inner struct {
+	X int    `json:"x"`
+	Y string `json:"y"`
+}
+
+type R2Outer struct {
+	R2Inner
+	Z bool `json:"z"`
+}
+
+type R2TaggedOuter struct {
+	R2Inner `json:"inner"`
+	Z       bool `json:"z"`
+}
+
+type R2OmitPtrBox struct {
+	Child *Child `json:"child,omitempty"`
+	Name  string `json:"name"`
+}
+
+type R3Node struct {
+	*R3Node
+}
+
+type R3InnerP struct {
+	X int    `json:"x"`
+	Y string `json:"y"`
+}
+
+type R3OuterP struct {
+	*R3InnerP
+	Z bool `json:"z"`
+}
+
+type R3Inner struct {
+	X int `json:"x"`
+}
+
+type R3Outer struct {
+	R3Inner
+	X string `json:"x"`
+}
+
+type R3HugeArrBox struct {
+	A [1 << 20]int `json:"a"`
+	B int          `json:"b"`
+}
+
+type R3E0 struct{}
+type R3A1 struct{ R3E0 }
+type R3B1 struct{ R3E0 }
+type R3E1 struct {
+	R3A1
+	R3B1
+}
+type R3A2 struct{ R3E1 }
+type R3B2 struct{ R3E1 }
+type R3E2 struct {
+	R3A2
+	R3B2
+}
+type R3A3 struct{ R3E2 }
+type R3B3 struct{ R3E2 }
+type R3E3 struct {
+	R3A3
+	R3B3
+}
+type R3A4 struct{ R3E3 }
+type R3B4 struct{ R3E3 }
+type R3E4 struct {
+	R3A4
+	R3B4
+}
+type R3A5 struct{ R3E4 }
+type R3B5 struct{ R3E4 }
+type R3E5 struct {
+	R3A5
+	R3B5
+}
+type R3A6 struct{ R3E5 }
+type R3B6 struct{ R3E5 }
+type R3E6 struct {
+	R3A6
+	R3B6
+}
+type R3A7 struct{ R3E6 }
+type R3B7 struct{ R3E6 }
+type R3E7 struct {
+	R3A7
+	R3B7
+}
+type R3A8 struct{ R3E7 }
+type R3B8 struct{ R3E7 }
+type R3E8 struct {
+	R3A8
+	R3B8
+}
+type R3A9 struct{ R3E8 }
+type R3B9 struct{ R3E8 }
+type R3E9 struct {
+	R3A9
+	R3B9
+}
+type R3A10 struct{ R3E9 }
+type R3B10 struct{ R3E9 }
+type R3E10 struct {
+	R3A10
+	R3B10
+}
+type R3A11 struct{ R3E10 }
+type R3B11 struct{ R3E10 }
+type R3E11 struct {
+	R3A11
+	R3B11
+}
+type R3A12 struct{ R3E11 }
+type R3B12 struct{ R3E11 }
+type R3E12 struct {
+	R3A12
+	R3B12
+}
+type R3A13 struct{ R3E12 }
+type R3B13 struct{ R3E12 }
+type R3E13 struct {
+	R3A13
+	R3B13
+}
+type R3A14 struct{ R3E13 }
+type R3B14 struct{ R3E13 }
+type R3E14 struct {
+	R3A14
+	R3B14
+}
+type R3A15 struct{ R3E14 }
+type R3B15 struct{ R3E14 }
+type R3E15 struct {
+	R3A15
+	R3B15
+}
+type R3A16 struct{ R3E15 }
+type R3B16 struct{ R3E15 }
+type R3E16 struct {
+	R3A16
+	R3B16
+}
+
+type R4DomA struct{ X int }
+type R4DomB struct{ X int }
+type R4DomO struct {
+	*R4DomA
+	R4DomB
+}
+
+type R4InnerS struct {
+	X int `json:"x"`
+}
+
+type R4Foo struct {
+	S R4InnerS `json:"s,omitempty"`
+}
+
+type R4OmitArr1 struct {
+	A [1]int `json:"a,omitempty"`
+}
+
+type TaggedInner struct {
+	X int `json:"x"`
+}
+
+type R4TaggedOuter struct {
+	TaggedInner `json:"TaggedInner"`
+	Y           string `json:"y"`
 }
 
 func main() {
@@ -130,6 +334,55 @@ func main() {
 	r.GET("/keyed-omit-slice", keyedOmitSlice)
 	r.GET("/keyed-omit-named-arr", keyedOmitNamedArr)
 	r.GET("/keyed-omit-named-int", keyedOmitNamedInt)
+	r.GET("/huge-empty-structs", hugeEmptyStructs)
+	r.GET("/small-empty-structs", smallEmptyStructs)
+	r.GET("/empty-array", emptyArray)
+	r.GET("/empty-array-in-map", emptyArrayInMap)
+	r.GET("/zero-array", zeroArray)
+	r.GET("/huge-empty-array", hugeEmptyArray)
+	r.GET("/zero-arr-1023", zeroArr1023)
+	r.GET("/zero-arr-1024", zeroArr1024)
+	r.GET("/omit-arr-1020", omitArr1020)
+	r.GET("/omit-arr-1021", omitArr1021)
+	r.GET("/omit-arr-600", omitArr600)
+	r.GET("/list-shift", listShift)
+	r.GET("/list-shift-nil", listShiftNil)
+	r.GET("/list-shift-small", listShiftSmall)
+	r.GET("/shared-array-budget", sharedArrayBudget)
+	r.GET("/shared-array-budget-ok", sharedArrayBudgetOK)
+	r.GET("/map-budget-skip", mapBudgetSkip)
+	r.GET("/map-budget-exact", mapBudgetExact)
+	r.GET("/map-budget-unresolved", mapBudgetUnresolved)
+	r.GET("/struct-budget-empty", structBudgetEmpty)
+	r.GET("/struct-budget-fields", structBudgetFields)
+	r.GET("/struct-budget-omit", structBudgetOmit)
+	r.GET("/partial-array", partialArray)
+	r.GET("/partial-array-in-map", partialArrayInMap)
+	r.GET("/partial-slice", partialSlice)
+	r.GET("/zero-ptr-child-arr", zeroPtrChildArr)
+	r.GET("/zero-omit-ptr-arr", zeroOmitPtrArr)
+	r.GET("/zero-embed", zeroEmbed)
+	r.GET("/zero-embed-tagged", zeroEmbedTagged)
+	r.GET("/zero-time-array", zeroTimeArray)
+	r.GET("/zero-time-in-map", zeroTimeInMap)
+	r.GET("/zero-duration-in-map", zeroDurationInMap)
+	r.GET("/zero-time-gap", zeroTimeGap)
+	r.GET("/r3-nil-embed-ptr", r3NilEmbedPtr)
+	r.GET("/r3-nil-embed-ptr-fields", r3NilEmbedPtrFields)
+	r.GET("/r3-diamond", r3Diamond)
+	r.GET("/r3-huge-arr-map", r3HugeArrMap)
+	r.GET("/r3-huge-arr-struct", r3HugeArrStruct)
+	r.GET("/r3-dominance", r3Dominance)
+	r.GET("/r3-embed-gap", r3EmbedGap)
+	r.GET("/r3-embed-gap-tagged", r3EmbedGapTagged)
+	r.GET("/r4-nil-ptr-dom", r4NilPtrDom)
+	r.GET("/r4-nil-ptr-dom-map", r4NilPtrDomMap)
+	r.GET("/r4-nil-ptr-dom-gap", r4NilPtrDomGap)
+	r.GET("/r4-omit-struct-lit", r4OmitStructLit)
+	r.GET("/r4-omit-struct-gap", r4OmitStructGap)
+	r.GET("/r4-omit-arr-gap", r4OmitArrGap)
+	r.GET("/r4-tagged-embed", r4TaggedEmbed)
+	r.GET("/r4-tagged-embed-schema", r4TaggedEmbedSchema)
 	r.Run()
 }
 
@@ -373,4 +626,201 @@ func keyedOmitNamedArr(c *gin.Context) {
 
 func keyedOmitNamedInt(c *gin.Context) {
 	c.JSON(http.StatusOK, []OmitNamedInt{1: {X: 1}})
+}
+
+func hugeEmptyStructs(c *gin.Context) {
+	c.JSON(http.StatusOK, [][16][16][16][16]Empty{1: {}})
+}
+
+func smallEmptyStructs(c *gin.Context) {
+	c.JSON(http.StatusOK, [2][2]Empty{})
+}
+
+func emptyArray(c *gin.Context) {
+	c.JSON(http.StatusOK, [4]int{})
+}
+
+func emptyArrayInMap(c *gin.Context) {
+	c.JSON(http.StatusOK, gin.H{"a": [4]int{}})
+}
+
+func zeroArray(c *gin.Context) {
+	c.JSON(http.StatusOK, [0]int{})
+}
+
+func hugeEmptyArray(c *gin.Context) {
+	c.JSON(http.StatusOK, [1 << 20]int{})
+}
+
+func zeroArr1023(c *gin.Context) {
+	c.JSON(http.StatusOK, [1023]int{})
+}
+
+func zeroArr1024(c *gin.Context) {
+	c.JSON(http.StatusOK, [1024]int{})
+}
+
+func omitArr1020(c *gin.Context) {
+	c.JSON(http.StatusOK, []OmitArr1020{1: {}})
+}
+
+func omitArr1021(c *gin.Context) {
+	c.JSON(http.StatusOK, []OmitArr1021{1: {}})
+}
+
+func omitArr600(c *gin.Context) {
+	c.JSON(http.StatusOK, []OmitArr600{1: {N: 1}})
+}
+
+func listShift(c *gin.Context) {
+	c.JSON(http.StatusOK, []any{[1 << 20]int{}, "tail"})
+}
+
+func listShiftNil(c *gin.Context) {
+	c.JSON(http.StatusOK, []any{nil, "tail"})
+}
+
+func listShiftSmall(c *gin.Context) {
+	c.JSON(http.StatusOK, []any{[4]int{}, "tail"})
+}
+
+func sharedArrayBudget(c *gin.Context) {
+	c.JSON(http.StatusOK, [][600]int{{}, {}})
+}
+
+func sharedArrayBudgetOK(c *gin.Context) {
+	c.JSON(http.StatusOK, [][500]int{{}, {}})
+}
+
+func mapBudgetSkip(c *gin.Context) {
+	c.JSON(http.StatusOK, gin.H{"a": [600]int{}, "b": [600]int{}})
+}
+
+func mapBudgetExact(c *gin.Context) {
+	c.JSON(http.StatusOK, gin.H{"a": [1022]int{}})
+}
+
+func mapBudgetUnresolved(c *gin.Context) {
+	code := 1
+	c.JSON(http.StatusOK, gin.H{"ok": true, "big": [4]int{}, "skip": code})
+}
+
+func structBudgetEmpty(c *gin.Context) {
+	c.JSON(http.StatusOK, gin.H{"s": []R2BudgetStruct{{}}})
+}
+
+func structBudgetFields(c *gin.Context) {
+	c.JSON(http.StatusOK, gin.H{"s": R2BudgetStruct{A: [600]int{}, B: [600]int{}}})
+}
+
+func structBudgetOmit(c *gin.Context) {
+	c.JSON(http.StatusOK, gin.H{"s": R2OmitBudget{A: [600]int{}, B: [600]int{}}})
+}
+
+func partialArray(c *gin.Context) {
+	c.JSON(http.StatusOK, [4]int{1, 2})
+}
+
+func partialArrayInMap(c *gin.Context) {
+	c.JSON(http.StatusOK, gin.H{"a": [4]int{1, 2}})
+}
+
+func partialSlice(c *gin.Context) {
+	c.JSON(http.StatusOK, []int{1, 2})
+}
+
+func zeroPtrChildArr(c *gin.Context) {
+	c.JSON(http.StatusOK, gin.H{"p": [2]PtrChildBox{}})
+}
+
+func zeroOmitPtrArr(c *gin.Context) {
+	c.JSON(http.StatusOK, gin.H{"p": [2]R2OmitPtrBox{}})
+}
+
+func zeroEmbed(c *gin.Context) {
+	c.JSON(http.StatusOK, gin.H{"o": [2]R2Outer{}})
+}
+
+func zeroEmbedTagged(c *gin.Context) {
+	c.JSON(http.StatusOK, gin.H{"o": [2]R2TaggedOuter{}})
+}
+
+func zeroTimeArray(c *gin.Context) {
+	c.JSON(http.StatusOK, [2]time.Time{})
+}
+
+func zeroTimeInMap(c *gin.Context) {
+	c.JSON(http.StatusOK, gin.H{"t": [2]time.Time{}})
+}
+
+func zeroDurationInMap(c *gin.Context) {
+	c.JSON(http.StatusOK, gin.H{"d": [2]time.Duration{}})
+}
+
+func zeroTimeGap(c *gin.Context) {
+	c.JSON(http.StatusOK, []TimeOmit{1: {}})
+}
+
+func r3NilEmbedPtr(c *gin.Context) {
+	c.JSON(http.StatusOK, [1]R3Node{})
+}
+
+func r3NilEmbedPtrFields(c *gin.Context) {
+	c.JSON(http.StatusOK, map[string]any{"o": [1]R3OuterP{}})
+}
+
+func r3Diamond(c *gin.Context) {
+	c.JSON(http.StatusOK, [1]R3E16{})
+}
+
+func r3HugeArrMap(c *gin.Context) {
+	c.JSON(http.StatusOK, map[string]any{"a": [1 << 20]int{}, "b": 1})
+}
+
+func r3HugeArrStruct(c *gin.Context) {
+	c.JSON(http.StatusOK, R3HugeArrBox{A: [1 << 20]int{}, B: 1})
+}
+
+func r3Dominance(c *gin.Context) {
+	c.JSON(http.StatusOK, map[string]any{"o": R3Outer{X: "set"}})
+}
+
+func r3EmbedGap(c *gin.Context) {
+	c.JSON(http.StatusOK, []R2Outer{1: {}})
+}
+
+func r3EmbedGapTagged(c *gin.Context) {
+	c.JSON(http.StatusOK, []R2TaggedOuter{1: {}})
+}
+
+func r4NilPtrDom(c *gin.Context) {
+	c.JSON(http.StatusOK, [1]R4DomO{})
+}
+
+func r4NilPtrDomMap(c *gin.Context) {
+	c.JSON(http.StatusOK, map[string]any{"o": [1]R4DomO{}})
+}
+
+func r4NilPtrDomGap(c *gin.Context) {
+	c.JSON(http.StatusOK, map[string]any{"o": []R4DomO{1: {}}})
+}
+
+func r4OmitStructLit(c *gin.Context) {
+	c.JSON(http.StatusOK, map[string]any{"f": R4Foo{}})
+}
+
+func r4OmitStructGap(c *gin.Context) {
+	c.JSON(http.StatusOK, []R4Foo{1: {}})
+}
+
+func r4OmitArrGap(c *gin.Context) {
+	c.JSON(http.StatusOK, []R4OmitArr1{1: {}})
+}
+
+func r4TaggedEmbed(c *gin.Context) {
+	c.JSON(http.StatusOK, map[string]any{"o": [1]R4TaggedOuter{}})
+}
+
+func r4TaggedEmbedSchema(c *gin.Context) {
+	c.JSON(http.StatusOK, [1]R4TaggedOuter{})
 }

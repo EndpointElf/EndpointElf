@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"net/http"
+	"time"
 )
 
 type MyH map[string]any
@@ -46,6 +47,8 @@ type NamedArr [1]int
 
 type NamedZeroInt int
 
+type Empty struct{}
+
 type HugeBox struct {
 	N int                `json:"n"`
 	A [100][100][100]int `json:"a"`
@@ -79,6 +82,207 @@ type OmitNamedArr struct {
 type OmitNamedInt struct {
 	N NamedZeroInt `json:"n,omitempty"`
 	X int          `json:"x"`
+}
+
+type OmitArr600 struct {
+	N int      `json:"n"`
+	A [600]int `json:"a,omitempty"`
+}
+
+type OmitArr1020 struct {
+	A [1020]int `json:"a,omitempty"`
+}
+
+type OmitArr1021 struct {
+	A [1021]int `json:"a,omitempty"`
+}
+
+type TimeOmit struct {
+	T time.Time `json:"t,omitempty"`
+}
+
+type R2BudgetStruct struct {
+	A [600]int
+	B [600]int
+}
+
+type R2OmitBudget struct {
+	A [600]int `json:"a"`
+	B [600]int `json:"b,omitempty"`
+}
+
+type R2Inner struct {
+	X int    `json:"x"`
+	Y string `json:"y"`
+}
+
+type R2Outer struct {
+	R2Inner
+	Z bool `json:"z"`
+}
+
+type R2TaggedOuter struct {
+	R2Inner `json:"inner"`
+	Z       bool `json:"z"`
+}
+
+type R2OmitPtrBox struct {
+	Child *Child `json:"child,omitempty"`
+	Name  string `json:"name"`
+}
+
+type R3Node struct {
+	*R3Node
+}
+
+type R3InnerP struct {
+	X int    `json:"x"`
+	Y string `json:"y"`
+}
+
+type R3OuterP struct {
+	*R3InnerP
+	Z bool `json:"z"`
+}
+
+type R3Inner struct {
+	X int `json:"x"`
+}
+
+type R3Outer struct {
+	R3Inner
+	X string `json:"x"`
+}
+
+type R3HugeArrBox struct {
+	A [1 << 20]int `json:"a"`
+	B int          `json:"b"`
+}
+
+type R3E0 struct{}
+type R3A1 struct{ R3E0 }
+type R3B1 struct{ R3E0 }
+type R3E1 struct {
+	R3A1
+	R3B1
+}
+type R3A2 struct{ R3E1 }
+type R3B2 struct{ R3E1 }
+type R3E2 struct {
+	R3A2
+	R3B2
+}
+type R3A3 struct{ R3E2 }
+type R3B3 struct{ R3E2 }
+type R3E3 struct {
+	R3A3
+	R3B3
+}
+type R3A4 struct{ R3E3 }
+type R3B4 struct{ R3E3 }
+type R3E4 struct {
+	R3A4
+	R3B4
+}
+type R3A5 struct{ R3E4 }
+type R3B5 struct{ R3E4 }
+type R3E5 struct {
+	R3A5
+	R3B5
+}
+type R3A6 struct{ R3E5 }
+type R3B6 struct{ R3E5 }
+type R3E6 struct {
+	R3A6
+	R3B6
+}
+type R3A7 struct{ R3E6 }
+type R3B7 struct{ R3E6 }
+type R3E7 struct {
+	R3A7
+	R3B7
+}
+type R3A8 struct{ R3E7 }
+type R3B8 struct{ R3E7 }
+type R3E8 struct {
+	R3A8
+	R3B8
+}
+type R3A9 struct{ R3E8 }
+type R3B9 struct{ R3E8 }
+type R3E9 struct {
+	R3A9
+	R3B9
+}
+type R3A10 struct{ R3E9 }
+type R3B10 struct{ R3E9 }
+type R3E10 struct {
+	R3A10
+	R3B10
+}
+type R3A11 struct{ R3E10 }
+type R3B11 struct{ R3E10 }
+type R3E11 struct {
+	R3A11
+	R3B11
+}
+type R3A12 struct{ R3E11 }
+type R3B12 struct{ R3E11 }
+type R3E12 struct {
+	R3A12
+	R3B12
+}
+type R3A13 struct{ R3E12 }
+type R3B13 struct{ R3E12 }
+type R3E13 struct {
+	R3A13
+	R3B13
+}
+type R3A14 struct{ R3E13 }
+type R3B14 struct{ R3E13 }
+type R3E14 struct {
+	R3A14
+	R3B14
+}
+type R3A15 struct{ R3E14 }
+type R3B15 struct{ R3E14 }
+type R3E15 struct {
+	R3A15
+	R3B15
+}
+type R3A16 struct{ R3E15 }
+type R3B16 struct{ R3E15 }
+type R3E16 struct {
+	R3A16
+	R3B16
+}
+
+type R4DomA struct{ X int }
+type R4DomB struct{ X int }
+type R4DomO struct {
+	*R4DomA
+	R4DomB
+}
+
+type R4InnerS struct {
+	X int `json:"x"`
+}
+
+type R4Foo struct {
+	S R4InnerS `json:"s,omitempty"`
+}
+
+type R4OmitArr1 struct {
+	A [1]int `json:"a,omitempty"`
+}
+
+type TaggedInner struct {
+	X int `json:"x"`
+}
+
+type R4TaggedOuter struct {
+	TaggedInner `json:"TaggedInner"`
+	Y           string `json:"y"`
 }
 
 const big = uint64(1) << 63
@@ -143,6 +347,55 @@ func main() {
 	mux.HandleFunc("GET /keyed-omit-slice", keyedOmitSlice)
 	mux.HandleFunc("GET /keyed-omit-named-arr", keyedOmitNamedArr)
 	mux.HandleFunc("GET /keyed-omit-named-int", keyedOmitNamedInt)
+	mux.HandleFunc("GET /huge-empty-structs", hugeEmptyStructs)
+	mux.HandleFunc("GET /small-empty-structs", smallEmptyStructs)
+	mux.HandleFunc("GET /empty-array", emptyArray)
+	mux.HandleFunc("GET /empty-array-in-map", emptyArrayInMap)
+	mux.HandleFunc("GET /zero-array", zeroArray)
+	mux.HandleFunc("GET /huge-empty-array", hugeEmptyArray)
+	mux.HandleFunc("GET /zero-arr-1023", zeroArr1023)
+	mux.HandleFunc("GET /zero-arr-1024", zeroArr1024)
+	mux.HandleFunc("GET /omit-arr-1020", omitArr1020)
+	mux.HandleFunc("GET /omit-arr-1021", omitArr1021)
+	mux.HandleFunc("GET /omit-arr-600", omitArr600)
+	mux.HandleFunc("GET /list-shift", listShift)
+	mux.HandleFunc("GET /list-shift-nil", listShiftNil)
+	mux.HandleFunc("GET /list-shift-small", listShiftSmall)
+	mux.HandleFunc("GET /shared-array-budget", sharedArrayBudget)
+	mux.HandleFunc("GET /shared-array-budget-ok", sharedArrayBudgetOK)
+	mux.HandleFunc("GET /map-budget-skip", mapBudgetSkip)
+	mux.HandleFunc("GET /map-budget-exact", mapBudgetExact)
+	mux.HandleFunc("GET /map-budget-unresolved", mapBudgetUnresolved)
+	mux.HandleFunc("GET /struct-budget-empty", structBudgetEmpty)
+	mux.HandleFunc("GET /struct-budget-fields", structBudgetFields)
+	mux.HandleFunc("GET /struct-budget-omit", structBudgetOmit)
+	mux.HandleFunc("GET /partial-array", partialArray)
+	mux.HandleFunc("GET /partial-array-in-map", partialArrayInMap)
+	mux.HandleFunc("GET /partial-slice", partialSlice)
+	mux.HandleFunc("GET /zero-ptr-child-arr", zeroPtrChildArr)
+	mux.HandleFunc("GET /zero-omit-ptr-arr", zeroOmitPtrArr)
+	mux.HandleFunc("GET /zero-embed", zeroEmbed)
+	mux.HandleFunc("GET /zero-embed-tagged", zeroEmbedTagged)
+	mux.HandleFunc("GET /zero-time-array", zeroTimeArray)
+	mux.HandleFunc("GET /zero-time-in-map", zeroTimeInMap)
+	mux.HandleFunc("GET /zero-duration-in-map", zeroDurationInMap)
+	mux.HandleFunc("GET /zero-time-gap", zeroTimeGap)
+	mux.HandleFunc("GET /r3-nil-embed-ptr", r3NilEmbedPtr)
+	mux.HandleFunc("GET /r3-nil-embed-ptr-fields", r3NilEmbedPtrFields)
+	mux.HandleFunc("GET /r3-diamond", r3Diamond)
+	mux.HandleFunc("GET /r3-huge-arr-map", r3HugeArrMap)
+	mux.HandleFunc("GET /r3-huge-arr-struct", r3HugeArrStruct)
+	mux.HandleFunc("GET /r3-dominance", r3Dominance)
+	mux.HandleFunc("GET /r3-embed-gap", r3EmbedGap)
+	mux.HandleFunc("GET /r3-embed-gap-tagged", r3EmbedGapTagged)
+	mux.HandleFunc("GET /r4-nil-ptr-dom", r4NilPtrDom)
+	mux.HandleFunc("GET /r4-nil-ptr-dom-map", r4NilPtrDomMap)
+	mux.HandleFunc("GET /r4-nil-ptr-dom-gap", r4NilPtrDomGap)
+	mux.HandleFunc("GET /r4-omit-struct-lit", r4OmitStructLit)
+	mux.HandleFunc("GET /r4-omit-struct-gap", r4OmitStructGap)
+	mux.HandleFunc("GET /r4-omit-arr-gap", r4OmitArrGap)
+	mux.HandleFunc("GET /r4-tagged-embed", r4TaggedEmbed)
+	mux.HandleFunc("GET /r4-tagged-embed-schema", r4TaggedEmbedSchema)
 	http.ListenAndServe(":8080", mux)
 }
 
@@ -458,4 +711,250 @@ func keyedOmitNamedArr(w http.ResponseWriter, r *http.Request) {
 func keyedOmitNamedInt(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode([]OmitNamedInt{1: {X: 1}})
+}
+
+func hugeEmptyStructs(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode([][16][16][16][16]Empty{1: {}})
+}
+
+func smallEmptyStructs(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode([2][2]Empty{})
+}
+
+func emptyArray(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode([4]int{})
+}
+
+func emptyArrayInMap(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"a": [4]int{}})
+}
+
+func zeroArray(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode([0]int{})
+}
+
+func hugeEmptyArray(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode([1 << 20]int{})
+}
+
+func zeroArr1023(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode([1023]int{})
+}
+
+func zeroArr1024(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode([1024]int{})
+}
+
+func omitArr1020(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode([]OmitArr1020{1: {}})
+}
+
+func omitArr1021(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode([]OmitArr1021{1: {}})
+}
+
+func omitArr600(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode([]OmitArr600{1: {N: 1}})
+}
+
+func listShift(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode([]any{[1 << 20]int{}, "tail"})
+}
+
+func listShiftNil(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode([]any{nil, "tail"})
+}
+
+func listShiftSmall(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode([]any{[4]int{}, "tail"})
+}
+
+func sharedArrayBudget(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode([][600]int{{}, {}})
+}
+
+func sharedArrayBudgetOK(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode([][500]int{{}, {}})
+}
+
+func mapBudgetSkip(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"a": [600]int{}, "b": [600]int{}})
+}
+
+func mapBudgetExact(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"a": [1022]int{}})
+}
+
+func mapBudgetUnresolved(w http.ResponseWriter, r *http.Request) {
+	code := 1
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"ok": true, "big": [4]int{}, "skip": code})
+}
+
+func structBudgetEmpty(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"s": []R2BudgetStruct{{}}})
+}
+
+func structBudgetFields(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"s": R2BudgetStruct{A: [600]int{}, B: [600]int{}}})
+}
+
+func structBudgetOmit(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"s": R2OmitBudget{A: [600]int{}, B: [600]int{}}})
+}
+
+func partialArray(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode([4]int{1, 2})
+}
+
+func partialArrayInMap(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"a": [4]int{1, 2}})
+}
+
+func partialSlice(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode([]int{1, 2})
+}
+
+func zeroPtrChildArr(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"p": [2]PtrChildBox{}})
+}
+
+func zeroOmitPtrArr(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"p": [2]R2OmitPtrBox{}})
+}
+
+func zeroEmbed(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"o": [2]R2Outer{}})
+}
+
+func zeroEmbedTagged(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"o": [2]R2TaggedOuter{}})
+}
+
+func zeroTimeArray(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode([2]time.Time{})
+}
+
+func zeroTimeInMap(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"t": [2]time.Time{}})
+}
+
+func zeroDurationInMap(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"d": [2]time.Duration{}})
+}
+
+func zeroTimeGap(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode([]TimeOmit{1: {}})
+}
+
+func r3NilEmbedPtr(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode([1]R3Node{})
+}
+
+func r3NilEmbedPtrFields(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"o": [1]R3OuterP{}})
+}
+
+func r3Diamond(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode([1]R3E16{})
+}
+
+func r3HugeArrMap(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"a": [1 << 20]int{}, "b": 1})
+}
+
+func r3HugeArrStruct(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(R3HugeArrBox{A: [1 << 20]int{}, B: 1})
+}
+
+func r3Dominance(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"o": R3Outer{X: "set"}})
+}
+
+func r3EmbedGap(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode([]R2Outer{1: {}})
+}
+
+func r3EmbedGapTagged(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode([]R2TaggedOuter{1: {}})
+}
+
+func r4NilPtrDom(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode([1]R4DomO{})
+}
+
+func r4NilPtrDomMap(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"o": [1]R4DomO{}})
+}
+
+func r4NilPtrDomGap(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"o": []R4DomO{1: {}}})
+}
+
+func r4OmitStructLit(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"f": R4Foo{}})
+}
+
+func r4OmitStructGap(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode([]R4Foo{1: {}})
+}
+
+func r4OmitArrGap(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode([]R4OmitArr1{1: {}})
+}
+
+func r4TaggedEmbed(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"o": [1]R4TaggedOuter{}})
+}
+
+func r4TaggedEmbedSchema(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode([1]R4TaggedOuter{})
 }
