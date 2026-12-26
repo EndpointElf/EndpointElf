@@ -251,6 +251,34 @@ type R3E16 struct {
 	R3B16
 }
 
+type R4DomA struct{ X int }
+type R4DomB struct{ X int }
+type R4DomO struct {
+	*R4DomA
+	R4DomB
+}
+
+type R4InnerS struct {
+	X int `json:"x"`
+}
+
+type R4Foo struct {
+	S R4InnerS `json:"s,omitempty"`
+}
+
+type R4OmitArr1 struct {
+	A [1]int `json:"a,omitempty"`
+}
+
+type TaggedInner struct {
+	X int `json:"x"`
+}
+
+type R4TaggedOuter struct {
+	TaggedInner `json:"TaggedInner"`
+	Y           string `json:"y"`
+}
+
 func main() {
 	r := gin.New()
 	r.GET("/albums", limited)
@@ -347,6 +375,14 @@ func main() {
 	r.GET("/r3-dominance", r3Dominance)
 	r.GET("/r3-embed-gap", r3EmbedGap)
 	r.GET("/r3-embed-gap-tagged", r3EmbedGapTagged)
+	r.GET("/r4-nil-ptr-dom", r4NilPtrDom)
+	r.GET("/r4-nil-ptr-dom-map", r4NilPtrDomMap)
+	r.GET("/r4-nil-ptr-dom-gap", r4NilPtrDomGap)
+	r.GET("/r4-omit-struct-lit", r4OmitStructLit)
+	r.GET("/r4-omit-struct-gap", r4OmitStructGap)
+	r.GET("/r4-omit-arr-gap", r4OmitArrGap)
+	r.GET("/r4-tagged-embed", r4TaggedEmbed)
+	r.GET("/r4-tagged-embed-schema", r4TaggedEmbedSchema)
 	r.Run()
 }
 
@@ -755,4 +791,36 @@ func r3EmbedGap(c *gin.Context) {
 
 func r3EmbedGapTagged(c *gin.Context) {
 	c.JSON(http.StatusOK, []R2TaggedOuter{1: {}})
+}
+
+func r4NilPtrDom(c *gin.Context) {
+	c.JSON(http.StatusOK, [1]R4DomO{})
+}
+
+func r4NilPtrDomMap(c *gin.Context) {
+	c.JSON(http.StatusOK, map[string]any{"o": [1]R4DomO{}})
+}
+
+func r4NilPtrDomGap(c *gin.Context) {
+	c.JSON(http.StatusOK, map[string]any{"o": []R4DomO{1: {}}})
+}
+
+func r4OmitStructLit(c *gin.Context) {
+	c.JSON(http.StatusOK, map[string]any{"f": R4Foo{}})
+}
+
+func r4OmitStructGap(c *gin.Context) {
+	c.JSON(http.StatusOK, []R4Foo{1: {}})
+}
+
+func r4OmitArrGap(c *gin.Context) {
+	c.JSON(http.StatusOK, []R4OmitArr1{1: {}})
+}
+
+func r4TaggedEmbed(c *gin.Context) {
+	c.JSON(http.StatusOK, map[string]any{"o": [1]R4TaggedOuter{}})
+}
+
+func r4TaggedEmbedSchema(c *gin.Context) {
+	c.JSON(http.StatusOK, [1]R4TaggedOuter{})
 }

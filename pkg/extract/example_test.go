@@ -488,6 +488,74 @@ func TestZeroStructExampleFlattenEmbed(t *testing.T) {
 	v, ok = zeroJSONExample(tagged, "json")
 	require.True(t, ok)
 	require.Equal(t, map[string]any{"inner": map[string]any{"x": 0, "y": ""}, "z": false}, v)
+
+	// json:"TaggedInner" equals the Go field name but is still an explicit
+	// name, so encoding/json nests rather than flattening.
+	sameName := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "TaggedInner", inner, true),
+		types.NewField(0, nil, "Y", types.Typ[types.String], false),
+	}, []string{`json:"TaggedInner"`, `json:"y"`})
+	v, ok = zeroJSONExample(sameName, "json")
+	require.True(t, ok)
+	require.Equal(t, map[string]any{
+		"TaggedInner": map[string]any{"x": 0, "y": ""},
+		"y":           "",
+	}, v)
+}
+
+func TestZeroStructExampleNilPtrDominance(t *testing.T) {
+	t.Parallel()
+	a := types.NewNamed(types.NewTypeName(0, nil, "A", nil), types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "X", types.Typ[types.Int], false),
+	}, []string{""}), nil)
+	b := types.NewNamed(types.NewTypeName(0, nil, "B", nil), types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "X", types.Typ[types.Int], false),
+	}, []string{""}), nil)
+	o := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "A", types.NewPointer(a), true),
+		types.NewField(0, nil, "B", b, true),
+	}, []string{"", ""})
+	v, ok := zeroJSONExample(o, "json")
+	// Same-depth X from nil *A and value B is ambiguous; omit rather than
+	// emitting {"X":0} from B alone.
+	require.False(t, ok)
+	require.Nil(t, v)
+}
+
+func TestZeroStructExampleNilRecursiveEmbed(t *testing.T) {
+	t.Parallel()
+	named := types.NewNamed(types.NewTypeName(0, nil, "Node", nil), nil, nil)
+	st := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "Node", types.NewPointer(named), true),
+	}, []string{""})
+	named.SetUnderlying(st)
+	start := time.Now()
+	v, ok := zeroJSONExample(named, "json")
+	require.True(t, ok)
+	require.Equal(t, map[string]any{}, v)
+	require.Less(t, time.Since(start), 200*time.Millisecond)
+}
+
+func TestZeroFillMissingOmitemptyStructAndArray(t *testing.T) {
+	t.Parallel()
+	inner := types.NewNamed(types.NewTypeName(0, nil, "InnerS", nil), types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "X", types.Typ[types.Int], false),
+	}, []string{`json:"x"`}), nil)
+	foo := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "S", inner, false),
+	}, []string{`json:"s,omitempty"`})
+	out := map[string]any{}
+	ok := zeroFillMissingStructFields(foo, "json", newExampleBudget(), out, map[string]bool{})
+	require.True(t, ok)
+	require.Equal(t, map[string]any{"s": map[string]any{"x": 0}}, out)
+
+	arr := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "A", types.NewArray(types.Typ[types.Int], 1), false),
+	}, []string{`json:"a,omitempty"`})
+	out = map[string]any{}
+	ok = zeroFillMissingStructFields(arr, "json", newExampleBudget(), out, map[string]bool{})
+	require.True(t, ok)
+	require.Equal(t, map[string]any{"a": []any{0}}, out)
 }
 
 func TestJSONOmitemptyOmitsZero(t *testing.T) {

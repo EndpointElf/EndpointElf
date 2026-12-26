@@ -257,6 +257,34 @@ type R3E16 struct {
 	R3B16
 }
 
+type R4DomA struct{ X int }
+type R4DomB struct{ X int }
+type R4DomO struct {
+	*R4DomA
+	R4DomB
+}
+
+type R4InnerS struct {
+	X int `json:"x"`
+}
+
+type R4Foo struct {
+	S R4InnerS `json:"s,omitempty"`
+}
+
+type R4OmitArr1 struct {
+	A [1]int `json:"a,omitempty"`
+}
+
+type TaggedInner struct {
+	X int `json:"x"`
+}
+
+type R4TaggedOuter struct {
+	TaggedInner `json:"TaggedInner"`
+	Y           string `json:"y"`
+}
+
 const big = uint64(1) << 63
 
 func main() {
@@ -360,6 +388,14 @@ func main() {
 	mux.HandleFunc("GET /r3-dominance", r3Dominance)
 	mux.HandleFunc("GET /r3-embed-gap", r3EmbedGap)
 	mux.HandleFunc("GET /r3-embed-gap-tagged", r3EmbedGapTagged)
+	mux.HandleFunc("GET /r4-nil-ptr-dom", r4NilPtrDom)
+	mux.HandleFunc("GET /r4-nil-ptr-dom-map", r4NilPtrDomMap)
+	mux.HandleFunc("GET /r4-nil-ptr-dom-gap", r4NilPtrDomGap)
+	mux.HandleFunc("GET /r4-omit-struct-lit", r4OmitStructLit)
+	mux.HandleFunc("GET /r4-omit-struct-gap", r4OmitStructGap)
+	mux.HandleFunc("GET /r4-omit-arr-gap", r4OmitArrGap)
+	mux.HandleFunc("GET /r4-tagged-embed", r4TaggedEmbed)
+	mux.HandleFunc("GET /r4-tagged-embed-schema", r4TaggedEmbedSchema)
 	http.ListenAndServe(":8080", mux)
 }
 
@@ -881,4 +917,44 @@ func r3EmbedGap(w http.ResponseWriter, r *http.Request) {
 func r3EmbedGapTagged(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode([]R2TaggedOuter{1: {}})
+}
+
+func r4NilPtrDom(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode([1]R4DomO{})
+}
+
+func r4NilPtrDomMap(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"o": [1]R4DomO{}})
+}
+
+func r4NilPtrDomGap(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"o": []R4DomO{1: {}}})
+}
+
+func r4OmitStructLit(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"f": R4Foo{}})
+}
+
+func r4OmitStructGap(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode([]R4Foo{1: {}})
+}
+
+func r4OmitArrGap(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode([]R4OmitArr1{1: {}})
+}
+
+func r4TaggedEmbed(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"o": [1]R4TaggedOuter{}})
+}
+
+func r4TaggedEmbedSchema(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode([1]R4TaggedOuter{})
 }

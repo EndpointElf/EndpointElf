@@ -483,16 +483,12 @@ func assertIssue83ReviewRound3(t *testing.T, spec *extract.Spec) {
 }
 
 func TestExtract_GinIssue83ReviewRound4(t *testing.T) {
-	start := time.Now()
-	spec := mustExtract(t, "gin/issue83", extract.Options{Engine: "gin"})
-	require.Less(t, time.Since(start), 10*time.Second, "huge sparse/array examples must be omitted without expanding")
+	spec := mustExtractWithin(t, "gin/issue83", extract.Options{Engine: "gin"}, 10*time.Second, "huge sparse/array examples must be omitted without expanding")
 	assertIssue83ReviewRound4(t, spec)
 }
 
 func TestExtract_StdlibIssue83ReviewRound4(t *testing.T) {
-	start := time.Now()
-	spec := mustExtract(t, "stdlib/issue83", extract.Options{Engine: "stdlib"})
-	require.Less(t, time.Since(start), 10*time.Second, "huge sparse/array examples must be omitted without expanding")
+	spec := mustExtractWithin(t, "stdlib/issue83", extract.Options{Engine: "stdlib"}, 10*time.Second, "huge sparse/array examples must be omitted without expanding")
 	assertIssue83ReviewRound4(t, spec)
 }
 
@@ -613,16 +609,12 @@ func assertIssue83ReviewRound4(t *testing.T, spec *extract.Spec) {
 }
 
 func TestExtract_GinIssue83ReviewRound5(t *testing.T) {
-	start := time.Now()
-	spec := mustExtract(t, "gin/issue83", extract.Options{Engine: "gin"})
-	require.Less(t, time.Since(start), 10*time.Second, "container-only nested empty structs must be omitted without expanding")
+	spec := mustExtractWithin(t, "gin/issue83", extract.Options{Engine: "gin"}, 10*time.Second, "container-only nested empty structs must be omitted without expanding")
 	assertIssue83ReviewRound5(t, spec)
 }
 
 func TestExtract_StdlibIssue83ReviewRound5(t *testing.T) {
-	start := time.Now()
-	spec := mustExtract(t, "stdlib/issue83", extract.Options{Engine: "stdlib"})
-	require.Less(t, time.Since(start), 10*time.Second, "container-only nested empty structs must be omitted without expanding")
+	spec := mustExtractWithin(t, "stdlib/issue83", extract.Options{Engine: "stdlib"}, 10*time.Second, "container-only nested empty structs must be omitted without expanding")
 	assertIssue83ReviewRound5(t, spec)
 }
 
@@ -685,16 +677,12 @@ func assertIssue83ReviewRound5(t *testing.T, spec *extract.Spec) {
 }
 
 func TestExtract_GinIssue83ReviewRound6(t *testing.T) {
-	start := time.Now()
-	spec := mustExtract(t, "gin/issue83", extract.Options{Engine: "gin"})
-	require.Less(t, time.Since(start), 10*time.Second, "shared example budget must omit oversized nested arrays without expanding")
+	spec := mustExtractWithin(t, "gin/issue83", extract.Options{Engine: "gin"}, 10*time.Second, "shared example budget must omit oversized nested arrays without expanding")
 	assertIssue83ReviewRound6(t, spec)
 }
 
 func TestExtract_StdlibIssue83ReviewRound6(t *testing.T) {
-	start := time.Now()
-	spec := mustExtract(t, "stdlib/issue83", extract.Options{Engine: "stdlib"})
-	require.Less(t, time.Since(start), 10*time.Second, "shared example budget must omit oversized nested arrays without expanding")
+	spec := mustExtractWithin(t, "stdlib/issue83", extract.Options{Engine: "stdlib"}, 10*time.Second, "shared example budget must omit oversized nested arrays without expanding")
 	assertIssue83ReviewRound6(t, spec)
 }
 
@@ -708,11 +696,10 @@ func assertIssue83ReviewRound6(t *testing.T, spec *extract.Spec) {
 		// each element. Standalone [N]int{} costs N+1, so [1023]int{} is
 		// emitted and [1024]int{} is omitted.
 		//
-		// A gap-filled []OmitArrN{1:{}} also charges the explicit {} struct,
-		// the slice container, and the gap struct (N+4), so [1020]int is
-		// emitted and [1021]int is omitted. omitempty keeps the explicit {}
-		// valid so finishBody does not drop the example. [600]int inside a
-		// gap struct (the double-charge repro) is emitted.
+		// A gap-filled []OmitArrN{1:{}} fills the omitempty non-zero-length
+		// array in both the gap and the explicit {} (2N+5 nodes), so both
+		// [1020]int and [1021]int exceed the 1024 budget and omit. [600]int
+		// in both elements is also over budget and omits.
 		arr1023 := responseByStatus(got["GET /zero-arr-1023"], http.StatusOK)
 		require.NotNil(t, arr1023)
 		requireZeroIntArrayExample(t, arr1023.Body, 1023)
@@ -724,7 +711,8 @@ func assertIssue83ReviewRound6(t *testing.T, spec *extract.Spec) {
 
 		omit1020 := responseByStatus(got["GET /omit-arr-1020"], http.StatusOK)
 		require.NotNil(t, omit1020)
-		requireOmitArrGapExample(t, omit1020.Body, 1020)
+		requireAbsentExample(t, omit1020.Body)
+		requireYAMLPathOmitsEmptyArrayExample(t, yaml, "/omit-arr-1020")
 
 		omit1021 := responseByStatus(got["GET /omit-arr-1021"], http.StatusOK)
 		require.NotNil(t, omit1021)
@@ -733,17 +721,8 @@ func assertIssue83ReviewRound6(t *testing.T, spec *extract.Spec) {
 
 		omit600 := responseByStatus(got["GET /omit-arr-600"], http.StatusOK)
 		require.NotNil(t, omit600)
-		require.NotNil(t, omit600.Body)
-		got600, ok := omit600.Body.Example.([]any)
-		require.True(t, ok)
-		require.Len(t, got600, 2)
-		gap600, ok := got600[0].(map[string]any)
-		require.True(t, ok)
-		a600, ok := gap600["a"].([]any)
-		require.True(t, ok)
-		require.Len(t, a600, 600)
-		require.Equal(t, 0, gap600["n"])
-		require.Equal(t, map[string]any{"n": 1}, got600[1])
+		requireAbsentExample(t, omit600.Body)
+		requireYAMLPathOmitsEmptyArrayExample(t, yaml, "/omit-arr-600")
 	})
 
 	t.Run("list-shift", func(t *testing.T) {
@@ -793,7 +772,8 @@ func assertIssue83ReviewRound6(t *testing.T, spec *extract.Spec) {
 
 	t.Run("zero-time", func(t *testing.T) {
 		// Finding 4: zero time.Time is the RFC 3339 zero string, including
-		// when filled by zeroJSONExampleN. time.Duration stays 0.
+		// when filled by zeroJSONExampleN. time.Duration stays 0. An
+		// explicit {} also keeps omitempty time.Time because it is a struct.
 		zeroTime := "0001-01-01T00:00:00Z"
 		arr := responseByStatus(got["GET /zero-time-array"], http.StatusOK)
 		require.NotNil(t, arr)
@@ -815,7 +795,7 @@ func assertIssue83ReviewRound6(t *testing.T, spec *extract.Spec) {
 		require.NotNil(t, gap.Body)
 		require.Equal(t, []any{
 			map[string]any{"t": zeroTime},
-			map[string]any{},
+			map[string]any{"t": zeroTime},
 		}, gap.Body.Example)
 	})
 
@@ -823,16 +803,12 @@ func assertIssue83ReviewRound6(t *testing.T, spec *extract.Spec) {
 }
 
 func TestExtract_GinIssue83ReviewRound7(t *testing.T) {
-	start := time.Now()
-	spec := mustExtract(t, "gin/issue83", extract.Options{Engine: "gin"})
-	require.Less(t, time.Since(start), 10*time.Second, "round 7 examples must stay bounded by the shared node budget")
+	spec := mustExtractWithin(t, "gin/issue83", extract.Options{Engine: "gin"}, 10*time.Second, "round 7 examples must stay bounded by the shared node budget")
 	assertIssue83ReviewRound7(t, spec)
 }
 
 func TestExtract_StdlibIssue83ReviewRound7(t *testing.T) {
-	start := time.Now()
-	spec := mustExtract(t, "stdlib/issue83", extract.Options{Engine: "stdlib"})
-	require.Less(t, time.Since(start), 10*time.Second, "round 7 examples must stay bounded by the shared node budget")
+	spec := mustExtractWithin(t, "stdlib/issue83", extract.Options{Engine: "stdlib"}, 10*time.Second, "round 7 examples must stay bounded by the shared node budget")
 	assertIssue83ReviewRound7(t, spec)
 }
 
@@ -940,16 +916,12 @@ func assertIssue83ReviewRound7(t *testing.T, spec *extract.Spec) {
 }
 
 func TestExtract_GinIssue83ReviewRound8(t *testing.T) {
-	start := time.Now()
-	spec := mustExtract(t, "gin/issue83", extract.Options{Engine: "gin"})
-	require.Less(t, time.Since(start), 10*time.Second, "round 8 nil-pointer and diamond embeddings must stay bounded")
+	spec := mustExtractWithin(t, "gin/issue83", extract.Options{Engine: "gin"}, 10*time.Second, "round 8 nil-pointer and diamond embeddings must stay bounded")
 	assertIssue83ReviewRound8(t, spec)
 }
 
 func TestExtract_StdlibIssue83ReviewRound8(t *testing.T) {
-	start := time.Now()
-	spec := mustExtract(t, "stdlib/issue83", extract.Options{Engine: "stdlib"})
-	require.Less(t, time.Since(start), 10*time.Second, "round 8 nil-pointer and diamond embeddings must stay bounded")
+	spec := mustExtractWithin(t, "stdlib/issue83", extract.Options{Engine: "stdlib"}, 10*time.Second, "round 8 nil-pointer and diamond embeddings must stay bounded")
 	assertIssue83ReviewRound8(t, spec)
 }
 
@@ -1027,6 +999,105 @@ func assertIssue83ReviewRound8(t *testing.T, spec *extract.Spec) {
 	assertOpenAPIValid(t, spec)
 }
 
+func TestExtract_GinIssue83ReviewRound9(t *testing.T) {
+	spec := mustExtract(t, "gin/issue83", extract.Options{Engine: "gin"})
+	assertIssue83ReviewRound9(t, spec)
+}
+
+func TestExtract_StdlibIssue83ReviewRound9(t *testing.T) {
+	spec := mustExtract(t, "stdlib/issue83", extract.Options{Engine: "stdlib"})
+	assertIssue83ReviewRound9(t, spec)
+}
+
+func assertIssue83ReviewRound9(t *testing.T, spec *extract.Spec) {
+	t.Helper()
+	got := indexRoutes(spec)
+	yaml := marshalSpecYAML(t, spec)
+
+	t.Run("nil-ptr-dominance", func(t *testing.T) {
+		// Finding 1: nil *A still contributes promoted X at the same depth
+		// as B.X, so encoding/json of [1]O{} is [{}]. The example may be
+		// omitted (same-depth conflict) or [{}].
+		dom := responseByStatus(got["GET /r4-nil-ptr-dom"], http.StatusOK)
+		require.NotNil(t, dom)
+		requireEmptyObjectListOrAbsent(t, dom.Body, 1)
+		if dom.Body.Example == nil {
+			requireYAMLPathOmitsEmptyArrayExample(t, yaml, "/r4-nil-ptr-dom")
+		}
+
+		inMap := responseByStatus(got["GET /r4-nil-ptr-dom-map"], http.StatusOK)
+		require.NotNil(t, inMap)
+		require.NotNil(t, inMap.Body)
+		if inMap.Body.Example != nil {
+			require.Equal(t, map[string]any{"o": []any{map[string]any{}}}, inMap.Body.Example)
+		} else {
+			requireAbsentExample(t, inMap.Body)
+		}
+
+		gap := responseByStatus(got["GET /r4-nil-ptr-dom-gap"], http.StatusOK)
+		require.NotNil(t, gap)
+		require.NotNil(t, gap.Body)
+		if gap.Body.Example != nil {
+			empty := map[string]any{}
+			require.Equal(t, map[string]any{"o": []any{empty, empty}}, gap.Body.Example)
+		} else {
+			requireAbsentExample(t, gap.Body)
+		}
+	})
+
+	t.Run("omitempty-literal", func(t *testing.T) {
+		// Finding 2: omitempty structs and non-zero-length arrays are kept
+		// in explicit {} literals, matching encoding/json.
+		lit := responseByStatus(got["GET /r4-omit-struct-lit"], http.StatusOK)
+		require.NotNil(t, lit)
+		require.NotNil(t, lit.Body)
+		require.Equal(t, map[string]any{"f": map[string]any{"s": map[string]any{"x": 0}}}, lit.Body.Example)
+
+		stGap := responseByStatus(got["GET /r4-omit-struct-gap"], http.StatusOK)
+		require.NotNil(t, stGap)
+		require.NotNil(t, stGap.Body)
+		elem := map[string]any{"s": map[string]any{"x": 0}}
+		require.Equal(t, []any{elem, elem}, stGap.Body.Example)
+
+		arrGap := responseByStatus(got["GET /r4-omit-arr-gap"], http.StatusOK)
+		require.NotNil(t, arrGap)
+		require.NotNil(t, arrGap.Body)
+		arrElem := map[string]any{"a": []any{0}}
+		require.Equal(t, []any{arrElem, arrElem}, arrGap.Body.Example)
+	})
+
+	t.Run("tagged-embed", func(t *testing.T) {
+		// Finding 3: json:"TaggedInner" is an explicit name and stays nested.
+		// The map wrapper keeps the example even if it disagreed with the schema.
+		wrapped := responseByStatus(got["GET /r4-tagged-embed"], http.StatusOK)
+		require.NotNil(t, wrapped)
+		require.NotNil(t, wrapped.Body)
+		nested := map[string]any{"TaggedInner": map[string]any{"x": 0}, "y": ""}
+		require.Equal(t, map[string]any{"o": []any{nested}}, wrapped.Body.Example)
+
+		raw := responseByStatus(got["GET /r4-tagged-embed-schema"], http.StatusOK)
+		require.NotNil(t, raw)
+		require.NotNil(t, raw.Body)
+		require.NotNil(t, raw.Body.Schema)
+		sch := raw.Body.Schema
+		if sch.Type == "array" && sch.Items != nil {
+			sch = sch.Items
+		}
+		if sch.Ref != "" {
+			sch = spec.Schemas[sch.Ref]
+		}
+		require.NotNil(t, sch)
+		names := make([]string, 0, len(sch.Properties))
+		for _, p := range sch.Properties {
+			names = append(names, p.Name)
+		}
+		require.ElementsMatch(t, []string{"TaggedInner", "y"}, names)
+		require.Equal(t, []any{nested}, raw.Body.Example)
+	})
+
+	assertOpenAPIValid(t, spec)
+}
+
 func requireZeroIntArrayExample(t *testing.T, body *extract.Body, n int) {
 	t.Helper()
 	require.NotNil(t, body)
@@ -1037,22 +1108,20 @@ func requireZeroIntArrayExample(t *testing.T, body *extract.Body, n int) {
 	require.Equal(t, 0, got[n-1])
 }
 
-func requireOmitArrGapExample(t *testing.T, body *extract.Body, n int) {
+func requireEmptyObjectListOrAbsent(t *testing.T, body *extract.Body, n int) {
 	t.Helper()
 	require.NotNil(t, body)
+	if body.Example == nil {
+		requireAbsentExample(t, body)
+		return
+	}
 	got, ok := body.Example.([]any)
 	require.True(t, ok)
-	require.Len(t, got, 2)
-	gap, ok := got[0].(map[string]any)
-	require.True(t, ok)
-	a, ok := gap["a"].([]any)
-	require.True(t, ok)
-	require.Len(t, a, n)
-	require.Equal(t, 0, a[0])
-	require.Equal(t, 0, a[n-1])
-	explicit, ok := got[1].(map[string]any)
-	require.True(t, ok)
-	require.Empty(t, explicit)
+	require.Len(t, got, n)
+	empty := map[string]any{}
+	for i := 0; i < n; i++ {
+		require.Equal(t, empty, got[i])
+	}
 }
 
 func requireAbsentExample(t *testing.T, body *extract.Body) {
@@ -1089,6 +1158,29 @@ func openAPIPathYAML(raw, path string) string {
 		}
 	}
 	return raw[start:next]
+}
+
+func mustExtractWithin(t *testing.T, rel string, opts extract.Options, timeout time.Duration, msg string) *extract.Spec {
+	t.Helper()
+	dir := testdata(t, rel)
+	type outcome struct {
+		spec *extract.Spec
+		err  error
+	}
+	ch := make(chan outcome, 1)
+	go func() {
+		spec, err := extract.Extract([]string{dir}, opts)
+		ch <- outcome{spec: spec, err: err}
+	}()
+	select {
+	case got := <-ch:
+		require.NoError(t, got.err, msg)
+		require.NotNil(t, got.spec, msg)
+		return got.spec
+	case <-time.After(timeout):
+		require.Fail(t, msg)
+		return nil
+	}
 }
 
 func requireUnconstrainedMapSchema(t *testing.T, s *extract.Schema) {

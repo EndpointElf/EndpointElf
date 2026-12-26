@@ -675,23 +675,36 @@ func zeroStructExampleN(st *types.Struct, tag string, b *exampleBudget) (any, bo
 		return out, true
 	}
 	seen := map[string]int{}
-	if !zeroStructFieldsN(st, tag, b, out, seen, nil, 0, false) {
+	if !zeroStructFieldsN(st, tag, b, out, seen, nil, 0, nil, true) {
 		return nil, false
 	}
 	return out, true
 }
 
-// zeroStructFieldsN writes JSON zeros for st into out, flattening untagged
-// embeddings with encoding/json dominance. present names Go fields already
-// set in a composite literal. literalFill skips every omitempty field so an
-// explicit {} stays empty; the zero-value path still emits omitempty structs
-// and non-zero-length arrays.
-func zeroStructFieldsN(st *types.Struct, tag string, b *exampleBudget, out map[string]any, seen map[string]int, present map[string]bool, depth int, literalFill bool) bool {
+// zeroStructFieldsN writes JSON zeros for st into out, flattening embeddings
+// that have no explicit tag name with encoding/json dominance. present names
+// Go fields already set in a composite literal. omitempty skips only kinds
+// jsonOmitemptyOmitsZero reports as empty, so zero structs and non-zero-length
+// arrays are still filled. emit is false when walking a nil embedded pointer:
+// promoted names still join conflict detection, but values are not written
+// and nil pointers are never expanded into zeros. visiting stops recursive
+// nil-pointer type walks; value embeddings still use embed visit/depth limits.
+func zeroStructFieldsN(st *types.Struct, tag string, b *exampleBudget, out map[string]any, seen map[string]int, present map[string]bool, depth int, visiting map[*types.Struct]bool, emit bool) bool {
 	if st == nil {
+		return true
+	}
+	if !emit && visiting[st] {
 		return true
 	}
 	if !takeEmbedVisit(b, depth) {
 		return false
+	}
+	if !emit {
+		if visiting == nil {
+			visiting = map[*types.Struct]bool{}
+		}
+		visiting[st] = true
+		defer delete(visiting, st)
 	}
 	if tag == "" {
 		tag = "json"
@@ -715,21 +728,15 @@ func zeroStructFieldsN(st *types.Struct, tag string, b *exampleBudget, out map[s
 			continue
 		}
 		required := !opts.omitempty && !opts.omitzero && f.Exported()
-		if opts.omitempty {
-			if literalFill || jsonOmitemptyOmitsZero(f.Type()) {
-				continue
-			}
+		if opts.omitempty && jsonOmitemptyOmitsZero(f.Type()) {
+			continue
 		}
-		// Untagged embedded structs flatten like encoding/json and schema.go
-		// (field.Embedded() && jsonName == field.Name() && isStructLike).
-		// json:"name" embeddings stay nested. Same-depth name conflicts omit
-		// the example rather than publishing the wrong shape.
-		if f.Embedded() && name == f.Name() && isStructLike(f.Type()) {
-			// Nil embedded pointers do not promote fields. Check before
-			// structOf, which dereferences and would flatten the child.
-			if isEmbeddedStructPointer(f.Type()) {
-				continue
-			}
+		// Embedded structs flatten when the tag has no explicit name,
+		// matching encoding/json. json:"TaggedInner" stays nested even
+		// though the name equals the Go field name. json:",omitempty" has
+		// no name and still flattens. Same-depth name conflicts omit the
+		// example rather than publishing the wrong shape.
+		if f.Embedded() && isStructLike(f.Type()) && jsonEmbedFlattens(st.Tag(i), tag) {
 			inner := structOf(f.Type())
 			if inner == nil {
 				if required || b.failed() {
@@ -737,12 +744,20 @@ func zeroStructFieldsN(st *types.Struct, tag string, b *exampleBudget, out map[s
 				}
 				continue
 			}
-			if !zeroStructFieldsN(inner, tag, b, out, seen, nil, depth+1, literalFill) {
+			childEmit := emit && !isEmbeddedStructPointer(f.Type())
+			if !zeroStructFieldsN(inner, tag, b, out, seen, nil, depth+1, visiting, childEmit) {
 				return false
 			}
 			continue
 		}
 		if !f.Exported() {
+			continue
+		}
+		write, ok := embedJSONName(seen, name, depth)
+		if !ok {
+			return false
+		}
+		if !write || !emit {
 			continue
 		}
 		z, ok := zeroJSONExampleN(f.Type(), tag, b)
@@ -752,13 +767,7 @@ func zeroStructFieldsN(st *types.Struct, tag string, b *exampleBudget, out map[s
 			}
 			continue
 		}
-		write, ok := embedJSONName(seen, name, depth)
-		if !ok {
-			return false
-		}
-		if write {
-			out[name] = z
-		}
+		out[name] = z
 	}
 	return true
 }
@@ -803,9 +812,20 @@ func structOf(t types.Type) *types.Struct {
 	return st
 }
 
+// jsonEmbedFlattens reports whether an embedded field is inlined by
+// encoding/json. An explicit tag name stays nested even when it equals the
+// Go field name. json:",omitempty" has no name and still flattens.
+func jsonEmbedFlattens(tag, tagKey string) bool {
+	if tagKey == "" {
+		tagKey = "json"
+	}
+	name, _, ok := lookupStructTag(tag, tagKey)
+	return !ok || name == ""
+}
+
 // isEmbeddedStructPointer reports whether t is a pointer to a struct (possibly
 // named). A zero value of that field is a nil pointer, so encoding/json does
-// not promote the child's fields.
+// not emit the child's field values; the names still participate in dominance.
 func isEmbeddedStructPointer(t types.Type) bool {
 	if t == nil {
 		return false
@@ -913,12 +933,12 @@ func (p *Program) exampleFromStructLitN(pkg *packages.Package, lit *ast.Composit
 	return out
 }
 
-// zeroFillMissingStructFields adds JSON zeros for required fields that were
-// not present in the struct literal. Untagged embeddings flatten with the
-// same dominance rules as zeroStructFieldsN; tagged embeddings stay nested.
-// omitempty/omitzero fields stay omitted, matching encoding/json. A failed
-// charge, traversal limit, or unrepresentable required field omits the
-// enclosing example.
+// zeroFillMissingStructFields adds JSON zeros for fields that were not
+// present in the struct literal. Embeddings with no explicit tag name flatten
+// with the same dominance rules as zeroStructFieldsN; an explicit tag name
+// stays nested. omitempty skips only jsonOmitemptyOmitsZero kinds;
+// omitzero fields stay omitted. A failed charge, traversal limit, or
+// unrepresentable required field omits the enclosing example.
 func zeroFillMissingStructFields(st *types.Struct, tag string, b *exampleBudget, out map[string]any, present map[string]bool) bool {
 	if st == nil {
 		return true
@@ -927,7 +947,7 @@ func zeroFillMissingStructFields(st *types.Struct, tag string, b *exampleBudget,
 	if !notePresentJSONNames(st, tag, present, seen) {
 		return false
 	}
-	return zeroStructFieldsN(st, tag, b, out, seen, present, 0, true)
+	return zeroStructFieldsN(st, tag, b, out, seen, present, 0, nil, true)
 }
 
 // notePresentJSONNames records JSON names of fields set in the struct
