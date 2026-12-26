@@ -71,14 +71,29 @@ func (p *Program) indexStringSources() {
 	if p.varInits == nil {
 		p.varInits = make(map[types.Object][]varInit)
 	}
+	if p.varMuts == nil {
+		p.varMuts = make(map[types.Object][]varMut)
+	}
 	for _, pkg := range p.pkgs {
 		for _, file := range pkg.Syntax {
 			ast.Inspect(file, func(n ast.Node) bool {
 				switch stmt := n.(type) {
+				case *ast.FuncDecl:
+					if stmt.Body != nil {
+						p.funcRanges = append(p.funcRanges, funcRange{start: stmt.Pos(), end: stmt.End(), fn: stmt.Pos()})
+					}
+				case *ast.FuncLit:
+					p.funcRanges = append(p.funcRanges, funcRange{start: stmt.Pos(), end: stmt.End(), fn: stmt.Pos()})
 				case *ast.AssignStmt:
 					p.indexStringAssign(pkg, stmt)
+					p.indexAggregateAssign(pkg, stmt)
 				case *ast.ValueSpec:
 					p.indexStringValueSpec(pkg, stmt)
+				case *ast.IncDecStmt:
+					p.indexAggregateIncDec(pkg, stmt)
+				}
+				if call, ok := n.(*ast.CallExpr); ok {
+					p.indexCallAddrMutations(pkg, call)
 				}
 				return true
 			})
@@ -137,7 +152,34 @@ func (p *Program) recordStringInit(pkg *packages.Package, lhs ast.Expr, rhs ast.
 }
 
 func (p *Program) varInitAt(obj types.Object, at token.Pos) (ast.Expr, bool) {
-	return p.varInitAtSkipping(obj, at, nil)
+	in, ok := p.varInitRecordAtSkipping(obj, at, nil)
+	if !ok {
+		return nil, false
+	}
+	return in.expr, true
+}
+
+// varInitExprsBefore returns every recorded initializer of obj whose
+// assignment position is before at. Unlike varInitAt, this includes
+// earlier aliases that a later assignment may have replaced, so mutation
+// walking can conservatively invalidate every possible target. String and
+// flag resolution keep using varInitAt (latest initializer only).
+func (p *Program) varInitExprsBefore(obj types.Object, at token.Pos) []ast.Expr {
+	if p == nil || obj == nil {
+		return nil
+	}
+	inits := p.varInits[obj]
+	if len(inits) == 0 {
+		return nil
+	}
+	var out []ast.Expr
+	for _, in := range inits {
+		if at.IsValid() && in.pos >= at {
+			continue
+		}
+		out = append(out, in.expr)
+	}
+	return out
 }
 
 func (p *Program) varInitAtExcluding(obj types.Object, at token.Pos, skip ast.Expr) (ast.Expr, bool) {
@@ -145,13 +187,29 @@ func (p *Program) varInitAtExcluding(obj types.Object, at token.Pos, skip ast.Ex
 	if skip != nil {
 		skipSet = map[ast.Expr]bool{skip: true}
 	}
-	return p.varInitAtSkipping(obj, at, skipSet)
+	in, ok := p.varInitRecordAtSkipping(obj, at, skipSet)
+	if !ok {
+		return nil, false
+	}
+	return in.expr, true
 }
 
 func (p *Program) varInitAtSkipping(obj types.Object, at token.Pos, skip map[ast.Expr]bool) (ast.Expr, bool) {
+	in, ok := p.varInitRecordAtSkipping(obj, at, skip)
+	if !ok {
+		return nil, false
+	}
+	return in.expr, true
+}
+
+func (p *Program) varInitRecordAt(obj types.Object, at token.Pos) (varInit, bool) {
+	return p.varInitRecordAtSkipping(obj, at, nil)
+}
+
+func (p *Program) varInitRecordAtSkipping(obj types.Object, at token.Pos, skip map[ast.Expr]bool) (varInit, bool) {
 	inits := p.varInits[obj]
 	if len(inits) == 0 {
-		return nil, false
+		return varInit{}, false
 	}
 	skipped := func(e ast.Expr) bool {
 		return skip != nil && skip[e]
@@ -159,21 +217,19 @@ func (p *Program) varInitAtSkipping(obj types.Object, at token.Pos, skip map[ast
 	if !at.IsValid() {
 		for i := len(inits) - 1; i >= 0; i-- {
 			if !skipped(inits[i].expr) {
-				return inits[i].expr, true
+				return inits[i], true
 			}
 		}
-		return nil, false
+		return varInit{}, false
 	}
-	var best ast.Expr
+	var best varInit
 	found := false
-	bestPos := token.NoPos
 	for _, in := range inits {
 		if skipped(in.expr) {
 			continue
 		}
-		if in.pos < at && (!found || in.pos >= bestPos) {
-			best = in.expr
-			bestPos = in.pos
+		if in.pos < at && (!found || in.pos >= best.pos) {
+			best = in
 			found = true
 		}
 	}
@@ -185,11 +241,11 @@ func (p *Program) varInitAtSkipping(obj types.Object, at token.Pos, skip map[ast
 	if isPackageLevel(obj) {
 		for _, in := range inits {
 			if !skipped(in.expr) {
-				return in.expr, true
+				return in, true
 			}
 		}
 	}
-	return nil, false
+	return varInit{}, false
 }
 
 func isPackageLevel(obj types.Object) bool {
@@ -197,6 +253,207 @@ func isPackageLevel(obj types.Object) bool {
 		return false
 	}
 	return obj.Parent() == obj.Pkg().Scope()
+}
+
+func (p *Program) enclosingFunc(pos token.Pos) token.Pos {
+	if !pos.IsValid() {
+		return token.NoPos
+	}
+	var best token.Pos
+	var bestSpan token.Pos
+	found := false
+	for _, r := range p.funcRanges {
+		if pos < r.start || pos > r.end {
+			continue
+		}
+		span := r.end - r.start
+		if !found || span < bestSpan {
+			best = r.fn
+			bestSpan = span
+			found = true
+		}
+	}
+	if !found {
+		return token.NoPos
+	}
+	return best
+}
+
+// aggregateMutated reports whether obj was written through a field, index,
+// pointer, increment, or address-taken call after its latest full assignment
+// and before use. Writes in other functions conservatively invalidate every
+// use of the same object.
+func (p *Program) aggregateMutated(obj types.Object, use token.Pos) bool {
+	if obj == nil || p == nil || len(p.varMuts[obj]) == 0 {
+		return false
+	}
+	initPos := token.NoPos
+	if in, ok := p.varInitRecordAt(obj, use); ok {
+		initPos = in.pos
+	}
+	useFn := p.enclosingFunc(use)
+	for _, m := range p.varMuts[obj] {
+		if m.fn != useFn {
+			return true
+		}
+		if m.pos > initPos && m.pos < use {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *Program) indexAggregateAssign(pkg *packages.Package, stmt *ast.AssignStmt) {
+	if stmt == nil {
+		return
+	}
+	fn := p.enclosingFunc(stmt.Pos())
+	for _, lhs := range stmt.Lhs {
+		lhs = unparen(lhs)
+		if _, ok := lhs.(*ast.Ident); ok {
+			// Whole-variable reassignment is recorded in varInits.
+			continue
+		}
+		p.recordAggregateMutation(pkg, lhs, lhs.Pos(), fn)
+	}
+}
+
+func (p *Program) indexAggregateIncDec(pkg *packages.Package, stmt *ast.IncDecStmt) {
+	if stmt == nil {
+		return
+	}
+	x := unparen(stmt.X)
+	if _, ok := x.(*ast.Ident); ok {
+		// Scalar ++/-- does not mutate an aggregate.
+		return
+	}
+	p.recordAggregateMutation(pkg, x, stmt.Pos(), p.enclosingFunc(stmt.Pos()))
+}
+
+// indexCallAddrMutations records mutations from taking the address of an
+// aggregate in a call argument. Type conversions are ignored. Universe
+// builtins copy, delete, and clear mutate their first argument in place
+// (including through pointer/slice/map aliases); other builtins are
+// ignored. A user-defined function with those names is not a builtin and
+// is handled like any other call.
+func (p *Program) indexCallAddrMutations(pkg *packages.Package, call *ast.CallExpr) {
+	if call == nil || isTypeConversion(pkg, call) {
+		return
+	}
+	fn := p.enclosingFunc(call.Pos())
+	if name, ok := universeBuiltinName(pkg, call); ok {
+		switch name {
+		case "copy", "delete", "clear":
+			if len(call.Args) > 0 {
+				p.recordAggregateMutation(pkg, call.Args[0], call.Pos(), fn)
+			}
+		}
+		return
+	}
+	for _, arg := range call.Args {
+		p.indexAddrMutations(pkg, arg, fn)
+	}
+}
+
+func (p *Program) indexAddrMutations(pkg *packages.Package, expr ast.Expr, fn token.Pos) {
+	expr = unparen(expr)
+	switch e := expr.(type) {
+	case *ast.UnaryExpr:
+		if e.Op == token.AND {
+			p.recordAggregateMutation(pkg, e.X, e.Pos(), fn)
+		}
+	case *ast.CompositeLit:
+		for _, elt := range e.Elts {
+			if kv, ok := elt.(*ast.KeyValueExpr); ok {
+				p.indexAddrMutations(pkg, kv.Value, fn)
+			} else {
+				p.indexAddrMutations(pkg, elt, fn)
+			}
+		}
+	}
+}
+
+func (p *Program) recordAggregateMutation(pkg *packages.Package, expr ast.Expr, pos token.Pos, fn token.Pos) {
+	p.walkMutate(pkg, expr, pos, fn, map[types.Object]bool{})
+}
+
+func (p *Program) walkMutate(pkg *packages.Package, expr ast.Expr, pos token.Pos, fn token.Pos, seen map[types.Object]bool) {
+	if pkg == nil || pkg.TypesInfo == nil || expr == nil {
+		return
+	}
+	expr = unparen(expr)
+	switch e := expr.(type) {
+	case *ast.Ident:
+		obj := pkg.TypesInfo.ObjectOf(e)
+		if obj == nil {
+			return
+		}
+		if v, ok := obj.(*types.Var); ok && v.IsField() {
+			return
+		}
+		p.addVarMut(obj, pos, fn)
+		if seen[obj] {
+			return
+		}
+		seen[obj] = true
+		if !isRefAliasType(obj.Type()) {
+			return
+		}
+		// Walk every alias initializer before the write, not only the
+		// latest. A branch-assigned pointer (if c { p = &a } else { p = &b };
+		// p.F = 1) may target any of those objects; invalidating an
+		// unwritten possible target is safer than publishing stale contents.
+		for _, rhs := range p.varInitExprsBefore(obj, pos) {
+			p.walkMutate(pkg, rhs, pos, fn, seen)
+		}
+	case *ast.SelectorExpr:
+		p.walkMutate(pkg, e.X, pos, fn, seen)
+	case *ast.IndexExpr:
+		p.walkMutate(pkg, e.X, pos, fn, seen)
+	case *ast.IndexListExpr:
+		p.walkMutate(pkg, e.X, pos, fn, seen)
+	case *ast.StarExpr:
+		p.walkMutate(pkg, e.X, pos, fn, seen)
+	case *ast.UnaryExpr:
+		if e.Op == token.AND {
+			p.walkMutate(pkg, e.X, pos, fn, seen)
+		}
+	}
+}
+
+func (p *Program) addVarMut(obj types.Object, pos token.Pos, fn token.Pos) {
+	if obj == nil || p.varMuts == nil {
+		return
+	}
+	p.varMuts[obj] = append(p.varMuts[obj], varMut{pos: pos, fn: fn})
+}
+
+func isRefAliasType(t types.Type) bool {
+	switch jsonUnderlying(t).(type) {
+	case *types.Pointer, *types.Slice, *types.Map:
+		return true
+	default:
+		return false
+	}
+}
+
+func universeBuiltinName(pkg *packages.Package, call *ast.CallExpr) (string, bool) {
+	if call == nil {
+		return "", false
+	}
+	fun := unparen(call.Fun)
+	id, ok := fun.(*ast.Ident)
+	if !ok {
+		return "", false
+	}
+	if pkg == nil || pkg.TypesInfo == nil {
+		return "", false
+	}
+	obj := pkg.TypesInfo.ObjectOf(id)
+	if obj == nil || obj != types.Universe.Lookup(id.Name) {
+		return "", false
+	}
+	return id.Name, true
 }
 
 func (p *Program) indexStringVarCall(pkg *packages.Package, call *ast.CallExpr) {

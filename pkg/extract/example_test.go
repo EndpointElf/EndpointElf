@@ -1695,3 +1695,550 @@ func TestJSONOmitemptyOmitsZero(t *testing.T) {
 	require.False(t, jsonOmitemptyOmitsZero(namedSt))
 	require.False(t, jsonOmitemptyOmitsZero(types.NewArray(namedSt, 1)))
 }
+
+func TestExplicitJSONOmitsInterfaceAndPointer(t *testing.T) {
+	t.Parallel()
+	iface := types.NewInterfaceType(nil, nil)
+	empty := types.NewNamed(types.NewTypeName(0, nil, "Empty", nil), types.NewStruct(nil, nil), nil)
+	ptr := types.NewPointer(empty)
+	omit := jsonOpts{omitempty: true}
+
+	require.False(t, jsonOmitemptyOmitsValue(0, iface))
+	require.False(t, jsonOmitemptyOmitsValue(false, iface))
+	require.False(t, jsonOmitemptyOmitsValue("", iface))
+	require.False(t, jsonOmitemptyOmitsValue(map[string]any{}, ptr))
+	require.True(t, jsonOmitemptyOmitsValue(0, types.Typ[types.Int]))
+	require.True(t, jsonOmitemptyOmitsValue(false, types.Typ[types.Bool]))
+	require.True(t, jsonOmitemptyOmitsValue("", types.Typ[types.String]))
+	require.True(t, jsonOmitemptyOmitsValue([]any{}, types.NewSlice(types.Typ[types.String])))
+
+	require.False(t, explicitJSONOmits(nil, nil, &ast.BasicLit{Kind: token.INT, Value: "0"}, 0, iface, omit))
+	require.False(t, explicitJSONOmits(nil, nil, &ast.CompositeLit{}, map[string]any{}, ptr, omit))
+	require.True(t, explicitJSONOmits(nil, nil, &ast.BasicLit{Kind: token.INT, Value: "0"}, 0, types.Typ[types.Int], omit))
+}
+
+func TestExplicitJSONOmitsOmitemptyAndOmitzeroOR(t *testing.T) {
+	t.Parallel()
+	slice := types.NewSlice(types.Typ[types.String])
+	m := types.NewMap(types.Typ[types.String], types.Typ[types.Int])
+	both := jsonOpts{omitempty: true, omitzero: true}
+	emptySlice := &ast.CompositeLit{Type: &ast.ArrayType{Elt: ast.NewIdent("string")}}
+	emptyMap := &ast.CompositeLit{Type: &ast.MapType{Key: ast.NewIdent("string"), Value: ast.NewIdent("int")}}
+
+	require.True(t, explicitJSONOmits(nil, nil, emptySlice, []any{}, slice, both))
+	require.False(t, explicitJSONOmits(nil, nil, emptySlice, []any{}, slice, jsonOpts{omitzero: true}))
+	require.True(t, explicitJSONOmits(nil, nil, emptySlice, []any{}, slice, jsonOpts{omitempty: true}))
+	require.True(t, explicitJSONOmits(nil, nil, emptyMap, map[string]any{}, m, both))
+	require.False(t, explicitJSONOmits(nil, nil, emptyMap, map[string]any{}, m, jsonOpts{omitzero: true}))
+}
+
+func TestJSONExprIsZeroStructCollections(t *testing.T) {
+	t.Parallel()
+	child := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "Xs", types.NewSlice(types.Typ[types.Int]), false),
+	}, []string{`json:"xs"`})
+	emptySlice := &ast.CompositeLit{Type: &ast.ArrayType{Elt: ast.NewIdent("int")}}
+	require.False(t, jsonExprIsZero(nil, nil, &ast.CompositeLit{
+		Elts: []ast.Expr{&ast.KeyValueExpr{Key: ast.NewIdent("Xs"), Value: emptySlice}},
+	}, child))
+	require.True(t, jsonExprIsZero(nil, nil, &ast.CompositeLit{
+		Elts: []ast.Expr{&ast.KeyValueExpr{Key: ast.NewIdent("Xs"), Value: ast.NewIdent("nil")}},
+	}, child))
+	require.True(t, jsonExprIsZero(nil, nil, &ast.CompositeLit{}, child))
+
+	childM := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "M", types.NewMap(types.Typ[types.String], types.Typ[types.Int]), false),
+	}, []string{`json:"m"`})
+	emptyMap := &ast.CompositeLit{Type: &ast.MapType{Key: ast.NewIdent("string"), Value: ast.NewIdent("int")}}
+	require.False(t, jsonExprIsZero(nil, nil, &ast.CompositeLit{
+		Elts: []ast.Expr{&ast.KeyValueExpr{Key: ast.NewIdent("M"), Value: emptyMap}},
+	}, childM))
+	require.True(t, jsonExprIsZero(nil, nil, &ast.CompositeLit{
+		Elts: []ast.Expr{&ast.KeyValueExpr{Key: ast.NewIdent("M"), Value: ast.NewIdent("nil")}},
+	}, childM))
+
+	inner := types.NewNamed(types.NewTypeName(0, nil, "Inner", nil), child, nil)
+	nested := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "Inner", inner, false),
+	}, []string{`json:"inner"`})
+	require.False(t, jsonExprIsZero(nil, nil, &ast.CompositeLit{
+		Elts: []ast.Expr{&ast.KeyValueExpr{
+			Key: ast.NewIdent("Inner"),
+			Value: &ast.CompositeLit{
+				Elts: []ast.Expr{&ast.KeyValueExpr{Key: ast.NewIdent("Xs"), Value: emptySlice}},
+			},
+		}},
+	}, nested))
+	require.True(t, jsonExprIsZero(nil, nil, &ast.CompositeLit{
+		Elts: []ast.Expr{&ast.KeyValueExpr{Key: ast.NewIdent("Inner"), Value: &ast.CompositeLit{}}},
+	}, nested))
+
+	empty := types.NewNamed(types.NewTypeName(0, nil, "Empty", nil), types.NewStruct(nil, nil), nil)
+	childP := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "P", types.NewPointer(empty), false),
+	}, []string{`json:"p"`})
+	require.False(t, jsonExprIsZero(nil, nil, &ast.CompositeLit{
+		Elts: []ast.Expr{&ast.KeyValueExpr{
+			Key:   ast.NewIdent("P"),
+			Value: &ast.UnaryExpr{Op: token.AND, X: &ast.CompositeLit{}},
+		}},
+	}, childP))
+	require.True(t, jsonExprIsZero(nil, nil, &ast.CompositeLit{
+		Elts: []ast.Expr{&ast.KeyValueExpr{Key: ast.NewIdent("P"), Value: ast.NewIdent("nil")}},
+	}, childP))
+
+	childI := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "I", types.NewInterfaceType(nil, nil), false),
+	}, []string{`json:"i"`})
+	require.False(t, jsonExprIsZero(nil, nil, &ast.CompositeLit{
+		Elts: []ast.Expr{&ast.KeyValueExpr{Key: ast.NewIdent("I"), Value: &ast.BasicLit{Kind: token.INT, Value: "0"}}},
+	}, childI))
+	require.True(t, jsonExprIsZero(nil, nil, &ast.CompositeLit{
+		Elts: []ast.Expr{&ast.KeyValueExpr{Key: ast.NewIdent("I"), Value: ast.NewIdent("nil")}},
+	}, childI))
+
+	childA := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "A", types.NewArray(types.Typ[types.Int], 1), false),
+	}, []string{`json:"a"`})
+	require.True(t, jsonExprIsZero(nil, nil, &ast.CompositeLit{
+		Elts: []ast.Expr{&ast.KeyValueExpr{Key: ast.NewIdent("A"), Value: &ast.CompositeLit{}}},
+	}, childA))
+	require.False(t, jsonExprIsZero(nil, nil, &ast.CompositeLit{
+		Elts: []ast.Expr{&ast.KeyValueExpr{
+			Key:   ast.NewIdent("A"),
+			Value: &ast.CompositeLit{Elts: []ast.Expr{&ast.BasicLit{Kind: token.INT, Value: "1"}}},
+		}},
+	}, childA))
+
+	timePkg := types.NewPackage("time", "time")
+	timeNamed := types.NewNamed(types.NewTypeName(0, timePkg, "Time", nil), types.NewStruct(nil, nil), nil)
+	childT := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "T", timeNamed, false),
+	}, []string{`json:"t"`})
+	require.True(t, jsonExprIsZero(nil, nil, &ast.CompositeLit{
+		Elts: []ast.Expr{&ast.KeyValueExpr{Key: ast.NewIdent("T"), Value: &ast.CompositeLit{}}},
+	}, childT))
+}
+
+func TestExampleFromStructLitOmitemptyInterface(t *testing.T) {
+	t.Parallel()
+	type S struct {
+		I any `json:"i,omitempty"`
+		N int `json:"n"`
+	}
+	enc, err := json.Marshal(S{I: 0, N: 1})
+	require.NoError(t, err)
+	require.JSONEq(t, `{"i":0,"n":1}`, string(enc))
+	enc, err = json.Marshal(S{I: nil, N: 1})
+	require.NoError(t, err)
+	require.JSONEq(t, `{"n":1}`, string(enc))
+	enc, err = json.Marshal(struct {
+		X int `json:"x,omitempty"`
+		N int `json:"n"`
+	}{X: 0, N: 1})
+	require.NoError(t, err)
+	require.JSONEq(t, `{"n":1}`, string(enc))
+
+	iface := types.NewInterfaceType(nil, nil)
+	st := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "I", iface, false),
+		types.NewField(0, nil, "N", types.Typ[types.Int], false),
+	}, []string{`json:"i,omitempty"`, `json:"n"`})
+	p := &Program{}
+	v := p.exampleFromStructLitN(nil, &ast.CompositeLit{
+		Elts: []ast.Expr{
+			&ast.KeyValueExpr{Key: ast.NewIdent("I"), Value: &ast.BasicLit{Kind: token.INT, Value: "0"}},
+			&ast.KeyValueExpr{Key: ast.NewIdent("N"), Value: &ast.BasicLit{Kind: token.INT, Value: "1"}},
+		},
+	}, st, "json", newExampleBudget())
+	require.Equal(t, map[string]any{"i": 0, "n": 1}, v)
+
+	v = p.exampleFromStructLitN(nil, &ast.CompositeLit{
+		Elts: []ast.Expr{
+			&ast.KeyValueExpr{Key: ast.NewIdent("I"), Value: ast.NewIdent("nil")},
+			&ast.KeyValueExpr{Key: ast.NewIdent("N"), Value: &ast.BasicLit{Kind: token.INT, Value: "1"}},
+		},
+	}, st, "json", newExampleBudget())
+	require.Equal(t, map[string]any{"n": 1}, v)
+
+	scalar := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "X", types.Typ[types.Int], false),
+		types.NewField(0, nil, "N", types.Typ[types.Int], false),
+	}, []string{`json:"x,omitempty"`, `json:"n"`})
+	v = p.exampleFromStructLitN(nil, &ast.CompositeLit{
+		Elts: []ast.Expr{
+			&ast.KeyValueExpr{Key: ast.NewIdent("X"), Value: &ast.BasicLit{Kind: token.INT, Value: "0"}},
+			&ast.KeyValueExpr{Key: ast.NewIdent("N"), Value: &ast.BasicLit{Kind: token.INT, Value: "1"}},
+		},
+	}, scalar, "json", newExampleBudget())
+	require.Equal(t, map[string]any{"n": 1}, v)
+
+	ptr := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "P", types.NewPointer(types.Typ[types.Int]), false),
+		types.NewField(0, nil, "N", types.Typ[types.Int], false),
+	}, []string{`json:"p,omitempty"`, `json:"n"`})
+	v = p.exampleFromStructLitN(nil, &ast.CompositeLit{
+		Elts: []ast.Expr{
+			&ast.KeyValueExpr{Key: ast.NewIdent("P"), Value: ast.NewIdent("nil")},
+			&ast.KeyValueExpr{Key: ast.NewIdent("N"), Value: &ast.BasicLit{Kind: token.INT, Value: "1"}},
+		},
+	}, ptr, "json", newExampleBudget())
+	require.Equal(t, map[string]any{"n": 1}, v)
+}
+
+func attachIsZeroMethod(named *types.Named, ptrRecv bool) {
+	recv := types.Type(named)
+	if ptrRecv {
+		recv = types.NewPointer(named)
+	}
+	sig := types.NewSignatureType(
+		types.NewVar(token.NoPos, named.Obj().Pkg(), "", recv),
+		nil, nil, nil,
+		types.NewTuple(types.NewVar(token.NoPos, nil, "", types.Typ[types.Bool])),
+		false,
+	)
+	named.AddMethod(types.NewFunc(token.NoPos, named.Obj().Pkg(), "IsZero", sig))
+}
+
+func TestJSONFieldIsZeroCustomIsZeroer(t *testing.T) {
+	t.Parallel()
+	pkg := types.NewPackage("p", "p")
+	st := types.NewStruct([]*types.Var{
+		types.NewField(0, pkg, "Xs", types.NewSlice(types.Typ[types.Int]), false),
+	}, []string{`json:"xs"`})
+	emptySlice := &ast.CompositeLit{Type: &ast.ArrayType{Elt: ast.NewIdent("int")}}
+	lit := &ast.CompositeLit{
+		Elts: []ast.Expr{&ast.KeyValueExpr{Key: ast.NewIdent("Xs"), Value: emptySlice}},
+	}
+
+	valueRecv := types.NewNamed(types.NewTypeName(0, pkg, "ChildVal", nil), st, nil)
+	require.False(t, jsonExprIsZero(nil, nil, lit, valueRecv))
+	attachIsZeroMethod(valueRecv, false)
+	require.True(t, jsonOmitZeroUsesCustomIsZero(valueRecv))
+	require.True(t, jsonFieldIsZero(nil, nil, lit, map[string]any{"xs": []any{}}, valueRecv))
+
+	ptrRecv := types.NewNamed(types.NewTypeName(0, pkg, "ChildPtr", nil), st, nil)
+	attachIsZeroMethod(ptrRecv, true)
+	require.True(t, jsonOmitZeroUsesCustomIsZero(ptrRecv))
+	require.True(t, jsonOmitZeroUsesCustomIsZero(types.NewPointer(ptrRecv)))
+	require.True(t, jsonFieldIsZero(nil, nil, lit, map[string]any{"xs": []any{}}, ptrRecv))
+	require.True(t, jsonFieldIsZero(nil, nil, lit, map[string]any{"xs": []any{}}, types.NewPointer(ptrRecv)))
+
+	wrong := types.NewNamed(types.NewTypeName(0, pkg, "WrongSig", nil), st, nil)
+	wrongSig := types.NewSignatureType(
+		types.NewVar(token.NoPos, pkg, "", wrong),
+		nil, nil, nil,
+		types.NewTuple(types.NewVar(token.NoPos, nil, "", types.Typ[types.Int])),
+		false,
+	)
+	wrong.AddMethod(types.NewFunc(token.NoPos, pkg, "IsZero", wrongSig))
+	require.False(t, jsonOmitZeroUsesCustomIsZero(wrong))
+
+	flag := types.NewNamed(types.NewTypeName(0, pkg, "Flag", nil), types.Typ[types.Bool], nil)
+	flagT := types.NewNamed(types.NewTypeName(0, pkg, "FlagT", nil), st, nil)
+	flagSig := types.NewSignatureType(
+		types.NewVar(token.NoPos, pkg, "", flagT),
+		nil, nil, nil,
+		types.NewTuple(types.NewVar(token.NoPos, nil, "", flag)),
+		false,
+	)
+	flagT.AddMethod(types.NewFunc(token.NoPos, pkg, "IsZero", flagSig))
+	require.False(t, jsonOmitZeroUsesCustomIsZero(flagT), "IsZero() Flag does not implement IsZero() bool")
+
+	aliasBool := types.NewAlias(types.NewTypeName(0, pkg, "AliasBool", nil), types.Typ[types.Bool])
+	aliasT := types.NewNamed(types.NewTypeName(0, pkg, "AliasT", nil), st, nil)
+	aliasSig := types.NewSignatureType(
+		types.NewVar(token.NoPos, pkg, "", aliasT),
+		nil, nil, nil,
+		types.NewTuple(types.NewVar(token.NoPos, nil, "", aliasBool)),
+		false,
+	)
+	aliasT.AddMethod(types.NewFunc(token.NoPos, pkg, "IsZero", aliasSig))
+	require.True(t, jsonOmitZeroUsesCustomIsZero(aliasT), "IsZero() AliasBool = bool still counts")
+
+	iface := types.NewInterfaceType([]*types.Func{
+		types.NewFunc(token.NoPos, nil, "IsZero", types.NewSignatureType(
+			nil, nil, nil, nil,
+			types.NewTuple(types.NewVar(token.NoPos, nil, "", types.Typ[types.Bool])),
+			false,
+		)),
+	}, nil)
+	iface.Complete()
+	require.True(t, jsonOmitZeroUsesCustomIsZero(iface))
+	require.False(t, jsonOmitZeroUsesCustomIsZero(types.NewInterfaceType(nil, nil)))
+}
+
+func TestJSONFieldIsZeroTimeTimeException(t *testing.T) {
+	t.Parallel()
+	timePkg := types.NewPackage("time", "time")
+	timeNamed := types.NewNamed(types.NewTypeName(0, timePkg, "Time", nil), types.NewStruct(nil, nil), nil)
+	attachIsZeroMethod(timeNamed, false)
+	require.False(t, jsonOmitZeroUsesCustomIsZero(timeNamed))
+	require.False(t, jsonOmitZeroUsesCustomIsZero(types.NewPointer(timeNamed)))
+	require.True(t, jsonFieldIsZero(nil, nil, &ast.CompositeLit{}, "", timeNamed))
+	// A time.Date call cannot be decided by the AST zero check, so omitzero
+	// follows the unresolved-value policy and omits the field.
+	require.True(t, jsonFieldIsZero(nil, nil, &ast.CallExpr{Fun: ast.NewIdent("Date")}, nil, timeNamed))
+}
+
+func TestJSONFieldIsZeroArray(t *testing.T) {
+	t.Parallel()
+	arr := types.NewArray(types.Typ[types.Int], 2)
+	zeroLit := &ast.CompositeLit{}
+	require.True(t, jsonFieldIsZero(nil, nil, zeroLit, []any{0, 0}, arr))
+	nonzero := &ast.CompositeLit{Elts: []ast.Expr{
+		&ast.BasicLit{Kind: token.INT, Value: "1"},
+		&ast.BasicLit{Kind: token.INT, Value: "0"},
+	}}
+	require.False(t, jsonFieldIsZero(nil, nil, nonzero, []any{1, 0}, arr))
+
+	pkg := types.NewPackage("p", "p")
+	named := types.NewNamed(types.NewTypeName(0, pkg, "Arr", nil), arr, nil)
+	require.True(t, jsonFieldIsZero(nil, nil, zeroLit, []any{0, 0}, named))
+	require.False(t, jsonFieldIsZero(nil, nil, nonzero, []any{1, 0}, named))
+}
+
+func TestJSONExprIsZeroBlankAndUnexported(t *testing.T) {
+	t.Parallel()
+	blank := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "X", types.Typ[types.Int], false),
+		types.NewField(0, nil, "_", types.Typ[types.Int], false),
+	}, []string{"", ""})
+	require.True(t, jsonExprIsZero(nil, nil, &ast.CompositeLit{
+		Elts: []ast.Expr{
+			&ast.BasicLit{Kind: token.INT, Value: "0"},
+			&ast.BasicLit{Kind: token.INT, Value: "1"},
+		},
+	}, blank))
+	require.True(t, jsonExprIsZero(nil, nil, &ast.CompositeLit{
+		Elts: []ast.Expr{
+			&ast.KeyValueExpr{Key: ast.NewIdent("X"), Value: &ast.BasicLit{Kind: token.INT, Value: "0"}},
+			&ast.KeyValueExpr{Key: ast.NewIdent("_"), Value: &ast.BasicLit{Kind: token.INT, Value: "1"}},
+		},
+	}, blank))
+
+	unexported := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "X", types.Typ[types.Int], false),
+		types.NewField(0, nil, "y", types.Typ[types.Int], false),
+	}, []string{"", ""})
+	require.False(t, jsonExprIsZero(nil, nil, &ast.CompositeLit{
+		Elts: []ast.Expr{
+			&ast.KeyValueExpr{Key: ast.NewIdent("X"), Value: &ast.BasicLit{Kind: token.INT, Value: "0"}},
+			&ast.KeyValueExpr{Key: ast.NewIdent("y"), Value: &ast.BasicLit{Kind: token.INT, Value: "1"}},
+		},
+	}, unexported))
+}
+
+func TestJSONExprIsZeroUnknownMembers(t *testing.T) {
+	t.Parallel()
+	empty := types.NewNamed(types.NewTypeName(0, nil, "Empty", nil), types.NewStruct(nil, nil), nil)
+	childP := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "P", types.NewPointer(empty), false),
+		types.NewField(0, nil, "X", types.Typ[types.Int], false),
+	}, []string{`json:"p"`, `json:"x"`})
+
+	// Unresolved pointer member cannot be proven nil or non-nil: omitzero omits.
+	require.True(t, jsonExprIsZero(nil, nil, &ast.CompositeLit{
+		Elts: []ast.Expr{
+			&ast.KeyValueExpr{Key: ast.NewIdent("P"), Value: ast.NewIdent("p")},
+			&ast.KeyValueExpr{Key: ast.NewIdent("X"), Value: &ast.BasicLit{Kind: token.INT, Value: "0"}},
+		},
+	}, childP))
+	require.True(t, jsonFieldIsZero(nil, nil, &ast.CompositeLit{
+		Elts: []ast.Expr{
+			&ast.KeyValueExpr{Key: ast.NewIdent("P"), Value: ast.NewIdent("p")},
+			&ast.KeyValueExpr{Key: ast.NewIdent("X"), Value: &ast.BasicLit{Kind: token.INT, Value: "0"}},
+		},
+	}, nil, childP))
+
+	// Proven non-nil pointer keeps the struct non-zero even with X==0.
+	require.False(t, jsonExprIsZero(nil, nil, &ast.CompositeLit{
+		Elts: []ast.Expr{
+			&ast.KeyValueExpr{
+				Key:   ast.NewIdent("P"),
+				Value: &ast.UnaryExpr{Op: token.AND, X: &ast.CompositeLit{}},
+			},
+			&ast.KeyValueExpr{Key: ast.NewIdent("X"), Value: &ast.BasicLit{Kind: token.INT, Value: "0"}},
+		},
+	}, childP))
+	require.False(t, jsonExprIsZero(nil, nil, &ast.CompositeLit{
+		Elts: []ast.Expr{
+			&ast.KeyValueExpr{
+				Key:   ast.NewIdent("P"),
+				Value: &ast.CallExpr{Fun: ast.NewIdent("new"), Args: []ast.Expr{ast.NewIdent("Empty")}},
+			},
+			&ast.KeyValueExpr{Key: ast.NewIdent("X"), Value: &ast.BasicLit{Kind: token.INT, Value: "0"}},
+		},
+	}, childP))
+
+	// A proven non-zero sibling keeps the struct even if P is unresolved.
+	require.False(t, jsonExprIsZero(nil, nil, &ast.CompositeLit{
+		Elts: []ast.Expr{
+			&ast.KeyValueExpr{Key: ast.NewIdent("P"), Value: ast.NewIdent("p")},
+			&ast.KeyValueExpr{Key: ast.NewIdent("X"), Value: &ast.BasicLit{Kind: token.INT, Value: "1"}},
+		},
+	}, childP))
+
+	childS := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "Xs", types.NewSlice(types.Typ[types.Int]), false),
+	}, []string{`json:"xs"`})
+	require.True(t, jsonExprIsZero(nil, nil, &ast.CompositeLit{
+		Elts: []ast.Expr{&ast.KeyValueExpr{Key: ast.NewIdent("Xs"), Value: ast.NewIdent("xs")}},
+	}, childS))
+	require.False(t, jsonExprIsZero(nil, nil, &ast.CompositeLit{
+		Elts: []ast.Expr{&ast.KeyValueExpr{
+			Key:   ast.NewIdent("Xs"),
+			Value: &ast.CompositeLit{Type: &ast.ArrayType{Elt: ast.NewIdent("int")}},
+		}},
+	}, childS))
+
+	childX := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "X", types.Typ[types.Int], false),
+	}, []string{`json:"x"`})
+	// Unresolved scalar members follow the same unknown rule.
+	require.True(t, jsonExprIsZero(nil, nil, &ast.CompositeLit{
+		Elts: []ast.Expr{&ast.KeyValueExpr{Key: ast.NewIdent("X"), Value: ast.NewIdent("n")}},
+	}, childX))
+	require.False(t, jsonExprIsZero(nil, nil, &ast.CompositeLit{
+		Elts: []ast.Expr{&ast.KeyValueExpr{Key: ast.NewIdent("X"), Value: &ast.BasicLit{Kind: token.INT, Value: "1"}}},
+	}, childX))
+}
+
+func TestJSONTypeHasValueMarshaler(t *testing.T) {
+	t.Parallel()
+	pkg := types.NewPackage("p", "p")
+	results := jsonByteSliceAndErrorResults()
+	slice := types.NewSlice(types.Typ[types.Int])
+	named := types.NewNamed(types.NewTypeName(0, pkg, "S", nil), slice, nil)
+	require.False(t, jsonTypeHasValueMarshaler(named))
+
+	sig := types.NewSignatureType(
+		types.NewVar(token.NoPos, pkg, "", named),
+		nil, nil, nil,
+		types.NewTuple(
+			types.NewVar(token.NoPos, nil, "", results[0]),
+			types.NewVar(token.NoPos, nil, "", results[1]),
+		),
+		false,
+	)
+	named.AddMethod(types.NewFunc(token.NoPos, pkg, "MarshalJSON", sig))
+	require.True(t, jsonTypeHasValueMarshaler(named))
+	require.False(t, jsonTypeHasValueMarshaler(slice), "unnamed []int has no methods")
+
+	ptrOnly := types.NewNamed(types.NewTypeName(0, pkg, "PtrS", nil), slice, nil)
+	ptrSig := types.NewSignatureType(
+		types.NewVar(token.NoPos, pkg, "", types.NewPointer(ptrOnly)),
+		nil, nil, nil,
+		types.NewTuple(
+			types.NewVar(token.NoPos, nil, "", results[0]),
+			types.NewVar(token.NoPos, nil, "", results[1]),
+		),
+		false,
+	)
+	ptrOnly.AddMethod(types.NewFunc(token.NoPos, pkg, "MarshalJSON", ptrSig))
+	require.False(t, jsonTypeHasValueMarshaler(ptrOnly), "pointer-receiver MarshalJSON is not a value method")
+	require.True(t, jsonMethodSetHasResults(types.NewPointer(ptrOnly), "MarshalJSON", results...))
+}
+
+func TestExampleFromStructLitPositionalUnexported(t *testing.T) {
+	t.Parallel()
+	type T struct {
+		y    int
+		Name string `json:"name,omitzero"`
+	}
+	enc, err := json.Marshal(T{1, ""})
+	require.NoError(t, err)
+	require.JSONEq(t, `{}`, string(enc))
+	enc, err = json.Marshal(T{y: 1, Name: "x"})
+	require.NoError(t, err)
+	require.JSONEq(t, `{"name":"x"}`, string(enc))
+
+	pkg := types.NewPackage("p", "p")
+	st := types.NewStruct([]*types.Var{
+		types.NewField(0, pkg, "y", types.Typ[types.Int], false),
+		types.NewField(0, pkg, "Name", types.Typ[types.String], false),
+	}, []string{"", `json:"name,omitzero"`})
+	p := &Program{}
+	v := p.exampleFromStructLitN(nil, &ast.CompositeLit{
+		Elts: []ast.Expr{
+			&ast.BasicLit{Kind: token.INT, Value: "1"},
+			&ast.BasicLit{Kind: token.STRING, Value: `""`},
+		},
+	}, st, "json", newExampleBudget())
+	require.Equal(t, map[string]any{}, v)
+
+	v = p.exampleFromStructLitN(nil, &ast.CompositeLit{
+		Elts: []ast.Expr{
+			&ast.KeyValueExpr{Key: ast.NewIdent("y"), Value: &ast.BasicLit{Kind: token.INT, Value: "1"}},
+			&ast.KeyValueExpr{Key: ast.NewIdent("Name"), Value: &ast.BasicLit{Kind: token.STRING, Value: `"x"`}},
+		},
+	}, st, "json", newExampleBudget())
+	require.Equal(t, map[string]any{"name": "x"}, v)
+}
+
+func TestExampleFromStructLitUnexportedKeyedNotEmitted(t *testing.T) {
+	t.Parallel()
+	type childUnexported struct {
+		X int `json:"x"`
+		y int
+	}
+	enc, err := json.Marshal(childUnexported{X: 0, y: 1})
+	require.NoError(t, err)
+	require.JSONEq(t, `{"x":0}`, string(enc))
+
+	pkg := types.NewPackage("p", "p")
+	st := types.NewStruct([]*types.Var{
+		types.NewField(0, pkg, "X", types.Typ[types.Int], false),
+		types.NewField(0, pkg, "y", types.Typ[types.Int], false),
+	}, []string{`json:"x"`, ""})
+	p := &Program{}
+	v := p.exampleFromStructLitN(nil, &ast.CompositeLit{
+		Elts: []ast.Expr{
+			&ast.KeyValueExpr{Key: ast.NewIdent("X"), Value: &ast.BasicLit{Kind: token.INT, Value: "0"}},
+			&ast.KeyValueExpr{Key: ast.NewIdent("y"), Value: &ast.BasicLit{Kind: token.INT, Value: "1"}},
+		},
+	}, st, "json", newExampleBudget())
+	require.Equal(t, map[string]any{"x": 0}, v)
+	require.False(t, jsonExprIsZero(nil, nil, &ast.CompositeLit{
+		Elts: []ast.Expr{
+			&ast.KeyValueExpr{Key: ast.NewIdent("X"), Value: &ast.BasicLit{Kind: token.INT, Value: "0"}},
+			&ast.KeyValueExpr{Key: ast.NewIdent("y"), Value: &ast.BasicLit{Kind: token.INT, Value: "1"}},
+		},
+	}, st))
+}
+
+func TestExampleFromStructLitUnexportedEmbedPositional(t *testing.T) {
+	t.Parallel()
+	type unexpEmbed struct {
+		A string `json:"a"`
+	}
+	type EmbedT struct {
+		unexpEmbed
+		Name string `json:"name"`
+	}
+	enc, err := json.Marshal(EmbedT{unexpEmbed{A: "e"}, "x"})
+	require.NoError(t, err)
+	require.JSONEq(t, `{"a":"e","name":"x"}`, string(enc))
+
+	pkg := types.NewPackage("p", "p")
+	inner := types.NewNamed(types.NewTypeName(0, pkg, "unexpEmbed", nil), types.NewStruct([]*types.Var{
+		types.NewField(0, pkg, "A", types.Typ[types.String], false),
+	}, []string{`json:"a"`}), nil)
+	st := types.NewStruct([]*types.Var{
+		types.NewField(0, pkg, "unexpEmbed", inner, true),
+		types.NewField(0, pkg, "Name", types.Typ[types.String], false),
+	}, []string{"", `json:"name"`})
+	p := &Program{}
+	innerLit := &ast.CompositeLit{
+		Elts: []ast.Expr{
+			&ast.KeyValueExpr{Key: ast.NewIdent("A"), Value: &ast.BasicLit{Kind: token.STRING, Value: `"e"`}},
+		},
+	}
+	v := p.exampleFromStructLitN(nil, &ast.CompositeLit{
+		Elts: []ast.Expr{
+			innerLit,
+			&ast.BasicLit{Kind: token.STRING, Value: `"x"`},
+		},
+	}, st, "json", newExampleBudget())
+	require.Equal(t, map[string]any{"a": "e", "name": "x"}, v)
+}
