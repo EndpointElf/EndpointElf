@@ -1098,6 +1098,332 @@ func assertIssue83ReviewRound9(t *testing.T, spec *extract.Spec) {
 	assertOpenAPIValid(t, spec)
 }
 
+func TestExtract_GinIssue83ReviewRound10(t *testing.T) {
+	spec := mustExtract(t, "gin/issue83", extract.Options{Engine: "gin"})
+	assertIssue83ReviewRound10(t, spec)
+}
+
+func TestExtract_StdlibIssue83ReviewRound10(t *testing.T) {
+	spec := mustExtract(t, "stdlib/issue83", extract.Options{Engine: "stdlib"})
+	assertIssue83ReviewRound10(t, spec)
+}
+
+func assertIssue83ReviewRound10(t *testing.T, spec *extract.Spec) {
+	t.Helper()
+	got := indexRoutes(spec)
+
+	t.Run("xml-named-embed", func(t *testing.T) {
+		// Finding 1: xml:"R5Inner" on an embedded R5Inner flattens. encoding/xml
+		// of R5XMLNamed{} is <R5XMLNamed></R5XMLNamed>, so the example is {}
+		// rather than {"R5Inner":{}}.
+		xmlNamed := responseByStatus(got["GET /r5-xml-named"], http.StatusOK)
+		require.NotNil(t, xmlNamed)
+		require.NotNil(t, xmlNamed.Body)
+		require.Equal(t, "application/xml", xmlNamed.Body.ContentType)
+		require.Equal(t, map[string]any{}, xmlNamed.Body.Example)
+
+		// JSON control: json:"R5Inner" is an explicit name and stays nested.
+		jsonNamed := responseByStatus(got["GET /r5-json-named"], http.StatusOK)
+		require.NotNil(t, jsonNamed)
+		require.NotNil(t, jsonNamed.Body)
+		require.Equal(t, map[string]any{"R5Inner": map[string]any{"x": 0}}, jsonNamed.Body.Example)
+	})
+
+	t.Run("nil-ptr-shadow", func(t *testing.T) {
+		// Finding 2: B.X at depth 1 dominates Deep.X at depth 2, and nil *B
+		// makes x absent. encoding/json of [1]R5ShadowOuter{} is [{}].
+		shadow := responseByStatus(got["GET /r5-nil-ptr-shadow"], http.StatusOK)
+		require.NotNil(t, shadow)
+		requireEmptyObjectListOrAbsent(t, shadow.Body, 1)
+
+		inMap := responseByStatus(got["GET /r5-nil-ptr-shadow-map"], http.StatusOK)
+		require.NotNil(t, inMap)
+		require.NotNil(t, inMap.Body)
+		require.Equal(t, map[string]any{"o": map[string]any{}}, inMap.Body.Example)
+
+		rev := responseByStatus(got["GET /r5-nil-ptr-shadow-rev"], http.StatusOK)
+		require.NotNil(t, rev)
+		require.NotNil(t, rev.Body)
+		require.Equal(t, map[string]any{"o": map[string]any{}}, rev.Body.Example)
+	})
+
+	assertOpenAPIValid(t, spec)
+}
+
+func TestExtract_GinIssue83ReviewRound11(t *testing.T) {
+	spec := mustExtract(t, "gin/issue83", extract.Options{Engine: "gin"})
+	assertIssue83ReviewRound11(t, spec)
+}
+
+func TestExtract_StdlibIssue83ReviewRound11(t *testing.T) {
+	spec := mustExtract(t, "stdlib/issue83", extract.Options{Engine: "stdlib"})
+	assertIssue83ReviewRound11(t, spec)
+}
+
+func assertIssue83ReviewRound11(t *testing.T, spec *extract.Spec) {
+	t.Helper()
+	got := indexRoutes(spec)
+
+	t.Run("xml-json-rename-flatten", func(t *testing.T) {
+		// Finding 1: Inner has only json:"renamed,omitempty" (no xml tag).
+		// encoding/xml of R6XMLJsonRename{} is <R6XMLJsonRename><n>0</n></R6XMLJsonRename>,
+		// so the XML example is {"n":0} rather than {"renamed":{},"n":0}.
+		xmlNamed := responseByStatus(got["GET /r6-xml-json-rename"], http.StatusOK)
+		require.NotNil(t, xmlNamed)
+		require.NotNil(t, xmlNamed.Body)
+		require.Equal(t, "application/xml", xmlNamed.Body.ContentType)
+		require.Equal(t, map[string]any{"n": 0}, xmlNamed.Body.Example)
+
+		// JSON control: json:"renamed,omitempty" is an explicit name and stays nested.
+		jsonNamed := responseByStatus(got["GET /r6-json-rename"], http.StatusOK)
+		require.NotNil(t, jsonNamed)
+		require.NotNil(t, jsonNamed.Body)
+		require.Equal(t, map[string]any{"renamed": map[string]any{}}, jsonNamed.Body.Example)
+	})
+
+	t.Run("omitempty-named-dominance", func(t *testing.T) {
+		// Finding 2: Shallow.X json:"x,omitempty" wins over Deep.X json:"x"
+		// and writes nothing. encoding/json of [1]R6OmitOuter{} is [{}].
+		empty := responseByStatus(got["GET /r6-omit-empty-dom"], http.StatusOK)
+		require.NotNil(t, empty)
+		requireEmptyObjectListOrAbsent(t, empty.Body, 1)
+
+		inMap := responseByStatus(got["GET /r6-omit-empty-dom-map"], http.StatusOK)
+		require.NotNil(t, inMap)
+		require.NotNil(t, inMap.Body)
+		require.Equal(t, map[string]any{"o": map[string]any{}}, inMap.Body.Example)
+
+		rev := responseByStatus(got["GET /r6-omit-empty-dom-rev"], http.StatusOK)
+		require.NotNil(t, rev)
+		require.NotNil(t, rev.Body)
+		require.Equal(t, map[string]any{"o": map[string]any{}}, rev.Body.Example)
+
+		val := responseByStatus(got["GET /r6-omit-empty-val"], http.StatusOK)
+		require.NotNil(t, val)
+		require.NotNil(t, val.Body)
+		require.Equal(t, map[string]any{"o": map[string]any{}}, val.Body.Example)
+	})
+
+	t.Run("omitzero-named-dominance", func(t *testing.T) {
+		empty := responseByStatus(got["GET /r6-omit-zero-dom"], http.StatusOK)
+		require.NotNil(t, empty)
+		requireEmptyObjectListOrAbsent(t, empty.Body, 1)
+
+		inMap := responseByStatus(got["GET /r6-omit-zero-dom-map"], http.StatusOK)
+		require.NotNil(t, inMap)
+		require.NotNil(t, inMap.Body)
+		require.Equal(t, map[string]any{"o": map[string]any{}}, inMap.Body.Example)
+
+		rev := responseByStatus(got["GET /r6-omit-zero-dom-rev"], http.StatusOK)
+		require.NotNil(t, rev)
+		require.NotNil(t, rev.Body)
+		require.Equal(t, map[string]any{"o": map[string]any{}}, rev.Body.Example)
+	})
+
+	assertOpenAPIValid(t, spec)
+}
+
+func TestExtract_GinIssue83ReviewRound12(t *testing.T) {
+	spec := mustExtract(t, "gin/issue83", extract.Options{Engine: "gin"})
+	assertIssue83ReviewRound12(t, spec)
+}
+
+func TestExtract_StdlibIssue83ReviewRound12(t *testing.T) {
+	spec := mustExtract(t, "stdlib/issue83", extract.Options{Engine: "stdlib"})
+	assertIssue83ReviewRound12(t, spec)
+}
+
+func assertIssue83ReviewRound12(t *testing.T, spec *extract.Spec) {
+	t.Helper()
+	got := indexRoutes(spec)
+
+	t.Run("xml-json-tag-fallback", func(t *testing.T) {
+		// json:"renamed,omitempty" and json:"-" must not apply in XML.
+		// encoding/xml of R7JSONTagOnly{} includes Renamed, Skip, and Plain.
+		xmlBody := responseByStatus(got["GET /r7-xml-json-tag-fallback"], http.StatusOK)
+		require.NotNil(t, xmlBody)
+		require.NotNil(t, xmlBody.Body)
+		require.Equal(t, "application/xml", xmlBody.Body.ContentType)
+		require.Equal(t, map[string]any{"Renamed": 0, "Skip": 0, "Plain": 0}, xmlBody.Body.Example)
+
+		// Composite-literal path: S{} inside named wrapper R7XMLWrap
+		// (encoding/xml cannot marshal map[string]any).
+		lit := responseByStatus(got["GET /r7-xml-json-tag-lit"], http.StatusOK)
+		require.NotNil(t, lit)
+		require.NotNil(t, lit.Body)
+		require.Equal(t, "application/xml", lit.Body.ContentType)
+		require.Equal(t, map[string]any{
+			"s": map[string]any{"Renamed": 0, "Skip": 0, "Plain": 0},
+		}, lit.Body.Example)
+
+		// JSON control: omitempty drops renamed; json:"-" drops Skip.
+		jsonBody := responseByStatus(got["GET /r7-json-tag-fallback"], http.StatusOK)
+		require.NotNil(t, jsonBody)
+		require.NotNil(t, jsonBody.Body)
+		require.Equal(t, map[string]any{"Plain": 0}, jsonBody.Body.Example)
+	})
+
+	t.Run("xml-json-omit-dominance", func(t *testing.T) {
+		// json:"x,omitempty" on nil *Shallow must not suppress Deep.X xml:"x".
+		xmlDom := responseByStatus(got["GET /r7-xml-json-omit-dom"], http.StatusOK)
+		require.NotNil(t, xmlDom)
+		require.NotNil(t, xmlDom.Body)
+		require.Equal(t, "application/xml", xmlDom.Body.ContentType)
+		require.Equal(t, map[string]any{"x": 0}, xmlDom.Body.Example)
+
+		// JSON control: parseFieldTag still maps xml:"x" to JSON name "x",
+		// so Shallow's omitempty dominates and the zero example is {}.
+		// Schema required includes "x" (Deep.X has no json omitempty), so
+		// finishBody drops the example.
+		jsonDom := responseByStatus(got["GET /r7-json-omit-dom"], http.StatusOK)
+		require.NotNil(t, jsonDom)
+		require.NotNil(t, jsonDom.Body)
+		requireAbsentExample(t, jsonDom.Body)
+	})
+
+	assertOpenAPIValid(t, spec)
+}
+
+func TestExtract_GinIssue83ReviewRound13(t *testing.T) {
+	spec := mustExtract(t, "gin/issue83", extract.Options{Engine: "gin"})
+	assertIssue83ReviewRound13(t, spec)
+}
+
+func TestExtract_StdlibIssue83ReviewRound13(t *testing.T) {
+	spec := mustExtract(t, "stdlib/issue83", extract.Options{Engine: "stdlib"})
+	assertIssue83ReviewRound13(t, spec)
+}
+
+func assertIssue83ReviewRound13(t *testing.T, spec *extract.Spec) {
+	t.Helper()
+	got := indexRoutes(spec)
+
+	t.Run("present-embed-flatten", func(t *testing.T) {
+		// Outer{Inner: Inner{X: 1}} flattens: encoding/json is {"x":1,"y":0}.
+		lit := responseByStatus(got["GET /r8-embed-lit"], http.StatusOK)
+		require.NotNil(t, lit)
+		require.NotNil(t, lit.Body)
+		require.Equal(t, map[string]any{"x": 1, "y": 0}, lit.Body.Example)
+
+		ptr := responseByStatus(got["GET /r8-embed-ptr-lit"], http.StatusOK)
+		require.NotNil(t, ptr)
+		require.NotNil(t, ptr.Body)
+		require.Equal(t, map[string]any{"x": 1, "y": 0}, ptr.Body.Example)
+
+		// POuter{Inner: nil} is {}. Wrapped in map[string]any so finishBody
+		// keeps the empty object against required x/y.
+		nilPtr := responseByStatus(got["GET /r8-embed-ptr-nil"], http.StatusOK)
+		require.NotNil(t, nilPtr)
+		require.NotNil(t, nilPtr.Body)
+		require.Equal(t, map[string]any{"o": map[string]any{}}, nilPtr.Body.Example)
+
+		// json:"Inner" is an explicit name and stays nested.
+		tagged := responseByStatus(got["GET /r8-embed-tagged"], http.StatusOK)
+		require.NotNil(t, tagged)
+		require.NotNil(t, tagged.Body)
+		require.Equal(t, map[string]any{"Inner": map[string]any{"x": 1, "y": 0}}, tagged.Body.Example)
+	})
+
+	t.Run("xml-present-embed-flatten", func(t *testing.T) {
+		// xml:"R8XMLInner" equals the field name, so encoding/xml inlines.
+		xmlLit := responseByStatus(got["GET /r8-xml-embed-lit"], http.StatusOK)
+		require.NotNil(t, xmlLit)
+		require.NotNil(t, xmlLit.Body)
+		require.Equal(t, "application/xml", xmlLit.Body.ContentType)
+		require.Equal(t, map[string]any{"x": 1, "y": 0}, xmlLit.Body.Example)
+
+		// JSON control: no json tag on the embed, so JSON also flattens.
+		jsonLit := responseByStatus(got["GET /r8-xml-embed-json"], http.StatusOK)
+		require.NotNil(t, jsonLit)
+		require.NotNil(t, jsonLit.Body)
+		require.Equal(t, map[string]any{"x": 1, "y": 0}, jsonLit.Body.Example)
+	})
+
+	t.Run("present-embed-outer-dominance", func(t *testing.T) {
+		// Shadow{Inner: Inner{X: 1}} — outer X at depth 0 dominates Inner.X.
+		shadow := responseByStatus(got["GET /r8-embed-shadow"], http.StatusOK)
+		require.NotNil(t, shadow)
+		require.NotNil(t, shadow.Body)
+		require.Equal(t, map[string]any{"x": 0, "y": 0}, shadow.Body.Example)
+	})
+
+	assertOpenAPIValid(t, spec)
+}
+
+func TestExtract_GinIssue83ReviewRound14(t *testing.T) {
+	spec := mustExtract(t, "gin/issue83", extract.Options{Engine: "gin"})
+	assertIssue83ReviewRound14(t, spec)
+}
+
+func TestExtract_StdlibIssue83ReviewRound14(t *testing.T) {
+	spec := mustExtract(t, "stdlib/issue83", extract.Options{Engine: "stdlib"})
+	assertIssue83ReviewRound14(t, spec)
+}
+
+func assertIssue83ReviewRound14(t *testing.T, spec *extract.Spec) {
+	t.Helper()
+	got := indexRoutes(spec)
+
+	t.Run("outer-resolves-promoted-conflict", func(t *testing.T) {
+		// Outer{A: a, B: b, X: 3} — unresolved embeddings conflict at
+		// depth 1, but outer X at depth 0 wins. encoding/json is {"x":3}.
+		unresolved := responseByStatus(got["GET /r9-outer-unresolved"], http.StatusOK)
+		require.NotNil(t, unresolved)
+		require.NotNil(t, unresolved.Body)
+		require.Equal(t, map[string]any{"x": 3}, unresolved.Body.Example)
+
+		// Outer{A: A{}, B: B{}} — unset outer X zero-fills and dominates.
+		unset := responseByStatus(got["GET /r9-outer-unset"], http.StatusOK)
+		require.NotNil(t, unset)
+		require.NotNil(t, unset.Body)
+		require.Equal(t, map[string]any{"x": 0}, unset.Body.Example)
+
+		// Outer2{DA: DA{}, DB: DB{}} — depth-2 promoted collision, outer X
+		// still wins.
+		depth2 := responseByStatus(got["GET /r9-outer2-unset"], http.StatusOK)
+		require.NotNil(t, depth2)
+		require.NotNil(t, depth2.Body)
+		require.Equal(t, map[string]any{"x": 0}, depth2.Body.Example)
+
+		// Genuine same-depth conflict with no shallower field stays omitted.
+		conflict := responseByStatus(got["GET /r9-conflict"], http.StatusOK)
+		require.NotNil(t, conflict)
+		require.NotNil(t, conflict.Body)
+		requireAbsentExample(t, conflict.Body)
+	})
+
+	t.Run("omitted-winner-deletes-promoted", func(t *testing.T) {
+		wantY := map[string]any{"y": 2}
+
+		emptyAfter := responseByStatus(got["GET /r9-omit-empty-after"], http.StatusOK)
+		require.NotNil(t, emptyAfter)
+		require.NotNil(t, emptyAfter.Body)
+		require.Equal(t, wantY, emptyAfter.Body.Example)
+
+		emptyBefore := responseByStatus(got["GET /r9-omit-empty-before"], http.StatusOK)
+		require.NotNil(t, emptyBefore)
+		require.NotNil(t, emptyBefore.Body)
+		require.Equal(t, wantY, emptyBefore.Body.Example)
+
+		zeroAfter := responseByStatus(got["GET /r9-omit-zero-after"], http.StatusOK)
+		require.NotNil(t, zeroAfter)
+		require.NotNil(t, zeroAfter.Body)
+		require.Equal(t, wantY, zeroAfter.Body.Example)
+
+		zeroBefore := responseByStatus(got["GET /r9-omit-zero-before"], http.StatusOK)
+		require.NotNil(t, zeroBefore)
+		require.NotNil(t, zeroBefore.Body)
+		require.Equal(t, wantY, zeroBefore.Body.Example)
+
+		nilPtr := responseByStatus(got["GET /r9-omit-nil-ptr"], http.StatusOK)
+		require.NotNil(t, nilPtr)
+		require.NotNil(t, nilPtr.Body)
+		require.Equal(t, wantY, nilPtr.Body.Example)
+	})
+
+	assertOpenAPIValid(t, spec)
+}
+
 func requireZeroIntArrayExample(t *testing.T, body *extract.Body, n int) {
 	t.Helper()
 	require.NotNil(t, body)

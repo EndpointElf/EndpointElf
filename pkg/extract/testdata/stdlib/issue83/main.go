@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"encoding/xml"
 	"net/http"
 	"time"
 )
@@ -285,6 +286,232 @@ type R4TaggedOuter struct {
 	Y           string `json:"y"`
 }
 
+type R5Inner struct {
+	X int `xml:"x,omitempty" json:"x"`
+}
+
+// R5XMLInner keeps x optional in the JSON-tagged schema (json:",omitempty")
+// so the flattened {} XML example is not dropped for a missing required x.
+type R5XMLInner struct {
+	X int `xml:"x,omitempty" json:"x,omitempty"`
+}
+
+type R5XMLNamed struct {
+	R5XMLInner `xml:"R5XMLInner"`
+}
+
+type R5JSONNamed struct {
+	R5Inner `json:"R5Inner"`
+}
+
+type R5Deep struct {
+	X int `json:"x"`
+}
+
+type R5ShadowA struct {
+	R5Deep
+}
+
+type R5ShadowB struct {
+	X int `json:"x"`
+}
+
+type R5ShadowOuter struct {
+	R5ShadowA
+	*R5ShadowB
+}
+
+type R5ShadowOuterRev struct {
+	*R5ShadowB
+	R5ShadowA
+}
+
+// R6XMLInner keeps x optional in the JSON-tagged schema so a flattened XML
+// example is not dropped for a missing required x. json:"renamed,omitempty"
+// on the embed is an explicit JSON name (JSON stays nested) but is optional
+// so finishBody keeps the XML example, which has no "renamed" key.
+type R6XMLInner struct {
+	X int `xml:"x,omitempty" json:"x,omitempty"`
+}
+
+type R6XMLJsonRename struct {
+	R6XMLInner `json:"renamed,omitempty"`
+	N          int `xml:"n" json:"n,omitempty"`
+}
+
+type R6Shallow struct {
+	X int `json:"x,omitempty"`
+}
+
+type R6ShallowOZ struct {
+	X int `json:"x,omitzero"`
+}
+
+type R6Deep struct {
+	X int `json:"x"`
+}
+
+type R6Mid struct {
+	R6Deep
+}
+
+type R6OmitOuter struct {
+	*R6Shallow
+	R6Mid
+}
+
+type R6OmitOuterRev struct {
+	R6Mid
+	*R6Shallow
+}
+
+type R6OmitValOuter struct {
+	R6Shallow
+	R6Mid
+}
+
+type R6OZOuter struct {
+	*R6ShallowOZ
+	R6Mid
+}
+
+type R6OZOuterRev struct {
+	R6Mid
+	*R6ShallowOZ
+}
+
+// R7JSONTagOnly has json-only rename/omitempty and json:"-". encoding/xml
+// of the zero value is <R7JSONTagOnly><Renamed>0</Renamed><Skip>0</Skip><Plain>0</Plain></R7JSONTagOnly>.
+// Plain has no json omitempty, so the JSON-tagged schema still requires it
+// and finishBody keeps the XML example.
+type R7JSONTagOnly struct {
+	Renamed int `json:"renamed,omitempty"`
+	Skip    int `json:"-"`
+	Plain   int
+}
+
+// R7XMLWrap is a named struct so encoding/xml can marshal a wrapper around
+// R7JSONTagOnly. encoding/xml cannot marshal map[string]any.
+type R7XMLWrap struct {
+	S R7JSONTagOnly `xml:"s" json:"s"`
+}
+
+type R7Shallow struct {
+	X int `json:"x,omitempty"`
+}
+
+type R7Deep struct {
+	X int `xml:"x"`
+}
+
+type R7Mid struct {
+	R7Deep
+}
+
+// R7XMLDomOuter: nil *R7Shallow's json:"x,omitempty" must not suppress
+// R7Deep.X xml:"x". encoding/xml of the zero value is <R7XMLDomOuter><x>0</x></R7XMLDomOuter>.
+type R7XMLDomOuter struct {
+	*R7Shallow
+	R7Mid
+}
+
+// R8Inner is a flattening embedded struct used in composite literals.
+type R8Inner struct {
+	X int `json:"x"`
+	Y int `json:"y"`
+}
+
+type R8Outer struct {
+	R8Inner
+}
+
+type R8POuter struct {
+	*R8Inner
+}
+
+type R8Tagged struct {
+	R8Inner `json:"Inner"`
+}
+
+// R8XMLInner uses xml names that match json names so the flattened XML
+// example is not dropped by finishBody against the JSON-tagged schema.
+type R8XMLInner struct {
+	X int `json:"x" xml:"x"`
+	Y int `json:"y" xml:"y"`
+}
+
+type R8XMLOuter struct {
+	R8XMLInner `xml:"R8XMLInner"`
+}
+
+type R8Shadow struct {
+	R8Inner
+	X int `json:"x"`
+}
+
+type R9A struct {
+	X int `json:"x"`
+}
+
+type R9B struct {
+	X int `json:"x"`
+}
+
+type R9Outer struct {
+	R9A
+	R9B
+	X int `json:"x"`
+}
+
+type R9Conflict struct {
+	R9A
+	R9B
+}
+
+type R9DA struct {
+	R9A
+}
+
+type R9DB struct {
+	R9B
+}
+
+type R9Outer2 struct {
+	R9DA
+	R9DB
+	X int `json:"x"`
+}
+
+type R9IV struct {
+	X int `json:"x,omitempty"`
+	Y int `json:"y"`
+}
+
+type R9OV struct {
+	R9IV
+	X int `json:"x,omitempty"`
+}
+
+type R9IZ struct {
+	X int `json:"x,omitzero"`
+	Y int `json:"y"`
+}
+
+type R9OZ struct {
+	R9IZ
+	X int `json:"x,omitzero"`
+}
+
+type R9IX struct {
+	X *int `json:"x,omitempty"`
+	Y int  `json:"y"`
+}
+
+type R9OX struct {
+	R9IX
+	X *int `json:"x,omitempty"`
+}
+
 const big = uint64(1) << 63
 
 func main() {
@@ -396,6 +623,41 @@ func main() {
 	mux.HandleFunc("GET /r4-omit-arr-gap", r4OmitArrGap)
 	mux.HandleFunc("GET /r4-tagged-embed", r4TaggedEmbed)
 	mux.HandleFunc("GET /r4-tagged-embed-schema", r4TaggedEmbedSchema)
+	mux.HandleFunc("GET /r5-xml-named", r5XMLNamed)
+	mux.HandleFunc("GET /r5-json-named", r5JSONNamed)
+	mux.HandleFunc("GET /r5-nil-ptr-shadow", r5NilPtrShadow)
+	mux.HandleFunc("GET /r5-nil-ptr-shadow-map", r5NilPtrShadowMap)
+	mux.HandleFunc("GET /r5-nil-ptr-shadow-rev", r5NilPtrShadowRev)
+	mux.HandleFunc("GET /r6-xml-json-rename", r6XMLJsonRename)
+	mux.HandleFunc("GET /r6-json-rename", r6JSONRename)
+	mux.HandleFunc("GET /r6-omit-empty-dom", r6OmitEmptyDom)
+	mux.HandleFunc("GET /r6-omit-empty-dom-map", r6OmitEmptyDomMap)
+	mux.HandleFunc("GET /r6-omit-empty-dom-rev", r6OmitEmptyDomRev)
+	mux.HandleFunc("GET /r6-omit-empty-val", r6OmitEmptyVal)
+	mux.HandleFunc("GET /r6-omit-zero-dom", r6OmitZeroDom)
+	mux.HandleFunc("GET /r6-omit-zero-dom-map", r6OmitZeroDomMap)
+	mux.HandleFunc("GET /r6-omit-zero-dom-rev", r6OmitZeroDomRev)
+	mux.HandleFunc("GET /r7-xml-json-tag-fallback", r7XMLJSONTagFallback)
+	mux.HandleFunc("GET /r7-json-tag-fallback", r7JSONTagFallback)
+	mux.HandleFunc("GET /r7-xml-json-tag-lit", r7XMLJSONTagLit)
+	mux.HandleFunc("GET /r7-xml-json-omit-dom", r7XMLJSONOmitDom)
+	mux.HandleFunc("GET /r7-json-omit-dom", r7JSONOmitDom)
+	mux.HandleFunc("GET /r8-embed-lit", r8EmbedLit)
+	mux.HandleFunc("GET /r8-embed-ptr-lit", r8EmbedPtrLit)
+	mux.HandleFunc("GET /r8-embed-ptr-nil", r8EmbedPtrNil)
+	mux.HandleFunc("GET /r8-embed-tagged", r8EmbedTagged)
+	mux.HandleFunc("GET /r8-xml-embed-lit", r8XMLEmbedLit)
+	mux.HandleFunc("GET /r8-xml-embed-json", r8XMLEmbedJSON)
+	mux.HandleFunc("GET /r8-embed-shadow", r8EmbedShadow)
+	mux.HandleFunc("GET /r9-outer-unresolved", r9OuterUnresolved)
+	mux.HandleFunc("GET /r9-outer-unset", r9OuterUnset)
+	mux.HandleFunc("GET /r9-outer2-unset", r9Outer2Unset)
+	mux.HandleFunc("GET /r9-conflict", r9Conflict)
+	mux.HandleFunc("GET /r9-omit-empty-after", r9OmitEmptyAfter)
+	mux.HandleFunc("GET /r9-omit-empty-before", r9OmitEmptyBefore)
+	mux.HandleFunc("GET /r9-omit-zero-after", r9OmitZeroAfter)
+	mux.HandleFunc("GET /r9-omit-zero-before", r9OmitZeroBefore)
+	mux.HandleFunc("GET /r9-omit-nil-ptr", r9OmitNilPtr)
 	http.ListenAndServe(":8080", mux)
 }
 
@@ -957,4 +1219,188 @@ func r4TaggedEmbed(w http.ResponseWriter, r *http.Request) {
 func r4TaggedEmbedSchema(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode([1]R4TaggedOuter{})
+}
+
+func r5XMLNamed(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/xml")
+	enc := xml.NewEncoder(w)
+	enc.Encode(R5XMLNamed{})
+}
+
+func r5JSONNamed(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(R5JSONNamed{})
+}
+
+func r5NilPtrShadow(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode([1]R5ShadowOuter{})
+}
+
+func r5NilPtrShadowMap(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"o": R5ShadowOuter{}})
+}
+
+func r5NilPtrShadowRev(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"o": R5ShadowOuterRev{}})
+}
+
+func r6XMLJsonRename(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/xml")
+	enc := xml.NewEncoder(w)
+	enc.Encode(R6XMLJsonRename{})
+}
+
+func r6JSONRename(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(R6XMLJsonRename{})
+}
+
+func r6OmitEmptyDom(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode([1]R6OmitOuter{})
+}
+
+func r6OmitEmptyDomMap(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"o": R6OmitOuter{}})
+}
+
+func r6OmitEmptyDomRev(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"o": R6OmitOuterRev{}})
+}
+
+func r6OmitEmptyVal(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"o": R6OmitValOuter{}})
+}
+
+func r6OmitZeroDom(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode([1]R6OZOuter{})
+}
+
+func r6OmitZeroDomMap(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"o": R6OZOuter{}})
+}
+
+func r6OmitZeroDomRev(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"o": R6OZOuterRev{}})
+}
+
+func r7XMLJSONTagFallback(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/xml")
+	enc := xml.NewEncoder(w)
+	enc.Encode(R7JSONTagOnly{})
+}
+
+func r7JSONTagFallback(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(R7JSONTagOnly{})
+}
+
+func r7XMLJSONTagLit(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/xml")
+	enc := xml.NewEncoder(w)
+	enc.Encode(R7XMLWrap{S: R7JSONTagOnly{}})
+}
+
+func r7XMLJSONOmitDom(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/xml")
+	enc := xml.NewEncoder(w)
+	enc.Encode(R7XMLDomOuter{})
+}
+
+func r7JSONOmitDom(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(R7XMLDomOuter{})
+}
+
+func r8EmbedLit(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(R8Outer{R8Inner: R8Inner{X: 1}})
+}
+
+func r8EmbedPtrLit(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(R8POuter{R8Inner: &R8Inner{X: 1}})
+}
+
+func r8EmbedPtrNil(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"o": R8POuter{R8Inner: nil}})
+}
+
+func r8EmbedTagged(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(R8Tagged{R8Inner: R8Inner{X: 1}})
+}
+
+func r8XMLEmbedLit(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/xml")
+	enc := xml.NewEncoder(w)
+	enc.Encode(R8XMLOuter{R8XMLInner: R8XMLInner{X: 1}})
+}
+
+func r8XMLEmbedJSON(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(R8XMLOuter{R8XMLInner: R8XMLInner{X: 1}})
+}
+
+func r8EmbedShadow(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(R8Shadow{R8Inner: R8Inner{X: 1}})
+}
+
+func r9OuterUnresolved(w http.ResponseWriter, r *http.Request) {
+	var a R9A
+	var b R9B
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(R9Outer{R9A: a, R9B: b, X: 3})
+}
+
+func r9OuterUnset(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(R9Outer{R9A: R9A{}, R9B: R9B{}})
+}
+
+func r9Outer2Unset(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(R9Outer2{R9DA: R9DA{}, R9DB: R9DB{}})
+}
+
+func r9Conflict(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(R9Conflict{R9A: R9A{}, R9B: R9B{}})
+}
+
+func r9OmitEmptyAfter(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(R9OV{R9IV: R9IV{X: 1, Y: 2}, X: 0})
+}
+
+func r9OmitEmptyBefore(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(R9OV{X: 0, R9IV: R9IV{X: 1, Y: 2}})
+}
+
+func r9OmitZeroAfter(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(R9OZ{R9IZ: R9IZ{X: 1, Y: 2}, X: 0})
+}
+
+func r9OmitZeroBefore(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(R9OZ{X: 0, R9IZ: R9IZ{X: 1, Y: 2}})
+}
+
+func r9OmitNilPtr(w http.ResponseWriter, r *http.Request) {
+	one := 1
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(R9OX{R9IX: R9IX{X: &one, Y: 2}, X: nil})
 }

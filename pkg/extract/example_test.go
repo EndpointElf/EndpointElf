@@ -2,6 +2,8 @@ package extract
 
 import (
 	"encoding/json"
+	"encoding/xml"
+	"go/ast"
 	"go/constant"
 	"go/token"
 	"go/types"
@@ -52,6 +54,46 @@ func TestFieldNameForSchemaTagXML(t *testing.T) {
 	name, _, skip = fieldNameForSchemaTag(`json:"json_name"`, "Name", "json")
 	require.Equal(t, "json_name", name)
 	require.False(t, skip)
+}
+
+func TestFieldNameForExampleTag(t *testing.T) {
+	t.Parallel()
+	name, opts := fieldNameForExampleTag(`json:"renamed,omitempty"`, "Renamed", "xml")
+	require.Equal(t, "Renamed", name)
+	require.False(t, opts.omitempty)
+	require.False(t, opts.omitzero)
+
+	name, opts = fieldNameForExampleTag(`json:"-"`, "Skip", "xml")
+	require.Equal(t, "Skip", name)
+	require.False(t, opts.omitempty)
+
+	name, opts = fieldNameForExampleTag(`xml:"-"`, "Secret", "xml")
+	require.Equal(t, "-", name)
+	require.False(t, opts.omitempty)
+
+	name, opts = fieldNameForExampleTag(`json:"renamed,omitempty" xml:"xml_name,omitempty"`, "Renamed", "xml")
+	require.Equal(t, "xml_name", name)
+	require.True(t, opts.omitempty)
+
+	name, opts = fieldNameForExampleTag(`json:"renamed,omitempty"`, "Renamed", "form")
+	require.Equal(t, "Renamed", name)
+	require.False(t, opts.omitempty)
+
+	name, opts = fieldNameForExampleTag(`json:"-"`, "Skip", "form")
+	require.Equal(t, "Skip", name)
+
+	name, opts = fieldNameForExampleTag(`form:"-"`, "Skip", "form")
+	require.Equal(t, "-", name)
+
+	name, opts = fieldNameForExampleTag(`json:"renamed,omitempty"`, "Renamed", "json")
+	require.Equal(t, "renamed", name)
+	require.True(t, opts.omitempty)
+
+	name, opts = fieldNameForExampleTag(`json:"-"`, "Skip", "json")
+	require.Equal(t, "-", name)
+
+	name, opts = fieldNameForExampleTag(`json:"-"`, "Skip", "")
+	require.Equal(t, "-", name)
 }
 
 func TestExampleMatchesDropsPartialObjects(t *testing.T) {
@@ -534,6 +576,1075 @@ func TestZeroStructExampleNilRecursiveEmbed(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, map[string]any{}, v)
 	require.Less(t, time.Since(start), 200*time.Millisecond)
+}
+
+func TestZeroStructExampleXMLNamedEmbedFlattens(t *testing.T) {
+	t.Parallel()
+	type Inner struct {
+		X int `xml:"x,omitempty"`
+	}
+	type Outer struct {
+		Inner `xml:"Inner"`
+	}
+	enc, err := xml.Marshal(Outer{})
+	require.NoError(t, err)
+	require.Equal(t, "<Outer></Outer>", string(enc))
+
+	inner := types.NewNamed(types.NewTypeName(0, nil, "Inner", nil), types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "X", types.Typ[types.Int], false),
+	}, []string{`xml:"x,omitempty"`}), nil)
+	outer := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "Inner", inner, true),
+	}, []string{`xml:"Inner"`})
+	v, ok := zeroJSONExample(outer, "xml")
+	require.True(t, ok)
+	require.Equal(t, map[string]any{}, v)
+
+	// JSON control: json:"Inner" equals the Go field name but is still an
+	// explicit name, so encoding/json nests rather than flattening.
+	type JSONInner struct {
+		X int `json:"x"`
+	}
+	type JSONOuter struct {
+		JSONInner `json:"JSONInner"`
+	}
+	js, err := json.Marshal(JSONOuter{})
+	require.NoError(t, err)
+	require.JSONEq(t, `{"JSONInner":{"x":0}}`, string(js))
+
+	jsonInner := types.NewNamed(types.NewTypeName(0, nil, "JSONInner", nil), types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "X", types.Typ[types.Int], false),
+	}, []string{`json:"x"`}), nil)
+	jsonOuter := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "JSONInner", jsonInner, true),
+	}, []string{`json:"JSONInner"`})
+	v, ok = zeroJSONExample(jsonOuter, "json")
+	require.True(t, ok)
+	require.Equal(t, map[string]any{"JSONInner": map[string]any{"x": 0}}, v)
+}
+
+func TestZeroStructExampleXMLJSONRenameDoesNotBlockFlatten(t *testing.T) {
+	t.Parallel()
+	// Finding 1: Inner has only json:"renamed" (no xml tag). encoding/xml
+	// of Outer{} is <Outer></Outer>, so the XML example flattens to {}
+	// rather than {"renamed":{}}. Schema.go likewise uses only the xml tag
+	// or the Go field name.
+	type Inner struct {
+		X int `xml:"x,omitempty"`
+	}
+	type Outer struct {
+		Inner `json:"renamed"`
+	}
+	enc, err := xml.Marshal(Outer{})
+	require.NoError(t, err)
+	require.Equal(t, "<Outer></Outer>", string(enc))
+
+	inner := types.NewNamed(types.NewTypeName(0, nil, "Inner", nil), types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "X", types.Typ[types.Int], false),
+	}, []string{`xml:"x,omitempty"`}), nil)
+	outer := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "Inner", inner, true),
+	}, []string{`json:"renamed"`})
+	v, ok := zeroJSONExample(outer, "xml")
+	require.True(t, ok)
+	require.Equal(t, map[string]any{}, v)
+
+	// Form uses the same flattening rule as XML: json:"renamed" must not
+	// keep the embedding nested. Inner.X has only xml:",omitempty", so form
+	// falls back to the Go field name with no options and emits X.
+	v, ok = zeroJSONExample(outer, "form")
+	require.True(t, ok)
+	require.Equal(t, map[string]any{"X": 0}, v)
+
+	// JSON control: json:"renamed" is an explicit name and stays nested.
+	type JSONInner struct {
+		X int `json:"x"`
+	}
+	type JSONOuter struct {
+		JSONInner `json:"renamed"`
+	}
+	js, err := json.Marshal(JSONOuter{})
+	require.NoError(t, err)
+	require.JSONEq(t, `{"renamed":{"x":0}}`, string(js))
+	jsonInner := types.NewNamed(types.NewTypeName(0, nil, "JSONInner", nil), types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "X", types.Typ[types.Int], false),
+	}, []string{`json:"x"`}), nil)
+	jsonOuter := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "JSONInner", jsonInner, true),
+	}, []string{`json:"renamed"`})
+	v, ok = zeroJSONExample(jsonOuter, "json")
+	require.True(t, ok)
+	require.Equal(t, map[string]any{"renamed": map[string]any{"x": 0}}, v)
+
+	// xml:"Inner" on Inner still flattens (existing rule).
+	xmlNamed := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "Inner", inner, true),
+	}, []string{`xml:"Inner"`})
+	v, ok = zeroJSONExample(xmlNamed, "xml")
+	require.True(t, ok)
+	require.Equal(t, map[string]any{}, v)
+}
+
+func TestZeroStructExampleXMLIgnoresJSONTags(t *testing.T) {
+	t.Parallel()
+	// A json-only rename/omitempty and json:"-" must not apply in XML or form.
+	// encoding/xml of S{} is <S><Renamed>0</Renamed><Skip>0</Skip><Plain>0</Plain></S>.
+	type S struct {
+		Renamed int `json:"renamed,omitempty"`
+		Skip    int `json:"-"`
+		Plain   int
+	}
+	enc, err := xml.Marshal(S{})
+	require.NoError(t, err)
+	require.Equal(t, "<S><Renamed>0</Renamed><Skip>0</Skip><Plain>0</Plain></S>", string(enc))
+
+	st := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "Renamed", types.Typ[types.Int], false),
+		types.NewField(0, nil, "Skip", types.Typ[types.Int], false),
+		types.NewField(0, nil, "Plain", types.Typ[types.Int], false),
+	}, []string{`json:"renamed,omitempty"`, `json:"-"`, ""})
+	wantXML := map[string]any{"Renamed": 0, "Skip": 0, "Plain": 0}
+	for _, mode := range []string{"xml", "form"} {
+		v, ok := zeroJSONExample(st, mode)
+		require.True(t, ok, mode)
+		require.Equal(t, wantXML, v, mode)
+	}
+
+	// JSON control: omitempty drops Renamed, json:"-" drops Skip.
+	js, err := json.Marshal(S{})
+	require.NoError(t, err)
+	require.JSONEq(t, `{"Plain":0}`, string(js))
+	v, ok := zeroJSONExample(st, "json")
+	require.True(t, ok)
+	require.Equal(t, map[string]any{"Plain": 0}, v)
+
+	// xml:"-" still skips in XML; json:"-" does not.
+	xmlSkip := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "Hidden", types.Typ[types.Int], false),
+		types.NewField(0, nil, "Visible", types.Typ[types.Int], false),
+	}, []string{`xml:"-"`, ""})
+	v, ok = zeroJSONExample(xmlSkip, "xml")
+	require.True(t, ok)
+	require.Equal(t, map[string]any{"Visible": 0}, v)
+
+	// Dominance: nil *Shallow's json:"x,omitempty" must not suppress Deep.X
+	// xml:"x". encoding/xml of Outer{} is <Outer><x>0</x></Outer>.
+	type Shallow struct {
+		X int `json:"x,omitempty"`
+	}
+	type Deep struct {
+		X int `xml:"x"`
+	}
+	type Mid struct {
+		Deep
+	}
+	type Outer struct {
+		*Shallow
+		Mid
+	}
+	enc, err = xml.Marshal(Outer{})
+	require.NoError(t, err)
+	require.Equal(t, "<Outer><x>0</x></Outer>", string(enc))
+
+	shallow := types.NewNamed(types.NewTypeName(0, nil, "Shallow", nil), types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "X", types.Typ[types.Int], false),
+	}, []string{`json:"x,omitempty"`}), nil)
+	deep := types.NewNamed(types.NewTypeName(0, nil, "Deep", nil), types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "X", types.Typ[types.Int], false),
+	}, []string{`xml:"x"`}), nil)
+	mid := types.NewNamed(types.NewTypeName(0, nil, "Mid", nil), types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "Deep", deep, true),
+	}, []string{""}), nil)
+	outer := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "Shallow", types.NewPointer(shallow), true),
+		types.NewField(0, nil, "Mid", mid, true),
+	}, []string{"", ""})
+	v, ok = zeroJSONExample(outer, "xml")
+	require.True(t, ok)
+	require.Equal(t, map[string]any{"x": 0}, v)
+
+	// Form ignores xml:"x", so both fields are Go name X and the nil
+	// *Shallow still dominates. A form:"x" on Deep is the form analogue.
+	v, ok = zeroJSONExample(outer, "form")
+	require.True(t, ok)
+	require.Equal(t, map[string]any{}, v)
+
+	deepForm := types.NewNamed(types.NewTypeName(0, nil, "DeepForm", nil), types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "X", types.Typ[types.Int], false),
+	}, []string{`form:"x"`}), nil)
+	midForm := types.NewNamed(types.NewTypeName(0, nil, "MidForm", nil), types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "DeepForm", deepForm, true),
+	}, []string{""}), nil)
+	outerForm := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "Shallow", types.NewPointer(shallow), true),
+		types.NewField(0, nil, "MidForm", midForm, true),
+	}, []string{"", ""})
+	v, ok = zeroJSONExample(outerForm, "form")
+	require.True(t, ok)
+	require.Equal(t, map[string]any{"x": 0}, v)
+
+	// JSON control of the same Outer: json omitempty on Shallow.X still
+	// dominates Deep.X once parseFieldTag maps xml:"x" to JSON name "x".
+	v, ok = zeroJSONExample(outer, "json")
+	require.True(t, ok)
+	require.Equal(t, map[string]any{}, v)
+}
+
+func TestExampleFromStructLitXMLIgnoresJSONTags(t *testing.T) {
+	t.Parallel()
+	st := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "Renamed", types.Typ[types.Int], false),
+		types.NewField(0, nil, "Skip", types.Typ[types.Int], false),
+		types.NewField(0, nil, "Plain", types.Typ[types.Int], false),
+	}, []string{`json:"renamed,omitempty"`, `json:"-"`, ""})
+	p := &Program{}
+	empty := &ast.CompositeLit{}
+	wantXML := map[string]any{"Renamed": 0, "Skip": 0, "Plain": 0}
+	for _, mode := range []string{"xml", "form"} {
+		v := p.exampleFromStructLitN(nil, empty, st, mode, newExampleBudget())
+		require.Equal(t, wantXML, v, mode)
+	}
+
+	// S{Skip: 1} inside a composite literal still emits Skip in XML/form.
+	keyed := &ast.CompositeLit{
+		Elts: []ast.Expr{
+			&ast.KeyValueExpr{
+				Key:   ast.NewIdent("Skip"),
+				Value: &ast.BasicLit{Kind: token.INT, Value: "1"},
+			},
+		},
+	}
+	wantKeyed := map[string]any{"Renamed": 0, "Skip": 1, "Plain": 0}
+	for _, mode := range []string{"xml", "form"} {
+		v := p.exampleFromStructLitN(nil, keyed, st, mode, newExampleBudget())
+		require.Equal(t, wantKeyed, v, mode)
+	}
+
+	// JSON control: empty S{} omits renamed and Skip; keyed Skip is json:"-"
+	// and is not written.
+	v := p.exampleFromStructLitN(nil, empty, st, "json", newExampleBudget())
+	require.Equal(t, map[string]any{"Plain": 0}, v)
+	v = p.exampleFromStructLitN(nil, keyed, st, "json", newExampleBudget())
+	require.Equal(t, map[string]any{"Plain": 0}, v)
+
+	renamed := &ast.CompositeLit{
+		Elts: []ast.Expr{
+			&ast.KeyValueExpr{
+				Key:   ast.NewIdent("Renamed"),
+				Value: &ast.BasicLit{Kind: token.INT, Value: "5"},
+			},
+		},
+	}
+	v = p.exampleFromStructLitN(nil, renamed, st, "json", newExampleBudget())
+	require.Equal(t, map[string]any{"renamed": 5, "Plain": 0}, v)
+	v = p.exampleFromStructLitN(nil, renamed, st, "xml", newExampleBudget())
+	require.Equal(t, map[string]any{"Renamed": 5, "Skip": 0, "Plain": 0}, v)
+
+	// notePresentJSONNames: a present json:"-" field in XML records the Go
+	// name at depth 0 so a flattened inner field cannot overwrite it.
+	inner := types.NewNamed(types.NewTypeName(0, nil, "Inner", nil), types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "Skip", types.Typ[types.Int], false),
+	}, []string{`xml:"Skip"`}), nil)
+	outer := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "Skip", types.Typ[types.Int], false),
+		types.NewField(0, nil, "Inner", inner, true),
+	}, []string{`json:"-"`, ""})
+	out := map[string]any{"Skip": 5}
+	ok := zeroFillMissingStructFields(outer, "xml", newExampleBudget(), out, map[string]bool{"Skip": true})
+	require.True(t, ok)
+	require.Equal(t, map[string]any{"Skip": 5}, out)
+}
+
+func TestNonJSONEmbedFlattens(t *testing.T) {
+	t.Parallel()
+	require.True(t, nonJSONEmbedFlattens(`json:"renamed"`, "Inner", "xml"))
+	require.True(t, nonJSONEmbedFlattens("", "Inner", "xml"))
+	require.True(t, nonJSONEmbedFlattens(`xml:",omitempty"`, "Inner", "xml"))
+	require.True(t, nonJSONEmbedFlattens(`xml:"Inner"`, "Inner", "xml"))
+	require.False(t, nonJSONEmbedFlattens(`xml:"renamed"`, "Inner", "xml"))
+	require.True(t, nonJSONEmbedFlattens(`json:"renamed"`, "Inner", "form"))
+	require.False(t, nonJSONEmbedFlattens(`form:"renamed"`, "Inner", "form"))
+	require.True(t, jsonEmbedFlattens(`json:",omitempty"`, "json"))
+	require.False(t, jsonEmbedFlattens(`json:"Inner"`, "json"))
+	require.False(t, jsonEmbedFlattens(`json:"renamed"`, "json"))
+}
+
+func TestExampleFromStructLitFlattensPresentEmbed(t *testing.T) {
+	t.Parallel()
+	type Inner struct {
+		X int `json:"x"`
+		Y int `json:"y"`
+	}
+	type Outer struct {
+		Inner
+	}
+	type POuter struct {
+		*Inner
+	}
+	type Tagged struct {
+		Inner `json:"Inner"`
+	}
+	type XMLOuter struct {
+		Inner `xml:"Inner"`
+	}
+	type Shadow struct {
+		Inner
+		X int `json:"x"`
+	}
+	type A struct {
+		X int `json:"x"`
+	}
+	type B struct {
+		X int `json:"x"`
+	}
+	type Conflict struct {
+		A
+		B
+	}
+
+	enc, err := json.Marshal(Outer{Inner: Inner{X: 1}})
+	require.NoError(t, err)
+	require.JSONEq(t, `{"x":1,"y":0}`, string(enc))
+	enc, err = json.Marshal(POuter{Inner: &Inner{X: 1}})
+	require.NoError(t, err)
+	require.JSONEq(t, `{"x":1,"y":0}`, string(enc))
+	enc, err = json.Marshal(POuter{Inner: nil})
+	require.NoError(t, err)
+	require.JSONEq(t, `{}`, string(enc))
+	enc, err = json.Marshal(Tagged{Inner: Inner{X: 1}})
+	require.NoError(t, err)
+	require.JSONEq(t, `{"Inner":{"x":1,"y":0}}`, string(enc))
+	enc, err = json.Marshal(Shadow{Inner: Inner{X: 1}})
+	require.NoError(t, err)
+	require.JSONEq(t, `{"y":0,"x":0}`, string(enc))
+	enc, err = json.Marshal(Conflict{A: A{X: 1}, B: B{X: 2}})
+	require.NoError(t, err)
+	require.JSONEq(t, `{}`, string(enc))
+	xmlEnc, err := xml.Marshal(XMLOuter{Inner: Inner{X: 1}})
+	require.NoError(t, err)
+	require.Equal(t, "<XMLOuter><X>1</X><Y>0</Y></XMLOuter>", string(xmlEnc))
+
+	inner := types.NewNamed(types.NewTypeName(0, nil, "Inner", nil), types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "X", types.Typ[types.Int], false),
+		types.NewField(0, nil, "Y", types.Typ[types.Int], false),
+	}, []string{`json:"x"`, `json:"y"`}), nil)
+	innerLit := &ast.CompositeLit{
+		Elts: []ast.Expr{
+			&ast.KeyValueExpr{
+				Key:   ast.NewIdent("X"),
+				Value: &ast.BasicLit{Kind: token.INT, Value: "1"},
+			},
+		},
+	}
+	p := &Program{}
+
+	outer := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "Inner", inner, true),
+	}, []string{""})
+	outerLit := &ast.CompositeLit{
+		Elts: []ast.Expr{
+			&ast.KeyValueExpr{Key: ast.NewIdent("Inner"), Value: innerLit},
+		},
+	}
+	v := p.exampleFromStructLitN(nil, outerLit, outer, "json", newExampleBudget())
+	require.Equal(t, map[string]any{"x": 1, "y": 0}, v)
+
+	ptrOuter := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "Inner", types.NewPointer(inner), true),
+	}, []string{""})
+	ptrLit := &ast.CompositeLit{
+		Elts: []ast.Expr{
+			&ast.KeyValueExpr{
+				Key:   ast.NewIdent("Inner"),
+				Value: &ast.UnaryExpr{Op: token.AND, X: innerLit},
+			},
+		},
+	}
+	v = p.exampleFromStructLitN(nil, ptrLit, ptrOuter, "json", newExampleBudget())
+	require.Equal(t, map[string]any{"x": 1, "y": 0}, v)
+
+	nilLit := &ast.CompositeLit{
+		Elts: []ast.Expr{
+			&ast.KeyValueExpr{Key: ast.NewIdent("Inner"), Value: ast.NewIdent("nil")},
+		},
+	}
+	v = p.exampleFromStructLitN(nil, nilLit, ptrOuter, "json", newExampleBudget())
+	require.Equal(t, map[string]any{}, v)
+
+	tagged := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "Inner", inner, true),
+	}, []string{`json:"Inner"`})
+	v = p.exampleFromStructLitN(nil, outerLit, tagged, "json", newExampleBudget())
+	nested, ok := v.(map[string]any)
+	require.True(t, ok)
+	require.Contains(t, nested, "Inner")
+	require.NotContains(t, nested, "x")
+
+	xmlOuter := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "Inner", inner, true),
+	}, []string{`xml:"Inner"`})
+	v = p.exampleFromStructLitN(nil, outerLit, xmlOuter, "xml", newExampleBudget())
+	require.Equal(t, map[string]any{"X": 1, "Y": 0}, v)
+	v = p.exampleFromStructLitN(nil, outerLit, xmlOuter, "json", newExampleBudget())
+	require.Equal(t, map[string]any{"x": 1, "y": 0}, v)
+	v = p.exampleFromStructLitN(nil, outerLit, xmlOuter, "form", newExampleBudget())
+	require.Equal(t, map[string]any{"X": 1, "Y": 0}, v)
+
+	shadow := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "Inner", inner, true),
+		types.NewField(0, nil, "X", types.Typ[types.Int], false),
+	}, []string{"", `json:"x"`})
+	v = p.exampleFromStructLitN(nil, outerLit, shadow, "json", newExampleBudget())
+	require.Equal(t, map[string]any{"x": 0, "y": 0}, v)
+
+	a := types.NewNamed(types.NewTypeName(0, nil, "A", nil), types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "X", types.Typ[types.Int], false),
+	}, []string{`json:"x"`}), nil)
+	b := types.NewNamed(types.NewTypeName(0, nil, "B", nil), types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "X", types.Typ[types.Int], false),
+	}, []string{`json:"x"`}), nil)
+	conflict := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "A", a, true),
+		types.NewField(0, nil, "B", b, true),
+	}, []string{"", ""})
+	conflictLit := &ast.CompositeLit{
+		Elts: []ast.Expr{
+			&ast.KeyValueExpr{
+				Key: ast.NewIdent("A"),
+				Value: &ast.CompositeLit{
+					Elts: []ast.Expr{
+						&ast.KeyValueExpr{
+							Key:   ast.NewIdent("X"),
+							Value: &ast.BasicLit{Kind: token.INT, Value: "1"},
+						},
+					},
+				},
+			},
+			&ast.KeyValueExpr{
+				Key: ast.NewIdent("B"),
+				Value: &ast.CompositeLit{
+					Elts: []ast.Expr{
+						&ast.KeyValueExpr{
+							Key:   ast.NewIdent("X"),
+							Value: &ast.BasicLit{Kind: token.INT, Value: "2"},
+						},
+					},
+				},
+			},
+		},
+	}
+	v = p.exampleFromStructLitN(nil, conflictLit, conflict, "json", newExampleBudget())
+	require.Nil(t, v)
+
+	// notePresentJSONNames: a flattened present embedding records promoted
+	// names at depth 1, not the type name at depth 0.
+	out := map[string]any{"x": 1, "y": 0}
+	ok = zeroFillMissingStructFields(shadow, "json", newExampleBudget(), out, map[string]bool{"Inner": true})
+	require.True(t, ok)
+	require.Equal(t, map[string]any{"x": 0, "y": 0}, out)
+	require.NotContains(t, out, "Inner")
+
+	namedPtr := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "Child", types.NewPointer(inner), false),
+	}, []string{`json:"child"`})
+	namedPtrLit := &ast.CompositeLit{
+		Elts: []ast.Expr{
+			&ast.KeyValueExpr{
+				Key:   ast.NewIdent("Child"),
+				Value: &ast.UnaryExpr{Op: token.AND, X: innerLit},
+			},
+		},
+	}
+	v = p.exampleFromStructLitN(nil, namedPtrLit, namedPtr, "json", newExampleBudget())
+	named, ok := v.(map[string]any)
+	require.True(t, ok)
+	require.Contains(t, named, "child")
+	require.NotContains(t, named, "x")
+
+	namedNil := &ast.CompositeLit{
+		Elts: []ast.Expr{
+			&ast.KeyValueExpr{Key: ast.NewIdent("Child"), Value: ast.NewIdent("nil")},
+		},
+	}
+	v = p.exampleFromStructLitN(nil, namedNil, namedPtr, "json", newExampleBudget())
+	if m, isMap := v.(map[string]any); isMap {
+		require.NotContains(t, m, "x")
+		require.NotContains(t, m, "y")
+	}
+}
+
+func TestExampleFromStructLitOuterResolvesPromotedConflict(t *testing.T) {
+	t.Parallel()
+	type A struct {
+		X int `json:"x"`
+	}
+	type B struct {
+		X int `json:"x"`
+	}
+	type Outer struct {
+		A
+		B
+		X int `json:"x"`
+	}
+	type OuterNoX struct {
+		A
+		B
+	}
+	type DA struct{ A }
+	type DB struct{ B }
+	type Outer2 struct {
+		DA
+		DB
+		X int `json:"x"`
+	}
+
+	enc, err := json.Marshal(Outer{A: A{}, B: B{}, X: 3})
+	require.NoError(t, err)
+	require.JSONEq(t, `{"x":3}`, string(enc))
+	enc, err = json.Marshal(Outer{A: A{}, B: B{}})
+	require.NoError(t, err)
+	require.JSONEq(t, `{"x":0}`, string(enc))
+	enc, err = json.Marshal(OuterNoX{A: A{}, B: B{}})
+	require.NoError(t, err)
+	require.JSONEq(t, `{}`, string(enc))
+	enc, err = json.Marshal(Outer2{DA: DA{}, DB: DB{}})
+	require.NoError(t, err)
+	require.JSONEq(t, `{"x":0}`, string(enc))
+
+	a := types.NewNamed(types.NewTypeName(0, nil, "A", nil), types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "X", types.Typ[types.Int], false),
+	}, []string{`json:"x"`}), nil)
+	b := types.NewNamed(types.NewTypeName(0, nil, "B", nil), types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "X", types.Typ[types.Int], false),
+	}, []string{`json:"x"`}), nil)
+	outer := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "A", a, true),
+		types.NewField(0, nil, "B", b, true),
+		types.NewField(0, nil, "X", types.Typ[types.Int], false),
+	}, []string{"", "", `json:"x"`})
+	conflict := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "A", a, true),
+		types.NewField(0, nil, "B", b, true),
+	}, []string{"", ""})
+	da := types.NewNamed(types.NewTypeName(0, nil, "DA", nil), types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "A", a, true),
+	}, []string{""}), nil)
+	db := types.NewNamed(types.NewTypeName(0, nil, "DB", nil), types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "B", b, true),
+	}, []string{""}), nil)
+	outer2 := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "DA", da, true),
+		types.NewField(0, nil, "DB", db, true),
+		types.NewField(0, nil, "X", types.Typ[types.Int], false),
+	}, []string{"", "", `json:"x"`})
+
+	aEmpty := &ast.CompositeLit{}
+	bEmpty := &ast.CompositeLit{}
+	p := &Program{}
+
+	unresolved := &ast.CompositeLit{
+		Elts: []ast.Expr{
+			&ast.KeyValueExpr{Key: ast.NewIdent("A"), Value: ast.NewIdent("a")},
+			&ast.KeyValueExpr{Key: ast.NewIdent("B"), Value: ast.NewIdent("b")},
+			&ast.KeyValueExpr{Key: ast.NewIdent("X"), Value: &ast.BasicLit{Kind: token.INT, Value: "3"}},
+		},
+	}
+	v := p.exampleFromStructLitN(nil, unresolved, outer, "json", newExampleBudget())
+	require.Equal(t, map[string]any{"x": 3}, v)
+
+	unresolvedXFirst := &ast.CompositeLit{
+		Elts: []ast.Expr{
+			&ast.KeyValueExpr{Key: ast.NewIdent("X"), Value: &ast.BasicLit{Kind: token.INT, Value: "3"}},
+			&ast.KeyValueExpr{Key: ast.NewIdent("A"), Value: ast.NewIdent("a")},
+			&ast.KeyValueExpr{Key: ast.NewIdent("B"), Value: ast.NewIdent("b")},
+		},
+	}
+	v = p.exampleFromStructLitN(nil, unresolvedXFirst, outer, "json", newExampleBudget())
+	require.Equal(t, map[string]any{"x": 3}, v)
+
+	unset := &ast.CompositeLit{
+		Elts: []ast.Expr{
+			&ast.KeyValueExpr{Key: ast.NewIdent("A"), Value: aEmpty},
+			&ast.KeyValueExpr{Key: ast.NewIdent("B"), Value: bEmpty},
+		},
+	}
+	v = p.exampleFromStructLitN(nil, unset, outer, "json", newExampleBudget())
+	require.Equal(t, map[string]any{"x": 0}, v)
+
+	v, ok := zeroJSONExample(outer, "json")
+	require.True(t, ok)
+	require.Equal(t, map[string]any{"x": 0}, v)
+
+	conflictLit := &ast.CompositeLit{
+		Elts: []ast.Expr{
+			&ast.KeyValueExpr{Key: ast.NewIdent("A"), Value: aEmpty},
+			&ast.KeyValueExpr{Key: ast.NewIdent("B"), Value: bEmpty},
+		},
+	}
+	v = p.exampleFromStructLitN(nil, conflictLit, conflict, "json", newExampleBudget())
+	require.Nil(t, v)
+
+	daEmpty := &ast.CompositeLit{}
+	dbEmpty := &ast.CompositeLit{}
+	depth2 := &ast.CompositeLit{
+		Elts: []ast.Expr{
+			&ast.KeyValueExpr{Key: ast.NewIdent("DA"), Value: daEmpty},
+			&ast.KeyValueExpr{Key: ast.NewIdent("DB"), Value: dbEmpty},
+		},
+	}
+	v = p.exampleFromStructLitN(nil, depth2, outer2, "json", newExampleBudget())
+	require.Equal(t, map[string]any{"x": 0}, v)
+
+	out := map[string]any{}
+	ok = zeroFillMissingStructFields(outer, "json", newExampleBudget(), out, map[string]bool{"A": true, "B": true})
+	require.True(t, ok)
+	require.Equal(t, map[string]any{"x": 0}, out)
+
+	out = map[string]any{}
+	ok = zeroFillMissingStructFields(conflict, "json", newExampleBudget(), out, map[string]bool{"A": true, "B": true})
+	require.False(t, ok)
+}
+
+func TestExampleFromStructLitOmittedWinnerDeletesPromoted(t *testing.T) {
+	t.Parallel()
+	type IV struct {
+		X int `json:"x,omitempty"`
+		Y int `json:"y"`
+	}
+	type OV struct {
+		IV
+		X int `json:"x,omitempty"`
+	}
+	type IZ struct {
+		X int `json:"x,omitzero"`
+		Y int `json:"y"`
+	}
+	type OZ struct {
+		IZ
+		X int `json:"x,omitzero"`
+	}
+	type IX struct {
+		X *int `json:"x,omitempty"`
+		Y int  `json:"y"`
+	}
+	type OX struct {
+		IX
+		X *int `json:"x,omitempty"`
+	}
+
+	enc, err := json.Marshal(OV{IV: IV{X: 1, Y: 2}, X: 0})
+	require.NoError(t, err)
+	require.JSONEq(t, `{"y":2}`, string(enc))
+	enc, err = json.Marshal(OV{X: 0, IV: IV{X: 1, Y: 2}})
+	require.NoError(t, err)
+	require.JSONEq(t, `{"y":2}`, string(enc))
+	enc, err = json.Marshal(OV{IV: IV{X: 1, Y: 2}, X: 5})
+	require.NoError(t, err)
+	require.JSONEq(t, `{"x":5,"y":2}`, string(enc))
+	enc, err = json.Marshal(OZ{IZ: IZ{X: 1, Y: 2}, X: 0})
+	require.NoError(t, err)
+	require.JSONEq(t, `{"y":2}`, string(enc))
+	one := 1
+	enc, err = json.Marshal(OX{IX: IX{X: &one, Y: 2}, X: nil})
+	require.NoError(t, err)
+	require.JSONEq(t, `{"y":2}`, string(enc))
+
+	iv := types.NewNamed(types.NewTypeName(0, nil, "IV", nil), types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "X", types.Typ[types.Int], false),
+		types.NewField(0, nil, "Y", types.Typ[types.Int], false),
+	}, []string{`json:"x,omitempty"`, `json:"y"`}), nil)
+	ov := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "IV", iv, true),
+		types.NewField(0, nil, "X", types.Typ[types.Int], false),
+	}, []string{"", `json:"x,omitempty"`})
+	iz := types.NewNamed(types.NewTypeName(0, nil, "IZ", nil), types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "X", types.Typ[types.Int], false),
+		types.NewField(0, nil, "Y", types.Typ[types.Int], false),
+	}, []string{`json:"x,omitzero"`, `json:"y"`}), nil)
+	oz := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "IZ", iz, true),
+		types.NewField(0, nil, "X", types.Typ[types.Int], false),
+	}, []string{"", `json:"x,omitzero"`})
+	ix := types.NewNamed(types.NewTypeName(0, nil, "IX", nil), types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "X", types.NewPointer(types.Typ[types.Int]), false),
+		types.NewField(0, nil, "Y", types.Typ[types.Int], false),
+	}, []string{`json:"x,omitempty"`, `json:"y"`}), nil)
+	ox := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "IX", ix, true),
+		types.NewField(0, nil, "X", types.NewPointer(types.Typ[types.Int]), false),
+	}, []string{"", `json:"x,omitempty"`})
+
+	ivLit := &ast.CompositeLit{
+		Elts: []ast.Expr{
+			&ast.KeyValueExpr{Key: ast.NewIdent("X"), Value: &ast.BasicLit{Kind: token.INT, Value: "1"}},
+			&ast.KeyValueExpr{Key: ast.NewIdent("Y"), Value: &ast.BasicLit{Kind: token.INT, Value: "2"}},
+		},
+	}
+	zero := &ast.BasicLit{Kind: token.INT, Value: "0"}
+	p := &Program{}
+
+	after := &ast.CompositeLit{
+		Elts: []ast.Expr{
+			&ast.KeyValueExpr{Key: ast.NewIdent("IV"), Value: ivLit},
+			&ast.KeyValueExpr{Key: ast.NewIdent("X"), Value: zero},
+		},
+	}
+	v := p.exampleFromStructLitN(nil, after, ov, "json", newExampleBudget())
+	require.Equal(t, map[string]any{"y": 2}, v)
+
+	before := &ast.CompositeLit{
+		Elts: []ast.Expr{
+			&ast.KeyValueExpr{Key: ast.NewIdent("X"), Value: zero},
+			&ast.KeyValueExpr{Key: ast.NewIdent("IV"), Value: ivLit},
+		},
+	}
+	v = p.exampleFromStructLitN(nil, before, ov, "json", newExampleBudget())
+	require.Equal(t, map[string]any{"y": 2}, v)
+
+	nonzero := &ast.CompositeLit{
+		Elts: []ast.Expr{
+			&ast.KeyValueExpr{Key: ast.NewIdent("IV"), Value: ivLit},
+			&ast.KeyValueExpr{Key: ast.NewIdent("X"), Value: &ast.BasicLit{Kind: token.INT, Value: "5"}},
+		},
+	}
+	v = p.exampleFromStructLitN(nil, nonzero, ov, "json", newExampleBudget())
+	require.Equal(t, map[string]any{"x": 5, "y": 2}, v)
+
+	izLit := &ast.CompositeLit{
+		Elts: []ast.Expr{
+			&ast.KeyValueExpr{Key: ast.NewIdent("X"), Value: &ast.BasicLit{Kind: token.INT, Value: "1"}},
+			&ast.KeyValueExpr{Key: ast.NewIdent("Y"), Value: &ast.BasicLit{Kind: token.INT, Value: "2"}},
+		},
+	}
+	ozAfter := &ast.CompositeLit{
+		Elts: []ast.Expr{
+			&ast.KeyValueExpr{Key: ast.NewIdent("IZ"), Value: izLit},
+			&ast.KeyValueExpr{Key: ast.NewIdent("X"), Value: zero},
+		},
+	}
+	v = p.exampleFromStructLitN(nil, ozAfter, oz, "json", newExampleBudget())
+	require.Equal(t, map[string]any{"y": 2}, v)
+
+	ozBefore := &ast.CompositeLit{
+		Elts: []ast.Expr{
+			&ast.KeyValueExpr{Key: ast.NewIdent("X"), Value: zero},
+			&ast.KeyValueExpr{Key: ast.NewIdent("IZ"), Value: izLit},
+		},
+	}
+	v = p.exampleFromStructLitN(nil, ozBefore, oz, "json", newExampleBudget())
+	require.Equal(t, map[string]any{"y": 2}, v)
+
+	ixLit := &ast.CompositeLit{
+		Elts: []ast.Expr{
+			&ast.KeyValueExpr{
+				Key: ast.NewIdent("X"),
+				Value: &ast.UnaryExpr{
+					Op: token.AND,
+					X:  ast.NewIdent("one"),
+				},
+			},
+			&ast.KeyValueExpr{Key: ast.NewIdent("Y"), Value: &ast.BasicLit{Kind: token.INT, Value: "2"}},
+		},
+	}
+	oxAfter := &ast.CompositeLit{
+		Elts: []ast.Expr{
+			&ast.KeyValueExpr{Key: ast.NewIdent("IX"), Value: ixLit},
+			&ast.KeyValueExpr{Key: ast.NewIdent("X"), Value: ast.NewIdent("nil")},
+		},
+	}
+	v = p.exampleFromStructLitN(nil, oxAfter, ox, "json", newExampleBudget())
+	require.Equal(t, map[string]any{"y": 2}, v)
+
+	oxBefore := &ast.CompositeLit{
+		Elts: []ast.Expr{
+			&ast.KeyValueExpr{Key: ast.NewIdent("X"), Value: ast.NewIdent("nil")},
+			&ast.KeyValueExpr{Key: ast.NewIdent("IX"), Value: ixLit},
+		},
+	}
+	v = p.exampleFromStructLitN(nil, oxBefore, ox, "json", newExampleBudget())
+	require.Equal(t, map[string]any{"y": 2}, v)
+}
+
+func TestZeroStructExampleNilEmbedPtrShadowsDeeper(t *testing.T) {
+	t.Parallel()
+	type Deep struct {
+		X int `json:"x"`
+	}
+	type A struct {
+		Deep
+	}
+	type B struct {
+		X int `json:"x"`
+	}
+	type Outer struct {
+		A
+		*B
+	}
+	type OuterRev struct {
+		*B
+		A
+	}
+
+	enc, err := json.Marshal([1]Outer{})
+	require.NoError(t, err)
+	require.JSONEq(t, `[{}]`, string(enc))
+	enc, err = json.Marshal(map[string]any{"o": Outer{}})
+	require.NoError(t, err)
+	require.JSONEq(t, `{"o":{}}`, string(enc))
+	enc, err = json.Marshal([1]OuterRev{})
+	require.NoError(t, err)
+	require.JSONEq(t, `[{}]`, string(enc))
+
+	deep := types.NewNamed(types.NewTypeName(0, nil, "Deep", nil), types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "X", types.Typ[types.Int], false),
+	}, []string{`json:"x"`}), nil)
+	a := types.NewNamed(types.NewTypeName(0, nil, "A", nil), types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "Deep", deep, true),
+	}, []string{""}), nil)
+	b := types.NewNamed(types.NewTypeName(0, nil, "B", nil), types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "X", types.Typ[types.Int], false),
+	}, []string{`json:"x"`}), nil)
+	outer := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "A", a, true),
+		types.NewField(0, nil, "B", types.NewPointer(b), true),
+	}, []string{"", ""})
+	v, ok := zeroJSONExample(outer, "json")
+	require.True(t, ok)
+	require.Equal(t, map[string]any{}, v)
+
+	arr, ok := zeroJSONExample(types.NewArray(types.NewNamed(types.NewTypeName(0, nil, "Outer", nil), outer, nil), 1), "json")
+	require.True(t, ok)
+	require.Equal(t, []any{map[string]any{}}, arr)
+
+	rev := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "B", types.NewPointer(b), true),
+		types.NewField(0, nil, "A", a, true),
+	}, []string{"", ""})
+	v, ok = zeroJSONExample(rev, "json")
+	require.True(t, ok)
+	require.Equal(t, map[string]any{}, v)
+
+	out := map[string]any{}
+	ok = zeroFillMissingStructFields(outer, "json", newExampleBudget(), out, map[string]bool{})
+	require.True(t, ok)
+	require.Equal(t, map[string]any{}, out)
+
+	// A composite-literal field whose JSON name is x is recorded at depth 0
+	// by notePresentJSONNames, so the nil *B at depth 1 does not delete it.
+	presentSt := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "Y", types.Typ[types.Int], false),
+		types.NewField(0, nil, "A", a, true),
+		types.NewField(0, nil, "B", types.NewPointer(b), true),
+	}, []string{`json:"x"`, "", ""})
+	out = map[string]any{"x": 5}
+	ok = zeroFillMissingStructFields(presentSt, "json", newExampleBudget(), out, map[string]bool{"Y": true})
+	require.True(t, ok)
+	require.Equal(t, map[string]any{"x": 5}, out)
+}
+
+func TestZeroStructExampleOmittedNamedFieldDominance(t *testing.T) {
+	t.Parallel()
+	type Shallow struct {
+		X int `json:"x,omitempty"`
+	}
+	type ShallowOZ struct {
+		X int `json:"x,omitzero"`
+	}
+	type Deep struct {
+		X int `json:"x"`
+	}
+	type Mid struct {
+		Deep
+	}
+	type Outer struct {
+		*Shallow
+		Mid
+	}
+	type OuterRev struct {
+		Mid
+		*Shallow
+	}
+	type OuterVal struct {
+		Shallow
+		Mid
+	}
+	type OuterOZ struct {
+		*ShallowOZ
+		Mid
+	}
+	type OuterOZRev struct {
+		Mid
+		*ShallowOZ
+	}
+
+	for _, v := range []any{[1]Outer{}, [1]OuterRev{}, [1]OuterVal{}, [1]OuterOZ{}, [1]OuterOZRev{}} {
+		enc, err := json.Marshal(v)
+		require.NoError(t, err)
+		require.JSONEq(t, `[{}]`, string(enc), "%T", v)
+	}
+	enc, err := json.Marshal(map[string]any{"o": Outer{}})
+	require.NoError(t, err)
+	require.JSONEq(t, `{"o":{}}`, string(enc))
+
+	deep := types.NewNamed(types.NewTypeName(0, nil, "Deep", nil), types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "X", types.Typ[types.Int], false),
+	}, []string{`json:"x"`}), nil)
+	mid := types.NewNamed(types.NewTypeName(0, nil, "Mid", nil), types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "Deep", deep, true),
+	}, []string{""}), nil)
+	shallow := types.NewNamed(types.NewTypeName(0, nil, "Shallow", nil), types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "X", types.Typ[types.Int], false),
+	}, []string{`json:"x,omitempty"`}), nil)
+	shallowOZ := types.NewNamed(types.NewTypeName(0, nil, "ShallowOZ", nil), types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "X", types.Typ[types.Int], false),
+	}, []string{`json:"x,omitzero"`}), nil)
+
+	assertEmpty := func(st *types.Struct) {
+		t.Helper()
+		v, ok := zeroJSONExample(st, "json")
+		require.True(t, ok)
+		require.Equal(t, map[string]any{}, v)
+		arr, ok := zeroJSONExample(types.NewArray(types.NewNamed(types.NewTypeName(0, nil, "O", nil), st, nil), 1), "json")
+		require.True(t, ok)
+		require.Equal(t, []any{map[string]any{}}, arr)
+	}
+
+	outer := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "Shallow", types.NewPointer(shallow), true),
+		types.NewField(0, nil, "Mid", mid, true),
+	}, []string{"", ""})
+	assertEmpty(outer)
+
+	rev := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "Mid", mid, true),
+		types.NewField(0, nil, "Shallow", types.NewPointer(shallow), true),
+	}, []string{"", ""})
+	assertEmpty(rev)
+
+	val := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "Shallow", shallow, true),
+		types.NewField(0, nil, "Mid", mid, true),
+	}, []string{"", ""})
+	assertEmpty(val)
+
+	oz := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "ShallowOZ", types.NewPointer(shallowOZ), true),
+		types.NewField(0, nil, "Mid", mid, true),
+	}, []string{"", ""})
+	assertEmpty(oz)
+
+	ozRev := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "Mid", mid, true),
+		types.NewField(0, nil, "ShallowOZ", types.NewPointer(shallowOZ), true),
+	}, []string{"", ""})
+	assertEmpty(ozRev)
+
+	// json:"-" is ignored entirely and does not dominate Deep.X.
+	type Dash struct {
+		X int `json:"-"`
+	}
+	type OuterDash struct {
+		Dash
+		Mid
+	}
+	enc, err = json.Marshal(OuterDash{})
+	require.NoError(t, err)
+	require.JSONEq(t, `{"x":0}`, string(enc))
+	dash := types.NewNamed(types.NewTypeName(0, nil, "Dash", nil), types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "X", types.Typ[types.Int], false),
+	}, []string{`json:"-"`}), nil)
+	dashOuter := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "Dash", dash, true),
+		types.NewField(0, nil, "Mid", mid, true),
+	}, []string{"", ""})
+	v, ok := zeroJSONExample(dashOuter, "json")
+	require.True(t, ok)
+	require.Equal(t, map[string]any{"x": 0}, v)
+
+	// Unexported embedded Shallow still promotes X, so omitempty dominates.
+	type unexportedShallow struct {
+		X int `json:"x,omitempty"`
+	}
+	type OuterUnexported struct {
+		unexportedShallow
+		Mid
+	}
+	enc, err = json.Marshal(OuterUnexported{})
+	require.NoError(t, err)
+	require.JSONEq(t, `{}`, string(enc))
+	unexp := types.NewNamed(types.NewTypeName(0, nil, "unexportedShallow", nil), types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "X", types.Typ[types.Int], false),
+	}, []string{`json:"x,omitempty"`}), nil)
+	unexpOuter := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "unexportedShallow", unexp, true),
+		types.NewField(0, nil, "Mid", mid, true),
+	}, []string{"", ""})
+	v, ok = zeroJSONExample(unexpOuter, "json")
+	require.True(t, ok)
+	require.Equal(t, map[string]any{}, v)
+
+	// A flattening nil embedded pointer tagged omitempty has no JSON name
+	// of its own; inner fields still dominate.
+	type InnerX struct {
+		X int `json:"x"`
+	}
+	type OuterNilOmit struct {
+		*InnerX `json:",omitempty"`
+		Mid
+	}
+	enc, err = json.Marshal(OuterNilOmit{})
+	require.NoError(t, err)
+	require.JSONEq(t, `{}`, string(enc))
+	innerX := types.NewNamed(types.NewTypeName(0, nil, "InnerX", nil), types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "X", types.Typ[types.Int], false),
+	}, []string{`json:"x"`}), nil)
+	nilOmit := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "InnerX", types.NewPointer(innerX), true),
+		types.NewField(0, nil, "Mid", mid, true),
+	}, []string{`json:",omitempty"`, ""})
+	v, ok = zeroJSONExample(nilOmit, "json")
+	require.True(t, ok)
+	require.Equal(t, map[string]any{}, v)
+
+	// Same-depth omitempty vs required still omits the example (ok == false).
+	type A struct {
+		X int `json:"x,omitempty"`
+	}
+	type B struct {
+		X int `json:"x"`
+	}
+	type SameDepth struct {
+		A
+		B
+	}
+	enc, err = json.Marshal(SameDepth{})
+	require.NoError(t, err)
+	require.JSONEq(t, `{}`, string(enc))
+	a := types.NewNamed(types.NewTypeName(0, nil, "A", nil), types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "X", types.Typ[types.Int], false),
+	}, []string{`json:"x,omitempty"`}), nil)
+	b := types.NewNamed(types.NewTypeName(0, nil, "B", nil), types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "X", types.Typ[types.Int], false),
+	}, []string{`json:"x"`}), nil)
+	same := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "A", a, true),
+		types.NewField(0, nil, "B", b, true),
+	}, []string{"", ""})
+	v, ok = zeroJSONExample(same, "json")
+	require.False(t, ok)
+	require.Nil(t, v)
+
+	// Present composite-literal names at depth 0 are not deleted by an
+	// omitted shallower-than-deep field at depth 1.
+	presentSt := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "Y", types.Typ[types.Int], false),
+		types.NewField(0, nil, "Shallow", types.NewPointer(shallow), true),
+		types.NewField(0, nil, "Mid", mid, true),
+	}, []string{`json:"x"`, "", ""})
+	out := map[string]any{"x": 5}
+	ok = zeroFillMissingStructFields(presentSt, "json", newExampleBudget(), out, map[string]bool{"Y": true})
+	require.True(t, ok)
+	require.Equal(t, map[string]any{"x": 5}, out)
 }
 
 func TestZeroFillMissingOmitemptyStructAndArray(t *testing.T) {
