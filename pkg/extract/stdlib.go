@@ -263,6 +263,42 @@ func (p *Program) routesFromStdlibLeafPath(l stdlibLeaf, path string, mwIDs []st
 	return routes
 }
 
+// isNetHTTPServeCall reports whether sc starts a net/http server
+// (ListenAndServe, ListenAndServeTLS, Serve, ServeTLS on Server or as
+// package functions). Outbound clients (Get, Do, Post) are not matches.
+func (p *Program) isNetHTTPServeCall(pkg *packages.Package, sc staticCall) bool {
+	switch sc.Name {
+	case "ListenAndServe", "ListenAndServeTLS", "Serve", "ServeTLS":
+	default:
+		return false
+	}
+	if sc.Recv == "Server" {
+		return true
+	}
+	if sc.PkgPath == pkgNetHTTP && sc.Recv == "" {
+		return true
+	}
+	if sc.RecvExpr != nil && p.isPkgName(pkg, sc.RecvExpr, pkgNetHTTP) {
+		return true
+	}
+	return false
+}
+
+func (p *Program) isHTTPServerLit(pkg *packages.Package, lit *ast.CompositeLit) bool {
+	if lit == nil {
+		return false
+	}
+	if isHTTPServer(p.typeOf(pkg, lit)) {
+		return true
+	}
+	typ := unparen(lit.Type)
+	if star, ok := typ.(*ast.StarExpr); ok {
+		typ = unparen(star.X)
+	}
+	sel, ok := typ.(*ast.SelectorExpr)
+	return ok && sel.Sel != nil && sel.Sel.Name == "Server" && p.isPkgName(pkg, sel.X, pkgNetHTTP)
+}
+
 func (p *Program) independentlyServedMuxes() map[string]bool {
 	out := map[string]bool{}
 	mark := func(pkg *packages.Package, expr ast.Expr) {
@@ -765,7 +801,10 @@ func localEnvAround(pkg *packages.Package, file *ast.File, pos token.Pos) map[st
 
 // detectPathCheckedHandlers finds custom handlers that branch on r.URL.Path
 // instead of registering with ServeMux. Used when no mux registrations exist.
+// Only functions installed as a server/root handler are treated as mounted at
+// "/"; middleware and handlers registered elsewhere must not invent GET /.
 func (p *Program) detectPathCheckedHandlers(schemas map[string]*Schema) []Route {
+	rootBodies := p.rootInstalledHandlerBodies()
 	var routes []Route
 	for _, pkg := range p.userPackages() {
 		for _, file := range pkg.Syntax {
@@ -785,6 +824,12 @@ func (p *Program) detectPathCheckedHandlers(schemas map[string]*Schema) []Route 
 					}
 				}
 				if body == nil {
+					return true
+				}
+				if p.funcIsMiddleware(pkg, fn, body) {
+					return true
+				}
+				if !rootBodies[body.Pos()] {
 					return true
 				}
 				h := resolvedHandler{
@@ -843,6 +888,252 @@ func (p *Program) detectPathCheckedHandlers(schemas map[string]*Schema) []Route 
 		}
 	}
 	return routes
+}
+
+// rootInstalledHandlerBodies is the set of function bodies installed as a
+// server/root handler: assigned to http.Server.Handler, passed to
+// ListenAndServe/ListenAndServeTLS/Serve/ServeTLS, or registered on the
+// default mux at "/".
+func (p *Program) rootInstalledHandlerBodies() map[token.Pos]bool {
+	out := map[token.Pos]bool{}
+	mark := func(pkg *packages.Package, expr ast.Expr) {
+		p.markRootHandlerExpr(pkg, expr, out, map[token.Pos]bool{}, 0)
+	}
+	for _, pkg := range p.userPackages() {
+		for _, file := range pkg.Syntax {
+			ast.Inspect(file, func(n ast.Node) bool {
+				switch node := n.(type) {
+				case *ast.CallExpr:
+					sc := p.resolveCall(pkg, node)
+					switch sc.Name {
+					case "ListenAndServe", "ListenAndServeTLS", "Serve", "ServeTLS":
+						if sc.Recv == "Server" || !p.isNetHTTPServeCall(pkg, sc) {
+							return true
+						}
+						if len(sc.Args) >= 2 {
+							mark(pkg, sc.Args[len(sc.Args)-1])
+						}
+					case "Handle", "HandleFunc":
+						if !p.isDefaultMuxRootRegistration(pkg, node, sc) {
+							return true
+						}
+						if len(sc.Args) >= 2 {
+							mark(pkg, sc.Args[1])
+						}
+					}
+				case *ast.CompositeLit:
+					if !p.isHTTPServerLit(pkg, node) {
+						return true
+					}
+					for _, elt := range node.Elts {
+						kv, ok := elt.(*ast.KeyValueExpr)
+						if !ok {
+							continue
+						}
+						key, ok := kv.Key.(*ast.Ident)
+						if !ok || key.Name != "Handler" {
+							continue
+						}
+						mark(pkg, kv.Value)
+					}
+				case *ast.AssignStmt:
+					for i, lhs := range node.Lhs {
+						sel, ok := unparen(lhs).(*ast.SelectorExpr)
+						if !ok || sel.Sel == nil || sel.Sel.Name != "Handler" {
+							continue
+						}
+						if !isHTTPServer(p.typeOf(pkg, sel.X)) {
+							continue
+						}
+						var rhs ast.Expr
+						if len(node.Rhs) == 1 {
+							rhs = node.Rhs[0]
+						} else if i < len(node.Rhs) {
+							rhs = node.Rhs[i]
+						} else {
+							continue
+						}
+						mark(pkg, rhs)
+					}
+				}
+				return true
+			})
+		}
+	}
+	return out
+}
+
+func (p *Program) markRootHandlerExpr(pkg *packages.Package, expr ast.Expr, out, seen map[token.Pos]bool, depth int) {
+	if pkg == nil || expr == nil || depth > maxHandlerDepth {
+		return
+	}
+	expr = unparen(expr)
+	if expr.Pos().IsValid() {
+		if seen[expr.Pos()] {
+			return
+		}
+		seen[expr.Pos()] = true
+	}
+	if lit, ok := expr.(*ast.FuncLit); ok && lit.Body != nil && lit.Body.Pos().IsValid() {
+		out[lit.Body.Pos()] = true
+	}
+	for _, h := range p.resolveHandler(pkg, expr, 0) {
+		if h.body != nil && h.body.Pos().IsValid() {
+			out[h.body.Pos()] = true
+		}
+	}
+	if init, initPkg := p.chiHandlerInitExpr(pkg, expr); init != nil && unparen(init) != expr {
+		if initPkg == nil {
+			initPkg = pkg
+		}
+		p.markRootHandlerExpr(initPkg, init, out, seen, depth+1)
+	}
+	call, ok := expr.(*ast.CallExpr)
+	if !ok {
+		return
+	}
+	sc := p.resolveCall(pkg, call)
+	if sc.Name == "HandlerFunc" && (sc.PkgPath == pkgNetHTTP || sc.PkgPath == "") && len(sc.Args) > 0 {
+		p.markRootHandlerExpr(pkg, sc.Args[0], out, seen, depth+1)
+	}
+	for _, a := range sc.Args {
+		if _, ok := unparen(a).(*ast.FuncLit); ok {
+			p.markRootHandlerExpr(pkg, a, out, seen, depth+1)
+		}
+	}
+}
+
+func (p *Program) isDefaultMuxRootRegistration(pkg *packages.Package, call *ast.CallExpr, sc staticCall) bool {
+	if !p.isStdlibRegistration(pkg, call) || len(sc.Args) < 2 {
+		return false
+	}
+	if sc.Recv == "ServeMux" {
+		return false
+	}
+	if sc.PkgPath != pkgNetHTTP && !(sc.Recv == "" && sc.RecvExpr != nil && p.isPkgName(pkg, sc.RecvExpr, pkgNetHTTP)) {
+		return false
+	}
+	pat, ok := p.stringValue(pkg, sc.Args[0])
+	if !ok {
+		return false
+	}
+	_, path := parsePattern(pat)
+	return path == "/" || path == "/{$}"
+}
+
+func (p *Program) funcIsMiddleware(pkg *packages.Package, fn ast.Node, body *ast.BlockStmt) bool {
+	if p.funcTypeTakesOrReturnsHTTPHandler(pkg, funcTypeOf(fn)) {
+		return true
+	}
+	if lit, ok := fn.(*ast.FuncLit); ok {
+		if enclosing := p.enclosingFuncType(pkg, lit); enclosing != nil && p.funcTypeTakesOrReturnsHTTPHandler(pkg, enclosing) {
+			return true
+		}
+	}
+	return bodyCallsServeHTTP(body)
+}
+
+func funcTypeOf(fn ast.Node) *ast.FuncType {
+	switch n := fn.(type) {
+	case *ast.FuncDecl:
+		return n.Type
+	case *ast.FuncLit:
+		return n.Type
+	}
+	return nil
+}
+
+func (p *Program) enclosingFuncType(pkg *packages.Package, inner ast.Node) *ast.FuncType {
+	if pkg == nil || inner == nil {
+		return nil
+	}
+	file := p.fileContaining(pkg, inner.Pos())
+	if file == nil {
+		return nil
+	}
+	var found *ast.FuncType
+	ast.Inspect(file, func(n ast.Node) bool {
+		if n == nil || found != nil {
+			return false
+		}
+		switch x := n.(type) {
+		case *ast.FuncDecl:
+			if x.Body != nil && x.Pos() <= inner.Pos() && inner.End() <= x.End() && ast.Node(x) != inner {
+				found = x.Type
+			}
+		case *ast.FuncLit:
+			if x.Body != nil && x.Pos() <= inner.Pos() && inner.End() <= x.End() && ast.Node(x) != inner {
+				found = x.Type
+			}
+		}
+		return true
+	})
+	return found
+}
+
+func (p *Program) funcTypeTakesOrReturnsHTTPHandler(pkg *packages.Package, ft *ast.FuncType) bool {
+	if ft == nil {
+		return false
+	}
+	check := func(fl *ast.FieldList) bool {
+		if fl == nil {
+			return false
+		}
+		for _, f := range fl.List {
+			if p.exprIsHTTPHandler(pkg, f.Type) {
+				return true
+			}
+		}
+		return false
+	}
+	return check(ft.Params) || check(ft.Results)
+}
+
+func (p *Program) exprIsHTTPHandler(pkg *packages.Package, expr ast.Expr) bool {
+	if expr == nil {
+		return false
+	}
+	if isHTTPHandlerType(p.typeOf(pkg, expr)) {
+		return true
+	}
+	switch t := unparen(expr).(type) {
+	case *ast.SelectorExpr:
+		if t.Sel == nil {
+			return false
+		}
+		switch t.Sel.Name {
+		case "Handler", "HandlerFunc":
+			return p.isPkgName(pkg, t.X, pkgNetHTTP)
+		}
+	case *ast.Ident:
+		return t.Name == "Handler" || t.Name == "HandlerFunc"
+	case *ast.FuncType:
+		return p.funcTypeTakesOrReturnsHTTPHandler(pkg, t)
+	}
+	return false
+}
+
+func bodyCallsServeHTTP(body *ast.BlockStmt) bool {
+	if body == nil {
+		return false
+	}
+	found := false
+	ast.Inspect(body, func(n ast.Node) bool {
+		if found {
+			return false
+		}
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		sel, ok := unparen(call.Fun).(*ast.SelectorExpr)
+		if ok && sel.Sel != nil && sel.Sel.Name == "ServeHTTP" {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
 }
 
 func looksLikeHTTPHandlerType(ft *ast.FuncType) bool {

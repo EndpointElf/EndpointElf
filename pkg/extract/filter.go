@@ -97,8 +97,11 @@ func (p *Program) computeSkipped() map[*packages.Package]bool {
 // falling back to Module.Path); a main in one requested module never suppresses
 // a main in another. Packages with no module form one group among themselves
 // and are not compared to packages that have a module. Secondary mains are
-// skipped. Library packages that no main imports stay. Independent mains (none
-// secondary) are unchanged. Explicit subpackage targets never apply this.
+// skipped, except an HTTP-serving main is kept when none of the mains that
+// cover it is HTTP-serving (so cmd/server is not dropped in favor of a worker
+// whose import set is a superset). Library packages that no main imports stay.
+// Independent mains (none secondary) are unchanged. Explicit subpackage
+// targets never apply this.
 func (p *Program) skipSecondaryMains(skipped map[*packages.Package]bool, rootDirs map[string]bool) {
 	if !p.analyzingModuleRoot() {
 		return
@@ -117,8 +120,10 @@ func (p *Program) skipSecondaryMains(skipped map[*packages.Package]bool, rootDir
 
 	user := userPkgSet(p.pkgs)
 	reach := make([]map[string]bool, len(mains))
+	serving := make([]bool, len(mains))
 	for i, m := range mains {
 		reach[i] = reachableUserPkgs(m, user, skipped)
+		serving[i] = p.packageIsHTTPServing(m)
 	}
 
 	secondary := make([]bool, len(mains))
@@ -134,10 +139,101 @@ func (p *Program) skipSecondaryMains(skipped map[*packages.Package]bool, rootDir
 	}
 
 	for i, m := range mains {
-		if secondary[i] {
-			p.markSkipped(skipped, rootDirs, m)
+		if !secondary[i] {
+			continue
+		}
+		if serving[i] && !coveringMainIsHTTPServing(i, mains, reach, rootDirs, serving) {
+			continue
+		}
+		p.markSkipped(skipped, rootDirs, m)
+	}
+}
+
+// coveringMainIsHTTPServing reports whether some main that covers mains[i]
+// (the reason it is secondary) is itself HTTP-serving.
+func coveringMainIsHTTPServing(i int, mains []*packages.Package, reach []map[string]bool, rootDirs map[string]bool, serving []bool) bool {
+	if len(reach[i]) == 0 {
+		return false
+	}
+	for j := range mains {
+		if i == j || !sameModule(mains[i], mains[j]) {
+			continue
+		}
+		if !isSubset(reach[i], reach[j]) {
+			continue
+		}
+		if isSubset(reach[j], reach[i]) && !preferredMain(mains[j], mains[i], rootDirs) {
+			continue
+		}
+		if serving[j] {
+			return true
 		}
 	}
+	return false
+}
+
+// packageIsHTTPServing reports whether pkg's own files register HTTP routes or
+// construct/start an HTTP server. Outbound clients (http.Get, Client.Do) do
+// not count. Detection looks only at this package's syntax, not imports.
+func (p *Program) packageIsHTTPServing(pkg *packages.Package) bool {
+	if pkg == nil {
+		return false
+	}
+	for _, file := range pkg.Syntax {
+		if p.fileIsHTTPServing(pkg, file) {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *Program) fileIsHTTPServing(pkg *packages.Package, file *ast.File) bool {
+	if file == nil {
+		return false
+	}
+	found := false
+	ast.Inspect(file, func(n ast.Node) bool {
+		if found {
+			return false
+		}
+		switch node := n.(type) {
+		case *ast.CallExpr:
+			if p.isHTTPServingCall(pkg, node) {
+				found = true
+				return false
+			}
+		case *ast.CompositeLit:
+			if p.isHTTPServerLit(pkg, node) {
+				found = true
+				return false
+			}
+		}
+		return true
+	})
+	return found
+}
+
+func (p *Program) isHTTPServingCall(pkg *packages.Package, call *ast.CallExpr) bool {
+	if call == nil {
+		return false
+	}
+	sc := p.resolveCall(pkg, call)
+	if p.isNetHTTPServeCall(pkg, sc) {
+		return true
+	}
+	if p.isStdlibRegistration(pkg, call) {
+		return true
+	}
+	if p.isMuxChainMethod(pkg, call) && p.chainHasHandler(pkg, call) {
+		return true
+	}
+	if p.isGinRegistration(pkg, call) {
+		return true
+	}
+	if p.isChiRegistration(pkg, call) {
+		return true
+	}
+	return p.isHttpRouterRegistration(pkg, call)
 }
 
 // isSecondaryMain reports whether mains[i] is covered by some other main in

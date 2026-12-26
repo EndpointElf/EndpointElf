@@ -374,6 +374,7 @@ func (p *Program) newInspector(h resolvedHandler, schemas map[string]*Schema, vi
 		depth:           depth,
 		filterMethod:    filterMethod,
 		encoderVars:     map[string]string{},
+		encoderBufVars:  map[string]bool{},
 		marshalVars:     map[string]*Body{},
 		valueVars:       map[string]ast.Expr{},
 		muxVars:         map[types.Object]bool{},
@@ -552,18 +553,19 @@ type inspector struct {
 	// mustWrite is true when every continuing path so far has written a status.
 	mustWrite bool
 
-	encoderVars  map[string]string
-	marshalVars  map[string]*Body
-	valueVars    map[string]ast.Expr
-	muxVars      map[types.Object]bool
-	ginCtxVars   map[types.Object]bool
-	queryVars    map[types.Object]bool
-	urlVars      map[types.Object]bool
-	reqVars      map[types.Object]bool
-	methodVars   map[types.Object]bool
-	pathVars     map[types.Object]bool
-	queryVisited map[string]bool
-	queryDepth   int
+	encoderVars    map[string]string
+	encoderBufVars map[string]bool
+	marshalVars    map[string]*Body
+	valueVars      map[string]ast.Expr
+	muxVars        map[types.Object]bool
+	ginCtxVars     map[types.Object]bool
+	queryVars      map[types.Object]bool
+	urlVars        map[types.Object]bool
+	reqVars        map[types.Object]bool
+	methodVars     map[types.Object]bool
+	pathVars       map[types.Object]bool
+	queryVisited   map[string]bool
+	queryDepth     int
 	// stringLists tracks local/package slice or array variables holding
 	// string literals/constants. A present nil value means invalidated.
 	stringLists map[types.Object][]string
@@ -2660,6 +2662,9 @@ func (in *inspector) recordAssign(stmt *ast.AssignStmt) {
 	if in.encoderVars == nil {
 		in.encoderVars = map[string]string{}
 	}
+	if in.encoderBufVars == nil {
+		in.encoderBufVars = map[string]bool{}
+	}
 	if in.marshalVars == nil {
 		in.marshalVars = map[string]*Body{}
 	}
@@ -2681,6 +2686,9 @@ func (in *inspector) recordAssign(stmt *ast.AssignStmt) {
 			case "NewEncoder":
 				if ct := in.codecContentType(sc, call); ct != "" {
 					in.encoderVars[ident.Name] = ct
+					if len(call.Args) > 0 && in.p.isClientBufferExpr(in.pkg, call.Args[0]) {
+						in.encoderBufVars[ident.Name] = true
+					}
 				}
 			case "Marshal", "MarshalIndent":
 				if body := in.bodyFromMarshal(call, sc); body != nil {
@@ -3293,6 +3301,9 @@ func (in *inspector) recordMuxVarsAssign(stmt *ast.AssignStmt) {
 }
 
 func (in *inspector) bodyFromEncode(call *ast.CallExpr, sc staticCall) *Body {
+	if in.encodeWritesToClientBuffer(call, sc) {
+		return nil
+	}
 	ct := ""
 	if sc.PkgPath == pkgEncodingJSON {
 		ct = "application/json"
@@ -3322,6 +3333,73 @@ func (in *inspector) bodyFromEncode(call *ast.CallExpr, sc staticCall) *Body {
 		Schema:      in.schemaOfType(in.p.typeOf(in.pkg, call.Args[0])),
 		Example:     in.p.exampleFromExprTag(in.pkg, arg, tag),
 	})
+}
+
+func (in *inspector) encodeWritesToClientBuffer(_ *ast.CallExpr, sc staticCall) bool {
+	if sc.RecvExpr == nil {
+		return false
+	}
+	if inner, ok := sc.RecvExpr.(*ast.CallExpr); ok {
+		innerSC := in.p.resolveCall(in.pkg, inner)
+		if innerSC.Name == "NewEncoder" && len(inner.Args) > 0 {
+			return in.p.isClientBufferExpr(in.pkg, inner.Args[0])
+		}
+	}
+	if ident, ok := unparen(sc.RecvExpr).(*ast.Ident); ok && in.encoderBufVars[ident.Name] {
+		return true
+	}
+	return false
+}
+
+func (p *Program) isClientBufferExpr(pkg *packages.Package, expr ast.Expr) bool {
+	if expr == nil {
+		return false
+	}
+	expr = unparen(expr)
+	if unary, ok := expr.(*ast.UnaryExpr); ok && unary.Op == token.AND {
+		expr = unparen(unary.X)
+	}
+	if isClientBufferType(p.typeOf(pkg, expr)) {
+		return true
+	}
+	if call, ok := expr.(*ast.CallExpr); ok {
+		if isClientBufferType(p.typeOf(pkg, call)) {
+			return true
+		}
+		sc := p.resolveCall(pkg, call)
+		if sc.PkgPath == "bytes" {
+			switch sc.Name {
+			case "NewBuffer", "NewBufferString":
+				return true
+			}
+		}
+	}
+	switch t := expr.(type) {
+	case *ast.SelectorExpr:
+		if t.Sel == nil {
+			return false
+		}
+		switch t.Sel.Name {
+		case "Buffer":
+			return p.isPkgName(pkg, t.X, "bytes")
+		case "Builder":
+			return p.isPkgName(pkg, t.X, "strings")
+		}
+	case *ast.CompositeLit:
+		return p.isClientBufferExpr(pkg, t.Type)
+	}
+	return false
+}
+
+func isClientBufferType(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	path, name := typePkgPath(t), typeName(t)
+	if path == "bytes" && name == "Buffer" {
+		return true
+	}
+	return path == "strings" && name == "Builder"
 }
 
 func (in *inspector) finishBody(body *Body) *Body {
@@ -4641,6 +4719,7 @@ func (in *inspector) newQueryChild(h resolvedHandler) *inspector {
 		depth:           in.depth + 1,
 		queryDepth:      in.queryDepth + 1,
 		encoderVars:     map[string]string{},
+		encoderBufVars:  map[string]bool{},
 		marshalVars:     map[string]*Body{},
 		valueVars:       map[string]ast.Expr{},
 		muxVars:         map[types.Object]bool{},
