@@ -179,3 +179,78 @@ func TestJSONNilTypeEmitsJSONNull(t *testing.T) {
 	named.AddMethod(types.NewFunc(token.NoPos, pkg, "MarshalJSON", sig))
 	require.False(t, jsonNilTypeEmitsJSONNull(named))
 }
+
+func TestJSONConcreteVarWalksInterfaceChain(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/jsonchain\n\ngo 1.22\n"), 0o644))
+	src := `package main
+
+type S []int
+
+func (S) MarshalJSON() ([]byte, error) { return []byte(` + "`" + `"not-null"` + "`" + `), nil }
+
+func f() {
+	var m S = nil
+	var i any = m
+	_ = struct{ I any }{I: i}
+
+	var n []int = nil
+	var j any = n
+	_ = struct{ I any }{I: j}
+
+	var k any = nil
+	_ = struct{ I any }{I: k}
+
+	var p *int = nil
+	_ = struct{ I any }{I: p}
+}
+`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "main.go"), []byte(src), 0o644))
+	prog, err := Load([]string{dir})
+	require.NoError(t, err)
+	require.NotEmpty(t, prog.pkgs)
+	pkg := prog.pkgs[0]
+
+	fieldVal := map[string]ast.Expr{}
+	for _, file := range pkg.Syntax {
+		ast.Inspect(file, func(n ast.Node) bool {
+			kv, ok := n.(*ast.KeyValueExpr)
+			if !ok {
+				return true
+			}
+			key, ok := kv.Key.(*ast.Ident)
+			if !ok || key.Name != "I" {
+				return true
+			}
+			id, ok := kv.Value.(*ast.Ident)
+			if !ok {
+				return true
+			}
+			fieldVal[id.Name] = kv.Value
+			return true
+		})
+	}
+	require.Contains(t, fieldVal, "i")
+	require.Contains(t, fieldVal, "j")
+	require.Contains(t, fieldVal, "k")
+	require.Contains(t, fieldVal, "p")
+
+	v := jsonConcreteVar(prog, pkg, fieldVal["i"])
+	require.NotNil(t, v)
+	require.Equal(t, "m", v.Name())
+	require.False(t, isInterfaceType(v.Type()))
+	require.False(t, jsonNilTypeEmitsJSONNull(v.Type()), "named marshaler slice must stay unresolved")
+
+	v = jsonConcreteVar(prog, pkg, fieldVal["j"])
+	require.NotNil(t, v)
+	require.Equal(t, "n", v.Name())
+	require.True(t, jsonNilTypeEmitsJSONNull(v.Type()), "plain []int nil boxed in any emits JSON null")
+
+	require.Nil(t, jsonConcreteVar(prog, pkg, fieldVal["k"]), "nil initializer from an interface var falls through")
+
+	v = jsonConcreteVar(prog, pkg, fieldVal["p"])
+	require.NotNil(t, v)
+	require.Equal(t, "p", v.Name())
+	require.True(t, jsonNilTypeEmitsJSONNull(v.Type()))
+}

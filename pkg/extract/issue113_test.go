@@ -124,5 +124,39 @@ func TestExtract_StdlibIssue113JSONOmit(t *testing.T) {
 	require.Equal(t, map[string]any{"n": 1}, example("/omit-inc-member"))
 	require.Equal(t, map[string]any{"n": 1}, example("/omit-addr-passed"))
 
+	// JSON omitempty still emits "i":null for a typed nil *int boxed in any
+	// (variable and conversion forms). encoding/xml omits the element, so
+	// the XML examples have no i key.
+	require.Equal(t, map[string]any{"i": nil, "n": 1}, example("/omit-iface-nil-ptr-var"))
+	require.Equal(t, map[string]any{"i": nil, "n": 1}, example("/omit-iface-nil-ptr-conv"))
+	xmlVar := responseByStatus(got["GET /omit-xml-iface-nil-ptr-var"], http.StatusOK)
+	require.NotNil(t, xmlVar)
+	require.NotNil(t, xmlVar.Body)
+	require.Equal(t, "application/xml", xmlVar.Body.ContentType)
+	require.Equal(t, map[string]any{"n": 1}, xmlVar.Body.Example)
+	xmlConv := responseByStatus(got["GET /omit-xml-iface-nil-ptr-conv"], http.StatusOK)
+	require.NotNil(t, xmlConv)
+	require.NotNil(t, xmlConv.Body)
+	require.Equal(t, "application/xml", xmlConv.Body.ContentType)
+	require.Equal(t, map[string]any{"n": 1}, xmlConv.Body.Example)
+
+	// Walking the initializer chain from an interface variable reaches the
+	// concrete nil: a marshaler stays unresolved, a plain []int still
+	// emits JSON null under omitempty.
+	require.Nil(t, example("/omit-iface-nil-marshaler-chain"))
+	require.Equal(t, map[string]any{"i": nil, "n": 1}, example("/omit-iface-nil-slice-chain"))
+
+	// copy, delete, and clear mutate their first argument. Stale initial
+	// contents must not be published. A user-defined function named
+	// delete is not a builtin and leaves the map resolvable.
+	require.Equal(t, map[string]any{"n": 1}, example("/omit-delete-map"))
+	require.Equal(t, map[string]any{"n": 1}, example("/omit-clear-map"))
+	require.Equal(t, map[string]any{"n": 1}, example("/omit-copy-slice"))
+	require.Equal(t, map[string]any{"c": map[string]any{"m": map[string]any{"a": 1}}, "n": 1}, example("/omit-user-delete-map"))
+
+	// Branch-assigned pointer: if c { p = &a } else { p = &b }; p.F = 1
+	// conservatively invalidates a rather than publishing stale {f:5}.
+	require.Equal(t, map[string]any{"n": 1}, example("/omit-branch-ptr-field-write"))
+
 	assertOpenAPIValid(t, spec)
 }

@@ -159,6 +159,29 @@ func (p *Program) varInitAt(obj types.Object, at token.Pos) (ast.Expr, bool) {
 	return in.expr, true
 }
 
+// varInitExprsBefore returns every recorded initializer of obj whose
+// assignment position is before at. Unlike varInitAt, this includes
+// earlier aliases that a later assignment may have replaced, so mutation
+// walking can conservatively invalidate every possible target. String and
+// flag resolution keep using varInitAt (latest initializer only).
+func (p *Program) varInitExprsBefore(obj types.Object, at token.Pos) []ast.Expr {
+	if p == nil || obj == nil {
+		return nil
+	}
+	inits := p.varInits[obj]
+	if len(inits) == 0 {
+		return nil
+	}
+	var out []ast.Expr
+	for _, in := range inits {
+		if at.IsValid() && in.pos >= at {
+			continue
+		}
+		out = append(out, in.expr)
+	}
+	return out
+}
+
 func (p *Program) varInitAtExcluding(obj types.Object, at token.Pos, skip ast.Expr) (ast.Expr, bool) {
 	var skipSet map[ast.Expr]bool
 	if skip != nil {
@@ -307,11 +330,26 @@ func (p *Program) indexAggregateIncDec(pkg *packages.Package, stmt *ast.IncDecSt
 	p.recordAggregateMutation(pkg, x, stmt.Pos(), p.enclosingFunc(stmt.Pos()))
 }
 
+// indexCallAddrMutations records mutations from taking the address of an
+// aggregate in a call argument. Type conversions are ignored. Universe
+// builtins copy, delete, and clear mutate their first argument in place
+// (including through pointer/slice/map aliases); other builtins are
+// ignored. A user-defined function with those names is not a builtin and
+// is handled like any other call.
 func (p *Program) indexCallAddrMutations(pkg *packages.Package, call *ast.CallExpr) {
-	if call == nil || isTypeConversion(pkg, call) || isUniverseBuiltinCall(pkg, call) {
+	if call == nil || isTypeConversion(pkg, call) {
 		return
 	}
 	fn := p.enclosingFunc(call.Pos())
+	if name, ok := universeBuiltinName(pkg, call); ok {
+		switch name {
+		case "copy", "delete", "clear":
+			if len(call.Args) > 0 {
+				p.recordAggregateMutation(pkg, call.Args[0], call.Pos(), fn)
+			}
+		}
+		return
+	}
 	for _, arg := range call.Args {
 		p.indexAddrMutations(pkg, arg, fn)
 	}
@@ -361,11 +399,13 @@ func (p *Program) walkMutate(pkg *packages.Package, expr ast.Expr, pos token.Pos
 		if !isRefAliasType(obj.Type()) {
 			return
 		}
-		rhs, ok := p.varInitAt(obj, pos)
-		if !ok {
-			return
+		// Walk every alias initializer before the write, not only the
+		// latest. A branch-assigned pointer (if c { p = &a } else { p = &b };
+		// p.F = 1) may target any of those objects; invalidating an
+		// unwritten possible target is safer than publishing stale contents.
+		for _, rhs := range p.varInitExprsBefore(obj, pos) {
+			p.walkMutate(pkg, rhs, pos, fn, seen)
 		}
-		p.walkMutate(pkg, rhs, pos, fn, seen)
 	case *ast.SelectorExpr:
 		p.walkMutate(pkg, e.X, pos, fn, seen)
 	case *ast.IndexExpr:
@@ -397,20 +437,23 @@ func isRefAliasType(t types.Type) bool {
 	}
 }
 
-func isUniverseBuiltinCall(pkg *packages.Package, call *ast.CallExpr) bool {
+func universeBuiltinName(pkg *packages.Package, call *ast.CallExpr) (string, bool) {
 	if call == nil {
-		return false
+		return "", false
 	}
 	fun := unparen(call.Fun)
 	id, ok := fun.(*ast.Ident)
 	if !ok {
-		return false
+		return "", false
 	}
 	if pkg == nil || pkg.TypesInfo == nil {
-		return false
+		return "", false
 	}
 	obj := pkg.TypesInfo.ObjectOf(id)
-	return obj != nil && obj == types.Universe.Lookup(id.Name)
+	if obj == nil || obj != types.Universe.Lookup(id.Name) {
+		return "", false
+	}
+	return id.Name, true
 }
 
 func (p *Program) indexStringVarCall(pkg *packages.Package, call *ast.CallExpr) {

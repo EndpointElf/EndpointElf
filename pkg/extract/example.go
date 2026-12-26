@@ -1701,26 +1701,31 @@ func (p *Program) writeStructLitField(pkg *packages.Package, val ast.Expr, orig 
 		return true
 	}
 	if isNilValue(pkg, val) {
-		if v := jsonExprVar(pkg, orig); v != nil && isInterfaceType(fieldType) && !isInterfaceType(v.Type()) {
-			// jsonResolveExpr followed a nil initializer and lost the
-			// variable's concrete type. Check custom marshaling before
-			// inferring JSON null: a named nil slice/map with a value
-			// MarshalJSON/MarshalText is not null, and chan/func cannot
-			// be represented. A plain []int nil boxed in an interface
-			// still emits null. omitempty does not drop a non-nil
-			// interface that holds a typed nil.
-			if jsonNilTypeEmitsJSONNull(v.Type()) && typeAcceptsJSONNull(fieldType) {
-				if !takeExampleNode(b) {
-					return false
+		// Typed-nil JSON null emission is JSON-only. XML/form keep the
+		// generic omitempty/omitzero path: encoding/xml omits a nil *int
+		// boxed in an interface rather than writing a null element.
+		if tag == "" || tag == "json" {
+			if v := jsonConcreteVar(p, pkg, orig); v != nil && isInterfaceType(fieldType) {
+				// Walked the initializer chain to a concrete (non-interface)
+				// variable. jsonResolveExpr followed a nil initializer and lost
+				// that type. Check custom marshaling before inferring JSON
+				// null: a named nil slice/map with a value MarshalJSON/MarshalText
+				// is not null, and chan/func cannot be represented. A plain
+				// []int nil boxed in an interface still emits null. omitempty
+				// does not drop a non-nil interface that holds a typed nil.
+				if jsonNilTypeEmitsJSONNull(v.Type()) && typeAcceptsJSONNull(fieldType) {
+					if !takeExampleNode(b) {
+						return false
+					}
+					out[name] = nil
+					return true
 				}
-				out[name] = nil
+				delete(out, name)
+				if unresolved != nil {
+					*unresolved = true
+				}
 				return true
 			}
-			delete(out, name)
-			if unresolved != nil {
-				*unresolved = true
-			}
-			return true
 		}
 		if opts.omitempty || opts.omitzero {
 			delete(out, name)
@@ -1743,8 +1748,9 @@ func (p *Program) writeStructLitField(pkg *packages.Package, val ast.Expr, orig 
 	// (value methods) are left unresolved: encoding/json would call those
 	// methods rather than emit null. Chan and func values are unsupported.
 	// Ordinary nil pointers still encode as null, including when the pointer
-	// type has marshaling methods.
-	if isInterfaceType(fieldType) && jsonInterfaceHoldsTypedNil(pkg, val) {
+	// type has marshaling methods. XML/form skip this branch so omitempty
+	// still drops the field rather than publishing JSON null.
+	if (tag == "" || tag == "json") && isInterfaceType(fieldType) && jsonInterfaceHoldsTypedNil(pkg, val) {
 		if jsonBoxedNilEmitsJSONNull(pkg, val) && typeAcceptsJSONNull(fieldType) {
 			if !takeExampleNode(b) {
 				return false
@@ -2227,6 +2233,27 @@ func jsonExprVar(pkg *packages.Package, expr ast.Expr) *types.Var {
 		return nil
 	}
 	return v
+}
+
+// jsonConcreteVar walks the initializer chain from expr with jsonVarInit
+// until a variable whose declared type is not an interface is found.
+// Cycle protection matches jsonResolveExpr. A nil initializer reached
+// from an interface variable returns nil so callers fall through to the
+// generic nil path rather than treating a nil interface as a typed nil.
+func jsonConcreteVar(p *Program, pkg *packages.Package, expr ast.Expr) *types.Var {
+	seen := map[types.Object]bool{}
+	for i := 0; i < maxJSONZeroResolveDepth; i++ {
+		if v := jsonExprVar(pkg, expr); v != nil && !isInterfaceType(v.Type()) {
+			return v
+		}
+		obj, rhs, ok := jsonVarInit(p, pkg, expr)
+		if !ok || seen[obj] {
+			return nil
+		}
+		seen[obj] = true
+		expr = rhs
+	}
+	return nil
 }
 
 func jsonBoxedNilDynamicType(pkg *packages.Package, expr ast.Expr) types.Type {

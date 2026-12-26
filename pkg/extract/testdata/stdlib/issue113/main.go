@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"encoding/xml"
 	"net/http"
 	"time"
 
@@ -287,6 +288,20 @@ type OmitIfaceReq struct {
 	N int `json:"n"`
 }
 
+type OmitXMLIface struct {
+	I any `xml:"i,omitempty"`
+	N int `xml:"n"`
+}
+
+type R4T struct {
+	F int `json:"f"`
+}
+
+type R4TOuter struct {
+	A R4T `json:"a,omitzero"`
+	N int `json:"n"`
+}
+
 type nilJSONSlice []int
 
 func (s nilJSONSlice) MarshalJSON() ([]byte, error) {
@@ -414,6 +429,17 @@ func main() {
 	mux.HandleFunc("GET /omit-map-index-mut", omitMapIndexMut)
 	mux.HandleFunc("GET /omit-inc-member", omitIncMember)
 	mux.HandleFunc("GET /omit-addr-passed", omitAddrPassed)
+	mux.HandleFunc("GET /omit-iface-nil-ptr-var", omitIfaceNilPtrVar)
+	mux.HandleFunc("GET /omit-iface-nil-ptr-conv", omitIfaceNilPtrConv)
+	mux.HandleFunc("GET /omit-xml-iface-nil-ptr-var", omitXMLIfaceNilPtrVar)
+	mux.HandleFunc("GET /omit-xml-iface-nil-ptr-conv", omitXMLIfaceNilPtrConv)
+	mux.HandleFunc("GET /omit-iface-nil-marshaler-chain", omitIfaceNilMarshalerChain)
+	mux.HandleFunc("GET /omit-iface-nil-slice-chain", omitIfaceNilSliceChain)
+	mux.HandleFunc("GET /omit-delete-map", omitDeleteMap)
+	mux.HandleFunc("GET /omit-clear-map", omitClearMap)
+	mux.HandleFunc("GET /omit-copy-slice", omitCopySlice)
+	mux.HandleFunc("GET /omit-user-delete-map", omitUserDeleteMap)
+	mux.HandleFunc("GET /omit-branch-ptr-field-write", omitBranchPtrFieldWrite)
 	http.ListenAndServe(":8080", mux)
 }
 
@@ -853,4 +879,84 @@ func omitAddrPassed(w http.ResponseWriter, r *http.Request) {
 	c := ChildInt{X: 1}
 	touchChild(&c)
 	json.NewEncoder(w).Encode(OmitChildInt{C: c, N: 1})
+}
+
+func omitIfaceNilPtrVar(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	var p *int = nil
+	json.NewEncoder(w).Encode(OmitIface{I: p, N: 1})
+}
+
+func omitIfaceNilPtrConv(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(OmitIface{I: (*int)(nil), N: 1})
+}
+
+func omitXMLIfaceNilPtrVar(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/xml")
+	var p *int = nil
+	xml.NewEncoder(w).Encode(OmitXMLIface{I: p, N: 1})
+}
+
+func omitXMLIfaceNilPtrConv(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/xml")
+	xml.NewEncoder(w).Encode(OmitXMLIface{I: (*int)(nil), N: 1})
+}
+
+func omitIfaceNilMarshalerChain(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	var m nilJSONSlice = nil
+	var i any = m
+	json.NewEncoder(w).Encode(OmitIfaceReq{I: i, N: 1})
+}
+
+func omitIfaceNilSliceChain(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	var m []int = nil
+	var i any = m
+	json.NewEncoder(w).Encode(OmitIface{I: i, N: 1})
+}
+
+func omitDeleteMap(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	m := map[string]int{"a": 1}
+	delete(m, "a")
+	json.NewEncoder(w).Encode(OmitStructMap{C: ChildMap{M: m}, N: 1})
+}
+
+func omitClearMap(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	m := map[string]int{"a": 1}
+	clear(m)
+	json.NewEncoder(w).Encode(OmitStructMap{C: ChildMap{M: m}, N: 1})
+}
+
+func omitCopySlice(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	s := []int{1}
+	copy(s, []int{2})
+	json.NewEncoder(w).Encode(OmitStructSlice{C: ChildSlice{Xs: s}, N: 1})
+}
+
+func omitUserDeleteMap(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	m := map[string]int{"a": 1}
+	delete := func(map[string]int, string) {}
+	delete(m, "a")
+	json.NewEncoder(w).Encode(OmitStructMap{C: ChildMap{M: m}, N: 1})
+}
+
+func omitBranchPtrFieldWrite(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	a := R4T{F: 5}
+	b := R4T{F: 6}
+	var p *R4T
+	c := r != nil
+	if c {
+		p = &a
+	} else {
+		p = &b
+	}
+	p.F = 1
+	json.NewEncoder(w).Encode(R4TOuter{A: a, N: 1})
 }
