@@ -1098,6 +1098,58 @@ func assertIssue83ReviewRound9(t *testing.T, spec *extract.Spec) {
 	assertOpenAPIValid(t, spec)
 }
 
+func TestExtract_GinIssue83ReviewRound10(t *testing.T) {
+	spec := mustExtract(t, "gin/issue83", extract.Options{Engine: "gin"})
+	assertIssue83ReviewRound10(t, spec)
+}
+
+func TestExtract_StdlibIssue83ReviewRound10(t *testing.T) {
+	spec := mustExtract(t, "stdlib/issue83", extract.Options{Engine: "stdlib"})
+	assertIssue83ReviewRound10(t, spec)
+}
+
+func assertIssue83ReviewRound10(t *testing.T, spec *extract.Spec) {
+	t.Helper()
+	got := indexRoutes(spec)
+
+	t.Run("xml-named-embed", func(t *testing.T) {
+		// Finding 1: xml:"R5Inner" on an embedded R5Inner flattens. encoding/xml
+		// of R5XMLNamed{} is <R5XMLNamed></R5XMLNamed>, so the example is {}
+		// rather than {"R5Inner":{}}.
+		xmlNamed := responseByStatus(got["GET /r5-xml-named"], http.StatusOK)
+		require.NotNil(t, xmlNamed)
+		require.NotNil(t, xmlNamed.Body)
+		require.Equal(t, "application/xml", xmlNamed.Body.ContentType)
+		require.Equal(t, map[string]any{}, xmlNamed.Body.Example)
+
+		// JSON control: json:"R5Inner" is an explicit name and stays nested.
+		jsonNamed := responseByStatus(got["GET /r5-json-named"], http.StatusOK)
+		require.NotNil(t, jsonNamed)
+		require.NotNil(t, jsonNamed.Body)
+		require.Equal(t, map[string]any{"R5Inner": map[string]any{"x": 0}}, jsonNamed.Body.Example)
+	})
+
+	t.Run("nil-ptr-shadow", func(t *testing.T) {
+		// Finding 2: B.X at depth 1 dominates Deep.X at depth 2, and nil *B
+		// makes x absent. encoding/json of [1]R5ShadowOuter{} is [{}].
+		shadow := responseByStatus(got["GET /r5-nil-ptr-shadow"], http.StatusOK)
+		require.NotNil(t, shadow)
+		requireEmptyObjectListOrAbsent(t, shadow.Body, 1)
+
+		inMap := responseByStatus(got["GET /r5-nil-ptr-shadow-map"], http.StatusOK)
+		require.NotNil(t, inMap)
+		require.NotNil(t, inMap.Body)
+		require.Equal(t, map[string]any{"o": map[string]any{}}, inMap.Body.Example)
+
+		rev := responseByStatus(got["GET /r5-nil-ptr-shadow-rev"], http.StatusOK)
+		require.NotNil(t, rev)
+		require.NotNil(t, rev.Body)
+		require.Equal(t, map[string]any{"o": map[string]any{}}, rev.Body.Example)
+	})
+
+	assertOpenAPIValid(t, spec)
+}
+
 func requireZeroIntArrayExample(t *testing.T, body *extract.Body, n int) {
 	t.Helper()
 	require.NotNil(t, body)

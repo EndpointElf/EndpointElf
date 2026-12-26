@@ -2,6 +2,7 @@ package extract
 
 import (
 	"encoding/json"
+	"encoding/xml"
 	"go/constant"
 	"go/token"
 	"go/types"
@@ -534,6 +535,128 @@ func TestZeroStructExampleNilRecursiveEmbed(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, map[string]any{}, v)
 	require.Less(t, time.Since(start), 200*time.Millisecond)
+}
+
+func TestZeroStructExampleXMLNamedEmbedFlattens(t *testing.T) {
+	t.Parallel()
+	type Inner struct {
+		X int `xml:"x,omitempty"`
+	}
+	type Outer struct {
+		Inner `xml:"Inner"`
+	}
+	enc, err := xml.Marshal(Outer{})
+	require.NoError(t, err)
+	require.Equal(t, "<Outer></Outer>", string(enc))
+
+	inner := types.NewNamed(types.NewTypeName(0, nil, "Inner", nil), types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "X", types.Typ[types.Int], false),
+	}, []string{`xml:"x,omitempty"`}), nil)
+	outer := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "Inner", inner, true),
+	}, []string{`xml:"Inner"`})
+	v, ok := zeroJSONExample(outer, "xml")
+	require.True(t, ok)
+	require.Equal(t, map[string]any{}, v)
+
+	// JSON control: json:"Inner" equals the Go field name but is still an
+	// explicit name, so encoding/json nests rather than flattening.
+	type JSONInner struct {
+		X int `json:"x"`
+	}
+	type JSONOuter struct {
+		JSONInner `json:"JSONInner"`
+	}
+	js, err := json.Marshal(JSONOuter{})
+	require.NoError(t, err)
+	require.JSONEq(t, `{"JSONInner":{"x":0}}`, string(js))
+
+	jsonInner := types.NewNamed(types.NewTypeName(0, nil, "JSONInner", nil), types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "X", types.Typ[types.Int], false),
+	}, []string{`json:"x"`}), nil)
+	jsonOuter := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "JSONInner", jsonInner, true),
+	}, []string{`json:"JSONInner"`})
+	v, ok = zeroJSONExample(jsonOuter, "json")
+	require.True(t, ok)
+	require.Equal(t, map[string]any{"JSONInner": map[string]any{"x": 0}}, v)
+}
+
+func TestZeroStructExampleNilEmbedPtrShadowsDeeper(t *testing.T) {
+	t.Parallel()
+	type Deep struct {
+		X int `json:"x"`
+	}
+	type A struct {
+		Deep
+	}
+	type B struct {
+		X int `json:"x"`
+	}
+	type Outer struct {
+		A
+		*B
+	}
+	type OuterRev struct {
+		*B
+		A
+	}
+
+	enc, err := json.Marshal([1]Outer{})
+	require.NoError(t, err)
+	require.JSONEq(t, `[{}]`, string(enc))
+	enc, err = json.Marshal(map[string]any{"o": Outer{}})
+	require.NoError(t, err)
+	require.JSONEq(t, `{"o":{}}`, string(enc))
+	enc, err = json.Marshal([1]OuterRev{})
+	require.NoError(t, err)
+	require.JSONEq(t, `[{}]`, string(enc))
+
+	deep := types.NewNamed(types.NewTypeName(0, nil, "Deep", nil), types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "X", types.Typ[types.Int], false),
+	}, []string{`json:"x"`}), nil)
+	a := types.NewNamed(types.NewTypeName(0, nil, "A", nil), types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "Deep", deep, true),
+	}, []string{""}), nil)
+	b := types.NewNamed(types.NewTypeName(0, nil, "B", nil), types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "X", types.Typ[types.Int], false),
+	}, []string{`json:"x"`}), nil)
+	outer := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "A", a, true),
+		types.NewField(0, nil, "B", types.NewPointer(b), true),
+	}, []string{"", ""})
+	v, ok := zeroJSONExample(outer, "json")
+	require.True(t, ok)
+	require.Equal(t, map[string]any{}, v)
+
+	arr, ok := zeroJSONExample(types.NewArray(types.NewNamed(types.NewTypeName(0, nil, "Outer", nil), outer, nil), 1), "json")
+	require.True(t, ok)
+	require.Equal(t, []any{map[string]any{}}, arr)
+
+	rev := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "B", types.NewPointer(b), true),
+		types.NewField(0, nil, "A", a, true),
+	}, []string{"", ""})
+	v, ok = zeroJSONExample(rev, "json")
+	require.True(t, ok)
+	require.Equal(t, map[string]any{}, v)
+
+	out := map[string]any{}
+	ok = zeroFillMissingStructFields(outer, "json", newExampleBudget(), out, map[string]bool{})
+	require.True(t, ok)
+	require.Equal(t, map[string]any{}, out)
+
+	// A composite-literal field whose JSON name is x is recorded at depth 0
+	// by notePresentJSONNames, so the nil *B at depth 1 does not delete it.
+	presentSt := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "Y", types.Typ[types.Int], false),
+		types.NewField(0, nil, "A", a, true),
+		types.NewField(0, nil, "B", types.NewPointer(b), true),
+	}, []string{`json:"x"`, "", ""})
+	out = map[string]any{"x": 5}
+	ok = zeroFillMissingStructFields(presentSt, "json", newExampleBudget(), out, map[string]bool{"Y": true})
+	require.True(t, ok)
+	require.Equal(t, map[string]any{"x": 5}, out)
 }
 
 func TestZeroFillMissingOmitemptyStructAndArray(t *testing.T) {

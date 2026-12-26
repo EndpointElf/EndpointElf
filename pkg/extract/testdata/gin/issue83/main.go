@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/xml"
 	"net/http"
 	"time"
 
@@ -279,6 +280,46 @@ type R4TaggedOuter struct {
 	Y           string `json:"y"`
 }
 
+type R5Inner struct {
+	X int `xml:"x,omitempty" json:"x"`
+}
+
+// R5XMLInner keeps x optional in the JSON-tagged schema (json:",omitempty")
+// so the flattened {} XML example is not dropped for a missing required x.
+type R5XMLInner struct {
+	X int `xml:"x,omitempty" json:"x,omitempty"`
+}
+
+type R5XMLNamed struct {
+	R5XMLInner `xml:"R5XMLInner"`
+}
+
+type R5JSONNamed struct {
+	R5Inner `json:"R5Inner"`
+}
+
+type R5Deep struct {
+	X int `json:"x"`
+}
+
+type R5ShadowA struct {
+	R5Deep
+}
+
+type R5ShadowB struct {
+	X int `json:"x"`
+}
+
+type R5ShadowOuter struct {
+	R5ShadowA
+	*R5ShadowB
+}
+
+type R5ShadowOuterRev struct {
+	*R5ShadowB
+	R5ShadowA
+}
+
 func main() {
 	r := gin.New()
 	r.GET("/albums", limited)
@@ -383,6 +424,11 @@ func main() {
 	r.GET("/r4-omit-arr-gap", r4OmitArrGap)
 	r.GET("/r4-tagged-embed", r4TaggedEmbed)
 	r.GET("/r4-tagged-embed-schema", r4TaggedEmbedSchema)
+	r.GET("/r5-xml-named", r5XMLNamed)
+	r.GET("/r5-json-named", r5JSONNamed)
+	r.GET("/r5-nil-ptr-shadow", r5NilPtrShadow)
+	r.GET("/r5-nil-ptr-shadow-map", r5NilPtrShadowMap)
+	r.GET("/r5-nil-ptr-shadow-rev", r5NilPtrShadowRev)
 	r.Run()
 }
 
@@ -823,4 +869,26 @@ func r4TaggedEmbed(c *gin.Context) {
 
 func r4TaggedEmbedSchema(c *gin.Context) {
 	c.JSON(http.StatusOK, [1]R4TaggedOuter{})
+}
+
+func r5XMLNamed(c *gin.Context) {
+	c.Header("Content-Type", "application/xml")
+	enc := xml.NewEncoder(c.Writer)
+	enc.Encode(R5XMLNamed{})
+}
+
+func r5JSONNamed(c *gin.Context) {
+	c.JSON(http.StatusOK, R5JSONNamed{})
+}
+
+func r5NilPtrShadow(c *gin.Context) {
+	c.JSON(http.StatusOK, [1]R5ShadowOuter{})
+}
+
+func r5NilPtrShadowMap(c *gin.Context) {
+	c.JSON(http.StatusOK, map[string]any{"o": R5ShadowOuter{}})
+}
+
+func r5NilPtrShadowRev(c *gin.Context) {
+	c.JSON(http.StatusOK, map[string]any{"o": R5ShadowOuterRev{}})
 }

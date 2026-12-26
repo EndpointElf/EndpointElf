@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"encoding/xml"
 	"net/http"
 	"time"
 )
@@ -285,6 +286,46 @@ type R4TaggedOuter struct {
 	Y           string `json:"y"`
 }
 
+type R5Inner struct {
+	X int `xml:"x,omitempty" json:"x"`
+}
+
+// R5XMLInner keeps x optional in the JSON-tagged schema (json:",omitempty")
+// so the flattened {} XML example is not dropped for a missing required x.
+type R5XMLInner struct {
+	X int `xml:"x,omitempty" json:"x,omitempty"`
+}
+
+type R5XMLNamed struct {
+	R5XMLInner `xml:"R5XMLInner"`
+}
+
+type R5JSONNamed struct {
+	R5Inner `json:"R5Inner"`
+}
+
+type R5Deep struct {
+	X int `json:"x"`
+}
+
+type R5ShadowA struct {
+	R5Deep
+}
+
+type R5ShadowB struct {
+	X int `json:"x"`
+}
+
+type R5ShadowOuter struct {
+	R5ShadowA
+	*R5ShadowB
+}
+
+type R5ShadowOuterRev struct {
+	*R5ShadowB
+	R5ShadowA
+}
+
 const big = uint64(1) << 63
 
 func main() {
@@ -396,6 +437,11 @@ func main() {
 	mux.HandleFunc("GET /r4-omit-arr-gap", r4OmitArrGap)
 	mux.HandleFunc("GET /r4-tagged-embed", r4TaggedEmbed)
 	mux.HandleFunc("GET /r4-tagged-embed-schema", r4TaggedEmbedSchema)
+	mux.HandleFunc("GET /r5-xml-named", r5XMLNamed)
+	mux.HandleFunc("GET /r5-json-named", r5JSONNamed)
+	mux.HandleFunc("GET /r5-nil-ptr-shadow", r5NilPtrShadow)
+	mux.HandleFunc("GET /r5-nil-ptr-shadow-map", r5NilPtrShadowMap)
+	mux.HandleFunc("GET /r5-nil-ptr-shadow-rev", r5NilPtrShadowRev)
 	http.ListenAndServe(":8080", mux)
 }
 
@@ -957,4 +1003,30 @@ func r4TaggedEmbed(w http.ResponseWriter, r *http.Request) {
 func r4TaggedEmbedSchema(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode([1]R4TaggedOuter{})
+}
+
+func r5XMLNamed(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/xml")
+	enc := xml.NewEncoder(w)
+	enc.Encode(R5XMLNamed{})
+}
+
+func r5JSONNamed(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(R5JSONNamed{})
+}
+
+func r5NilPtrShadow(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode([1]R5ShadowOuter{})
+}
+
+func r5NilPtrShadowMap(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"o": R5ShadowOuter{}})
+}
+
+func r5NilPtrShadowRev(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"o": R5ShadowOuterRev{}})
 }
