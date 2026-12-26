@@ -443,6 +443,69 @@ type R8Shadow struct {
 	X int `json:"x"`
 }
 
+type R9A struct {
+	X int `json:"x"`
+}
+
+type R9B struct {
+	X int `json:"x"`
+}
+
+type R9Outer struct {
+	R9A
+	R9B
+	X int `json:"x"`
+}
+
+type R9Conflict struct {
+	R9A
+	R9B
+}
+
+type R9DA struct {
+	R9A
+}
+
+type R9DB struct {
+	R9B
+}
+
+type R9Outer2 struct {
+	R9DA
+	R9DB
+	X int `json:"x"`
+}
+
+type R9IV struct {
+	X int `json:"x,omitempty"`
+	Y int `json:"y"`
+}
+
+type R9OV struct {
+	R9IV
+	X int `json:"x,omitempty"`
+}
+
+type R9IZ struct {
+	X int `json:"x,omitzero"`
+	Y int `json:"y"`
+}
+
+type R9OZ struct {
+	R9IZ
+	X int `json:"x,omitzero"`
+}
+
+type R9IX struct {
+	X *int `json:"x,omitempty"`
+	Y int  `json:"y"`
+}
+
+type R9OX struct {
+	R9IX
+	X *int `json:"x,omitempty"`
+}
+
 func main() {
 	r := gin.New()
 	r.GET("/albums", limited)
@@ -573,6 +636,15 @@ func main() {
 	r.GET("/r8-xml-embed-lit", r8XMLEmbedLit)
 	r.GET("/r8-xml-embed-json", r8XMLEmbedJSON)
 	r.GET("/r8-embed-shadow", r8EmbedShadow)
+	r.GET("/r9-outer-unresolved", r9OuterUnresolved)
+	r.GET("/r9-outer-unset", r9OuterUnset)
+	r.GET("/r9-outer2-unset", r9Outer2Unset)
+	r.GET("/r9-conflict", r9Conflict)
+	r.GET("/r9-omit-empty-after", r9OmitEmptyAfter)
+	r.GET("/r9-omit-empty-before", r9OmitEmptyBefore)
+	r.GET("/r9-omit-zero-after", r9OmitZeroAfter)
+	r.GET("/r9-omit-zero-before", r9OmitZeroBefore)
+	r.GET("/r9-omit-nil-ptr", r9OmitNilPtr)
 	r.Run()
 }
 
@@ -1129,4 +1201,43 @@ func r8XMLEmbedJSON(c *gin.Context) {
 
 func r8EmbedShadow(c *gin.Context) {
 	c.JSON(http.StatusOK, R8Shadow{R8Inner: R8Inner{X: 1}})
+}
+
+func r9OuterUnresolved(c *gin.Context) {
+	var a R9A
+	var b R9B
+	c.JSON(http.StatusOK, R9Outer{R9A: a, R9B: b, X: 3})
+}
+
+func r9OuterUnset(c *gin.Context) {
+	c.JSON(http.StatusOK, R9Outer{R9A: R9A{}, R9B: R9B{}})
+}
+
+func r9Outer2Unset(c *gin.Context) {
+	c.JSON(http.StatusOK, R9Outer2{R9DA: R9DA{}, R9DB: R9DB{}})
+}
+
+func r9Conflict(c *gin.Context) {
+	c.JSON(http.StatusOK, R9Conflict{R9A: R9A{}, R9B: R9B{}})
+}
+
+func r9OmitEmptyAfter(c *gin.Context) {
+	c.JSON(http.StatusOK, R9OV{R9IV: R9IV{X: 1, Y: 2}, X: 0})
+}
+
+func r9OmitEmptyBefore(c *gin.Context) {
+	c.JSON(http.StatusOK, R9OV{X: 0, R9IV: R9IV{X: 1, Y: 2}})
+}
+
+func r9OmitZeroAfter(c *gin.Context) {
+	c.JSON(http.StatusOK, R9OZ{R9IZ: R9IZ{X: 1, Y: 2}, X: 0})
+}
+
+func r9OmitZeroBefore(c *gin.Context) {
+	c.JSON(http.StatusOK, R9OZ{X: 0, R9IZ: R9IZ{X: 1, Y: 2}})
+}
+
+func r9OmitNilPtr(c *gin.Context) {
+	one := 1
+	c.JSON(http.StatusOK, R9OX{R9IX: R9IX{X: &one, Y: 2}, X: nil})
 }

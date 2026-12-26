@@ -1350,6 +1350,80 @@ func assertIssue83ReviewRound13(t *testing.T, spec *extract.Spec) {
 	assertOpenAPIValid(t, spec)
 }
 
+func TestExtract_GinIssue83ReviewRound14(t *testing.T) {
+	spec := mustExtract(t, "gin/issue83", extract.Options{Engine: "gin"})
+	assertIssue83ReviewRound14(t, spec)
+}
+
+func TestExtract_StdlibIssue83ReviewRound14(t *testing.T) {
+	spec := mustExtract(t, "stdlib/issue83", extract.Options{Engine: "stdlib"})
+	assertIssue83ReviewRound14(t, spec)
+}
+
+func assertIssue83ReviewRound14(t *testing.T, spec *extract.Spec) {
+	t.Helper()
+	got := indexRoutes(spec)
+
+	t.Run("outer-resolves-promoted-conflict", func(t *testing.T) {
+		// Outer{A: a, B: b, X: 3} — unresolved embeddings conflict at
+		// depth 1, but outer X at depth 0 wins. encoding/json is {"x":3}.
+		unresolved := responseByStatus(got["GET /r9-outer-unresolved"], http.StatusOK)
+		require.NotNil(t, unresolved)
+		require.NotNil(t, unresolved.Body)
+		require.Equal(t, map[string]any{"x": 3}, unresolved.Body.Example)
+
+		// Outer{A: A{}, B: B{}} — unset outer X zero-fills and dominates.
+		unset := responseByStatus(got["GET /r9-outer-unset"], http.StatusOK)
+		require.NotNil(t, unset)
+		require.NotNil(t, unset.Body)
+		require.Equal(t, map[string]any{"x": 0}, unset.Body.Example)
+
+		// Outer2{DA: DA{}, DB: DB{}} — depth-2 promoted collision, outer X
+		// still wins.
+		depth2 := responseByStatus(got["GET /r9-outer2-unset"], http.StatusOK)
+		require.NotNil(t, depth2)
+		require.NotNil(t, depth2.Body)
+		require.Equal(t, map[string]any{"x": 0}, depth2.Body.Example)
+
+		// Genuine same-depth conflict with no shallower field stays omitted.
+		conflict := responseByStatus(got["GET /r9-conflict"], http.StatusOK)
+		require.NotNil(t, conflict)
+		require.NotNil(t, conflict.Body)
+		requireAbsentExample(t, conflict.Body)
+	})
+
+	t.Run("omitted-winner-deletes-promoted", func(t *testing.T) {
+		wantY := map[string]any{"y": 2}
+
+		emptyAfter := responseByStatus(got["GET /r9-omit-empty-after"], http.StatusOK)
+		require.NotNil(t, emptyAfter)
+		require.NotNil(t, emptyAfter.Body)
+		require.Equal(t, wantY, emptyAfter.Body.Example)
+
+		emptyBefore := responseByStatus(got["GET /r9-omit-empty-before"], http.StatusOK)
+		require.NotNil(t, emptyBefore)
+		require.NotNil(t, emptyBefore.Body)
+		require.Equal(t, wantY, emptyBefore.Body.Example)
+
+		zeroAfter := responseByStatus(got["GET /r9-omit-zero-after"], http.StatusOK)
+		require.NotNil(t, zeroAfter)
+		require.NotNil(t, zeroAfter.Body)
+		require.Equal(t, wantY, zeroAfter.Body.Example)
+
+		zeroBefore := responseByStatus(got["GET /r9-omit-zero-before"], http.StatusOK)
+		require.NotNil(t, zeroBefore)
+		require.NotNil(t, zeroBefore.Body)
+		require.Equal(t, wantY, zeroBefore.Body.Example)
+
+		nilPtr := responseByStatus(got["GET /r9-omit-nil-ptr"], http.StatusOK)
+		require.NotNil(t, nilPtr)
+		require.NotNil(t, nilPtr.Body)
+		require.Equal(t, wantY, nilPtr.Body.Example)
+	})
+
+	assertOpenAPIValid(t, spec)
+}
+
 func requireZeroIntArrayExample(t *testing.T, body *extract.Body, n int) {
 	t.Helper()
 	require.NotNil(t, body)

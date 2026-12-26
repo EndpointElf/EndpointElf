@@ -449,6 +449,69 @@ type R8Shadow struct {
 	X int `json:"x"`
 }
 
+type R9A struct {
+	X int `json:"x"`
+}
+
+type R9B struct {
+	X int `json:"x"`
+}
+
+type R9Outer struct {
+	R9A
+	R9B
+	X int `json:"x"`
+}
+
+type R9Conflict struct {
+	R9A
+	R9B
+}
+
+type R9DA struct {
+	R9A
+}
+
+type R9DB struct {
+	R9B
+}
+
+type R9Outer2 struct {
+	R9DA
+	R9DB
+	X int `json:"x"`
+}
+
+type R9IV struct {
+	X int `json:"x,omitempty"`
+	Y int `json:"y"`
+}
+
+type R9OV struct {
+	R9IV
+	X int `json:"x,omitempty"`
+}
+
+type R9IZ struct {
+	X int `json:"x,omitzero"`
+	Y int `json:"y"`
+}
+
+type R9OZ struct {
+	R9IZ
+	X int `json:"x,omitzero"`
+}
+
+type R9IX struct {
+	X *int `json:"x,omitempty"`
+	Y int  `json:"y"`
+}
+
+type R9OX struct {
+	R9IX
+	X *int `json:"x,omitempty"`
+}
+
 const big = uint64(1) << 63
 
 func main() {
@@ -586,6 +649,15 @@ func main() {
 	mux.HandleFunc("GET /r8-xml-embed-lit", r8XMLEmbedLit)
 	mux.HandleFunc("GET /r8-xml-embed-json", r8XMLEmbedJSON)
 	mux.HandleFunc("GET /r8-embed-shadow", r8EmbedShadow)
+	mux.HandleFunc("GET /r9-outer-unresolved", r9OuterUnresolved)
+	mux.HandleFunc("GET /r9-outer-unset", r9OuterUnset)
+	mux.HandleFunc("GET /r9-outer2-unset", r9Outer2Unset)
+	mux.HandleFunc("GET /r9-conflict", r9Conflict)
+	mux.HandleFunc("GET /r9-omit-empty-after", r9OmitEmptyAfter)
+	mux.HandleFunc("GET /r9-omit-empty-before", r9OmitEmptyBefore)
+	mux.HandleFunc("GET /r9-omit-zero-after", r9OmitZeroAfter)
+	mux.HandleFunc("GET /r9-omit-zero-before", r9OmitZeroBefore)
+	mux.HandleFunc("GET /r9-omit-nil-ptr", r9OmitNilPtr)
 	http.ListenAndServe(":8080", mux)
 }
 
@@ -1283,4 +1355,52 @@ func r8XMLEmbedJSON(w http.ResponseWriter, r *http.Request) {
 func r8EmbedShadow(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(R8Shadow{R8Inner: R8Inner{X: 1}})
+}
+
+func r9OuterUnresolved(w http.ResponseWriter, r *http.Request) {
+	var a R9A
+	var b R9B
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(R9Outer{R9A: a, R9B: b, X: 3})
+}
+
+func r9OuterUnset(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(R9Outer{R9A: R9A{}, R9B: R9B{}})
+}
+
+func r9Outer2Unset(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(R9Outer2{R9DA: R9DA{}, R9DB: R9DB{}})
+}
+
+func r9Conflict(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(R9Conflict{R9A: R9A{}, R9B: R9B{}})
+}
+
+func r9OmitEmptyAfter(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(R9OV{R9IV: R9IV{X: 1, Y: 2}, X: 0})
+}
+
+func r9OmitEmptyBefore(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(R9OV{X: 0, R9IV: R9IV{X: 1, Y: 2}})
+}
+
+func r9OmitZeroAfter(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(R9OZ{R9IZ: R9IZ{X: 1, Y: 2}, X: 0})
+}
+
+func r9OmitZeroBefore(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(R9OZ{X: 0, R9IZ: R9IZ{X: 1, Y: 2}})
+}
+
+func r9OmitNilPtr(w http.ResponseWriter, r *http.Request) {
+	one := 1
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(R9OX{R9IX: R9IX{X: &one, Y: 2}, X: nil})
 }
