@@ -511,11 +511,13 @@ func assertIssue83ReviewRound4(t *testing.T, spec *extract.Spec) {
 			requireYAMLPathOmitsEmptyArrayExample(t, yaml, path)
 		}
 
+		// Sparse indexes beyond maxExampleNodes fail the shared budget, so
+		// the enclosing map is omitted rather than emitting {"ok": true}.
 		mixed := responseByStatus(got["GET /huge-in-map-mixed"], http.StatusOK)
 		require.NotNil(t, mixed)
 		require.NotNil(t, mixed.Body)
-		require.Equal(t, map[string]any{"ok": true}, mixed.Body.Example)
-		require.NotContains(t, openAPIPathYAML(yaml, "/huge-in-map-mixed"), "example: []")
+		requireAbsentExample(t, mixed.Body)
+		requireYAMLPathOmitsEmptyArrayExample(t, yaml, "/huge-in-map-mixed")
 
 		empty := responseByStatus(got["GET /empty-list"], http.StatusOK)
 		require.NotNil(t, empty)
@@ -932,6 +934,94 @@ func assertIssue83ReviewRound7(t *testing.T, spec *extract.Spec) {
 		require.NotNil(t, tagged.Body)
 		nested := map[string]any{"inner": map[string]any{"x": 0, "y": ""}, "z": false}
 		require.Equal(t, map[string]any{"o": []any{nested, nested}}, tagged.Body.Example)
+	})
+
+	assertOpenAPIValid(t, spec)
+}
+
+func TestExtract_GinIssue83ReviewRound8(t *testing.T) {
+	start := time.Now()
+	spec := mustExtract(t, "gin/issue83", extract.Options{Engine: "gin"})
+	require.Less(t, time.Since(start), 10*time.Second, "round 8 nil-pointer and diamond embeddings must stay bounded")
+	assertIssue83ReviewRound8(t, spec)
+}
+
+func TestExtract_StdlibIssue83ReviewRound8(t *testing.T) {
+	start := time.Now()
+	spec := mustExtract(t, "stdlib/issue83", extract.Options{Engine: "stdlib"})
+	require.Less(t, time.Since(start), 10*time.Second, "round 8 nil-pointer and diamond embeddings must stay bounded")
+	assertIssue83ReviewRound8(t, spec)
+}
+
+func assertIssue83ReviewRound8(t *testing.T, spec *extract.Spec) {
+	t.Helper()
+	got := indexRoutes(spec)
+	yaml := marshalSpecYAML(t, spec)
+
+	t.Run("nil-embed-ptr", func(t *testing.T) {
+		// Finding 1: a nil embedded pointer does not promote fields.
+		// type R3Node struct{ *R3Node } must not recurse; encoding/json
+		// of [1]R3Node{} is [{}].
+		node := responseByStatus(got["GET /r3-nil-embed-ptr"], http.StatusOK)
+		require.NotNil(t, node)
+		require.NotNil(t, node.Body)
+		require.Equal(t, []any{map[string]any{}}, node.Body.Example)
+
+		// Wrapped in map[string]any so finishBody does not drop the
+		// example: schema flattening still treats *R3InnerP fields as
+		// required, while encoding/json omits them when the pointer is nil.
+		fields := responseByStatus(got["GET /r3-nil-embed-ptr-fields"], http.StatusOK)
+		require.NotNil(t, fields)
+		require.NotNil(t, fields.Body)
+		require.Equal(t, map[string]any{"o": []any{map[string]any{"z": false}}}, fields.Body.Example)
+	})
+
+	t.Run("diamond-embed", func(t *testing.T) {
+		// Finding 2: diamond embeddings visit O(2^levels) structs without
+		// charging JSON field nodes. E16 must finish quickly and omit
+		// rather than stack-overflow or emit a partial object.
+		diamond := responseByStatus(got["GET /r3-diamond"], http.StatusOK)
+		require.NotNil(t, diamond)
+		requireAbsentExample(t, diamond.Body)
+		requireYAMLPathOmitsEmptyArrayExample(t, yaml, "/r3-diamond")
+	})
+
+	t.Run("oversized-array", func(t *testing.T) {
+		// Finding 3: an oversized fixed array in a map or struct literal
+		// fails the example budget so siblings are not emitted alone.
+		inMap := responseByStatus(got["GET /r3-huge-arr-map"], http.StatusOK)
+		require.NotNil(t, inMap)
+		requireAbsentExample(t, inMap.Body)
+		requireYAMLPathOmitsEmptyArrayExample(t, yaml, "/r3-huge-arr-map")
+
+		inStruct := responseByStatus(got["GET /r3-huge-arr-struct"], http.StatusOK)
+		require.NotNil(t, inStruct)
+		requireAbsentExample(t, inStruct.Body)
+	})
+
+	t.Run("embed-dominance", func(t *testing.T) {
+		// Finding 4: absent-field filling flattens untagged embeddings
+		// with encoding/json dominance (outer X wins).
+		dom := responseByStatus(got["GET /r3-dominance"], http.StatusOK)
+		require.NotNil(t, dom)
+		require.NotNil(t, dom.Body)
+		require.Equal(t, map[string]any{"o": map[string]any{"x": "set"}}, dom.Body.Example)
+	})
+
+	t.Run("embed-gap", func(t *testing.T) {
+		// Finding 4: an explicit {} element fills promoted fields the
+		// same way as a zero-value gap. Tagged embeddings stay nested.
+		gap := responseByStatus(got["GET /r3-embed-gap"], http.StatusOK)
+		require.NotNil(t, gap)
+		require.NotNil(t, gap.Body)
+		elem := map[string]any{"x": 0, "y": "", "z": false}
+		require.Equal(t, []any{elem, elem}, gap.Body.Example)
+
+		tagged := responseByStatus(got["GET /r3-embed-gap-tagged"], http.StatusOK)
+		require.NotNil(t, tagged)
+		require.NotNil(t, tagged.Body)
+		nested := map[string]any{"inner": map[string]any{"x": 0, "y": ""}, "z": false}
+		require.Equal(t, []any{nested, nested}, tagged.Body.Example)
 	})
 
 	assertOpenAPIValid(t, spec)

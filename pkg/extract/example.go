@@ -100,10 +100,12 @@ func (p *Program) exampleFromExprTagN(pkg *packages.Package, expr ast.Expr, tag 
 // exampleBudget is the shared JSON example node budget for one top-level
 // example. exhausted is set only when a charge fails, not when left reaches 0
 // after the last successful node. A nil budget is treated as exhausted so
-// callers cannot bypass the cap.
+// callers cannot bypass the cap. embeds counts untagged embedded-struct
+// walks, which can explode on diamond embeddings without charging JSON nodes.
 type exampleBudget struct {
 	left      int
 	exhausted bool
+	embeds    int
 }
 
 func newExampleBudget() *exampleBudget {
@@ -407,12 +409,18 @@ func (p *Program) exampleFromListLitN(pkg *packages.Package, lit *ast.CompositeL
 // 1024-node budget rather than resetting per literal.
 const maxExampleNodes = 1024
 
+// maxEmbedDepth bounds untagged embedded-struct recursion. Diamond embeddings
+// grow visits as O(2^levels) without creating JSON field nodes, so the example
+// node budget does not stop them; maxExampleNodes also caps embed walks.
+const maxEmbedDepth = 32
+
 // exampleFromKeyedListLitN preserves explicit indexes and implicit zeros, matching
 // Go composite-literal index rules. If a key is not a constant int, a slot cannot
-// be represented without emitting invalid JSON null, or the length exceeds
-// maxExampleNodes, the example is omitted (untyped nil, not a typed-nil slice
-// that would serialize as example: []). Explicit and zero-filled elements share
-// the budget; the array/slice container itself costs one node.
+// be represented without emitting invalid JSON null, the example is omitted as an
+// ordinary unknown value. If the length exceeds maxExampleNodes, b.fail() omits
+// the enclosing example so map/struct callers do not emit a partial object.
+// Explicit and zero-filled elements share the budget; the array/slice container
+// itself costs one node.
 func (p *Program) exampleFromKeyedListLitN(pkg *packages.Package, lit *ast.CompositeLit, tag string, elem types.Type, b *exampleBudget) any {
 	next := 0
 	maxIdx := -1
@@ -439,11 +447,16 @@ func (p *Program) exampleFromKeyedListLitN(pkg *packages.Package, lit *ast.Compo
 		next = idx + 1
 	}
 	if maxIdx >= maxExampleNodes {
+		b.fail()
 		return nil
 	}
 	length := maxIdx + 1
 	if n, ok := p.arrayLitLen(pkg, lit); ok {
-		if maxIdx >= n || n > maxExampleNodes {
+		if maxIdx >= n {
+			return nil
+		}
+		if n > maxExampleNodes {
+			b.fail()
 			return nil
 		}
 		length = n
@@ -662,15 +675,23 @@ func zeroStructExampleN(st *types.Struct, tag string, b *exampleBudget) (any, bo
 		return out, true
 	}
 	seen := map[string]int{}
-	if !zeroStructFieldsN(st, tag, b, out, seen, 0) {
+	if !zeroStructFieldsN(st, tag, b, out, seen, nil, 0, false) {
 		return nil, false
 	}
 	return out, true
 }
 
-func zeroStructFieldsN(st *types.Struct, tag string, b *exampleBudget, out map[string]any, seen map[string]int, depth int) bool {
+// zeroStructFieldsN writes JSON zeros for st into out, flattening untagged
+// embeddings with encoding/json dominance. present names Go fields already
+// set in a composite literal. literalFill skips every omitempty field so an
+// explicit {} stays empty; the zero-value path still emits omitempty structs
+// and non-zero-length arrays.
+func zeroStructFieldsN(st *types.Struct, tag string, b *exampleBudget, out map[string]any, seen map[string]int, present map[string]bool, depth int, literalFill bool) bool {
 	if st == nil {
 		return true
+	}
+	if !takeEmbedVisit(b, depth) {
+		return false
 	}
 	if tag == "" {
 		tag = "json"
@@ -683,19 +704,32 @@ func zeroStructFieldsN(st *types.Struct, tag string, b *exampleBudget, out map[s
 		if !f.Exported() && !f.Embedded() {
 			continue
 		}
+		if present[f.Name()] {
+			// Explicit Go field, including when the JSON name differs, and
+			// an explicitly set embedded struct (promoted fields already
+			// represented by that value). Skip filling.
+			continue
+		}
 		name, opts := parseFieldTag(st.Tag(i), f.Name(), tag)
 		if name == "-" || opts.omitzero {
 			continue
 		}
 		required := !opts.omitempty && !opts.omitzero && f.Exported()
-		if opts.omitempty && jsonOmitemptyOmitsZero(f.Type()) {
-			continue
+		if opts.omitempty {
+			if literalFill || jsonOmitemptyOmitsZero(f.Type()) {
+				continue
+			}
 		}
 		// Untagged embedded structs flatten like encoding/json and schema.go
 		// (field.Embedded() && jsonName == field.Name() && isStructLike).
 		// json:"name" embeddings stay nested. Same-depth name conflicts omit
 		// the example rather than publishing the wrong shape.
 		if f.Embedded() && name == f.Name() && isStructLike(f.Type()) {
+			// Nil embedded pointers do not promote fields. Check before
+			// structOf, which dereferences and would flatten the child.
+			if isEmbeddedStructPointer(f.Type()) {
+				continue
+			}
 			inner := structOf(f.Type())
 			if inner == nil {
 				if required || b.failed() {
@@ -703,7 +737,7 @@ func zeroStructFieldsN(st *types.Struct, tag string, b *exampleBudget, out map[s
 				}
 				continue
 			}
-			if !zeroStructFieldsN(inner, tag, b, out, seen, depth+1) {
+			if !zeroStructFieldsN(inner, tag, b, out, seen, nil, depth+1, literalFill) {
 				return false
 			}
 			continue
@@ -718,18 +752,43 @@ func zeroStructFieldsN(st *types.Struct, tag string, b *exampleBudget, out map[s
 			}
 			continue
 		}
-		if prev, exists := seen[name]; exists {
-			if prev < depth {
-				continue
-			}
-			if prev == depth {
-				return false
-			}
+		write, ok := embedJSONName(seen, name, depth)
+		if !ok {
+			return false
 		}
-		seen[name] = depth
-		out[name] = z
+		if write {
+			out[name] = z
+		}
 	}
 	return true
+}
+
+func takeEmbedVisit(b *exampleBudget, depth int) bool {
+	if b == nil {
+		return false
+	}
+	if b.exhausted || depth > maxEmbedDepth || b.embeds >= maxExampleNodes {
+		b.fail()
+		return false
+	}
+	b.embeds++
+	return true
+}
+
+// embedJSONName records name at depth for encoding/json embedding dominance.
+// ok is false when two fields at the same depth share the name. write is
+// false when a shallower field already owns the name.
+func embedJSONName(seen map[string]int, name string, depth int) (write bool, ok bool) {
+	if prev, exists := seen[name]; exists {
+		if prev < depth {
+			return false, true
+		}
+		if prev == depth {
+			return false, false
+		}
+	}
+	seen[name] = depth
+	return true, true
 }
 
 func structOf(t types.Type) *types.Struct {
@@ -742,6 +801,24 @@ func structOf(t types.Type) *types.Struct {
 	}
 	st, _ := types.Unalias(t).(*types.Struct)
 	return st
+}
+
+// isEmbeddedStructPointer reports whether t is a pointer to a struct (possibly
+// named). A zero value of that field is a nil pointer, so encoding/json does
+// not promote the child's fields.
+func isEmbeddedStructPointer(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	t = types.Unalias(t)
+	if named, ok := t.(*types.Named); ok {
+		t = named.Underlying()
+	}
+	ptr, ok := types.Unalias(t).(*types.Pointer)
+	if !ok {
+		return false
+	}
+	return isStructLike(ptr.Elem())
 }
 
 // jsonOmitemptyOmitsZero reports whether encoding/json omitempty drops a zero
@@ -837,27 +914,46 @@ func (p *Program) exampleFromStructLitN(pkg *packages.Package, lit *ast.Composit
 }
 
 // zeroFillMissingStructFields adds JSON zeros for required fields that were
-// not present in the struct literal. omitempty/omitzero fields stay omitted,
-// matching encoding/json. A failed charge or unrepresentable required field
-// omits the enclosing example.
+// not present in the struct literal. Untagged embeddings flatten with the
+// same dominance rules as zeroStructFieldsN; tagged embeddings stay nested.
+// omitempty/omitzero fields stay omitted, matching encoding/json. A failed
+// charge, traversal limit, or unrepresentable required field omits the
+// enclosing example.
 func zeroFillMissingStructFields(st *types.Struct, tag string, b *exampleBudget, out map[string]any, present map[string]bool) bool {
 	if st == nil {
 		return true
 	}
+	seen := map[string]int{}
+	if !notePresentJSONNames(st, tag, present, seen) {
+		return false
+	}
+	return zeroStructFieldsN(st, tag, b, out, seen, present, 0, true)
+}
+
+// notePresentJSONNames records JSON names of fields set in the struct
+// literal at depth 0 so later flattening cannot overwrite them. An
+// explicitly set embedded struct records its type name, not promoted
+// fields; those come from the nested value already in out.
+func notePresentJSONNames(st *types.Struct, tag string, present map[string]bool, seen map[string]int) bool {
+	if st == nil || len(present) == 0 {
+		return true
+	}
+	if tag == "" {
+		tag = "json"
+	}
 	for i := 0; i < st.NumFields(); i++ {
 		f := st.Field(i)
-		if !f.Exported() || f.Name() == "XMLName" || present[f.Name()] {
+		if !present[f.Name()] {
 			continue
 		}
-		name, opts := parseFieldTag(st.Tag(i), f.Name(), tag)
-		if name == "-" || opts.omitempty || opts.omitzero {
+		name, _ := parseFieldTag(st.Tag(i), f.Name(), tag)
+		if name == "-" {
 			continue
 		}
-		z, ok := zeroJSONExampleN(f.Type(), tag, b)
-		if !ok {
+		if prev, exists := seen[name]; exists && prev == 0 {
 			return false
 		}
-		out[name] = z
+		seen[name] = 0
 	}
 	return true
 }
