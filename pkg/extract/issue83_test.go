@@ -1246,7 +1246,8 @@ func assertIssue83ReviewRound12(t *testing.T, spec *extract.Spec) {
 		require.Equal(t, "application/xml", xmlBody.Body.ContentType)
 		require.Equal(t, map[string]any{"Renamed": 0, "Skip": 0, "Plain": 0}, xmlBody.Body.Example)
 
-		// Composite-literal path: S{} inside map[string]any.
+		// Composite-literal path: S{} inside named wrapper R7XMLWrap
+		// (encoding/xml cannot marshal map[string]any).
 		lit := responseByStatus(got["GET /r7-xml-json-tag-lit"], http.StatusOK)
 		require.NotNil(t, lit)
 		require.NotNil(t, lit.Body)
@@ -1278,6 +1279,72 @@ func assertIssue83ReviewRound12(t *testing.T, spec *extract.Spec) {
 		require.NotNil(t, jsonDom)
 		require.NotNil(t, jsonDom.Body)
 		requireAbsentExample(t, jsonDom.Body)
+	})
+
+	assertOpenAPIValid(t, spec)
+}
+
+func TestExtract_GinIssue83ReviewRound13(t *testing.T) {
+	spec := mustExtract(t, "gin/issue83", extract.Options{Engine: "gin"})
+	assertIssue83ReviewRound13(t, spec)
+}
+
+func TestExtract_StdlibIssue83ReviewRound13(t *testing.T) {
+	spec := mustExtract(t, "stdlib/issue83", extract.Options{Engine: "stdlib"})
+	assertIssue83ReviewRound13(t, spec)
+}
+
+func assertIssue83ReviewRound13(t *testing.T, spec *extract.Spec) {
+	t.Helper()
+	got := indexRoutes(spec)
+
+	t.Run("present-embed-flatten", func(t *testing.T) {
+		// Outer{Inner: Inner{X: 1}} flattens: encoding/json is {"x":1,"y":0}.
+		lit := responseByStatus(got["GET /r8-embed-lit"], http.StatusOK)
+		require.NotNil(t, lit)
+		require.NotNil(t, lit.Body)
+		require.Equal(t, map[string]any{"x": 1, "y": 0}, lit.Body.Example)
+
+		ptr := responseByStatus(got["GET /r8-embed-ptr-lit"], http.StatusOK)
+		require.NotNil(t, ptr)
+		require.NotNil(t, ptr.Body)
+		require.Equal(t, map[string]any{"x": 1, "y": 0}, ptr.Body.Example)
+
+		// POuter{Inner: nil} is {}. Wrapped in map[string]any so finishBody
+		// keeps the empty object against required x/y.
+		nilPtr := responseByStatus(got["GET /r8-embed-ptr-nil"], http.StatusOK)
+		require.NotNil(t, nilPtr)
+		require.NotNil(t, nilPtr.Body)
+		require.Equal(t, map[string]any{"o": map[string]any{}}, nilPtr.Body.Example)
+
+		// json:"Inner" is an explicit name and stays nested.
+		tagged := responseByStatus(got["GET /r8-embed-tagged"], http.StatusOK)
+		require.NotNil(t, tagged)
+		require.NotNil(t, tagged.Body)
+		require.Equal(t, map[string]any{"Inner": map[string]any{"x": 1, "y": 0}}, tagged.Body.Example)
+	})
+
+	t.Run("xml-present-embed-flatten", func(t *testing.T) {
+		// xml:"R8XMLInner" equals the field name, so encoding/xml inlines.
+		xmlLit := responseByStatus(got["GET /r8-xml-embed-lit"], http.StatusOK)
+		require.NotNil(t, xmlLit)
+		require.NotNil(t, xmlLit.Body)
+		require.Equal(t, "application/xml", xmlLit.Body.ContentType)
+		require.Equal(t, map[string]any{"x": 1, "y": 0}, xmlLit.Body.Example)
+
+		// JSON control: no json tag on the embed, so JSON also flattens.
+		jsonLit := responseByStatus(got["GET /r8-xml-embed-json"], http.StatusOK)
+		require.NotNil(t, jsonLit)
+		require.NotNil(t, jsonLit.Body)
+		require.Equal(t, map[string]any{"x": 1, "y": 0}, jsonLit.Body.Example)
+	})
+
+	t.Run("present-embed-outer-dominance", func(t *testing.T) {
+		// Shadow{Inner: Inner{X: 1}} — outer X at depth 0 dominates Inner.X.
+		shadow := responseByStatus(got["GET /r8-embed-shadow"], http.StatusOK)
+		require.NotNil(t, shadow)
+		require.NotNil(t, shadow.Body)
+		require.Equal(t, map[string]any{"x": 0, "y": 0}, shadow.Body.Example)
 	})
 
 	assertOpenAPIValid(t, spec)

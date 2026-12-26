@@ -869,6 +869,210 @@ func TestNonJSONEmbedFlattens(t *testing.T) {
 	require.False(t, jsonEmbedFlattens(`json:"renamed"`, "json"))
 }
 
+func TestExampleFromStructLitFlattensPresentEmbed(t *testing.T) {
+	t.Parallel()
+	type Inner struct {
+		X int `json:"x"`
+		Y int `json:"y"`
+	}
+	type Outer struct {
+		Inner
+	}
+	type POuter struct {
+		*Inner
+	}
+	type Tagged struct {
+		Inner `json:"Inner"`
+	}
+	type XMLOuter struct {
+		Inner `xml:"Inner"`
+	}
+	type Shadow struct {
+		Inner
+		X int `json:"x"`
+	}
+	type A struct {
+		X int `json:"x"`
+	}
+	type B struct {
+		X int `json:"x"`
+	}
+	type Conflict struct {
+		A
+		B
+	}
+
+	enc, err := json.Marshal(Outer{Inner: Inner{X: 1}})
+	require.NoError(t, err)
+	require.JSONEq(t, `{"x":1,"y":0}`, string(enc))
+	enc, err = json.Marshal(POuter{Inner: &Inner{X: 1}})
+	require.NoError(t, err)
+	require.JSONEq(t, `{"x":1,"y":0}`, string(enc))
+	enc, err = json.Marshal(POuter{Inner: nil})
+	require.NoError(t, err)
+	require.JSONEq(t, `{}`, string(enc))
+	enc, err = json.Marshal(Tagged{Inner: Inner{X: 1}})
+	require.NoError(t, err)
+	require.JSONEq(t, `{"Inner":{"x":1,"y":0}}`, string(enc))
+	enc, err = json.Marshal(Shadow{Inner: Inner{X: 1}})
+	require.NoError(t, err)
+	require.JSONEq(t, `{"y":0,"x":0}`, string(enc))
+	enc, err = json.Marshal(Conflict{A: A{X: 1}, B: B{X: 2}})
+	require.NoError(t, err)
+	require.JSONEq(t, `{}`, string(enc))
+	xmlEnc, err := xml.Marshal(XMLOuter{Inner: Inner{X: 1}})
+	require.NoError(t, err)
+	require.Equal(t, "<XMLOuter><X>1</X><Y>0</Y></XMLOuter>", string(xmlEnc))
+
+	inner := types.NewNamed(types.NewTypeName(0, nil, "Inner", nil), types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "X", types.Typ[types.Int], false),
+		types.NewField(0, nil, "Y", types.Typ[types.Int], false),
+	}, []string{`json:"x"`, `json:"y"`}), nil)
+	innerLit := &ast.CompositeLit{
+		Elts: []ast.Expr{
+			&ast.KeyValueExpr{
+				Key:   ast.NewIdent("X"),
+				Value: &ast.BasicLit{Kind: token.INT, Value: "1"},
+			},
+		},
+	}
+	p := &Program{}
+
+	outer := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "Inner", inner, true),
+	}, []string{""})
+	outerLit := &ast.CompositeLit{
+		Elts: []ast.Expr{
+			&ast.KeyValueExpr{Key: ast.NewIdent("Inner"), Value: innerLit},
+		},
+	}
+	v := p.exampleFromStructLitN(nil, outerLit, outer, "json", newExampleBudget())
+	require.Equal(t, map[string]any{"x": 1, "y": 0}, v)
+
+	ptrOuter := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "Inner", types.NewPointer(inner), true),
+	}, []string{""})
+	ptrLit := &ast.CompositeLit{
+		Elts: []ast.Expr{
+			&ast.KeyValueExpr{
+				Key:   ast.NewIdent("Inner"),
+				Value: &ast.UnaryExpr{Op: token.AND, X: innerLit},
+			},
+		},
+	}
+	v = p.exampleFromStructLitN(nil, ptrLit, ptrOuter, "json", newExampleBudget())
+	require.Equal(t, map[string]any{"x": 1, "y": 0}, v)
+
+	nilLit := &ast.CompositeLit{
+		Elts: []ast.Expr{
+			&ast.KeyValueExpr{Key: ast.NewIdent("Inner"), Value: ast.NewIdent("nil")},
+		},
+	}
+	v = p.exampleFromStructLitN(nil, nilLit, ptrOuter, "json", newExampleBudget())
+	require.Equal(t, map[string]any{}, v)
+
+	tagged := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "Inner", inner, true),
+	}, []string{`json:"Inner"`})
+	v = p.exampleFromStructLitN(nil, outerLit, tagged, "json", newExampleBudget())
+	nested, ok := v.(map[string]any)
+	require.True(t, ok)
+	require.Contains(t, nested, "Inner")
+	require.NotContains(t, nested, "x")
+
+	xmlOuter := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "Inner", inner, true),
+	}, []string{`xml:"Inner"`})
+	v = p.exampleFromStructLitN(nil, outerLit, xmlOuter, "xml", newExampleBudget())
+	require.Equal(t, map[string]any{"X": 1, "Y": 0}, v)
+	v = p.exampleFromStructLitN(nil, outerLit, xmlOuter, "json", newExampleBudget())
+	require.Equal(t, map[string]any{"x": 1, "y": 0}, v)
+	v = p.exampleFromStructLitN(nil, outerLit, xmlOuter, "form", newExampleBudget())
+	require.Equal(t, map[string]any{"X": 1, "Y": 0}, v)
+
+	shadow := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "Inner", inner, true),
+		types.NewField(0, nil, "X", types.Typ[types.Int], false),
+	}, []string{"", `json:"x"`})
+	v = p.exampleFromStructLitN(nil, outerLit, shadow, "json", newExampleBudget())
+	require.Equal(t, map[string]any{"x": 0, "y": 0}, v)
+
+	a := types.NewNamed(types.NewTypeName(0, nil, "A", nil), types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "X", types.Typ[types.Int], false),
+	}, []string{`json:"x"`}), nil)
+	b := types.NewNamed(types.NewTypeName(0, nil, "B", nil), types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "X", types.Typ[types.Int], false),
+	}, []string{`json:"x"`}), nil)
+	conflict := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "A", a, true),
+		types.NewField(0, nil, "B", b, true),
+	}, []string{"", ""})
+	conflictLit := &ast.CompositeLit{
+		Elts: []ast.Expr{
+			&ast.KeyValueExpr{
+				Key: ast.NewIdent("A"),
+				Value: &ast.CompositeLit{
+					Elts: []ast.Expr{
+						&ast.KeyValueExpr{
+							Key:   ast.NewIdent("X"),
+							Value: &ast.BasicLit{Kind: token.INT, Value: "1"},
+						},
+					},
+				},
+			},
+			&ast.KeyValueExpr{
+				Key: ast.NewIdent("B"),
+				Value: &ast.CompositeLit{
+					Elts: []ast.Expr{
+						&ast.KeyValueExpr{
+							Key:   ast.NewIdent("X"),
+							Value: &ast.BasicLit{Kind: token.INT, Value: "2"},
+						},
+					},
+				},
+			},
+		},
+	}
+	v = p.exampleFromStructLitN(nil, conflictLit, conflict, "json", newExampleBudget())
+	require.Nil(t, v)
+
+	// notePresentJSONNames: a flattened present embedding records promoted
+	// names at depth 1, not the type name at depth 0.
+	out := map[string]any{"x": 1, "y": 0}
+	ok = zeroFillMissingStructFields(shadow, "json", newExampleBudget(), out, map[string]bool{"Inner": true})
+	require.True(t, ok)
+	require.Equal(t, map[string]any{"x": 0, "y": 0}, out)
+	require.NotContains(t, out, "Inner")
+
+	namedPtr := types.NewStruct([]*types.Var{
+		types.NewField(0, nil, "Child", types.NewPointer(inner), false),
+	}, []string{`json:"child"`})
+	namedPtrLit := &ast.CompositeLit{
+		Elts: []ast.Expr{
+			&ast.KeyValueExpr{
+				Key:   ast.NewIdent("Child"),
+				Value: &ast.UnaryExpr{Op: token.AND, X: innerLit},
+			},
+		},
+	}
+	v = p.exampleFromStructLitN(nil, namedPtrLit, namedPtr, "json", newExampleBudget())
+	named, ok := v.(map[string]any)
+	require.True(t, ok)
+	require.Contains(t, named, "child")
+	require.NotContains(t, named, "x")
+
+	namedNil := &ast.CompositeLit{
+		Elts: []ast.Expr{
+			&ast.KeyValueExpr{Key: ast.NewIdent("Child"), Value: ast.NewIdent("nil")},
+		},
+	}
+	v = p.exampleFromStructLitN(nil, namedNil, namedPtr, "json", newExampleBudget())
+	if m, isMap := v.(map[string]any); isMap {
+		require.NotContains(t, m, "x")
+		require.NotContains(t, m, "y")
+	}
+}
+
 func TestZeroStructExampleNilEmbedPtrShadowsDeeper(t *testing.T) {
 	t.Parallel()
 	type Deep struct {

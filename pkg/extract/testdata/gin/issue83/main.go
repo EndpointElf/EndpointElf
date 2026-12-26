@@ -384,6 +384,12 @@ type R7JSONTagOnly struct {
 	Plain   int
 }
 
+// R7XMLWrap is a named struct so encoding/xml can marshal a wrapper around
+// R7JSONTagOnly. encoding/xml cannot marshal map[string]any.
+type R7XMLWrap struct {
+	S R7JSONTagOnly `xml:"s" json:"s"`
+}
+
 type R7Shallow struct {
 	X int `json:"x,omitempty"`
 }
@@ -401,6 +407,40 @@ type R7Mid struct {
 type R7XMLDomOuter struct {
 	*R7Shallow
 	R7Mid
+}
+
+// R8Inner is a flattening embedded struct used in composite literals.
+type R8Inner struct {
+	X int `json:"x"`
+	Y int `json:"y"`
+}
+
+type R8Outer struct {
+	R8Inner
+}
+
+type R8POuter struct {
+	*R8Inner
+}
+
+type R8Tagged struct {
+	R8Inner `json:"Inner"`
+}
+
+// R8XMLInner uses xml names that match json names so the flattened XML
+// example is not dropped by finishBody against the JSON-tagged schema.
+type R8XMLInner struct {
+	X int `json:"x" xml:"x"`
+	Y int `json:"y" xml:"y"`
+}
+
+type R8XMLOuter struct {
+	R8XMLInner `xml:"R8XMLInner"`
+}
+
+type R8Shadow struct {
+	R8Inner
+	X int `json:"x"`
 }
 
 func main() {
@@ -526,6 +566,13 @@ func main() {
 	r.GET("/r7-xml-json-tag-lit", r7XMLJSONTagLit)
 	r.GET("/r7-xml-json-omit-dom", r7XMLJSONOmitDom)
 	r.GET("/r7-json-omit-dom", r7JSONOmitDom)
+	r.GET("/r8-embed-lit", r8EmbedLit)
+	r.GET("/r8-embed-ptr-lit", r8EmbedPtrLit)
+	r.GET("/r8-embed-ptr-nil", r8EmbedPtrNil)
+	r.GET("/r8-embed-tagged", r8EmbedTagged)
+	r.GET("/r8-xml-embed-lit", r8XMLEmbedLit)
+	r.GET("/r8-xml-embed-json", r8XMLEmbedJSON)
+	r.GET("/r8-embed-shadow", r8EmbedShadow)
 	r.Run()
 }
 
@@ -1041,7 +1088,7 @@ func r7JSONTagFallback(c *gin.Context) {
 func r7XMLJSONTagLit(c *gin.Context) {
 	c.Header("Content-Type", "application/xml")
 	enc := xml.NewEncoder(c.Writer)
-	enc.Encode(map[string]any{"s": R7JSONTagOnly{}})
+	enc.Encode(R7XMLWrap{S: R7JSONTagOnly{}})
 }
 
 func r7XMLJSONOmitDom(c *gin.Context) {
@@ -1052,4 +1099,34 @@ func r7XMLJSONOmitDom(c *gin.Context) {
 
 func r7JSONOmitDom(c *gin.Context) {
 	c.JSON(http.StatusOK, R7XMLDomOuter{})
+}
+
+func r8EmbedLit(c *gin.Context) {
+	c.JSON(http.StatusOK, R8Outer{R8Inner: R8Inner{X: 1}})
+}
+
+func r8EmbedPtrLit(c *gin.Context) {
+	c.JSON(http.StatusOK, R8POuter{R8Inner: &R8Inner{X: 1}})
+}
+
+func r8EmbedPtrNil(c *gin.Context) {
+	c.JSON(http.StatusOK, map[string]any{"o": R8POuter{R8Inner: nil}})
+}
+
+func r8EmbedTagged(c *gin.Context) {
+	c.JSON(http.StatusOK, R8Tagged{R8Inner: R8Inner{X: 1}})
+}
+
+func r8XMLEmbedLit(c *gin.Context) {
+	c.Header("Content-Type", "application/xml")
+	enc := xml.NewEncoder(c.Writer)
+	enc.Encode(R8XMLOuter{R8XMLInner: R8XMLInner{X: 1}})
+}
+
+func r8XMLEmbedJSON(c *gin.Context) {
+	c.JSON(http.StatusOK, R8XMLOuter{R8XMLInner: R8XMLInner{X: 1}})
+}
+
+func r8EmbedShadow(c *gin.Context) {
+	c.JSON(http.StatusOK, R8Shadow{R8Inner: R8Inner{X: 1}})
 }
