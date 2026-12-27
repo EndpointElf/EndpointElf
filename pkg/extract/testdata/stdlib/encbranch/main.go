@@ -18,6 +18,7 @@ func main() {
 	http.HandleFunc("/ping", ping)
 	http.HandleFunc("/ping-buf-ret", pingBufRet)
 	http.HandleFunc("/ping-both-buf", pingBothBuf)
+	http.HandleFunc("/ping-mixed-write", pingMixedWrite)
 	http.ListenAndServe(":8080", nil)
 }
 
@@ -52,4 +53,16 @@ func pingBothBuf(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	_ = enc.Encode(pong{OK: true})
 	_, _ = w.Write(b.Bytes())
+}
+
+func pingMixedWrite(w http.ResponseWriter, r *http.Request) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(w)
+	if r.URL.Query().Get("buffer") != "" {
+		enc = json.NewEncoder(&buf)
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = enc.Encode(pong{OK: true})
+	w.WriteHeader(http.StatusCreated)
+	_, _ = w.Write(buf.Bytes())
 }

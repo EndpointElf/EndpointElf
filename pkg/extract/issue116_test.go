@@ -381,6 +381,21 @@ func TestExtract_RootHandlerConstructorLocalInit(t *testing.T) {
 	require.Contains(t, got, "GET /actual")
 	require.True(t, hasStatus(got["GET /actual"], http.StatusOK))
 	require.NotContains(t, got, "GET /unused")
+
+	require.Contains(t, got, "GET /select")
+	require.True(t, hasStatus(got["GET /select"], http.StatusOK))
+
+	require.Contains(t, got, "GET /loop-a")
+	require.Contains(t, got, "GET /loop-other")
+	require.NotContains(t, got, "GET /loop-x")
+
+	require.Contains(t, got, "GET /loop-cont-x")
+	require.Contains(t, got, "GET /loop-cont-a")
+
+	require.Contains(t, got, "GET /alias-b")
+	require.NotContains(t, got, "GET /alias-a")
+	require.Contains(t, got, "GET /alias-keep-a")
+	require.NotContains(t, got, "GET /alias-keep-b")
 }
 
 func TestExtract_ServeTLSSelectsHandlerArg(t *testing.T) {
@@ -402,6 +417,15 @@ func TestExtract_EncoderBranchKeepsWriterDest(t *testing.T) {
 	require.NotContains(t, spec.Schemas, "secret")
 	require.Contains(t, got, "GET /ping-both-buf")
 	assertPongBody(t, spec, got["GET /ping-both-buf"])
+	require.Contains(t, got, "GET /ping-mixed-write")
+	mixed := got["GET /ping-mixed-write"]
+	assertPongBody(t, spec, mixed)
+	require.True(t, hasStatus(mixed, http.StatusCreated))
+	created := responseByStatus(mixed, http.StatusCreated)
+	require.NotNil(t, created)
+	require.NotNil(t, created.Body)
+	require.NotNil(t, created.Body.Schema)
+	require.Equal(t, "pong", created.Body.Schema.Ref)
 }
 
 func TestExtract_BufferResetNoElseKeepsUncommittedPayload(t *testing.T) {
@@ -450,7 +474,7 @@ func TestExtract_BufferResetNoElseKeepsUncommittedPayload(t *testing.T) {
 func TestExtract_FieldBackedBufferKeepsSchema(t *testing.T) {
 	spec := mustExtract(t, "stdlib/buffield", extract.Options{Engine: "stdlib"})
 	got := indexRoutes(spec)
-	for _, path := range []string{"/ping", "/ping-two", "/ping-chain", "/ping-replace", "/ping-replace-inner", "/ping-promoted"} {
+	for _, path := range []string{"/ping", "/ping-two", "/ping-chain", "/ping-replace", "/ping-replace-inner", "/ping-promoted", "/ping-self", "/ping-self-inner"} {
 		require.Contains(t, got, "GET "+path, path)
 		assertPongBody(t, spec, got["GET "+path])
 	}

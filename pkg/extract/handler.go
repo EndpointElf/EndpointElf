@@ -3612,11 +3612,23 @@ func (in *inspector) bodyFromEncode(call *ast.CallExpr, sc staticCall) *Body {
 	}
 	arg := in.resolveValue(call.Args[0])
 	tag := tagForContentType(ct)
-	return in.finishBody(&Body{
+	body := in.finishBody(&Body{
 		ContentType: in.preferredContentType(ct),
 		Schema:      in.schemaOfType(in.p.typeOf(in.pkg, call.Args[0])),
 		Example:     in.p.exampleFromExprTag(in.pkg, arg, tag),
 	})
+	// Mixed writer + buffer destinations: the writer arm is a response, but
+	// encoderBufVars is false so the buffer dest would otherwise lose the
+	// payload. Record both without committing 200, so a later WriteHeader
+	// can still become the buffer-write status.
+	if len(in.encoderBufferObjects(sc)) > 0 {
+		in.recordBufferEncode(sc, call, ct)
+		if body != nil {
+			in.recordResponse(http.StatusOK, body)
+		}
+		return nil
+	}
+	return body
 }
 
 func (in *inspector) encodeWritesToClientBuffer(_ *ast.CallExpr, sc staticCall) bool {
@@ -3721,12 +3733,32 @@ func (in *inspector) recordBufferAssign(stmt *ast.AssignStmt) {
 		}
 		in.clearBufferEncodes(a.dst)
 	}
-	for _, lhs := range stmt.Lhs {
+	for i, lhs := range stmt.Lhs {
 		if in.p.isClientBufferExpr(in.pkg, lhs) {
+			continue
+		}
+		if i < len(stmt.Rhs) && in.sameVarPath(lhs, stmt.Rhs[i]) {
 			continue
 		}
 		in.invalidateEnclosingFieldBuffers(lhs)
 	}
+}
+
+func (in *inspector) sameVarPath(a, b ast.Expr) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	a, b = unparen(a), unparen(b)
+	identA, okA := a.(*ast.Ident)
+	identB, okB := b.(*ast.Ident)
+	if okA && okB {
+		va, oka := in.identObject(identA).(*types.Var)
+		vb, okb := in.identObject(identB).(*types.Var)
+		return oka && okb && va != nil && va == vb
+	}
+	ra, pa := in.selectorVarPath(a)
+	rb, pb := in.selectorVarPath(b)
+	return ra != nil && ra == rb && pa != "" && pa == pb
 }
 
 func (in *inspector) invalidateEnclosingFieldBuffers(lhs ast.Expr) {
@@ -3808,8 +3840,10 @@ func (in *inspector) encoderBufferObjects(sc staticCall) []types.Object {
 	if inner, ok := unparen(sc.RecvExpr).(*ast.CallExpr); ok {
 		innerSC := in.p.resolveCall(in.pkg, inner)
 		if in.isStdlibNewEncoder(innerSC) && len(inner.Args) > 0 {
-			if obj := in.bufferObject(inner.Args[0]); obj != nil {
-				return []types.Object{obj}
+			if in.p.isClientBufferExpr(in.pkg, inner.Args[0]) {
+				if obj := in.bufferObject(inner.Args[0]); obj != nil {
+					return []types.Object{obj}
+				}
 			}
 			return nil
 		}

@@ -37,6 +37,8 @@ func main() {
 	http.HandleFunc("/ping-replace", pingReplace)
 	http.HandleFunc("/ping-replace-inner", pingReplaceInner)
 	http.HandleFunc("/ping-promoted", pingPromoted)
+	http.HandleFunc("/ping-self", pingSelf)
+	http.HandleFunc("/ping-self-inner", pingSelfInner)
 	http.ListenAndServe(":8080", nil)
 }
 
@@ -87,4 +89,20 @@ func pingPromoted(w http.ResponseWriter, r *http.Request) {
 	h.Inner.buf.Reset()
 	_ = json.NewEncoder(&h.buf).Encode(pong{OK: true})
 	_, _ = w.Write(h.buf.Bytes())
+}
+
+func pingSelf(w http.ResponseWriter, r *http.Request) {
+	var h holder
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(&h.buf).Encode(pong{OK: true})
+	h = h
+	_, _ = w.Write(h.buf.Bytes())
+}
+
+func pingSelfInner(w http.ResponseWriter, r *http.Request) {
+	var h nested
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(&h.inner.buf).Encode(pong{OK: true})
+	h.inner = h.inner
+	_, _ = w.Write(h.inner.buf.Bytes())
 }
