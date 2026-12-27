@@ -116,3 +116,133 @@ func TestExtract_MultiMainServerworkerAbs(t *testing.T) {
 	require.Contains(t, got, "GET /api/vin/{vin}")
 	require.NotContains(t, got, "GET /")
 }
+
+func TestExtract_DelegatedHelperCallCoversSecondaryHTTP(t *testing.T) {
+	spec := mustExtract(t, "multimain/delegated", extract.Options{})
+	got := indexRoutes(spec)
+	require.Contains(t, got, "GET /search")
+	require.NotContains(t, got, "GET /parse")
+	require.True(t, hasStatus(got["GET /search"], http.StatusOK))
+}
+
+func TestExtract_CustomServeMuxNotHTTPServing(t *testing.T) {
+	spec := mustExtract(t, "multimain/fakeservemux", extract.Options{})
+	got := indexRoutes(spec)
+	require.NotContains(t, got, "GET /jobs")
+	require.Empty(t, got)
+}
+
+func TestExtract_RPCServerServeNotHTTPServing(t *testing.T) {
+	spec := mustExtract(t, "multimain/rpcserve", extract.Options{})
+	got := indexRoutes(spec)
+	require.NotContains(t, got, "GET /rpcping")
+	require.Empty(t, got)
+}
+
+func TestExtract_EncoderShadowKeepsResponseSchema(t *testing.T) {
+	assertPongPing(t, mustExtract(t, "stdlib/encshadow", extract.Options{Engine: "stdlib"}))
+}
+
+func TestExtract_EncoderReassignClearsBufferFlag(t *testing.T) {
+	spec := mustExtract(t, "stdlib/encreassign", extract.Options{Engine: "stdlib"})
+	assertPongPing(t, spec)
+	got := indexRoutes(spec)
+	require.Contains(t, got, "GET /ping-copy")
+	assertPongBody(t, spec, got["GET /ping-copy"])
+}
+
+func TestExtract_BufferEncodeWrittenToResponse(t *testing.T) {
+	spec := mustExtract(t, "stdlib/bufwrite", extract.Options{Engine: "stdlib"})
+	got := indexRoutes(spec)
+	for _, path := range []string{"/ping", "/ping-string", "/ping-copy", "/ping-writeto"} {
+		require.Contains(t, got, "GET "+path, path)
+		assertPongBody(t, spec, got["GET "+path])
+	}
+	require.NotContains(t, spec.Schemas, "slackPayload")
+}
+
+func TestExtract_RootHandlerHelperParam(t *testing.T) {
+	assertPathPing(t, mustExtract(t, "stdlib/roothelper", extract.Options{Engine: "stdlib"}))
+}
+
+func TestExtract_RootHandlerHelperParamOtherPackage(t *testing.T) {
+	assertPathPing(t, mustExtract(t, "stdlib/roothelperpkg", extract.Options{Engine: "stdlib"}))
+}
+
+func TestExtract_RootHandlerStructField(t *testing.T) {
+	spec := mustExtract(t, "stdlib/rootfield", extract.Options{Engine: "stdlib"})
+	got := indexRoutes(spec)
+	require.Contains(t, got, "GET /ping")
+	require.Contains(t, got, "GET /assigned")
+	require.NotContains(t, got, "GET /ignored")
+	require.True(t, hasStatus(got["GET /ping"], http.StatusOK))
+	require.True(t, hasStatus(got["GET /assigned"], http.StatusOK))
+}
+
+func TestExtract_RootHandlerWrapperIdent(t *testing.T) {
+	assertPathPing(t, mustExtract(t, "stdlib/rootwrap", extract.Options{Engine: "stdlib"}))
+}
+
+func TestExtract_RootHandlerConstructorNotMiddleware(t *testing.T) {
+	assertPathPing(t, mustExtract(t, "stdlib/rootctor", extract.Options{Engine: "stdlib"}))
+}
+
+func TestExtract_RootDispatcherServeHTTPNotMiddleware(t *testing.T) {
+	assertPathPing(t, mustExtract(t, "stdlib/rootfallback", extract.Options{Engine: "stdlib"}))
+}
+
+func TestExtract_DelegatedCoveringSuppressesDirectJobs(t *testing.T) {
+	spec := mustExtract(t, "multimain/archdirect", extract.Options{})
+	got := indexRoutes(spec)
+	require.Contains(t, got, "GET /ping")
+	require.NotContains(t, got, "GET /jobs")
+	require.True(t, hasStatus(got["GET /ping"], http.StatusOK))
+}
+
+func TestExtract_DelegatedCoveringKeepsAppPingSchema(t *testing.T) {
+	spec := mustExtract(t, "multimain/archdedup", extract.Options{})
+	got := indexRoutes(spec)
+	require.Contains(t, got, "GET /ping")
+	ping := got["GET /ping"]
+	ok := responseByStatus(ping, http.StatusOK)
+	require.NotNil(t, ok)
+	require.NotNil(t, ok.Body)
+	require.Equal(t, "application/json", ok.Body.ContentType)
+	require.Equal(t, "appPong", ok.Body.Schema.Ref)
+	require.Contains(t, spec.Schemas, "appPong")
+	require.NotContains(t, spec.Schemas, "apiPong")
+	for _, h := range ping.Params {
+		require.NotEqual(t, "X-Api", h.Name)
+	}
+	if ok.Headers != nil {
+		for _, h := range ok.Headers {
+			require.NotEqual(t, "X-Api", h.Name)
+		}
+	}
+}
+
+func assertPathPing(t *testing.T, spec *extract.Spec) {
+	t.Helper()
+	got := indexRoutes(spec)
+	require.Contains(t, got, "GET /ping")
+	require.True(t, hasStatus(got["GET /ping"], http.StatusOK))
+}
+
+func assertPongPing(t *testing.T, spec *extract.Spec) {
+	t.Helper()
+	got := indexRoutes(spec)
+	require.Contains(t, got, "GET /ping")
+	assertPongBody(t, spec, got["GET /ping"])
+}
+
+func assertPongBody(t *testing.T, spec *extract.Spec, r extract.Route) {
+	t.Helper()
+	require.True(t, hasStatus(r, http.StatusOK))
+	ok := responseByStatus(r, http.StatusOK)
+	require.NotNil(t, ok)
+	require.NotNil(t, ok.Body)
+	require.Equal(t, "application/json", ok.Body.ContentType)
+	require.NotNil(t, ok.Body.Schema)
+	require.Equal(t, "pong", ok.Body.Schema.Ref)
+	require.Contains(t, spec.Schemas, "pong")
+}

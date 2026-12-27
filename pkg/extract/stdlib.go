@@ -3,6 +3,7 @@ package extract
 import (
 	"go/ast"
 	"go/token"
+	"go/types"
 	"net/http"
 	"sort"
 	"strconv"
@@ -163,6 +164,9 @@ func (p *Program) isStdlibRegistration(pkg *packages.Package, call *ast.CallExpr
 		if isMuxRouter(t) || isMuxRoute(t) || isGinRouter(t) || isChiRouter(t) {
 			return false
 		}
+		if path, ok := namedTypePkgPath(t); ok && path != pkgNetHTTP {
+			return false
+		}
 	}
 	if sc.PkgPath == pkgNetHTTP {
 		return sc.Recv == "" || sc.Recv == "ServeMux"
@@ -271,6 +275,20 @@ func (p *Program) isNetHTTPServeCall(pkg *packages.Package, sc staticCall) bool 
 	case "ListenAndServe", "ListenAndServeTLS", "Serve", "ServeTLS":
 	default:
 		return false
+	}
+	if t := p.typeOf(pkg, sc.RecvExpr); t != nil {
+		if path, ok := namedTypePkgPath(t); ok && path != pkgNetHTTP {
+			if sc.PkgPath == pkgNetHTTP && sc.Recv == "" {
+				return true
+			}
+			if sc.RecvExpr != nil && p.isPkgName(pkg, sc.RecvExpr, pkgNetHTTP) {
+				return true
+			}
+			return false
+		}
+		if isHTTPServer(t) {
+			return true
+		}
 	}
 	if sc.Recv == "Server" {
 		return true
@@ -982,11 +1000,19 @@ func (p *Program) markRootHandlerExpr(pkg *packages.Package, expr ast.Expr, out,
 			out[h.body.Pos()] = true
 		}
 	}
-	if init, initPkg := p.chiHandlerInitExpr(pkg, expr); init != nil && unparen(init) != expr {
-		if initPkg == nil {
-			initPkg = pkg
+	if _, isSel := expr.(*ast.SelectorExpr); !isSel {
+		if init, initPkg := p.chiHandlerInitExpr(pkg, expr); init != nil && unparen(init) != expr {
+			if initPkg == nil {
+				initPkg = pkg
+			}
+			p.markRootHandlerExpr(initPkg, init, out, seen, depth+1)
 		}
-		p.markRootHandlerExpr(initPkg, init, out, seen, depth+1)
+	}
+	if ident, ok := expr.(*ast.Ident); ok {
+		p.markRootHandlerParam(pkg, ident, out, seen, depth)
+	}
+	if sel, ok := expr.(*ast.SelectorExpr); ok {
+		p.markRootHandlerField(pkg, sel, out, seen, depth)
 	}
 	call, ok := expr.(*ast.CallExpr)
 	if !ok {
@@ -997,10 +1023,180 @@ func (p *Program) markRootHandlerExpr(pkg *packages.Package, expr ast.Expr, out,
 		p.markRootHandlerExpr(pkg, sc.Args[0], out, seen, depth+1)
 	}
 	for _, a := range sc.Args {
-		if _, ok := unparen(a).(*ast.FuncLit); ok {
-			p.markRootHandlerExpr(pkg, a, out, seen, depth+1)
+		p.markRootHandlerExpr(pkg, a, out, seen, depth+1)
+	}
+}
+
+func (p *Program) markRootHandlerParam(pkg *packages.Package, ident *ast.Ident, out, seen map[token.Pos]bool, depth int) {
+	obj := p.objectOf(pkg, ident)
+	if _, ok := obj.(*types.Var); !ok || obj == nil || !obj.Pos().IsValid() {
+		return
+	}
+	if seen[obj.Pos()] {
+		return
+	}
+	fnPkg, fn := p.enclosingFuncOfParam(pkg, obj)
+	if fn == nil {
+		return
+	}
+	idx := -1
+	for i, o := range astParamObjects(fnPkg, fn) {
+		if o == obj {
+			idx = i
+			break
 		}
 	}
+	if idx < 0 {
+		return
+	}
+	seen[obj.Pos()] = true
+	fnObj := p.funcObject(fnPkg, fn)
+	for _, pk := range p.pkgs {
+		if pk == nil {
+			continue
+		}
+		for _, file := range pk.Syntax {
+			ast.Inspect(file, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				if !p.callTargetsFunc(pk, call, fn, fnObj) {
+					return true
+				}
+				if idx < len(call.Args) {
+					p.markRootHandlerExpr(pk, call.Args[idx], out, seen, depth+1)
+				}
+				return true
+			})
+		}
+	}
+}
+
+func (p *Program) markRootHandlerField(pkg *packages.Package, sel *ast.SelectorExpr, out, seen map[token.Pos]bool, depth int) {
+	if sel == nil || sel.Sel == nil {
+		return
+	}
+	field := sel.Sel.Name
+	base := unparen(sel.X)
+	if star, ok := base.(*ast.StarExpr); ok {
+		base = unparen(star.X)
+	}
+	baseObj := p.objectOf(pkg, base)
+	init, initPkg := p.chiHandlerInitExpr(pkg, base)
+	if initPkg == nil {
+		initPkg = pkg
+	}
+	if lit := compositeLitOf(init); lit != nil {
+		for _, elt := range lit.Elts {
+			kv, ok := elt.(*ast.KeyValueExpr)
+			if !ok {
+				continue
+			}
+			key, ok := kv.Key.(*ast.Ident)
+			if !ok || key.Name != field {
+				continue
+			}
+			p.markRootHandlerExpr(initPkg, kv.Value, out, seen, depth+1)
+		}
+	}
+	if baseObj == nil {
+		return
+	}
+	for _, pk := range p.pkgs {
+		if pk == nil {
+			continue
+		}
+		for _, file := range pk.Syntax {
+			ast.Inspect(file, func(n ast.Node) bool {
+				stmt, ok := n.(*ast.AssignStmt)
+				if !ok {
+					return true
+				}
+				for i, lhs := range stmt.Lhs {
+					lhsSel, ok := unparen(lhs).(*ast.SelectorExpr)
+					if !ok || lhsSel.Sel == nil || lhsSel.Sel.Name != field {
+						continue
+					}
+					lhsBase := unparen(lhsSel.X)
+					if star, ok := lhsBase.(*ast.StarExpr); ok {
+						lhsBase = unparen(star.X)
+					}
+					if p.objectOf(pk, lhsBase) != baseObj {
+						continue
+					}
+					var rhs ast.Expr
+					if len(stmt.Rhs) == 1 {
+						rhs = stmt.Rhs[0]
+					} else if i < len(stmt.Rhs) {
+						rhs = stmt.Rhs[i]
+					} else {
+						continue
+					}
+					p.markRootHandlerExpr(pk, rhs, out, seen, depth+1)
+				}
+				return true
+			})
+		}
+	}
+}
+
+func (p *Program) enclosingFuncOfParam(pkg *packages.Package, obj types.Object) (*packages.Package, ast.Node) {
+	if obj == nil || !obj.Pos().IsValid() {
+		return nil, nil
+	}
+	file := p.fileContaining(pkg, obj.Pos())
+	usePkg := pkg
+	if file == nil {
+		for _, pk := range p.pkgs {
+			if f := p.fileContaining(pk, obj.Pos()); f != nil {
+				file = f
+				usePkg = pk
+				break
+			}
+		}
+	}
+	if file == nil {
+		return nil, nil
+	}
+	var best ast.Node
+	ast.Inspect(file, func(n ast.Node) bool {
+		switch x := n.(type) {
+		case *ast.FuncDecl:
+			if x.Type != nil && x.Type.Params != nil && x.Type.Params.Pos() <= obj.Pos() && obj.Pos() <= x.Type.Params.End() {
+				best = x
+			}
+		case *ast.FuncLit:
+			if x.Type != nil && x.Type.Params != nil && x.Type.Params.Pos() <= obj.Pos() && obj.Pos() <= x.Type.Params.End() {
+				best = x
+			}
+		}
+		return true
+	})
+	return usePkg, best
+}
+
+func (p *Program) funcObject(pkg *packages.Package, fn ast.Node) types.Object {
+	if pkg == nil || pkg.TypesInfo == nil || fn == nil {
+		return nil
+	}
+	if fd, ok := fn.(*ast.FuncDecl); ok && fd.Name != nil {
+		return pkg.TypesInfo.Defs[fd.Name]
+	}
+	return nil
+}
+
+func (p *Program) callTargetsFunc(pkg *packages.Package, call *ast.CallExpr, fn ast.Node, fnObj types.Object) bool {
+	if call == nil {
+		return false
+	}
+	if lit, ok := unparen(call.Fun).(*ast.FuncLit); ok {
+		return ast.Node(lit) == fn
+	}
+	if fnObj == nil {
+		return false
+	}
+	return p.objectOf(pkg, call.Fun) == fnObj
 }
 
 func (p *Program) isDefaultMuxRootRegistration(pkg *packages.Package, call *ast.CallExpr, sc staticCall) bool {
@@ -1022,15 +1218,27 @@ func (p *Program) isDefaultMuxRootRegistration(pkg *packages.Package, call *ast.
 }
 
 func (p *Program) funcIsMiddleware(pkg *packages.Package, fn ast.Node, body *ast.BlockStmt) bool {
-	if p.funcTypeTakesOrReturnsHTTPHandler(pkg, funcTypeOf(fn)) {
+	if p.funcTypeTakesHTTPHandler(pkg, funcTypeOf(fn)) {
 		return true
 	}
 	if lit, ok := fn.(*ast.FuncLit); ok {
-		if enclosing := p.enclosingFuncType(pkg, lit); enclosing != nil && p.funcTypeTakesOrReturnsHTTPHandler(pkg, enclosing) {
+		if enclosing := p.enclosingFuncType(pkg, lit); enclosing != nil && p.funcTypeTakesHTTPHandler(pkg, enclosing) {
 			return true
 		}
 	}
-	return bodyCallsServeHTTP(body)
+	return p.bodyCallsServeHTTP(pkg, fn, body)
+}
+
+func (p *Program) funcTypeTakesHTTPHandler(pkg *packages.Package, ft *ast.FuncType) bool {
+	if ft == nil || ft.Params == nil {
+		return false
+	}
+	for _, f := range ft.Params.List {
+		if p.exprIsHTTPHandler(pkg, f.Type) {
+			return true
+		}
+	}
+	return false
 }
 
 func funcTypeOf(fn ast.Node) *ast.FuncType {
@@ -1113,8 +1321,12 @@ func (p *Program) exprIsHTTPHandler(pkg *packages.Package, expr ast.Expr) bool {
 	return false
 }
 
-func bodyCallsServeHTTP(body *ast.BlockStmt) bool {
+func (p *Program) bodyCallsServeHTTP(pkg *packages.Package, fn ast.Node, body *ast.BlockStmt) bool {
 	if body == nil {
+		return false
+	}
+	params := p.funcAndEnclosingParamObjs(pkg, fn)
+	if len(params) == 0 {
 		return false
 	}
 	found := false
@@ -1126,14 +1338,95 @@ func bodyCallsServeHTTP(body *ast.BlockStmt) bool {
 		if !ok {
 			return true
 		}
-		sel, ok := unparen(call.Fun).(*ast.SelectorExpr)
-		if ok && sel.Sel != nil && sel.Sel.Name == "ServeHTTP" {
+		recv, ok := p.serveHTTPRecv(pkg, call)
+		if !ok {
+			return true
+		}
+		recv = unparen(recv)
+		if star, ok := recv.(*ast.StarExpr); ok {
+			recv = unparen(star.X)
+		}
+		if obj := p.objectOf(pkg, recv); obj != nil && params[obj] {
 			found = true
 			return false
 		}
 		return true
 	})
 	return found
+}
+
+func (p *Program) serveHTTPRecv(pkg *packages.Package, call *ast.CallExpr) (ast.Expr, bool) {
+	if call == nil {
+		return nil, false
+	}
+	sel, ok := unparen(call.Fun).(*ast.SelectorExpr)
+	if !ok || sel.Sel == nil {
+		return nil, false
+	}
+	if pkg != nil && pkg.TypesInfo != nil {
+		if obj := pkg.TypesInfo.ObjectOf(sel.Sel); obj != nil {
+			if fn, ok := obj.(*types.Func); ok {
+				if fn.Name() == "ServeHTTP" {
+					return sel.X, true
+				}
+				return nil, false
+			}
+		}
+		if selinfo := pkg.TypesInfo.Selections[sel]; selinfo != nil && selinfo.Obj() != nil {
+			if selinfo.Obj().Name() == "ServeHTTP" {
+				return sel.X, true
+			}
+			return nil, false
+		}
+	}
+	if sel.Sel.Name == "ServeHTTP" {
+		return sel.X, true
+	}
+	return nil, false
+}
+
+func (p *Program) funcAndEnclosingParamObjs(pkg *packages.Package, fn ast.Node) map[types.Object]bool {
+	out := map[types.Object]bool{}
+	if fn == nil {
+		return out
+	}
+	add := func(n ast.Node, usePkg *packages.Package) {
+		for _, obj := range astParamObjects(usePkg, n) {
+			if obj != nil {
+				out[obj] = true
+			}
+		}
+	}
+	add(fn, pkg)
+	pos := fn.Pos()
+	file := p.fileContaining(pkg, pos)
+	usePkg := pkg
+	if file == nil && pos.IsValid() {
+		for _, pk := range p.pkgs {
+			if f := p.fileContaining(pk, pos); f != nil {
+				file = f
+				usePkg = pk
+				break
+			}
+		}
+	}
+	if file == nil {
+		return out
+	}
+	ast.Inspect(file, func(n ast.Node) bool {
+		switch x := n.(type) {
+		case *ast.FuncDecl:
+			if x.Body != nil && x.Pos() <= pos && fn.End() <= x.End() && ast.Node(x) != fn {
+				add(x, usePkg)
+			}
+		case *ast.FuncLit:
+			if x.Body != nil && x.Pos() <= pos && fn.End() <= x.End() && ast.Node(x) != fn {
+				add(x, usePkg)
+			}
+		}
+		return true
+	})
+	return out
 }
 
 func looksLikeHTTPHandlerType(ft *ast.FuncType) bool {

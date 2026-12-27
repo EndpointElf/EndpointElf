@@ -363,42 +363,44 @@ func inspectVisitKey(h resolvedHandler, bind *argBindings, incoming methodKnow, 
 func (p *Program) newInspector(h resolvedHandler, schemas map[string]*Schema, visited *visitSet, depth int, filterMethod string) *inspector {
 	wName, rName, cName := handlerParamNames(h.pkg, h.fn)
 	return &inspector{
-		p:               p,
-		pkg:             h.pkg,
-		file:            h.file,
-		schemas:         schemas,
-		visited:         visited,
-		wName:           wName,
-		rName:           rName,
-		cName:           cName,
-		depth:           depth,
-		filterMethod:    filterMethod,
-		encoderVars:     map[string]string{},
-		encoderBufVars:  map[string]bool{},
-		marshalVars:     map[string]*Body{},
-		valueVars:       map[string]ast.Expr{},
-		muxVars:         map[types.Object]bool{},
-		ginCtxVars:      map[types.Object]bool{},
-		queryVars:       map[types.Object]bool{},
-		urlVars:         map[types.Object]bool{},
-		reqVars:         map[types.Object]bool{},
-		methodVars:      map[types.Object]bool{},
-		pathVars:        map[types.Object]bool{},
-		methodSnapshots: map[types.Object]methodKnow{},
-		queryVisited:    map[string]bool{},
-		bodyReaderVars:  map[types.Object]bool{},
-		bodyBytesVars:   map[types.Object]bool{},
-		paramTypes:      map[types.Object]types.Type{},
-		bodyInProgress:  map[string]bool{},
-		bodyHelperCache: map[string]bodyHelperResult{},
-		argTypes:        map[types.Object]types.Type{},
-		argInts:         map[types.Object]int{},
-		argStrs:         map[types.Object]string{},
-		argBindKinds:    map[types.Object]string{},
-		argIntChoices:   map[types.Object][]int{},
-		intUnknown:      map[types.Object]bool{},
-		open:            true,
-		ginRelated:      cName != "",
+		p:                  p,
+		pkg:                h.pkg,
+		file:               h.file,
+		schemas:            schemas,
+		visited:            visited,
+		wName:              wName,
+		rName:              rName,
+		cName:              cName,
+		depth:              depth,
+		filterMethod:       filterMethod,
+		encoderVars:        map[string]string{},
+		encoderBufVars:     map[types.Object]bool{},
+		encoderBufObjs:     map[types.Object]types.Object{},
+		bufferEncodeBodies: map[types.Object]*bufferEncode{},
+		marshalVars:        map[string]*Body{},
+		valueVars:          map[string]ast.Expr{},
+		muxVars:            map[types.Object]bool{},
+		ginCtxVars:         map[types.Object]bool{},
+		queryVars:          map[types.Object]bool{},
+		urlVars:            map[types.Object]bool{},
+		reqVars:            map[types.Object]bool{},
+		methodVars:         map[types.Object]bool{},
+		pathVars:           map[types.Object]bool{},
+		methodSnapshots:    map[types.Object]methodKnow{},
+		queryVisited:       map[string]bool{},
+		bodyReaderVars:     map[types.Object]bool{},
+		bodyBytesVars:      map[types.Object]bool{},
+		paramTypes:         map[types.Object]types.Type{},
+		bodyInProgress:     map[string]bool{},
+		bodyHelperCache:    map[string]bodyHelperResult{},
+		argTypes:           map[types.Object]types.Type{},
+		argInts:            map[types.Object]int{},
+		argStrs:            map[types.Object]string{},
+		argBindKinds:       map[types.Object]string{},
+		argIntChoices:      map[types.Object][]int{},
+		intUnknown:         map[types.Object]bool{},
+		open:               true,
+		ginRelated:         cName != "",
 	}
 }
 
@@ -553,19 +555,21 @@ type inspector struct {
 	// mustWrite is true when every continuing path so far has written a status.
 	mustWrite bool
 
-	encoderVars    map[string]string
-	encoderBufVars map[string]bool
-	marshalVars    map[string]*Body
-	valueVars      map[string]ast.Expr
-	muxVars        map[types.Object]bool
-	ginCtxVars     map[types.Object]bool
-	queryVars      map[types.Object]bool
-	urlVars        map[types.Object]bool
-	reqVars        map[types.Object]bool
-	methodVars     map[types.Object]bool
-	pathVars       map[types.Object]bool
-	queryVisited   map[string]bool
-	queryDepth     int
+	encoderVars        map[string]string
+	encoderBufVars     map[types.Object]bool
+	encoderBufObjs     map[types.Object]types.Object
+	bufferEncodeBodies map[types.Object]*bufferEncode
+	marshalVars        map[string]*Body
+	valueVars          map[string]ast.Expr
+	muxVars            map[types.Object]bool
+	ginCtxVars         map[types.Object]bool
+	queryVars          map[types.Object]bool
+	urlVars            map[types.Object]bool
+	reqVars            map[types.Object]bool
+	methodVars         map[types.Object]bool
+	pathVars           map[types.Object]bool
+	queryVisited       map[string]bool
+	queryDepth         int
 	// stringLists tracks local/package slice or array variables holding
 	// string literals/constants. A present nil value means invalidated.
 	stringLists map[types.Object][]string
@@ -627,6 +631,14 @@ type inspector struct {
 	// statusBinds maps helper parameter objects to call-site integer constants.
 	// Mutated in place so Program.intValue (via the bind stack) stays in sync.
 	statusBinds map[types.Object]int
+}
+
+// bufferEncode is a JSON/XML payload encoded into a client buffer. It is not
+// a response body until that buffer is written to the ResponseWriter.
+type bufferEncode struct {
+	ct      string
+	argType types.Type
+	example any
 }
 
 func (in *inspector) definiteWrite() {
@@ -2118,13 +2130,24 @@ func (in *inspector) handleCall(call *ast.CallExpr) {
 		if len(sc.Args) > 0 {
 			body = in.bodyFromWriteArg(sc.Args[0])
 		}
-		if !in.sawWrite {
-			in.addResponse(http.StatusOK, body)
-		} else if body != nil {
-			in.attachBody(body)
-		}
-		in.ginHTTPWrite()
+		in.emitWriterBody(body)
 		return
+	}
+
+	// buf.WriteTo(w)
+	if sc.Name == "WriteTo" && len(sc.Args) > 0 && in.isWriterRecv(sc.Args[0]) {
+		if body := in.bodyFromBufferWrite(sc.RecvExpr); body != nil {
+			in.emitWriterBody(body)
+			return
+		}
+	}
+
+	// io.Copy(w, &buf)
+	if sc.Name == "Copy" && (sc.PkgPath == pkgIO || sc.PkgPath == "") && len(sc.Args) >= 2 && in.isWriterRecv(sc.Args[0]) {
+		if body := in.bodyFromBufferWrite(sc.Args[1]); body != nil {
+			in.emitWriterBody(body)
+			return
+		}
 	}
 
 	// http.Error(w, msg, code)
@@ -2272,6 +2295,12 @@ func (in *inspector) handleCall(call *ast.CallExpr) {
 	// io.WriteString(w, ...)
 	if sc.Name == "WriteString" && (sc.PkgPath == pkgIO || sc.PkgPath == "") {
 		if len(sc.Args) > 0 && in.isWriterRecv(sc.Args[0]) {
+			if len(sc.Args) > 1 {
+				if body := in.bodyFromBufferWrite(sc.Args[1]); body != nil {
+					in.emitWriterBody(body)
+					return
+				}
+			}
 			var ex any
 			if len(sc.Args) > 1 {
 				ex = in.p.exampleFromExpr(in.pkg, sc.Args[1])
@@ -2663,7 +2692,13 @@ func (in *inspector) recordAssign(stmt *ast.AssignStmt) {
 		in.encoderVars = map[string]string{}
 	}
 	if in.encoderBufVars == nil {
-		in.encoderBufVars = map[string]bool{}
+		in.encoderBufVars = map[types.Object]bool{}
+	}
+	if in.encoderBufObjs == nil {
+		in.encoderBufObjs = map[types.Object]types.Object{}
+	}
+	if in.bufferEncodeBodies == nil {
+		in.bufferEncodeBodies = map[types.Object]*bufferEncode{}
 	}
 	if in.marshalVars == nil {
 		in.marshalVars = map[string]*Body{}
@@ -2686,9 +2721,6 @@ func (in *inspector) recordAssign(stmt *ast.AssignStmt) {
 			case "NewEncoder":
 				if ct := in.codecContentType(sc, call); ct != "" {
 					in.encoderVars[ident.Name] = ct
-					if len(call.Args) > 0 && in.p.isClientBufferExpr(in.pkg, call.Args[0]) {
-						in.encoderBufVars[ident.Name] = true
-					}
 				}
 			case "Marshal", "MarshalIndent":
 				if body := in.bodyFromMarshal(call, sc); body != nil {
@@ -2696,6 +2728,7 @@ func (in *inspector) recordAssign(stmt *ast.AssignStmt) {
 				}
 			}
 		}
+		in.updateEncoderBufVar(ident, stmt.Rhs[0])
 	}
 	in.recordMuxVarsAssign(stmt)
 	in.recordGinContextAssign(stmt)
@@ -3301,9 +3334,6 @@ func (in *inspector) recordMuxVarsAssign(stmt *ast.AssignStmt) {
 }
 
 func (in *inspector) bodyFromEncode(call *ast.CallExpr, sc staticCall) *Body {
-	if in.encodeWritesToClientBuffer(call, sc) {
-		return nil
-	}
 	ct := ""
 	if sc.PkgPath == pkgEncodingJSON {
 		ct = "application/json"
@@ -3326,6 +3356,10 @@ func (in *inspector) bodyFromEncode(call *ast.CallExpr, sc staticCall) *Body {
 	if ct == "" || len(call.Args) == 0 {
 		return nil
 	}
+	if in.encodeWritesToClientBuffer(call, sc) {
+		in.recordBufferEncode(sc, call, ct)
+		return nil
+	}
 	arg := in.resolveValue(call.Args[0])
 	tag := tagForContentType(ct)
 	return in.finishBody(&Body{
@@ -3345,10 +3379,160 @@ func (in *inspector) encodeWritesToClientBuffer(_ *ast.CallExpr, sc staticCall) 
 			return in.p.isClientBufferExpr(in.pkg, inner.Args[0])
 		}
 	}
-	if ident, ok := unparen(sc.RecvExpr).(*ast.Ident); ok && in.encoderBufVars[ident.Name] {
-		return true
+	if ident, ok := unparen(sc.RecvExpr).(*ast.Ident); ok {
+		if obj := in.identObject(ident); obj != nil && in.encoderBufVars[obj] {
+			return true
+		}
 	}
 	return false
+}
+
+func (in *inspector) recordBufferEncode(sc staticCall, call *ast.CallExpr, ct string) {
+	if call == nil || len(call.Args) == 0 {
+		return
+	}
+	obj := in.encoderBufferObject(sc)
+	if obj == nil {
+		return
+	}
+	if in.bufferEncodeBodies == nil {
+		in.bufferEncodeBodies = map[types.Object]*bufferEncode{}
+	}
+	arg := in.resolveValue(call.Args[0])
+	tag := tagForContentType(ct)
+	in.bufferEncodeBodies[obj] = &bufferEncode{
+		ct:      ct,
+		argType: in.p.typeOf(in.pkg, call.Args[0]),
+		example: in.p.exampleFromExprTag(in.pkg, arg, tag),
+	}
+}
+
+func (in *inspector) encoderBufferObject(sc staticCall) types.Object {
+	if sc.RecvExpr == nil {
+		return nil
+	}
+	if inner, ok := unparen(sc.RecvExpr).(*ast.CallExpr); ok {
+		innerSC := in.p.resolveCall(in.pkg, inner)
+		if innerSC.Name == "NewEncoder" && len(inner.Args) > 0 {
+			return in.bufferObject(inner.Args[0])
+		}
+	}
+	if ident, ok := unparen(sc.RecvExpr).(*ast.Ident); ok {
+		if obj := in.identObject(ident); obj != nil && in.encoderBufObjs != nil {
+			return in.encoderBufObjs[obj]
+		}
+	}
+	return nil
+}
+
+func (in *inspector) updateEncoderBufVar(ident *ast.Ident, rhs ast.Expr) {
+	obj := in.identObject(ident)
+	if obj == nil {
+		return
+	}
+	if in.encoderBufVars == nil {
+		in.encoderBufVars = map[types.Object]bool{}
+	}
+	if in.encoderBufObjs == nil {
+		in.encoderBufObjs = map[types.Object]types.Object{}
+	}
+	isEnc, isBuf, bufObj := in.rhsEncoderBuffer(rhs)
+	if !isEnc {
+		return
+	}
+	if isBuf {
+		in.encoderBufVars[obj] = true
+		if bufObj != nil {
+			in.encoderBufObjs[obj] = bufObj
+		}
+		return
+	}
+	delete(in.encoderBufVars, obj)
+	delete(in.encoderBufObjs, obj)
+}
+
+func (in *inspector) rhsEncoderBuffer(rhs ast.Expr) (isEnc, isBuf bool, bufObj types.Object) {
+	rhs = unparen(rhs)
+	if call, ok := rhs.(*ast.CallExpr); ok {
+		sc := in.p.resolveCall(in.pkg, call)
+		if sc.Name == "NewEncoder" {
+			if len(call.Args) > 0 && in.p.isClientBufferExpr(in.pkg, call.Args[0]) {
+				return true, true, in.bufferObject(call.Args[0])
+			}
+			return true, false, nil
+		}
+	}
+	if ident, ok := rhs.(*ast.Ident); ok {
+		other := in.identObject(ident)
+		if other != nil && in.encoderBufVars[other] {
+			return true, true, in.encoderBufObjs[other]
+		}
+		if in.encoderVars[ident.Name] != "" {
+			return true, false, nil
+		}
+	}
+	return false, false, nil
+}
+
+func (in *inspector) identObject(ident *ast.Ident) types.Object {
+	if ident == nil || in.pkg == nil || in.pkg.TypesInfo == nil {
+		return nil
+	}
+	return in.pkg.TypesInfo.ObjectOf(ident)
+}
+
+func (in *inspector) bufferObject(expr ast.Expr) types.Object {
+	if expr == nil {
+		return nil
+	}
+	expr = unparen(expr)
+	if unary, ok := expr.(*ast.UnaryExpr); ok && unary.Op == token.AND {
+		expr = unparen(unary.X)
+	}
+	ident, ok := expr.(*ast.Ident)
+	if !ok {
+		return nil
+	}
+	return in.identObject(ident)
+}
+
+func (in *inspector) bodyFromBufferWrite(expr ast.Expr) *Body {
+	obj := in.writtenBufferObject(expr)
+	if obj == nil || in.bufferEncodeBodies == nil {
+		return nil
+	}
+	be := in.bufferEncodeBodies[obj]
+	if be == nil {
+		return nil
+	}
+	return in.finishBody(&Body{
+		ContentType: in.preferredContentType(be.ct),
+		Schema:      in.schemaOfType(be.argType),
+		Example:     be.example,
+	})
+}
+
+func (in *inspector) writtenBufferObject(expr ast.Expr) types.Object {
+	expr = unparen(expr)
+	if call, ok := expr.(*ast.CallExpr); ok {
+		sc := in.p.resolveCall(in.pkg, call)
+		if (sc.Name == "Bytes" || sc.Name == "String") && sc.RecvExpr != nil {
+			return in.bufferObject(sc.RecvExpr)
+		}
+		if _, ok := unparen(call.Fun).(*ast.ArrayType); ok && len(call.Args) == 1 {
+			return in.writtenBufferObject(call.Args[0])
+		}
+	}
+	return in.bufferObject(expr)
+}
+
+func (in *inspector) emitWriterBody(body *Body) {
+	if !in.sawWrite {
+		in.addResponse(http.StatusOK, body)
+	} else if body != nil {
+		in.attachBody(body)
+	}
+	in.ginHTTPWrite()
 }
 
 func (p *Program) isClientBufferExpr(pkg *packages.Package, expr ast.Expr) bool {
@@ -3501,6 +3685,9 @@ func (in *inspector) bodyFromWriteArg(arg ast.Expr) *Body {
 			cp.ContentType = in.preferredContentType(cp.ContentType)
 			return &cp
 		}
+	}
+	if body := in.bodyFromBufferWrite(arg); body != nil {
+		return body
 	}
 	ex := in.p.exampleFromExpr(in.pkg, arg)
 	if s, ok := ex.(string); ok && s != "" {
@@ -4708,35 +4895,37 @@ func (in *inspector) callPassesTrackedQuerySource(sc staticCall) bool {
 func (in *inspector) newQueryChild(h resolvedHandler) *inspector {
 	wName, rName, cName := handlerParamNames(h.pkg, h.fn)
 	return &inspector{
-		p:               in.p,
-		pkg:             h.pkg,
-		file:            h.file,
-		schemas:         in.schemas,
-		visited:         in.visited,
-		wName:           wName,
-		rName:           rName,
-		cName:           cName,
-		depth:           in.depth + 1,
-		queryDepth:      in.queryDepth + 1,
-		encoderVars:     map[string]string{},
-		encoderBufVars:  map[string]bool{},
-		marshalVars:     map[string]*Body{},
-		valueVars:       map[string]ast.Expr{},
-		muxVars:         map[types.Object]bool{},
-		ginCtxVars:      map[types.Object]bool{},
-		queryVars:       map[types.Object]bool{},
-		urlVars:         map[types.Object]bool{},
-		reqVars:         map[types.Object]bool{},
-		methodVars:      map[types.Object]bool{},
-		pathVars:        map[types.Object]bool{},
-		methodSnapshots: map[types.Object]methodKnow{},
-		queryVisited:    in.queryVisited,
-		bodyReaderVars:  map[types.Object]bool{},
-		bodyBytesVars:   map[types.Object]bool{},
-		paramTypes:      map[types.Object]types.Type{},
-		bodyInProgress:  map[string]bool{},
-		bodyHelperCache: map[string]bodyHelperResult{},
-		queryStringArgs: map[types.Object]string{},
+		p:                  in.p,
+		pkg:                h.pkg,
+		file:               h.file,
+		schemas:            in.schemas,
+		visited:            in.visited,
+		wName:              wName,
+		rName:              rName,
+		cName:              cName,
+		depth:              in.depth + 1,
+		queryDepth:         in.queryDepth + 1,
+		encoderVars:        map[string]string{},
+		encoderBufVars:     map[types.Object]bool{},
+		encoderBufObjs:     map[types.Object]types.Object{},
+		bufferEncodeBodies: map[types.Object]*bufferEncode{},
+		marshalVars:        map[string]*Body{},
+		valueVars:          map[string]ast.Expr{},
+		muxVars:            map[types.Object]bool{},
+		ginCtxVars:         map[types.Object]bool{},
+		queryVars:          map[types.Object]bool{},
+		urlVars:            map[types.Object]bool{},
+		reqVars:            map[types.Object]bool{},
+		methodVars:         map[types.Object]bool{},
+		pathVars:           map[types.Object]bool{},
+		methodSnapshots:    map[types.Object]methodKnow{},
+		queryVisited:       in.queryVisited,
+		bodyReaderVars:     map[types.Object]bool{},
+		bodyBytesVars:      map[types.Object]bool{},
+		paramTypes:         map[types.Object]types.Type{},
+		bodyInProgress:     map[string]bool{},
+		bodyHelperCache:    map[string]bodyHelperResult{},
+		queryStringArgs:    map[types.Object]string{},
 	}
 }
 

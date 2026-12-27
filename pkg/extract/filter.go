@@ -4,6 +4,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"go/types"
 	"os"
 	"path"
 	"path/filepath"
@@ -172,15 +173,23 @@ func coveringMainIsHTTPServing(i int, mains []*packages.Package, reach []map[str
 	return false
 }
 
-// packageIsHTTPServing reports whether pkg's own files register HTTP routes or
-// construct/start an HTTP server. Outbound clients (http.Get, Client.Do) do
-// not count. Detection looks only at this package's syntax, not imports.
+// packageIsHTTPServing reports whether pkg registers HTTP routes or
+// constructs/starts an HTTP server, including through resolved calls into
+// other analyzed user packages. Outbound clients (http.Get, Client.Do) do
+// not count. Imports alone do not count: only functions actually called
+// from pkg (and from those callees, bounded) are followed.
 func (p *Program) packageIsHTTPServing(pkg *packages.Package) bool {
 	if pkg == nil {
 		return false
 	}
+	visited := map[token.Pos]bool{}
 	for _, file := range pkg.Syntax {
-		if p.fileIsHTTPServing(pkg, file) {
+		if p.nodeIsHTTPServing(pkg, file) {
+			return true
+		}
+	}
+	for _, file := range pkg.Syntax {
+		if p.followCallsHTTPServing(pkg, file, visited, 0) {
 			return true
 		}
 	}
@@ -188,22 +197,26 @@ func (p *Program) packageIsHTTPServing(pkg *packages.Package) bool {
 }
 
 func (p *Program) fileIsHTTPServing(pkg *packages.Package, file *ast.File) bool {
-	if file == nil {
+	return p.nodeIsHTTPServing(pkg, file)
+}
+
+func (p *Program) nodeIsHTTPServing(pkg *packages.Package, n ast.Node) bool {
+	if n == nil {
 		return false
 	}
 	found := false
-	ast.Inspect(file, func(n ast.Node) bool {
+	ast.Inspect(n, func(node ast.Node) bool {
 		if found {
 			return false
 		}
-		switch node := n.(type) {
+		switch x := node.(type) {
 		case *ast.CallExpr:
-			if p.isHTTPServingCall(pkg, node) {
+			if p.isHTTPServingCall(pkg, x) {
 				found = true
 				return false
 			}
 		case *ast.CompositeLit:
-			if p.isHTTPServerLit(pkg, node) {
+			if p.isHTTPServerLit(pkg, x) {
 				found = true
 				return false
 			}
@@ -211,6 +224,63 @@ func (p *Program) fileIsHTTPServing(pkg *packages.Package, file *ast.File) bool 
 		return true
 	})
 	return found
+}
+
+func (p *Program) followCallsHTTPServing(pkg *packages.Package, n ast.Node, visited map[token.Pos]bool, depth int) bool {
+	if n == nil || depth > maxHandlerDepth {
+		return false
+	}
+	found := false
+	ast.Inspect(n, func(node ast.Node) bool {
+		if found {
+			return false
+		}
+		call, ok := node.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		if p.callTargetIsHTTPServing(pkg, call, visited, depth) {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+func (p *Program) callTargetIsHTTPServing(pkg *packages.Package, call *ast.CallExpr, visited map[token.Pos]bool, depth int) bool {
+	if call == nil || depth > maxHandlerDepth {
+		return false
+	}
+	if lit, ok := unparen(call.Fun).(*ast.FuncLit); ok && lit.Body != nil {
+		return p.funcBodyIsHTTPServing(pkg, lit.Body, visited, depth)
+	}
+	obj := p.objectOf(pkg, call.Fun)
+	fn, ok := obj.(*types.Func)
+	if !ok || fn == nil {
+		return false
+	}
+	declPkg, decl := p.findFuncDecl(fn)
+	if decl == nil || decl.Body == nil {
+		return false
+	}
+	return p.funcBodyIsHTTPServing(declPkg, decl.Body, visited, depth)
+}
+
+func (p *Program) funcBodyIsHTTPServing(pkg *packages.Package, body *ast.BlockStmt, visited map[token.Pos]bool, depth int) bool {
+	if body == nil {
+		return false
+	}
+	if body.Pos().IsValid() {
+		if visited[body.Pos()] {
+			return false
+		}
+		visited[body.Pos()] = true
+	}
+	if p.nodeIsHTTPServing(pkg, body) {
+		return true
+	}
+	return p.followCallsHTTPServing(pkg, body, visited, depth+1)
 }
 
 func (p *Program) isHTTPServingCall(pkg *packages.Package, call *ast.CallExpr) bool {

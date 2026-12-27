@@ -57,11 +57,16 @@ func namedOf(t types.Type) *types.Named {
 }
 
 func typePkgPath(t types.Type) string {
+	path, _ := namedTypePkgPath(t)
+	return path
+}
+
+func namedTypePkgPath(t types.Type) (string, bool) {
 	named := namedOf(t)
 	if named == nil || named.Obj() == nil || named.Obj().Pkg() == nil {
-		return ""
+		return "", false
 	}
-	return named.Obj().Pkg().Path()
+	return named.Obj().Pkg().Path(), true
 }
 
 func typeName(t types.Type) string {
