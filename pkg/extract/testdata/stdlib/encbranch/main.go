@@ -17,6 +17,7 @@ type secret struct {
 func main() {
 	http.HandleFunc("/ping", ping)
 	http.HandleFunc("/ping-buf-ret", pingBufRet)
+	http.HandleFunc("/ping-both-buf", pingBothBuf)
 	http.ListenAndServe(":8080", nil)
 }
 
@@ -38,4 +39,17 @@ func pingBufRet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = enc.Encode(secret{Token: "x"})
+}
+
+func pingBothBuf(w http.ResponseWriter, r *http.Request) {
+	var a, b bytes.Buffer
+	var enc *json.Encoder
+	if r.URL.Query().Get("a") != "" {
+		enc = json.NewEncoder(&a)
+	} else {
+		enc = json.NewEncoder(&b)
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = enc.Encode(pong{OK: true})
+	_, _ = w.Write(b.Bytes())
 }

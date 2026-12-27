@@ -22,10 +22,21 @@ type nested struct {
 	inner holder
 }
 
+type Inner struct {
+	buf bytes.Buffer
+}
+
+type promoted struct {
+	Inner
+}
+
 func main() {
 	http.HandleFunc("/ping", ping)
 	http.HandleFunc("/ping-two", pingTwo)
 	http.HandleFunc("/ping-chain", pingChain)
+	http.HandleFunc("/ping-replace", pingReplace)
+	http.HandleFunc("/ping-replace-inner", pingReplaceInner)
+	http.HandleFunc("/ping-promoted", pingPromoted)
 	http.ListenAndServe(":8080", nil)
 }
 
@@ -49,4 +60,31 @@ func pingChain(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(&h.inner.buf).Encode(pong{OK: true})
 	_, _ = w.Write(h.inner.buf.Bytes())
+}
+
+func pingReplace(w http.ResponseWriter, r *http.Request) {
+	var h holder
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(&h.buf).Encode(problem{Err: "x"})
+	h = holder{}
+	_ = json.NewEncoder(&h.buf).Encode(pong{OK: true})
+	_, _ = w.Write(h.buf.Bytes())
+}
+
+func pingReplaceInner(w http.ResponseWriter, r *http.Request) {
+	var h nested
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(&h.inner.buf).Encode(problem{Err: "x"})
+	h.inner = holder{}
+	_ = json.NewEncoder(&h.inner.buf).Encode(pong{OK: true})
+	_, _ = w.Write(h.inner.buf.Bytes())
+}
+
+func pingPromoted(w http.ResponseWriter, r *http.Request) {
+	var h promoted
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(&h.buf).Encode(problem{Err: "x"})
+	h.Inner.buf.Reset()
+	_ = json.NewEncoder(&h.buf).Encode(pong{OK: true})
+	_, _ = w.Write(h.buf.Bytes())
 }

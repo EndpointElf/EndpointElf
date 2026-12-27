@@ -378,6 +378,9 @@ func TestExtract_RootHandlerConstructorLocalInit(t *testing.T) {
 	require.Contains(t, got, "GET /ping")
 	require.True(t, hasStatus(got["GET /ping"], http.StatusOK))
 	require.NotContains(t, got, "GET /logged")
+	require.Contains(t, got, "GET /actual")
+	require.True(t, hasStatus(got["GET /actual"], http.StatusOK))
+	require.NotContains(t, got, "GET /unused")
 }
 
 func TestExtract_ServeTLSSelectsHandlerArg(t *testing.T) {
@@ -397,6 +400,8 @@ func TestExtract_EncoderBranchKeepsWriterDest(t *testing.T) {
 		require.NotEqual(t, "secret", resp.Body.Schema.Name)
 	}
 	require.NotContains(t, spec.Schemas, "secret")
+	require.Contains(t, got, "GET /ping-both-buf")
+	assertPongBody(t, spec, got["GET /ping-both-buf"])
 }
 
 func TestExtract_BufferResetNoElseKeepsUncommittedPayload(t *testing.T) {
@@ -420,12 +425,32 @@ func TestExtract_BufferResetNoElseKeepsUncommittedPayload(t *testing.T) {
 	require.NotNil(t, created.Body.Schema)
 	require.Equal(t, "pong", created.Body.Schema.Ref)
 	require.False(t, hasStatus(later, http.StatusOK))
+
+	require.Contains(t, got, "GET /ping-inherit")
+	inherit := got["GET /ping-inherit"]
+	for _, resp := range inherit.Responses {
+		if resp.Body == nil || resp.Body.Schema == nil {
+			continue
+		}
+		require.NotEqual(t, "problem", resp.Body.Schema.Ref)
+		require.NotEqual(t, "problem", resp.Body.Schema.Name)
+	}
+
+	require.Contains(t, got, "GET /ping-commit")
+	commit := got["GET /ping-commit"]
+	assertPongBody(t, spec, commit)
+	createdCommit := responseByStatus(commit, http.StatusCreated)
+	if createdCommit != nil && createdCommit.Body != nil && createdCommit.Body.Schema != nil {
+		require.NotEqual(t, "problem", createdCommit.Body.Schema.Ref)
+		require.NotEqual(t, "problem", createdCommit.Body.Schema.Name)
+		require.NotEqual(t, "pong", createdCommit.Body.Schema.Ref)
+	}
 }
 
 func TestExtract_FieldBackedBufferKeepsSchema(t *testing.T) {
 	spec := mustExtract(t, "stdlib/buffield", extract.Options{Engine: "stdlib"})
 	got := indexRoutes(spec)
-	for _, path := range []string{"/ping", "/ping-two", "/ping-chain"} {
+	for _, path := range []string{"/ping", "/ping-two", "/ping-chain", "/ping-replace", "/ping-replace-inner", "/ping-promoted"} {
 		require.Contains(t, got, "GET "+path, path)
 		assertPongBody(t, spec, got["GET "+path])
 	}

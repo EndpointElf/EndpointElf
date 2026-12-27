@@ -375,7 +375,7 @@ func (p *Program) newInspector(h resolvedHandler, schemas map[string]*Schema, vi
 		filterMethod:       filterMethod,
 		encoderVars:        map[string]string{},
 		encoderBufVars:     map[types.Object]bool{},
-		encoderBufObjs:     map[types.Object]types.Object{},
+		encoderBufObjs:     map[types.Object][]types.Object{},
 		bufferEncodeBodies: map[types.Object][]*bufferEncode{},
 		marshalVars:        map[string]*Body{},
 		valueVars:          map[string]ast.Expr{},
@@ -557,7 +557,7 @@ type inspector struct {
 
 	encoderVars        map[string]string
 	encoderBufVars     map[types.Object]bool
-	encoderBufObjs     map[types.Object]types.Object
+	encoderBufObjs     map[types.Object][]types.Object
 	fieldBufObjs       map[bufferFieldKey]types.Object
 	bufferEncodeBodies map[types.Object][]*bufferEncode
 	marshalVars        map[string]*Body
@@ -2751,7 +2751,7 @@ func (in *inspector) recordAssign(stmt *ast.AssignStmt) {
 		in.encoderBufVars = map[types.Object]bool{}
 	}
 	if in.encoderBufObjs == nil {
-		in.encoderBufObjs = map[types.Object]types.Object{}
+		in.encoderBufObjs = map[types.Object][]types.Object{}
 	}
 	if in.bufferEncodeBodies == nil {
 		in.bufferEncodeBodies = map[types.Object][]*bufferEncode{}
@@ -2944,7 +2944,7 @@ type objTrack struct {
 	statusBinds    map[types.Object]int
 	bufferEncodes  map[types.Object][]*bufferEncode
 	encoderBufVars map[types.Object]bool
-	encoderBufObjs map[types.Object]types.Object
+	encoderBufObjs map[types.Object][]types.Object
 }
 
 func emptyTrack() objTrack {
@@ -2997,7 +2997,7 @@ func (in *inspector) snapshotTrack() objTrack {
 		statusBinds:    cloneStatusBinds(in.statusBinds),
 		bufferEncodes:  cloneBufferEncodeMap(in.bufferEncodeBodies),
 		encoderBufVars: cloneObjBoolMap(in.encoderBufVars),
-		encoderBufObjs: cloneObjObjMap(in.encoderBufObjs),
+		encoderBufObjs: cloneObjObjSliceMap(in.encoderBufObjs),
 	}
 }
 
@@ -3225,7 +3225,7 @@ func (in *inspector) restoreTrack(t objTrack) {
 	in.restoreStatusBinds(t.statusBinds)
 	in.bufferEncodeBodies = cloneBufferEncodeMap(t.bufferEncodes)
 	in.encoderBufVars = cloneObjBoolMap(t.encoderBufVars)
-	in.encoderBufObjs = cloneObjObjMap(t.encoderBufObjs)
+	in.encoderBufObjs = cloneObjObjSliceMap(t.encoderBufObjs)
 }
 
 func unionTrack(a, b objTrack) objTrack {
@@ -3254,7 +3254,7 @@ func unionTrack(a, b objTrack) objTrack {
 type bufferEncodeArm struct {
 	encodes        map[types.Object][]*bufferEncode
 	encoderBufVars map[types.Object]bool
-	encoderBufObjs map[types.Object]types.Object
+	encoderBufObjs map[types.Object][]types.Object
 	cont           bool
 }
 
@@ -3303,9 +3303,9 @@ func continuingBufferEncodes(fallback map[types.Object][]*bufferEncode, arms ...
 // continuingEncoderBuf merges encoder destination state from arms that
 // reach the continuation. A returned writer-dest reassignment must not
 // clear encoderBufVars on the path that still encodes into a buffer.
-func continuingEncoderBuf(fallbackVars map[types.Object]bool, fallbackObjs map[types.Object]types.Object, arms ...bufferEncodeArm) (map[types.Object]bool, map[types.Object]types.Object) {
+func continuingEncoderBuf(fallbackVars map[types.Object]bool, fallbackObjs map[types.Object][]types.Object, arms ...bufferEncodeArm) (map[types.Object]bool, map[types.Object][]types.Object) {
 	var vars map[types.Object]bool
-	var objs map[types.Object]types.Object
+	var objs map[types.Object][]types.Object
 	any := false
 	for _, arm := range arms {
 		if !arm.cont {
@@ -3313,7 +3313,7 @@ func continuingEncoderBuf(fallbackVars map[types.Object]bool, fallbackObjs map[t
 		}
 		if !any {
 			vars = cloneObjBoolMap(arm.encoderBufVars)
-			objs = cloneObjObjMap(arm.encoderBufObjs)
+			objs = cloneObjObjSliceMap(arm.encoderBufObjs)
 			any = true
 			continue
 		}
@@ -3321,7 +3321,7 @@ func continuingEncoderBuf(fallbackVars map[types.Object]bool, fallbackObjs map[t
 		objs = joinEncoderBufObjMap(objs, arm.encoderBufObjs)
 	}
 	if !any {
-		return cloneObjBoolMap(fallbackVars), cloneObjObjMap(fallbackObjs)
+		return cloneObjBoolMap(fallbackVars), cloneObjObjSliceMap(fallbackObjs)
 	}
 	return vars, objs
 }
@@ -3351,38 +3351,54 @@ func joinTrack(a, b objTrack) objTrack {
 	}
 }
 
-func cloneObjObjMap(m map[types.Object]types.Object) map[types.Object]types.Object {
+func cloneObjObjSliceMap(m map[types.Object][]types.Object) map[types.Object][]types.Object {
 	if m == nil {
 		return nil
 	}
-	out := make(map[types.Object]types.Object, len(m))
+	out := make(map[types.Object][]types.Object, len(m))
 	for k, v := range m {
-		out[k] = v
+		out[k] = append([]types.Object(nil), v...)
+	}
+	return out
+}
+
+func uniqueObjects(objs []types.Object) []types.Object {
+	if len(objs) == 0 {
+		return nil
+	}
+	seen := make(map[types.Object]bool, len(objs))
+	out := make([]types.Object, 0, len(objs))
+	for _, o := range objs {
+		if o == nil || seen[o] {
+			continue
+		}
+		seen[o] = true
+		out = append(out, o)
+	}
+	if len(out) == 0 {
+		return nil
 	}
 	return out
 }
 
 // joinEncoderBufVars keeps an encoder as buffer-only only when every
 // continuing arm agrees. Disagreement retains the writer destination so a
-// later Encode is still a response, while joinEncoderBufObjMap keeps any
-// buffer dest from the other arm.
+// later Encode is still a response, while joinEncoderBufObjMap unions the
+// buffer destinations from both arms.
 func joinEncoderBufVars(a, b map[types.Object]bool) map[types.Object]bool {
 	return intersectObjBoolMap(a, b)
 }
 
-func joinEncoderBufObjMap(a, b map[types.Object]types.Object) map[types.Object]types.Object {
+func joinEncoderBufObjMap(a, b map[types.Object][]types.Object) map[types.Object][]types.Object {
 	if a == nil {
-		return cloneObjObjMap(b)
+		return cloneObjObjSliceMap(b)
 	}
 	if b == nil {
-		return cloneObjObjMap(a)
+		return cloneObjObjSliceMap(a)
 	}
-	out := cloneObjObjMap(a)
+	out := cloneObjObjSliceMap(a)
 	for k, vb := range b {
-		if va, ok := out[k]; ok && va != nil && vb != nil && va != vb {
-			continue
-		}
-		out[k] = vb
+		out[k] = uniqueObjects(append(append([]types.Object(nil), out[k]...), vb...))
 	}
 	return out
 }
@@ -3705,14 +3721,53 @@ func (in *inspector) recordBufferAssign(stmt *ast.AssignStmt) {
 		}
 		in.clearBufferEncodes(a.dst)
 	}
+	for _, lhs := range stmt.Lhs {
+		if in.p.isClientBufferExpr(in.pkg, lhs) {
+			continue
+		}
+		in.invalidateEnclosingFieldBuffers(lhs)
+	}
+}
+
+func (in *inspector) invalidateEnclosingFieldBuffers(lhs ast.Expr) {
+	if lhs == nil {
+		return
+	}
+	lhs = unparen(lhs)
+	if unary, ok := lhs.(*ast.UnaryExpr); ok && unary.Op == token.AND {
+		lhs = unparen(unary.X)
+	}
+	if ident, ok := lhs.(*ast.Ident); ok {
+		in.clearFieldBuffersUnder(in.identObject(ident), "")
+		return
+	}
+	root, path := in.selectorVarPath(lhs)
+	if root == nil || path == "" {
+		return
+	}
+	in.clearFieldBuffersUnder(root, path)
+}
+
+func (in *inspector) clearFieldBuffersUnder(root types.Object, prefix string) {
+	if root == nil || in.fieldBufObjs == nil {
+		return
+	}
+	for key, obj := range in.fieldBufObjs {
+		if key.root != root {
+			continue
+		}
+		if prefix == "" || key.path == prefix || strings.HasPrefix(key.path, prefix+".") {
+			in.clearBufferEncodes(obj)
+		}
+	}
 }
 
 func (in *inspector) recordBufferEncode(sc staticCall, call *ast.CallExpr, ct string) {
 	if call == nil || len(call.Args) == 0 {
 		return
 	}
-	obj := in.encoderBufferObject(sc)
-	if obj == nil {
+	objs := in.encoderBufferObjects(sc)
+	if len(objs) == 0 {
 		return
 	}
 	if in.bufferEncodeBodies == nil {
@@ -3721,13 +3776,19 @@ func (in *inspector) recordBufferEncode(sc staticCall, call *ast.CallExpr, ct st
 	arg := in.resolveValue(call.Args[0])
 	tag := tagForContentType(ct)
 	statuses := in.encodeTimeStatuses()
-	in.bufferEncodeBodies[obj] = append(in.bufferEncodeBodies[obj], &bufferEncode{
+	be := &bufferEncode{
 		ct:          ct,
 		argType:     in.p.typeOf(in.pkg, call.Args[0]),
 		example:     in.p.exampleFromExprTag(in.pkg, arg, tag),
 		statuses:    statuses,
 		uncommitted: len(statuses) == 0,
-	})
+	}
+	for _, obj := range objs {
+		if obj == nil {
+			continue
+		}
+		in.bufferEncodeBodies[obj] = append(in.bufferEncodeBodies[obj], be)
+	}
 }
 
 func (in *inspector) encodeTimeStatuses() []int {
@@ -3740,19 +3801,22 @@ func (in *inspector) encodeTimeStatuses() []int {
 	return nil
 }
 
-func (in *inspector) encoderBufferObject(sc staticCall) types.Object {
+func (in *inspector) encoderBufferObjects(sc staticCall) []types.Object {
 	if sc.RecvExpr == nil {
 		return nil
 	}
 	if inner, ok := unparen(sc.RecvExpr).(*ast.CallExpr); ok {
 		innerSC := in.p.resolveCall(in.pkg, inner)
 		if in.isStdlibNewEncoder(innerSC) && len(inner.Args) > 0 {
-			return in.bufferObject(inner.Args[0])
+			if obj := in.bufferObject(inner.Args[0]); obj != nil {
+				return []types.Object{obj}
+			}
+			return nil
 		}
 	}
 	if ident, ok := unparen(sc.RecvExpr).(*ast.Ident); ok {
 		if obj := in.identObject(ident); obj != nil && in.encoderBufObjs != nil {
-			return in.encoderBufObjs[obj]
+			return uniqueObjects(in.encoderBufObjs[obj])
 		}
 	}
 	return nil
@@ -3767,16 +3831,17 @@ func (in *inspector) updateEncoderBufVar(ident *ast.Ident, rhs ast.Expr) {
 		in.encoderBufVars = map[types.Object]bool{}
 	}
 	if in.encoderBufObjs == nil {
-		in.encoderBufObjs = map[types.Object]types.Object{}
+		in.encoderBufObjs = map[types.Object][]types.Object{}
 	}
-	isEnc, isBuf, bufObj := in.rhsEncoderBuffer(rhs)
+	isEnc, isBuf, bufObjs := in.rhsEncoderBuffer(rhs)
 	if !isEnc {
 		return
 	}
 	if isBuf {
 		in.encoderBufVars[obj] = true
-		if bufObj != nil {
-			in.encoderBufObjs[obj] = bufObj
+		bufObjs = uniqueObjects(bufObjs)
+		if len(bufObjs) > 0 {
+			in.encoderBufObjs[obj] = bufObjs
 		} else {
 			delete(in.encoderBufObjs, obj)
 		}
@@ -3799,13 +3864,16 @@ func (in *inspector) isStdlibNewEncoder(sc staticCall) bool {
 	return false
 }
 
-func (in *inspector) rhsEncoderBuffer(rhs ast.Expr) (isEnc, isBuf bool, bufObj types.Object) {
+func (in *inspector) rhsEncoderBuffer(rhs ast.Expr) (isEnc, isBuf bool, bufObjs []types.Object) {
 	rhs = unparen(rhs)
 	if call, ok := rhs.(*ast.CallExpr); ok {
 		sc := in.p.resolveCall(in.pkg, call)
 		if in.isStdlibNewEncoder(sc) {
 			if len(call.Args) > 0 && in.p.isClientBufferExpr(in.pkg, call.Args[0]) {
-				return true, true, in.bufferObject(call.Args[0])
+				if obj := in.bufferObject(call.Args[0]); obj != nil {
+					return true, true, []types.Object{obj}
+				}
+				return true, true, nil
 			}
 			return true, false, nil
 		}
@@ -3813,7 +3881,10 @@ func (in *inspector) rhsEncoderBuffer(rhs ast.Expr) (isEnc, isBuf bool, bufObj t
 	if ident, ok := rhs.(*ast.Ident); ok {
 		other := in.identObject(ident)
 		if other != nil && in.encoderBufVars[other] {
-			return true, true, in.encoderBufObjs[other]
+			if in.encoderBufObjs != nil {
+				return true, true, append([]types.Object(nil), in.encoderBufObjs[other]...)
+			}
+			return true, true, nil
 		}
 		if in.encoderVars[ident.Name] != "" {
 			return true, false, nil
@@ -3869,7 +3940,11 @@ func (in *inspector) selectorVarPath(expr ast.Expr) (types.Object, string) {
 			if e.Sel == nil {
 				return nil, ""
 			}
-			fields = append([]string{e.Sel.Name}, fields...)
+			if names := in.selectionFieldNames(e); len(names) > 0 {
+				fields = append(names, fields...)
+			} else {
+				fields = append([]string{e.Sel.Name}, fields...)
+			}
 			expr = unparen(e.X)
 		case *ast.StarExpr:
 			expr = unparen(e.X)
@@ -3890,6 +3965,42 @@ func (in *inspector) selectorVarPath(expr ast.Expr) (types.Object, string) {
 	return nil, ""
 }
 
+func (in *inspector) selectionFieldNames(e *ast.SelectorExpr) []string {
+	if e == nil || in.pkg == nil || in.pkg.TypesInfo == nil {
+		return nil
+	}
+	sel, ok := in.pkg.TypesInfo.Selections[e]
+	if !ok || sel == nil || sel.Kind() != types.FieldVal {
+		return nil
+	}
+	idx := sel.Index()
+	if len(idx) <= 1 {
+		return nil
+	}
+	t := sel.Recv()
+	if t == nil {
+		return nil
+	}
+	names := make([]string, 0, len(idx))
+	for _, i := range idx {
+		t = deref(types.Unalias(t))
+		if t == nil {
+			return nil
+		}
+		st, ok := t.Underlying().(*types.Struct)
+		if !ok || i < 0 || i >= st.NumFields() {
+			return nil
+		}
+		f := st.Field(i)
+		if f == nil {
+			return nil
+		}
+		names = append(names, f.Name())
+		t = f.Type()
+	}
+	return names
+}
+
 func (in *inspector) emitUncommittedBufferBody(body *Body) {
 	if body == nil {
 		return
@@ -3902,10 +4013,18 @@ func (in *inspector) emitUncommittedBufferBody(body *Body) {
 		in.attachBodyToStatuses(body, in.statusChoices)
 		return
 	}
+	// Inherited unknown WriteHeader from the caller (inspectResolved
+	// seeded sawWrite without a concrete code). Inventing 200 here
+	// would let a buffered error helper after WriteHeader(code) steal
+	// a later success 200 via mergeBody. Sibling-arm 202 isolation
+	// still records the 202, so len(responses) > 0 and this is skipped.
+	if in.sawWrite && in.activeStatus == 0 && len(in.responses) == 0 {
+		return
+	}
 	// Implicit 200. Do not attach to a 2xx recorded on a sibling arm
-	// (WriteHeader(202) joined with an uncommitted else).
-	in.recordResponse(http.StatusOK, body)
-	in.sawWrite = true
+	// (WriteHeader(202) joined with an uncommitted else). Commit 200
+	// so a later WriteHeader cannot take over this payload.
+	in.addResponse(http.StatusOK, body)
 }
 
 func (in *inspector) bodyFromBufferWrite(expr ast.Expr) *Body {
@@ -5375,7 +5494,7 @@ func (in *inspector) newQueryChild(h resolvedHandler) *inspector {
 		queryDepth:         in.queryDepth + 1,
 		encoderVars:        map[string]string{},
 		encoderBufVars:     map[types.Object]bool{},
-		encoderBufObjs:     map[types.Object]types.Object{},
+		encoderBufObjs:     map[types.Object][]types.Object{},
 		bufferEncodeBodies: map[types.Object][]*bufferEncode{},
 		marshalVars:        map[string]*Body{},
 		valueVars:          map[string]ast.Expr{},
