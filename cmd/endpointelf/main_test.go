@@ -322,6 +322,65 @@ func TestUpdate_RouteFilterFlags(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, "sentinel\n", string(raw))
 	})
+
+	t.Run("comma in include-route is one pattern", func(t *testing.T) {
+		isolateLicenseSources(t)
+		dir := t.TempDir()
+		out := filepath.Join(dir, "openapi.yaml")
+		err := newApp().Run([]string{
+			"endpointelf", "update",
+			"--include-route", "/reports/a,b",
+			"--output", out, "--engine", "stdlib", src,
+		})
+		require.NoError(t, err)
+		raw, err := os.ReadFile(out)
+		require.NoError(t, err)
+		text := string(raw)
+		require.NotContains(t, text, "/home:")
+		require.NotContains(t, text, "/users/{id}")
+	})
+
+	t.Run("exclude-route overrides config exclude only", func(t *testing.T) {
+		isolateLicenseSources(t)
+		dir := t.TempDir()
+		cfg := writeConfig(t, dir, "engine: stdlib\nincludeRoutes:\n  - /**\nexcludeRoutes:\n  - /about\n")
+		out := filepath.Join(dir, "openapi.yaml")
+		err := newApp().Run([]string{
+			"endpointelf", "update",
+			"--config", cfg,
+			"--exclude-route", "/contact",
+			"--output", out, src,
+		})
+		require.NoError(t, err)
+		raw, err := os.ReadFile(out)
+		require.NoError(t, err)
+		text := string(raw)
+		require.Contains(t, text, "/about:")
+		require.Contains(t, text, "/home:")
+		require.Contains(t, text, "/users/{id}")
+		require.NotContains(t, text, "/contact:")
+	})
+
+	t.Run("include-route overrides config include only", func(t *testing.T) {
+		isolateLicenseSources(t)
+		dir := t.TempDir()
+		cfg := writeConfig(t, dir, "engine: stdlib\nincludeRoutes:\n  - /home\nexcludeRoutes:\n  - POST /contact\n")
+		out := filepath.Join(dir, "openapi.yaml")
+		err := newApp().Run([]string{
+			"endpointelf", "update",
+			"--config", cfg,
+			"--include-route", "/**",
+			"--output", out, src,
+		})
+		require.NoError(t, err)
+		raw, err := os.ReadFile(out)
+		require.NoError(t, err)
+		text := string(raw)
+		require.Contains(t, text, "/home:")
+		require.Contains(t, text, "/about:")
+		require.Contains(t, text, "/users/{id}")
+		require.NotContains(t, text, "/contact:")
+	})
 }
 
 func TestUpdate_MissingEngine(t *testing.T) {

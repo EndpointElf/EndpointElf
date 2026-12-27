@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/EndpointElf/EndpointElf/pkg/extract"
+	"github.com/getkin/kin-openapi/openapi3"
 )
 
 // routePattern is one include/exclude rule: an optional HTTP method and a path glob.
@@ -91,6 +92,9 @@ func validHTTPMethodToken(method string) bool {
 //   - a slash-bounded "**" ("/**" at end or "/**/" in the middle) also matches
 //     zero extra segments, so "/api/inventory/**" matches "/api/inventory"
 //     and "/api/**/items" matches "/api/items"
+//   - consecutive segment-aligned globstars collapse: "/api/**/**" matches
+//     "/api", and "/api/**/**/items" matches "/api/items". A trailing slash
+//     after the run is still literal ("/api/**/**/" matches "/api/").
 //   - "{param}" and other characters are literal (not glob syntax)
 func compilePathGlob(pattern string) (*regexp.Regexp, error) {
 	var b strings.Builder
@@ -100,21 +104,29 @@ func compilePathGlob(pattern string) (*regexp.Regexp, error) {
 	for i < n {
 		if pattern[i] == '/' && i+2 < n && pattern[i+1] == '*' && pattern[i+2] == '*' {
 			rest := i + 3
-			switch {
-			case rest == n:
-				// trailing /**
-				b.WriteString("(?:/.*)?")
-				i = rest
-			case pattern[rest] == '/':
-				// /**/
-				b.WriteString("(?:/.*)?/")
-				i = rest + 1
-			default:
-				// / ** not segment-aligned (e.g. /api/**items)
-				b.WriteByte('/')
-				b.WriteString(".*")
-				i = rest
+			if rest == n || pattern[rest] == '/' {
+				j := rest
+				for j+2 < n && pattern[j] == '/' && pattern[j+1] == '*' && pattern[j+2] == '*' {
+					next := j + 3
+					if next == n || pattern[next] == '/' {
+						j = next
+						continue
+					}
+					break
+				}
+				if j == n {
+					b.WriteString("(?:/.*)?")
+					i = j
+				} else {
+					b.WriteString("(?:/.*)?/")
+					i = j + 1
+				}
+				continue
 			}
+			// / ** not segment-aligned (e.g. /api/**items)
+			b.WriteByte('/')
+			b.WriteString(".*")
+			i = rest
 			continue
 		}
 		if pattern[i] == '*' {
@@ -179,4 +191,36 @@ func filterRoutes(routes []extract.Route, include, exclude []routePattern) []ext
 		}
 	}
 	return out
+}
+
+// filterDocumentPaths drops operations that do not match include/exclude.
+// Empty PathItems are removed. Returns true when at least one operation was
+// removed. When both pattern slices are empty, the document is unchanged.
+func filterDocumentPaths(doc *openapi3.T, include, exclude []routePattern) bool {
+	if doc == nil || doc.Paths == nil || (len(include) == 0 && len(exclude) == 0) {
+		return false
+	}
+	removed := false
+	for _, path := range doc.Paths.Keys() {
+		item := doc.Paths.Value(path)
+		if item == nil {
+			continue
+		}
+		dropped := false
+		for method := range item.Operations() {
+			if routeAllowed(method, path, include, exclude) {
+				continue
+			}
+			item.SetOperation(method, nil)
+			dropped = true
+		}
+		if !dropped {
+			continue
+		}
+		removed = true
+		if len(item.Operations()) == 0 {
+			doc.Paths.Delete(path)
+		}
+	}
+	return removed
 }

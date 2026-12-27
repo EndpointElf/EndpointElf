@@ -29,11 +29,13 @@ type GenerateOptions struct {
 	OpenAPIVersion string
 	// IncludeRoutes keeps only operations matching at least one pattern.
 	// Each pattern is PATH (any method) or "METHOD PATH". Empty means no
-	// include filter. Applied before MaxOperations.
+	// include filter. Applied to extracted routes before MaxOperations, and
+	// again to the merged document so base-only operations are filtered too.
 	IncludeRoutes []string
 	// ExcludeRoutes drops operations matching any pattern. Exclude wins
-	// over IncludeRoutes. Empty means no exclude filter. Applied before
-	// MaxOperations.
+	// over IncludeRoutes. Empty means no exclude filter. Applied to
+	// extracted routes before MaxOperations, and again to the merged
+	// document so base-only operations are filtered too.
 	ExcludeRoutes []string
 }
 
@@ -79,8 +81,10 @@ func Generate(sourceDirs []string, opts extract.Options, baseFilename string) (*
 // operations generated from source this run. Cap application happens after
 // route include/exclude filtering, route sorting, and canonical path
 // deduplication. IncludeRoutes and ExcludeRoutes are validated before
-// extraction so invalid patterns fail without writing output. Operations
-// preserved from a base document by the merge are retained and not refreshed.
+// extraction so invalid patterns fail without writing output. After a
+// merge, the same filters are applied to the merged document so base-only
+// operations cannot reappear. Operations preserved from a base document by
+// the merge are retained and not refreshed unless a filter drops them.
 func GenerateWithOptions(sourceDirs []string, opts GenerateOptions) (GenerateResult, error) {
 	target, specified, err := ParseOpenAPIVersion(opts.OpenAPIVersion)
 	if err != nil {
@@ -107,6 +111,9 @@ func GenerateWithOptions(sourceDirs []string, opts GenerateOptions) (GenerateRes
 		}
 		generated := res.Document
 		res.Document = MergePreserving(base, generated)
+		if filterDocumentPaths(res.Document, include, exclude) {
+			pruneUnusedSchemas(res.Document)
+		}
 		reconcileMergeMetadata(&res, base, generated)
 	}
 	baseOpenAPI := ""

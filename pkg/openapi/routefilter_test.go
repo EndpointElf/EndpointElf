@@ -110,6 +110,16 @@ func TestRoutePatternMatch(t *testing.T) {
 		{name: "empty path does not match other", pattern: "/health", method: "GET", path: "", want: false},
 		{name: "globstar root matches empty path", pattern: "/**", method: "GET", path: "", want: true},
 		{name: "globstar root matches nested", pattern: "/**", method: "GET", path: "/a/b", want: true},
+
+		{name: "consecutive globstar trailing matches prefix", pattern: "/api/**/**", method: "GET", path: "/api", want: true},
+		{name: "consecutive globstar trailing matches child", pattern: "/api/**/**", method: "GET", path: "/api/foo", want: true},
+		{name: "consecutive globstar middle zero extra", pattern: "/api/**/**/items", method: "GET", path: "/api/items", want: true},
+		{name: "consecutive globstar middle nested", pattern: "/api/**/**/items", method: "GET", path: "/api/foo/bar/items", want: true},
+		{name: "consecutive globstar trailing slash matches slash", pattern: "/api/**/**/", method: "GET", path: "/api/", want: true},
+		{name: "consecutive globstar trailing slash matches nested slash", pattern: "/api/**/**/", method: "GET", path: "/api/foo/", want: true},
+		{name: "consecutive globstar trailing slash requires slash", pattern: "/api/**/**/", method: "GET", path: "/api", want: false},
+		{name: "root consecutive globstar", pattern: "/**/**", method: "GET", path: "/", want: true},
+		{name: "root consecutive globstar nested", pattern: "/**/**", method: "GET", path: "/a/b", want: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -348,6 +358,160 @@ func TestGenerateWithOptions_RouteFilterE2E(t *testing.T) {
 		require.NotNil(t, unfiltered.Document.Components.Schemas["ContactRequest"])
 		require.NotNil(t, explicitEmpty.Document.Components.Schemas["ContactRequest"])
 	})
+}
+
+func TestGenerateWithOptions_FilterMergedBaseOperations(t *testing.T) {
+	t.Parallel()
+	src := filepath.Join("..", "extract", "testdata", "stdlib", "basic")
+	basePath := writeMergeFilterBase(t)
+
+	t.Run("unfiltered merge keeps base-only path", func(t *testing.T) {
+		t.Parallel()
+		res, err := GenerateWithOptions([]string{src}, GenerateOptions{
+			Extract:      extract.Options{Engine: "stdlib"},
+			BaseFilename: basePath,
+		})
+		require.NoError(t, err)
+		require.NotNil(t, res.Document.Paths.Find("/legacy"))
+		require.NotNil(t, res.Document.Paths.Find("/contact"))
+		require.NotNil(t, res.Document.Components.Schemas["Legacy"])
+		require.Equal(t, 5, res.TotalOperations)
+		require.Equal(t, 6, res.DocumentOperations)
+		require.Equal(t, 1, res.RetainedOperations)
+		require.Equal(t, 5, res.RefreshedOperations)
+	})
+
+	t.Run("exclude drops rejected whole path from base", func(t *testing.T) {
+		t.Parallel()
+		res, err := GenerateWithOptions([]string{src}, GenerateOptions{
+			Extract:       extract.Options{Engine: "stdlib"},
+			BaseFilename:  basePath,
+			ExcludeRoutes: []string{"/contact"},
+		})
+		require.NoError(t, err)
+		require.Nil(t, res.Document.Paths.Find("/contact"))
+		require.NotNil(t, res.Document.Paths.Find("/home"))
+		require.NotNil(t, res.Document.Paths.Find("/legacy"))
+		require.Nil(t, res.Document.Components.Schemas["ContactRequest"])
+		require.Nil(t, res.Document.Components.Schemas["ContactResponse"])
+		require.NotNil(t, res.Document.Components.Schemas["Legacy"])
+		require.Equal(t, 4, res.TotalOperations)
+		require.Equal(t, 4, res.EmittedOperations)
+		require.Equal(t, 5, res.DocumentOperations)
+		require.Equal(t, 1, res.RetainedOperations)
+		require.Equal(t, 4, res.RefreshedOperations)
+		require.Equal(t, 5, routeFilterCountOperations(res.Document))
+	})
+
+	t.Run("exclude drops rejected method and keeps preserved summary", func(t *testing.T) {
+		t.Parallel()
+		res, err := GenerateWithOptions([]string{src}, GenerateOptions{
+			Extract:       extract.Options{Engine: "stdlib"},
+			BaseFilename:  basePath,
+			ExcludeRoutes: []string{"DELETE /users/{id}"},
+		})
+		require.NoError(t, err)
+		users := res.Document.Paths.Find("/users/{id}")
+		require.NotNil(t, users)
+		require.NotNil(t, users.Get)
+		require.Nil(t, users.Delete)
+		require.Equal(t, "Kept summary", users.Get.Summary)
+		require.Equal(t, "Kept description", users.Get.Description)
+		require.Equal(t, 4, res.TotalOperations)
+		require.Equal(t, 5, res.DocumentOperations)
+		require.Equal(t, 1, res.RetainedOperations)
+		require.Equal(t, 4, res.RefreshedOperations)
+	})
+
+	t.Run("include drops non-matching base paths", func(t *testing.T) {
+		t.Parallel()
+		res, err := GenerateWithOptions([]string{src}, GenerateOptions{
+			Extract:       extract.Options{Engine: "stdlib"},
+			BaseFilename:  basePath,
+			IncludeRoutes: []string{"/users/{id}"},
+		})
+		require.NoError(t, err)
+		users := res.Document.Paths.Find("/users/{id}")
+		require.NotNil(t, users)
+		require.NotNil(t, users.Get)
+		require.NotNil(t, users.Delete)
+		require.Equal(t, "Kept summary", users.Get.Summary)
+		require.Nil(t, res.Document.Paths.Find("/home"))
+		require.Nil(t, res.Document.Paths.Find("/about"))
+		require.Nil(t, res.Document.Paths.Find("/contact"))
+		require.Nil(t, res.Document.Paths.Find("/legacy"))
+		require.NotNil(t, res.Document.Components.Schemas["User"])
+		require.Nil(t, res.Document.Components.Schemas["ContactRequest"])
+		require.Nil(t, res.Document.Components.Schemas["Legacy"])
+		require.Equal(t, 2, res.TotalOperations)
+		require.Equal(t, 2, res.EmittedOperations)
+		require.Equal(t, 2, res.DocumentOperations)
+		require.Equal(t, 0, res.RetainedOperations)
+		require.Equal(t, 2, res.RefreshedOperations)
+	})
+
+	t.Run("exclude base-only path prunes its schema", func(t *testing.T) {
+		t.Parallel()
+		res, err := GenerateWithOptions([]string{src}, GenerateOptions{
+			Extract:       extract.Options{Engine: "stdlib"},
+			BaseFilename:  basePath,
+			ExcludeRoutes: []string{"/legacy"},
+		})
+		require.NoError(t, err)
+		require.Nil(t, res.Document.Paths.Find("/legacy"))
+		require.Nil(t, res.Document.Components.Schemas["Legacy"])
+		require.NotNil(t, res.Document.Paths.Find("/contact"))
+		require.NotNil(t, res.Document.Components.Schemas["ContactRequest"])
+		require.Equal(t, 5, res.TotalOperations)
+		require.Equal(t, 5, res.EmittedOperations)
+		require.Equal(t, 5, res.DocumentOperations)
+		require.Equal(t, 0, res.RetainedOperations)
+		require.Equal(t, 5, res.RefreshedOperations)
+	})
+}
+
+func writeMergeFilterBase(t *testing.T) string {
+	t.Helper()
+	unlimited, err := GenerateWithOptions([]string{filepath.Join("..", "extract", "testdata", "stdlib", "basic")}, GenerateOptions{
+		Extract: extract.Options{Engine: "stdlib"},
+	})
+	require.NoError(t, err)
+	doc := unlimited.Document
+	users := doc.Paths.Find("/users/{id}")
+	require.NotNil(t, users)
+	require.NotNil(t, users.Get)
+	users.Get.Summary = "Kept summary"
+	users.Get.Description = "Kept description"
+
+	desc := "OK"
+	doc.Paths.Set("/legacy", &openapi3.PathItem{
+		Get: &openapi3.Operation{
+			OperationID: "getLegacy",
+			Summary:     "Base only",
+			Responses:   openapi3.NewResponses(),
+		},
+	})
+	doc.Paths.Value("/legacy").Get.Responses.Set("200", &openapi3.ResponseRef{
+		Value: &openapi3.Response{
+			Description: &desc,
+			Content: openapi3.Content{
+				"application/json": &openapi3.MediaType{
+					Schema: &openapi3.SchemaRef{Ref: "#/components/schemas/Legacy"},
+				},
+			},
+		},
+	})
+	if doc.Components == nil {
+		doc.Components = &openapi3.Components{}
+	}
+	if doc.Components.Schemas == nil {
+		doc.Components.Schemas = make(openapi3.Schemas)
+	}
+	doc.Components.Schemas["Legacy"] = &openapi3.SchemaRef{Value: openapi3.NewObjectSchema()}
+
+	path := filepath.Join(t.TempDir(), "base.yaml")
+	require.NoError(t, WriteDocument(doc, path))
+	return path
 }
 
 func filterBodyRoute(method, path, schema string) extract.Route {
