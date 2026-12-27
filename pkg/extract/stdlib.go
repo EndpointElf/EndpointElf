@@ -1321,8 +1321,8 @@ func containsLoopExitBranch(node ast.Node) bool {
 		if !ok {
 			return true
 		}
-		switch br.Tok {
-		case token.BREAK, token.CONTINUE, token.GOTO:
+		// token.FALLTHROUGH is not a loop exit.
+		if br.Tok == token.BREAK || br.Tok == token.CONTINUE || br.Tok == token.GOTO {
 			found = true
 			return false
 		}
