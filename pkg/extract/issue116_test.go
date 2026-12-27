@@ -221,6 +221,75 @@ func TestExtract_DelegatedCoveringKeepsAppPingSchema(t *testing.T) {
 	}
 }
 
+func TestExtract_PkgQualRootHandler(t *testing.T) {
+	assertPathPing(t, mustExtract(t, "stdlib/pkgqual", extract.Options{Engine: "stdlib"}))
+}
+
+func TestExtract_EmbeddedServeMuxHandleFunc(t *testing.T) {
+	assertPathPing(t, mustExtract(t, "stdlib/embedmux", extract.Options{Engine: "stdlib"}))
+}
+
+func TestExtract_EmbeddedServerHandlerAssign(t *testing.T) {
+	assertPathPing(t, mustExtract(t, "stdlib/embedsrvroot2", extract.Options{Engine: "stdlib"}))
+}
+
+func TestExtract_BranchBufferEncodeKeepsPerStatusBody(t *testing.T) {
+	spec := mustExtract(t, "stdlib/branchbuf", extract.Options{Engine: "stdlib"})
+	got := indexRoutes(spec)
+	require.Contains(t, got, "GET /ping")
+	ping := got["GET /ping"]
+	require.True(t, hasStatus(ping, http.StatusCreated))
+	require.True(t, hasStatus(ping, http.StatusBadRequest))
+	created := responseByStatus(ping, http.StatusCreated)
+	require.NotNil(t, created)
+	require.NotNil(t, created.Body)
+	require.NotNil(t, created.Body.Schema)
+	require.Equal(t, "pong", created.Body.Schema.Ref)
+	require.Contains(t, spec.Schemas, "pong")
+	bad := responseByStatus(ping, http.StatusBadRequest)
+	require.NotNil(t, bad)
+	require.NotNil(t, bad.Body)
+	require.NotNil(t, bad.Body.Schema)
+	require.Equal(t, "problem", bad.Body.Schema.Ref)
+	require.Contains(t, spec.Schemas, "problem")
+}
+
+func TestExtract_CoveringWorkerDepthDeepFirst(t *testing.T) {
+	spec := mustExtract(t, "multimain/st8deepfirst", extract.Options{})
+	got := indexRoutes(spec)
+	require.Contains(t, got, "GET /ping")
+	require.NotContains(t, got, "GET /jobs")
+	require.True(t, hasStatus(got["GET /ping"], http.StatusOK))
+}
+
+func TestExtract_CoveringWorkerDepthShallowFirst(t *testing.T) {
+	spec := mustExtract(t, "multimain/st8shallowfirst", extract.Options{})
+	got := indexRoutes(spec)
+	require.Contains(t, got, "GET /ping")
+	require.NotContains(t, got, "GET /jobs")
+	require.True(t, hasStatus(got["GET /ping"], http.StatusOK))
+}
+
+func TestExtract_RootHandlerAliasDeepFirst(t *testing.T) {
+	assertPathPing(t, mustExtract(t, "stdlib/aliasdeep", extract.Options{Engine: "stdlib"}))
+}
+
+func TestExtract_RootHandlerAliasShallowFirst(t *testing.T) {
+	assertPathPing(t, mustExtract(t, "stdlib/aliasshallow", extract.Options{Engine: "stdlib"}))
+}
+
+func TestExtract_CustomNewEncoderNotBufferDest(t *testing.T) {
+	assertPongPing(t, mustExtract(t, "stdlib/customenc", extract.Options{Engine: "stdlib"}))
+}
+
+func TestExtract_RootHandlerHelperVariadic(t *testing.T) {
+	assertPathPing(t, mustExtract(t, "stdlib/helpervariadic", extract.Options{Engine: "stdlib"}))
+}
+
+func TestExtract_RootHandlerHelperFuncLit(t *testing.T) {
+	assertPathPing(t, mustExtract(t, "stdlib/helperlit", extract.Options{Engine: "stdlib"}))
+}
+
 func assertPathPing(t *testing.T, spec *extract.Spec) {
 	t.Helper()
 	got := indexRoutes(spec)

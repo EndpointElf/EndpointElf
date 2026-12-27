@@ -165,6 +165,11 @@ func (p *Program) isStdlibRegistration(pkg *packages.Package, call *ast.CallExpr
 			return false
 		}
 		if path, ok := namedTypePkgPath(t); ok && path != pkgNetHTTP {
+			// Promoted net/http.ServeMux methods on an embedding type still
+			// register; methods declared by the outer type do not.
+			if sc.PkgPath == pkgNetHTTP && (sc.Recv == "" || sc.Recv == "ServeMux") {
+				return true
+			}
 			return false
 		}
 	}
@@ -278,7 +283,9 @@ func (p *Program) isNetHTTPServeCall(pkg *packages.Package, sc staticCall) bool 
 	}
 	if t := p.typeOf(pkg, sc.RecvExpr); t != nil {
 		if path, ok := namedTypePkgPath(t); ok && path != pkgNetHTTP {
-			if sc.PkgPath == pkgNetHTTP && sc.Recv == "" {
+			// Promoted net/http.Server methods on an embedding type still
+			// start a server; methods declared by the outer type do not.
+			if sc.PkgPath == pkgNetHTTP && (sc.Recv == "" || sc.Recv == "Server") {
 				return true
 			}
 			if sc.RecvExpr != nil && p.isPkgName(pkg, sc.RecvExpr, pkgNetHTTP) {
@@ -396,7 +403,7 @@ func (p *Program) independentlyServedMuxes() map[string]bool {
 						if !ok || sel.Sel == nil || sel.Sel.Name != "Handler" {
 							continue
 						}
-						if !isHTTPServer(p.typeOf(pkg, sel.X)) {
+						if !p.isHTTPServerHandlerSel(pkg, sel) {
 							continue
 						}
 						var rhs ast.Expr
@@ -915,7 +922,7 @@ func (p *Program) detectPathCheckedHandlers(schemas map[string]*Schema) []Route 
 func (p *Program) rootInstalledHandlerBodies() map[token.Pos]bool {
 	out := map[token.Pos]bool{}
 	mark := func(pkg *packages.Package, expr ast.Expr) {
-		p.markRootHandlerExpr(pkg, expr, out, map[token.Pos]bool{}, 0)
+		p.markRootHandlerExpr(pkg, expr, out, map[token.Pos]int{}, 0)
 	}
 	for _, pkg := range p.userPackages() {
 		for _, file := range pkg.Syntax {
@@ -960,7 +967,7 @@ func (p *Program) rootInstalledHandlerBodies() map[token.Pos]bool {
 						if !ok || sel.Sel == nil || sel.Sel.Name != "Handler" {
 							continue
 						}
-						if !isHTTPServer(p.typeOf(pkg, sel.X)) {
+						if !p.isHTTPServerHandlerSel(pkg, sel) {
 							continue
 						}
 						var rhs ast.Expr
@@ -981,16 +988,18 @@ func (p *Program) rootInstalledHandlerBodies() map[token.Pos]bool {
 	return out
 }
 
-func (p *Program) markRootHandlerExpr(pkg *packages.Package, expr ast.Expr, out, seen map[token.Pos]bool, depth int) {
+func (p *Program) markRootHandlerExpr(pkg *packages.Package, expr ast.Expr, out map[token.Pos]bool, seen map[token.Pos]int, depth int) {
 	if pkg == nil || expr == nil || depth > maxHandlerDepth {
 		return
 	}
 	expr = unparen(expr)
-	if expr.Pos().IsValid() {
-		if seen[expr.Pos()] {
-			return
-		}
-		seen[expr.Pos()] = true
+	// IndexExpr.Pos is X.Pos, so record-and-skip would hide hs in hs[0].
+	if ix, ok := expr.(*ast.IndexExpr); ok {
+		p.markRootHandlerExpr(pkg, ix.X, out, seen, depth+1)
+		return
+	}
+	if skipVisitedAtDepth(seen, expr.Pos(), depth) {
+		return
 	}
 	if lit, ok := expr.(*ast.FuncLit); ok && lit.Body != nil && lit.Body.Pos().IsValid() {
 		out[lit.Body.Pos()] = true
@@ -1000,7 +1009,9 @@ func (p *Program) markRootHandlerExpr(pkg *packages.Package, expr ast.Expr, out,
 			out[h.body.Pos()] = true
 		}
 	}
-	if _, isSel := expr.(*ast.SelectorExpr); !isSel {
+	sel, isSel := expr.(*ast.SelectorExpr)
+	pkgSel := isSel && p.selectorBaseIsPkgName(pkg, sel)
+	if !isSel || pkgSel {
 		if init, initPkg := p.chiHandlerInitExpr(pkg, expr); init != nil && unparen(init) != expr {
 			if initPkg == nil {
 				initPkg = pkg
@@ -1011,7 +1022,7 @@ func (p *Program) markRootHandlerExpr(pkg *packages.Package, expr ast.Expr, out,
 	if ident, ok := expr.(*ast.Ident); ok {
 		p.markRootHandlerParam(pkg, ident, out, seen, depth)
 	}
-	if sel, ok := expr.(*ast.SelectorExpr); ok {
+	if isSel && !pkgSel {
 		p.markRootHandlerField(pkg, sel, out, seen, depth)
 	}
 	call, ok := expr.(*ast.CallExpr)
@@ -1027,20 +1038,33 @@ func (p *Program) markRootHandlerExpr(pkg *packages.Package, expr ast.Expr, out,
 	}
 }
 
-func (p *Program) markRootHandlerParam(pkg *packages.Package, ident *ast.Ident, out, seen map[token.Pos]bool, depth int) {
+func (p *Program) selectorBaseIsPkgName(pkg *packages.Package, sel *ast.SelectorExpr) bool {
+	if sel == nil || pkg == nil || pkg.TypesInfo == nil {
+		return false
+	}
+	ident, ok := unparen(sel.X).(*ast.Ident)
+	if !ok {
+		return false
+	}
+	_, isPkg := pkg.TypesInfo.ObjectOf(ident).(*types.PkgName)
+	return isPkg
+}
+
+func (p *Program) markRootHandlerParam(pkg *packages.Package, ident *ast.Ident, out map[token.Pos]bool, seen map[token.Pos]int, depth int) {
 	obj := p.objectOf(pkg, ident)
 	if _, ok := obj.(*types.Var); !ok || obj == nil || !obj.Pos().IsValid() {
 		return
 	}
-	if seen[obj.Pos()] {
+	if skipVisitedAtDepth(seen, obj.Pos(), depth) {
 		return
 	}
 	fnPkg, fn := p.enclosingFuncOfParam(pkg, obj)
 	if fn == nil {
 		return
 	}
+	params := astParamObjects(fnPkg, fn)
 	idx := -1
-	for i, o := range astParamObjects(fnPkg, fn) {
+	for i, o := range params {
 		if o == obj {
 			idx = i
 			break
@@ -1049,7 +1073,7 @@ func (p *Program) markRootHandlerParam(pkg *packages.Package, ident *ast.Ident, 
 	if idx < 0 {
 		return
 	}
-	seen[obj.Pos()] = true
+	variadic := lastParamIsVariadic(fn) && idx == len(params)-1
 	fnObj := p.funcObject(fnPkg, fn)
 	for _, pk := range p.pkgs {
 		if pk == nil {
@@ -1064,16 +1088,45 @@ func (p *Program) markRootHandlerParam(pkg *packages.Package, ident *ast.Ident, 
 				if !p.callTargetsFunc(pk, call, fn, fnObj) {
 					return true
 				}
-				if idx < len(call.Args) {
-					p.markRootHandlerExpr(pk, call.Args[idx], out, seen, depth+1)
-				}
+				p.markRootHandlerCallArgs(pk, call, idx, variadic, out, seen, depth+1)
 				return true
 			})
 		}
 	}
 }
 
-func (p *Program) markRootHandlerField(pkg *packages.Package, sel *ast.SelectorExpr, out, seen map[token.Pos]bool, depth int) {
+func (p *Program) markRootHandlerCallArgs(pkg *packages.Package, call *ast.CallExpr, idx int, variadic bool, out map[token.Pos]bool, seen map[token.Pos]int, depth int) {
+	if call == nil || idx < 0 {
+		return
+	}
+	if variadic {
+		if idx >= len(call.Args) {
+			return
+		}
+		if call.Ellipsis != token.NoPos {
+			p.markRootHandlerExpr(pkg, call.Args[idx], out, seen, depth)
+			return
+		}
+		for i := idx; i < len(call.Args); i++ {
+			p.markRootHandlerExpr(pkg, call.Args[i], out, seen, depth)
+		}
+		return
+	}
+	if idx < len(call.Args) {
+		p.markRootHandlerExpr(pkg, call.Args[idx], out, seen, depth)
+	}
+}
+
+func lastParamIsVariadic(fn ast.Node) bool {
+	ft := funcTypeOf(fn)
+	if ft == nil || ft.Params == nil || len(ft.Params.List) == 0 {
+		return false
+	}
+	_, ok := unparen(ft.Params.List[len(ft.Params.List)-1].Type).(*ast.Ellipsis)
+	return ok
+}
+
+func (p *Program) markRootHandlerField(pkg *packages.Package, sel *ast.SelectorExpr, out map[token.Pos]bool, seen map[token.Pos]int, depth int) {
 	if sel == nil || sel.Sel == nil {
 		return
 	}
@@ -1193,10 +1246,57 @@ func (p *Program) callTargetsFunc(pkg *packages.Package, call *ast.CallExpr, fn 
 	if lit, ok := unparen(call.Fun).(*ast.FuncLit); ok {
 		return ast.Node(lit) == fn
 	}
+	if lit := p.funcLitOfExpr(pkg, call.Fun); lit != nil && ast.Node(lit) == fn {
+		return true
+	}
 	if fnObj == nil {
 		return false
 	}
 	return p.objectOf(pkg, call.Fun) == fnObj
+}
+
+func (p *Program) funcLitOfExpr(pkg *packages.Package, expr ast.Expr) *ast.FuncLit {
+	if lit, ok := unparen(expr).(*ast.FuncLit); ok {
+		return lit
+	}
+	init, _ := p.chiHandlerInitExpr(pkg, expr)
+	if init == nil {
+		return nil
+	}
+	lit, _ := unparen(init).(*ast.FuncLit)
+	return lit
+}
+
+// isHTTPServerHandlerSel reports whether sel selects the Handler field of
+// net/http.Server, including a field promoted through embedding.
+func (p *Program) isHTTPServerHandlerSel(pkg *packages.Package, sel *ast.SelectorExpr) bool {
+	if sel == nil || sel.Sel == nil || sel.Sel.Name != "Handler" {
+		return false
+	}
+	if isHTTPServer(p.typeOf(pkg, sel.X)) {
+		return true
+	}
+	if pkg == nil || pkg.TypesInfo == nil {
+		return false
+	}
+	selection, ok := pkg.TypesInfo.Selections[sel]
+	if !ok || selection == nil || selection.Kind() != types.FieldVal {
+		return false
+	}
+	t := deref(selection.Recv())
+	index := selection.Index()
+	for i, idx := range index {
+		st, ok := t.Underlying().(*types.Struct)
+		if !ok || idx < 0 || idx >= st.NumFields() {
+			return false
+		}
+		field := st.Field(idx)
+		if i == len(index)-1 {
+			return field.Name() == "Handler" && isHTTPServer(t)
+		}
+		t = deref(field.Type())
+	}
+	return false
 }
 
 func (p *Program) isDefaultMuxRootRegistration(pkg *packages.Package, call *ast.CallExpr, sc staticCall) bool {

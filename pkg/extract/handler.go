@@ -376,7 +376,7 @@ func (p *Program) newInspector(h resolvedHandler, schemas map[string]*Schema, vi
 		encoderVars:        map[string]string{},
 		encoderBufVars:     map[types.Object]bool{},
 		encoderBufObjs:     map[types.Object]types.Object{},
-		bufferEncodeBodies: map[types.Object]*bufferEncode{},
+		bufferEncodeBodies: map[types.Object][]*bufferEncode{},
 		marshalVars:        map[string]*Body{},
 		valueVars:          map[string]ast.Expr{},
 		muxVars:            map[types.Object]bool{},
@@ -558,7 +558,7 @@ type inspector struct {
 	encoderVars        map[string]string
 	encoderBufVars     map[types.Object]bool
 	encoderBufObjs     map[types.Object]types.Object
-	bufferEncodeBodies map[types.Object]*bufferEncode
+	bufferEncodeBodies map[types.Object][]*bufferEncode
 	marshalVars        map[string]*Body
 	valueVars          map[string]ast.Expr
 	muxVars            map[types.Object]bool
@@ -635,10 +635,13 @@ type inspector struct {
 
 // bufferEncode is a JSON/XML payload encoded into a client buffer. It is not
 // a response body until that buffer is written to the ResponseWriter.
+// statuses is the committed WriteHeader code(s) on the encode path; empty
+// means the payload belongs to the status in effect when the buffer is written.
 type bufferEncode struct {
-	ct      string
-	argType types.Type
-	example any
+	ct       string
+	argType  types.Type
+	example  any
+	statuses []int
 }
 
 func (in *inspector) definiteWrite() {
@@ -2126,6 +2129,9 @@ func (in *inspector) handleCall(call *ast.CallExpr) {
 
 	// w.Write(...) — implicit 200 if no status written yet on this path.
 	if sc.Name == "Write" && in.isWriterRecv(sc.RecvExpr) {
+		if len(sc.Args) > 0 && in.emitBufferWrite(sc.Args[0]) {
+			return
+		}
 		var body *Body
 		if len(sc.Args) > 0 {
 			body = in.bodyFromWriteArg(sc.Args[0])
@@ -2136,16 +2142,14 @@ func (in *inspector) handleCall(call *ast.CallExpr) {
 
 	// buf.WriteTo(w)
 	if sc.Name == "WriteTo" && len(sc.Args) > 0 && in.isWriterRecv(sc.Args[0]) {
-		if body := in.bodyFromBufferWrite(sc.RecvExpr); body != nil {
-			in.emitWriterBody(body)
+		if in.emitBufferWrite(sc.RecvExpr) {
 			return
 		}
 	}
 
 	// io.Copy(w, &buf)
 	if sc.Name == "Copy" && (sc.PkgPath == pkgIO || sc.PkgPath == "") && len(sc.Args) >= 2 && in.isWriterRecv(sc.Args[0]) {
-		if body := in.bodyFromBufferWrite(sc.Args[1]); body != nil {
-			in.emitWriterBody(body)
+		if in.emitBufferWrite(sc.Args[1]) {
 			return
 		}
 	}
@@ -2295,11 +2299,8 @@ func (in *inspector) handleCall(call *ast.CallExpr) {
 	// io.WriteString(w, ...)
 	if sc.Name == "WriteString" && (sc.PkgPath == pkgIO || sc.PkgPath == "") {
 		if len(sc.Args) > 0 && in.isWriterRecv(sc.Args[0]) {
-			if len(sc.Args) > 1 {
-				if body := in.bodyFromBufferWrite(sc.Args[1]); body != nil {
-					in.emitWriterBody(body)
-					return
-				}
+			if len(sc.Args) > 1 && in.emitBufferWrite(sc.Args[1]) {
+				return
 			}
 			var ex any
 			if len(sc.Args) > 1 {
@@ -2698,7 +2699,7 @@ func (in *inspector) recordAssign(stmt *ast.AssignStmt) {
 		in.encoderBufObjs = map[types.Object]types.Object{}
 	}
 	if in.bufferEncodeBodies == nil {
-		in.bufferEncodeBodies = map[types.Object]*bufferEncode{}
+		in.bufferEncodeBodies = map[types.Object][]*bufferEncode{}
 	}
 	if in.marshalVars == nil {
 		in.marshalVars = map[string]*Body{}
@@ -2873,18 +2874,19 @@ const (
 )
 
 type objTrack struct {
-	query       map[types.Object]bool
-	url         map[types.Object]bool
-	req         map[types.Object]bool
-	method      map[types.Object]bool
-	path        map[types.Object]bool
-	methodSnap  map[types.Object]methodKnow
-	stringList  map[types.Object][]string
-	rangeList   map[types.Object][]string
-	listAlias   stringListStores
-	bodyReader  map[types.Object]bool
-	bodyBytes   map[types.Object]bool
-	statusBinds map[types.Object]int
+	query         map[types.Object]bool
+	url           map[types.Object]bool
+	req           map[types.Object]bool
+	method        map[types.Object]bool
+	path          map[types.Object]bool
+	methodSnap    map[types.Object]methodKnow
+	stringList    map[types.Object][]string
+	rangeList     map[types.Object][]string
+	listAlias     stringListStores
+	bodyReader    map[types.Object]bool
+	bodyBytes     map[types.Object]bool
+	statusBinds   map[types.Object]int
+	bufferEncodes map[types.Object][]*bufferEncode
 }
 
 func emptyTrack() objTrack {
@@ -2923,18 +2925,19 @@ func unionObjBoolMap(a, b map[types.Object]bool) map[types.Object]bool {
 
 func (in *inspector) snapshotTrack() objTrack {
 	return objTrack{
-		query:       cloneObjBoolMap(in.queryVars),
-		url:         cloneObjBoolMap(in.urlVars),
-		req:         cloneObjBoolMap(in.reqVars),
-		method:      cloneObjBoolMap(in.methodVars),
-		path:        cloneObjBoolMap(in.pathVars),
-		methodSnap:  cloneMethodKnowMap(in.methodSnapshots),
-		stringList:  cloneStringListMap(in.stringLists),
-		rangeList:   cloneStringListMap(in.rangeLists),
-		listAlias:   cloneStringListAliases(in.stringListStores),
-		bodyReader:  cloneObjBoolMap(in.bodyReaderVars),
-		bodyBytes:   cloneObjBoolMap(in.bodyBytesVars),
-		statusBinds: cloneStatusBinds(in.statusBinds),
+		query:         cloneObjBoolMap(in.queryVars),
+		url:           cloneObjBoolMap(in.urlVars),
+		req:           cloneObjBoolMap(in.reqVars),
+		method:        cloneObjBoolMap(in.methodVars),
+		path:          cloneObjBoolMap(in.pathVars),
+		methodSnap:    cloneMethodKnowMap(in.methodSnapshots),
+		stringList:    cloneStringListMap(in.stringLists),
+		rangeList:     cloneStringListMap(in.rangeLists),
+		listAlias:     cloneStringListAliases(in.stringListStores),
+		bodyReader:    cloneObjBoolMap(in.bodyReaderVars),
+		bodyBytes:     cloneObjBoolMap(in.bodyBytesVars),
+		statusBinds:   cloneStatusBinds(in.statusBinds),
+		bufferEncodes: cloneBufferEncodeMap(in.bufferEncodeBodies),
 	}
 }
 
@@ -3160,42 +3163,90 @@ func (in *inspector) restoreTrack(t objTrack) {
 	in.bodyReaderVars = cloneObjBoolMap(t.bodyReader)
 	in.bodyBytesVars = cloneObjBoolMap(t.bodyBytes)
 	in.restoreStatusBinds(t.statusBinds)
+	in.bufferEncodeBodies = cloneBufferEncodeMap(t.bufferEncodes)
 }
 
 func unionTrack(a, b objTrack) objTrack {
 	joinedLists, joinedAliases := joinStringListState(a.stringList, b.stringList, a.listAlias, b.listAlias)
 	return objTrack{
-		query:       unionObjBoolMap(a.query, b.query),
-		url:         unionObjBoolMap(a.url, b.url),
-		req:         unionObjBoolMap(a.req, b.req),
-		method:      unionObjBoolMap(a.method, b.method),
-		path:        unionObjBoolMap(a.path, b.path),
-		methodSnap:  joinMethodKnowMap(a.methodSnap, b.methodSnap),
-		stringList:  joinedLists,
-		listAlias:   joinedAliases,
-		rangeList:   joinStringListMap(a.rangeList, b.rangeList),
-		bodyReader:  unionObjBoolMap(a.bodyReader, b.bodyReader),
-		bodyBytes:   unionObjBoolMap(a.bodyBytes, b.bodyBytes),
-		statusBinds: joinStatusBinds(a.statusBinds, b.statusBinds),
+		query:         unionObjBoolMap(a.query, b.query),
+		url:           unionObjBoolMap(a.url, b.url),
+		req:           unionObjBoolMap(a.req, b.req),
+		method:        unionObjBoolMap(a.method, b.method),
+		path:          unionObjBoolMap(a.path, b.path),
+		methodSnap:    joinMethodKnowMap(a.methodSnap, b.methodSnap),
+		stringList:    joinedLists,
+		listAlias:     joinedAliases,
+		rangeList:     joinStringListMap(a.rangeList, b.rangeList),
+		bodyReader:    unionObjBoolMap(a.bodyReader, b.bodyReader),
+		bodyBytes:     unionObjBoolMap(a.bodyBytes, b.bodyBytes),
+		statusBinds:   joinStatusBinds(a.statusBinds, b.statusBinds),
+		bufferEncodes: joinBufferEncodeMap(a.bufferEncodes, b.bufferEncodes),
 	}
 }
 
 func joinTrack(a, b objTrack) objTrack {
 	joinedLists, joinedAliases := joinStringListState(a.stringList, b.stringList, a.listAlias, b.listAlias)
 	return objTrack{
-		query:       unionObjBoolMap(a.query, b.query),
-		url:         unionObjBoolMap(a.url, b.url),
-		req:         unionObjBoolMap(a.req, b.req),
-		method:      intersectObjBoolMap(a.method, b.method),
-		path:        intersectObjBoolMap(a.path, b.path),
-		methodSnap:  joinMethodKnowMap(a.methodSnap, b.methodSnap),
-		stringList:  joinedLists,
-		listAlias:   joinedAliases,
-		rangeList:   joinStringListMap(a.rangeList, b.rangeList),
-		bodyReader:  unionObjBoolMap(a.bodyReader, b.bodyReader),
-		bodyBytes:   unionObjBoolMap(a.bodyBytes, b.bodyBytes),
-		statusBinds: joinStatusBinds(a.statusBinds, b.statusBinds),
+		query:         unionObjBoolMap(a.query, b.query),
+		url:           unionObjBoolMap(a.url, b.url),
+		req:           unionObjBoolMap(a.req, b.req),
+		method:        intersectObjBoolMap(a.method, b.method),
+		path:          intersectObjBoolMap(a.path, b.path),
+		methodSnap:    joinMethodKnowMap(a.methodSnap, b.methodSnap),
+		stringList:    joinedLists,
+		listAlias:     joinedAliases,
+		rangeList:     joinStringListMap(a.rangeList, b.rangeList),
+		bodyReader:    unionObjBoolMap(a.bodyReader, b.bodyReader),
+		bodyBytes:     unionObjBoolMap(a.bodyBytes, b.bodyBytes),
+		statusBinds:   joinStatusBinds(a.statusBinds, b.statusBinds),
+		bufferEncodes: joinBufferEncodeMap(a.bufferEncodes, b.bufferEncodes),
 	}
+}
+
+func cloneBufferEncodeMap(m map[types.Object][]*bufferEncode) map[types.Object][]*bufferEncode {
+	if m == nil {
+		return nil
+	}
+	out := make(map[types.Object][]*bufferEncode, len(m))
+	for k, v := range m {
+		out[k] = append([]*bufferEncode(nil), v...)
+	}
+	return out
+}
+
+func joinBufferEncodeMap(a, b map[types.Object][]*bufferEncode) map[types.Object][]*bufferEncode {
+	if a == nil {
+		return cloneBufferEncodeMap(b)
+	}
+	if b == nil {
+		return cloneBufferEncodeMap(a)
+	}
+	out := cloneBufferEncodeMap(a)
+	for k, bv := range b {
+		out[k] = mergeBufferEncodeList(out[k], bv)
+	}
+	return out
+}
+
+func mergeBufferEncodeList(a, b []*bufferEncode) []*bufferEncode {
+	if len(b) == 0 {
+		return append([]*bufferEncode(nil), a...)
+	}
+	out := append([]*bufferEncode(nil), a...)
+	for _, be := range b {
+		found := false
+		for _, ex := range out {
+			if ex == be {
+				found = true
+				break
+			}
+		}
+		if !found {
+			out = append(out, be)
+		}
+	}
+	return out
 }
 
 func cloneMethodKnowMap(m map[types.Object]methodKnow) map[types.Object]methodKnow {
@@ -3375,7 +3426,7 @@ func (in *inspector) encodeWritesToClientBuffer(_ *ast.CallExpr, sc staticCall) 
 	}
 	if inner, ok := sc.RecvExpr.(*ast.CallExpr); ok {
 		innerSC := in.p.resolveCall(in.pkg, inner)
-		if innerSC.Name == "NewEncoder" && len(inner.Args) > 0 {
+		if in.isStdlibNewEncoder(innerSC) && len(inner.Args) > 0 {
 			return in.p.isClientBufferExpr(in.pkg, inner.Args[0])
 		}
 	}
@@ -3396,15 +3447,26 @@ func (in *inspector) recordBufferEncode(sc staticCall, call *ast.CallExpr, ct st
 		return
 	}
 	if in.bufferEncodeBodies == nil {
-		in.bufferEncodeBodies = map[types.Object]*bufferEncode{}
+		in.bufferEncodeBodies = map[types.Object][]*bufferEncode{}
 	}
 	arg := in.resolveValue(call.Args[0])
 	tag := tagForContentType(ct)
-	in.bufferEncodeBodies[obj] = &bufferEncode{
-		ct:      ct,
-		argType: in.p.typeOf(in.pkg, call.Args[0]),
-		example: in.p.exampleFromExprTag(in.pkg, arg, tag),
+	in.bufferEncodeBodies[obj] = append(in.bufferEncodeBodies[obj], &bufferEncode{
+		ct:       ct,
+		argType:  in.p.typeOf(in.pkg, call.Args[0]),
+		example:  in.p.exampleFromExprTag(in.pkg, arg, tag),
+		statuses: in.encodeTimeStatuses(),
+	})
+}
+
+func (in *inspector) encodeTimeStatuses() []int {
+	if len(in.statusChoices) > 0 {
+		return append([]int(nil), in.statusChoices...)
 	}
+	if in.activeStatus > 0 && in.activeStatus != statusUnknownCommitted && !isInformationalStatus(in.activeStatus) {
+		return []int{in.activeStatus}
+	}
+	return nil
 }
 
 func (in *inspector) encoderBufferObject(sc staticCall) types.Object {
@@ -3413,7 +3475,7 @@ func (in *inspector) encoderBufferObject(sc staticCall) types.Object {
 	}
 	if inner, ok := unparen(sc.RecvExpr).(*ast.CallExpr); ok {
 		innerSC := in.p.resolveCall(in.pkg, inner)
-		if innerSC.Name == "NewEncoder" && len(inner.Args) > 0 {
+		if in.isStdlibNewEncoder(innerSC) && len(inner.Args) > 0 {
 			return in.bufferObject(inner.Args[0])
 		}
 	}
@@ -3451,11 +3513,24 @@ func (in *inspector) updateEncoderBufVar(ident *ast.Ident, rhs ast.Expr) {
 	delete(in.encoderBufObjs, obj)
 }
 
+func (in *inspector) isStdlibNewEncoder(sc staticCall) bool {
+	if sc.Name != "NewEncoder" {
+		return false
+	}
+	switch sc.PkgPath {
+	case pkgEncodingJSON, pkgEncodingXML:
+		return true
+	case "":
+		return in.pkg == nil || in.pkg.TypesInfo == nil
+	}
+	return false
+}
+
 func (in *inspector) rhsEncoderBuffer(rhs ast.Expr) (isEnc, isBuf bool, bufObj types.Object) {
 	rhs = unparen(rhs)
 	if call, ok := rhs.(*ast.CallExpr); ok {
 		sc := in.p.resolveCall(in.pkg, call)
-		if sc.Name == "NewEncoder" {
+		if in.isStdlibNewEncoder(sc) {
 			if len(call.Args) > 0 && in.p.isClientBufferExpr(in.pkg, call.Args[0]) {
 				return true, true, in.bufferObject(call.Args[0])
 			}
@@ -3501,7 +3576,11 @@ func (in *inspector) bodyFromBufferWrite(expr ast.Expr) *Body {
 	if obj == nil || in.bufferEncodeBodies == nil {
 		return nil
 	}
-	be := in.bufferEncodeBodies[obj]
+	list := in.bufferEncodeBodies[obj]
+	if len(list) == 0 {
+		return nil
+	}
+	be := list[len(list)-1]
 	if be == nil {
 		return nil
 	}
@@ -3510,6 +3589,56 @@ func (in *inspector) bodyFromBufferWrite(expr ast.Expr) *Body {
 		Schema:      in.schemaOfType(be.argType),
 		Example:     be.example,
 	})
+}
+
+func (in *inspector) emitBufferWrite(expr ast.Expr) bool {
+	obj := in.writtenBufferObject(expr)
+	if obj == nil || in.bufferEncodeBodies == nil {
+		return false
+	}
+	list := in.bufferEncodeBodies[obj]
+	if len(list) == 0 {
+		return false
+	}
+	for _, be := range list {
+		if be == nil {
+			continue
+		}
+		body := in.finishBody(&Body{
+			ContentType: in.preferredContentType(be.ct),
+			Schema:      in.schemaOfType(be.argType),
+			Example:     be.example,
+		})
+		if len(be.statuses) > 0 {
+			in.attachBodyToStatuses(body, be.statuses)
+		} else {
+			in.emitWriterBody(body)
+		}
+	}
+	return true
+}
+
+func (in *inspector) attachBodyToStatuses(body *Body, codes []int) {
+	if body == nil {
+		return
+	}
+	for _, code := range codes {
+		if code <= 0 {
+			continue
+		}
+		found := false
+		for i := range in.responses {
+			if in.responses[i].Status == code {
+				in.responses[i].Body = mergeBody(in.responses[i].Body, body, in.schemas)
+				found = true
+				break
+			}
+		}
+		if !found {
+			in.recordResponse(code, body)
+		}
+	}
+	in.sawWrite = true
 }
 
 func (in *inspector) writtenBufferObject(expr ast.Expr) types.Object {
@@ -4908,7 +5037,7 @@ func (in *inspector) newQueryChild(h resolvedHandler) *inspector {
 		encoderVars:        map[string]string{},
 		encoderBufVars:     map[types.Object]bool{},
 		encoderBufObjs:     map[types.Object]types.Object{},
-		bufferEncodeBodies: map[types.Object]*bufferEncode{},
+		bufferEncodeBodies: map[types.Object][]*bufferEncode{},
 		marshalVars:        map[string]*Body{},
 		valueVars:          map[string]ast.Expr{},
 		muxVars:            map[types.Object]bool{},

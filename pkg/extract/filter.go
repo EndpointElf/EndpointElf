@@ -182,7 +182,7 @@ func (p *Program) packageIsHTTPServing(pkg *packages.Package) bool {
 	if pkg == nil {
 		return false
 	}
-	visited := map[token.Pos]bool{}
+	visited := map[token.Pos]int{}
 	for _, file := range pkg.Syntax {
 		if p.nodeIsHTTPServing(pkg, file) {
 			return true
@@ -226,7 +226,7 @@ func (p *Program) nodeIsHTTPServing(pkg *packages.Package, n ast.Node) bool {
 	return found
 }
 
-func (p *Program) followCallsHTTPServing(pkg *packages.Package, n ast.Node, visited map[token.Pos]bool, depth int) bool {
+func (p *Program) followCallsHTTPServing(pkg *packages.Package, n ast.Node, visited map[token.Pos]int, depth int) bool {
 	if n == nil || depth > maxHandlerDepth {
 		return false
 	}
@@ -248,7 +248,7 @@ func (p *Program) followCallsHTTPServing(pkg *packages.Package, n ast.Node, visi
 	return found
 }
 
-func (p *Program) callTargetIsHTTPServing(pkg *packages.Package, call *ast.CallExpr, visited map[token.Pos]bool, depth int) bool {
+func (p *Program) callTargetIsHTTPServing(pkg *packages.Package, call *ast.CallExpr, visited map[token.Pos]int, depth int) bool {
 	if call == nil || depth > maxHandlerDepth {
 		return false
 	}
@@ -267,20 +267,31 @@ func (p *Program) callTargetIsHTTPServing(pkg *packages.Package, call *ast.CallE
 	return p.funcBodyIsHTTPServing(declPkg, decl.Body, visited, depth)
 }
 
-func (p *Program) funcBodyIsHTTPServing(pkg *packages.Package, body *ast.BlockStmt, visited map[token.Pos]bool, depth int) bool {
+func (p *Program) funcBodyIsHTTPServing(pkg *packages.Package, body *ast.BlockStmt, visited map[token.Pos]int, depth int) bool {
 	if body == nil {
 		return false
 	}
-	if body.Pos().IsValid() {
-		if visited[body.Pos()] {
-			return false
-		}
-		visited[body.Pos()] = true
+	if skipVisitedAtDepth(visited, body.Pos(), depth) {
+		return false
 	}
 	if p.nodeIsHTTPServing(pkg, body) {
 		return true
 	}
 	return p.followCallsHTTPServing(pkg, body, visited, depth+1)
+}
+
+// skipVisitedAtDepth reports whether pos was already fully explored at an
+// equal or shallower depth. A later visit at a smaller depth is allowed so a
+// depth-truncated walk cannot hide a reachable HTTP server or handler.
+func skipVisitedAtDepth(seen map[token.Pos]int, pos token.Pos, depth int) bool {
+	if seen == nil || !pos.IsValid() {
+		return false
+	}
+	if prev, ok := seen[pos]; ok && prev <= depth {
+		return true
+	}
+	seen[pos] = depth
+	return false
 }
 
 func (p *Program) isHTTPServingCall(pkg *packages.Package, call *ast.CallExpr) bool {
