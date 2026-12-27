@@ -3559,6 +3559,14 @@ func (in *inspector) recordBufferAssign(stmt *ast.AssignStmt) {
 	if stmt == nil {
 		return
 	}
+	// Snapshot every source against the pre-assignment map, then write
+	// destinations. Left-to-right in-place updates would clear a before
+	// a, b = new(bytes.Buffer), a reads a, and would break a, b = b, a.
+	type bufAssign struct {
+		dst, src types.Object
+	}
+	var assigns []bufAssign
+	snap := map[types.Object][]*bufferEncode{}
 	for i, lhs := range stmt.Lhs {
 		if !in.p.isClientBufferExpr(in.pkg, lhs) {
 			continue
@@ -3576,17 +3584,27 @@ func (in *inspector) recordBufferAssign(stmt *ast.AssignStmt) {
 			continue
 		}
 		src := in.bufferObject(rhs)
-		if src == obj {
+		if src != nil {
+			if _, ok := snap[src]; !ok {
+				if in.bufferEncodeBodies != nil {
+					snap[src] = append([]*bufferEncode(nil), in.bufferEncodeBodies[src]...)
+				}
+			}
+		}
+		assigns = append(assigns, bufAssign{dst: obj, src: src})
+	}
+	for _, a := range assigns {
+		if a.src == a.dst {
 			continue
 		}
-		if src != nil {
+		if a.src != nil {
 			if in.bufferEncodeBodies == nil {
 				in.bufferEncodeBodies = map[types.Object][]*bufferEncode{}
 			}
-			in.bufferEncodeBodies[obj] = append([]*bufferEncode(nil), in.bufferEncodeBodies[src]...)
+			in.bufferEncodeBodies[a.dst] = append([]*bufferEncode(nil), snap[a.src]...)
 			continue
 		}
-		in.clearBufferEncodes(obj)
+		in.clearBufferEncodes(a.dst)
 	}
 }
 

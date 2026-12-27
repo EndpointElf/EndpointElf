@@ -922,7 +922,7 @@ func (p *Program) detectPathCheckedHandlers(schemas map[string]*Schema) []Route 
 func (p *Program) rootInstalledHandlerBodies() map[token.Pos]bool {
 	out := map[token.Pos]bool{}
 	mark := func(pkg *packages.Package, expr ast.Expr) {
-		p.markRootHandlerExpr(pkg, expr, out, map[token.Pos]int{}, 0)
+		p.markRootHandlerExpr(pkg, expr, out, map[rootHandlerVisit]int{}, 0)
 	}
 	for _, pkg := range p.userPackages() {
 		for _, file := range pkg.Syntax {
@@ -988,11 +988,30 @@ func (p *Program) rootInstalledHandlerBodies() map[token.Pos]bool {
 	return out
 }
 
-func (p *Program) markRootHandlerExpr(pkg *packages.Package, expr ast.Expr, out map[token.Pos]bool, seen map[token.Pos]int, depth int) {
+// rootHandlerVisit is one step in root-handler marking. elemIdx is part of
+// the identity so hs[0] and hs[1] are not treated as the same visit.
+type rootHandlerVisit struct {
+	pos     token.Pos
+	elemIdx int
+}
+
+func skipRootHandlerVisit(seen map[rootHandlerVisit]int, pos token.Pos, elemIdx, depth int) bool {
+	if seen == nil || !pos.IsValid() {
+		return false
+	}
+	key := rootHandlerVisit{pos: pos, elemIdx: elemIdx}
+	if prev, ok := seen[key]; ok && prev <= depth {
+		return true
+	}
+	seen[key] = depth
+	return false
+}
+
+func (p *Program) markRootHandlerExpr(pkg *packages.Package, expr ast.Expr, out map[token.Pos]bool, seen map[rootHandlerVisit]int, depth int) {
 	p.markRootHandlerExprAt(pkg, expr, out, seen, depth, -1)
 }
 
-func (p *Program) markRootHandlerExprAt(pkg *packages.Package, expr ast.Expr, out map[token.Pos]bool, seen map[token.Pos]int, depth int, elemIdx int) {
+func (p *Program) markRootHandlerExprAt(pkg *packages.Package, expr ast.Expr, out map[token.Pos]bool, seen map[rootHandlerVisit]int, depth int, elemIdx int) {
 	if pkg == nil || expr == nil || depth > maxHandlerDepth {
 		return
 	}
@@ -1006,7 +1025,7 @@ func (p *Program) markRootHandlerExprAt(pkg *packages.Package, expr ast.Expr, ou
 		p.markRootHandlerExprAt(pkg, ix.X, out, seen, depth+1, idx)
 		return
 	}
-	if skipVisitedAtDepth(seen, expr.Pos(), depth) {
+	if skipRootHandlerVisit(seen, expr.Pos(), elemIdx, depth) {
 		return
 	}
 	if lit, ok := expr.(*ast.FuncLit); ok && lit.Body != nil && lit.Body.Pos().IsValid() {
@@ -1061,12 +1080,12 @@ func (p *Program) selectorBaseIsPkgName(pkg *packages.Package, sel *ast.Selector
 	return isPkg
 }
 
-func (p *Program) markRootHandlerParam(pkg *packages.Package, ident *ast.Ident, out map[token.Pos]bool, seen map[token.Pos]int, depth int, elemIdx int) {
+func (p *Program) markRootHandlerParam(pkg *packages.Package, ident *ast.Ident, out map[token.Pos]bool, seen map[rootHandlerVisit]int, depth int, elemIdx int) {
 	obj := p.objectOf(pkg, ident)
 	if _, ok := obj.(*types.Var); !ok || obj == nil || !obj.Pos().IsValid() {
 		return
 	}
-	if skipVisitedAtDepth(seen, obj.Pos(), depth) {
+	if skipRootHandlerVisit(seen, obj.Pos(), elemIdx, depth) {
 		return
 	}
 	fnPkg, fn := p.enclosingFuncOfParam(pkg, obj)
@@ -1106,7 +1125,7 @@ func (p *Program) markRootHandlerParam(pkg *packages.Package, ident *ast.Ident, 
 	}
 }
 
-func (p *Program) markRootHandlerCallArgs(pkg *packages.Package, call *ast.CallExpr, idx int, variadic bool, elemIdx int, out map[token.Pos]bool, seen map[token.Pos]int, depth int) {
+func (p *Program) markRootHandlerCallArgs(pkg *packages.Package, call *ast.CallExpr, idx int, variadic bool, elemIdx int, out map[token.Pos]bool, seen map[rootHandlerVisit]int, depth int) {
 	if call == nil || idx < 0 {
 		return
 	}
@@ -1154,7 +1173,7 @@ func (p *Program) sliceOrArrayLit(pkg *packages.Package, expr ast.Expr) *ast.Com
 	return nil
 }
 
-func (p *Program) markRootHandlerSliceLit(pkg *packages.Package, lit *ast.CompositeLit, out map[token.Pos]bool, seen map[token.Pos]int, depth int, elemIdx int) {
+func (p *Program) markRootHandlerSliceLit(pkg *packages.Package, lit *ast.CompositeLit, out map[token.Pos]bool, seen map[rootHandlerVisit]int, depth int, elemIdx int) {
 	if lit == nil {
 		return
 	}
@@ -1202,7 +1221,7 @@ func lastParamIsVariadic(fn ast.Node) bool {
 	return ok
 }
 
-func (p *Program) markRootHandlerField(pkg *packages.Package, sel *ast.SelectorExpr, out map[token.Pos]bool, seen map[token.Pos]int, depth int) {
+func (p *Program) markRootHandlerField(pkg *packages.Package, sel *ast.SelectorExpr, out map[token.Pos]bool, seen map[rootHandlerVisit]int, depth int) {
 	if sel == nil || sel.Sel == nil {
 		return
 	}
@@ -1478,7 +1497,7 @@ func (p *Program) exprIsHTTPHandler(pkg *packages.Package, expr ast.Expr) bool {
 	if expr == nil {
 		return false
 	}
-	if isHTTPHandlerType(p.typeOf(pkg, expr)) {
+	if t := p.typeOf(pkg, expr); t != nil && isHTTPHandlerType(types.Unalias(t)) {
 		return true
 	}
 	switch t := unparen(expr).(type) {
@@ -1491,6 +1510,9 @@ func (p *Program) exprIsHTTPHandler(pkg *packages.Package, expr ast.Expr) bool {
 			return p.isPkgName(pkg, t.X, pkgNetHTTP)
 		}
 	case *ast.Ident:
+		if pkg != nil && pkg.TypesInfo != nil && pkg.TypesInfo.ObjectOf(t) != nil {
+			return false
+		}
 		return t.Name == "Handler" || t.Name == "HandlerFunc"
 	case *ast.FuncType:
 		return p.funcTypeTakesOrReturnsHTTPHandler(pkg, t)

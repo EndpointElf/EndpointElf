@@ -362,6 +362,24 @@ func TestExtract_HTTPServerTypeAliasLit(t *testing.T) {
 	assertPathPing(t, mustExtract(t, "stdlib/typealiaslit", extract.Options{Engine: "stdlib"}))
 }
 
+func TestExtract_ParallelBufferAssignCopiesPreAssignState(t *testing.T) {
+	spec := mustExtract(t, "stdlib/parassign", extract.Options{Engine: "stdlib"})
+	got := indexRoutes(spec)
+	for _, path := range []string{"/ping", "/ping-swap", "/ping-self"} {
+		require.Contains(t, got, "GET "+path, path)
+		assertPongBody(t, spec, got["GET "+path])
+	}
+	require.NotContains(t, spec.Schemas, "problem")
+}
+
+func TestExtract_RootHandlerVariadicIndex(t *testing.T) {
+	assertPathPing(t, mustExtract(t, "stdlib/varidx", extract.Options{Engine: "stdlib"}))
+}
+
+func TestExtract_NamedHandlerTypeIsNotMiddleware(t *testing.T) {
+	assertPathPing(t, mustExtract(t, "stdlib/namedhandler", extract.Options{Engine: "stdlib"}))
+}
+
 func assertPathPing(t *testing.T, spec *extract.Spec) {
 	t.Helper()
 	got := indexRoutes(spec)
@@ -397,7 +415,6 @@ func assertReturnedBufferJoin(t *testing.T, spec *extract.Spec) {
 	require.True(t, hasStatus(ping, http.StatusBadRequest))
 	bad := responseByStatus(ping, http.StatusBadRequest)
 	require.NotNil(t, bad)
-	if bad.Body != nil && bad.Body.Schema != nil {
-		require.Equal(t, "problem", bad.Body.Schema.Ref)
-	}
+	require.Nil(t, bad.Body)
+	require.NotContains(t, spec.Schemas, "problem")
 }
