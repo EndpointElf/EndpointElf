@@ -396,6 +396,26 @@ func TestExtract_RootHandlerConstructorLocalInit(t *testing.T) {
 	require.NotContains(t, got, "GET /alias-a")
 	require.Contains(t, got, "GET /alias-keep-a")
 	require.NotContains(t, got, "GET /alias-keep-b")
+
+	require.Contains(t, got, "GET /nested-b")
+	require.True(t, hasStatus(got["GET /nested-b"], http.StatusOK))
+	require.NotContains(t, got, "GET /nested-a")
+
+	require.Contains(t, got, "GET /named")
+	require.True(t, hasStatus(got["GET /named"], http.StatusOK))
+
+	require.Contains(t, got, "GET /sel-break-a")
+	require.Contains(t, got, "GET /sel-break-b")
+	require.True(t, hasStatus(got["GET /sel-break-a"], http.StatusOK))
+	require.True(t, hasStatus(got["GET /sel-break-b"], http.StatusOK))
+
+	require.Contains(t, got, "GET /nsw-a")
+	require.Contains(t, got, "GET /nsw-other")
+	require.NotContains(t, got, "GET /nsw-x")
+
+	require.Contains(t, got, "GET /used")
+	require.True(t, hasStatus(got["GET /used"], http.StatusOK))
+	require.NotContains(t, got, "GET /discarded")
 }
 
 func TestExtract_ServeTLSSelectsHandlerArg(t *testing.T) {
@@ -426,6 +446,29 @@ func TestExtract_EncoderBranchKeepsWriterDest(t *testing.T) {
 	require.NotNil(t, created.Body)
 	require.NotNil(t, created.Body.Schema)
 	require.Equal(t, "pong", created.Body.Schema.Ref)
+
+	require.Contains(t, got, "GET /ping-loop-break")
+	assertPongBody(t, spec, got["GET /ping-loop-break"])
+
+	require.Contains(t, got, "GET /ping-mixed-201")
+	mixed201 := got["GET /ping-mixed-201"]
+	require.True(t, hasStatus(mixed201, http.StatusCreated))
+	require.False(t, hasStatus(mixed201, http.StatusOK))
+	created201 := responseByStatus(mixed201, http.StatusCreated)
+	require.NotNil(t, created201)
+	require.NotNil(t, created201.Body)
+	require.NotNil(t, created201.Body.Schema)
+	require.Equal(t, "pong", created201.Body.Schema.Ref)
+
+	require.Contains(t, got, "GET /ping-mixed-alias")
+	mixedAlias := got["GET /ping-mixed-alias"]
+	assertPongBody(t, spec, mixedAlias)
+	require.True(t, hasStatus(mixedAlias, http.StatusCreated))
+	createdAlias := responseByStatus(mixedAlias, http.StatusCreated)
+	require.NotNil(t, createdAlias)
+	require.NotNil(t, createdAlias.Body)
+	require.NotNil(t, createdAlias.Body.Schema)
+	require.Equal(t, "pong", createdAlias.Body.Schema.Ref)
 }
 
 func TestExtract_BufferResetNoElseKeepsUncommittedPayload(t *testing.T) {
@@ -474,9 +517,18 @@ func TestExtract_BufferResetNoElseKeepsUncommittedPayload(t *testing.T) {
 func TestExtract_FieldBackedBufferKeepsSchema(t *testing.T) {
 	spec := mustExtract(t, "stdlib/buffield", extract.Options{Engine: "stdlib"})
 	got := indexRoutes(spec)
-	for _, path := range []string{"/ping", "/ping-two", "/ping-chain", "/ping-replace", "/ping-replace-inner", "/ping-promoted", "/ping-self", "/ping-self-inner"} {
+	for _, path := range []string{"/ping", "/ping-two", "/ping-chain", "/ping-replace", "/ping-replace-inner", "/ping-promoted", "/ping-self", "/ping-self-inner", "/ping-par-replace"} {
 		require.Contains(t, got, "GET "+path, path)
 		assertPongBody(t, spec, got["GET "+path])
+	}
+	require.Contains(t, got, "GET /ping-par-clear")
+	clear := got["GET /ping-par-clear"]
+	for _, resp := range clear.Responses {
+		if resp.Body == nil || resp.Body.Schema == nil {
+			continue
+		}
+		require.NotEqual(t, "pong", resp.Body.Schema.Ref)
+		require.NotEqual(t, "pong", resp.Body.Schema.Name)
 	}
 	require.NotContains(t, spec.Schemas, "problem")
 }

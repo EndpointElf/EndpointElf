@@ -1031,7 +1031,13 @@ func (p *Program) markRootHandlerExprAt(pkg *packages.Package, expr ast.Expr, ou
 	if lit, ok := expr.(*ast.FuncLit); ok && lit.Body != nil && lit.Body.Pos().IsValid() {
 		out[lit.Body.Pos()] = true
 	}
-	for _, h := range p.resolveHandler(pkg, expr, 0) {
+	var hs []resolvedHandler
+	if call, ok := expr.(*ast.CallExpr); ok {
+		hs = p.resolveCallHandlerAt(pkg, call, 0, elemIdx)
+	} else {
+		hs = p.resolveHandler(pkg, expr, 0)
+	}
+	for _, h := range hs {
 		if h.body != nil && h.body.Pos().IsValid() {
 			out[h.body.Pos()] = true
 		}
@@ -1111,14 +1117,39 @@ func (p *Program) markRootHandlerConstructorReturns(pkg *packages.Package, call 
 	if skipRootHandlerVisit(seen, decl.Body.Pos(), elemIdx, depth) {
 		return
 	}
-	env := constructorEnv{}
-	p.walkConstructorStmts(fnPkg, decl.Body.List, env, out, seen, depth, elemIdx)
+	w := &constructorWalker{
+		p:       p,
+		pkg:     fnPkg,
+		named:   namedResultVars(fnPkg, decl.Type),
+		out:     out,
+		seen:    seen,
+		depth:   depth,
+		elemIdx: elemIdx,
+	}
+	w.walkStmts(decl.Body.List, constructorEnv{}, nil)
+}
+
+// constructorReach is one assignment RHS that reaches a local, with an
+// optional tuple slot (resultIdx < 0 means the whole/single result).
+type constructorReach struct {
+	expr      ast.Expr
+	resultIdx int
 }
 
 // constructorEnv maps local variables onto the assignment RHS expressions
 // that reach the current program point. Sequential overwrites replace the
 // slice; branches union the arms that continue.
-type constructorEnv map[types.Object][]ast.Expr
+type constructorEnv map[types.Object][]constructorReach
+
+type constructorWalker struct {
+	p       *Program
+	pkg     *packages.Package
+	named   []types.Object
+	out     map[token.Pos]bool
+	seen    map[rootHandlerVisit]int
+	depth   int
+	elemIdx int
+}
 
 func cloneConstructorEnv(env constructorEnv) constructorEnv {
 	if env == nil {
@@ -1126,7 +1157,7 @@ func cloneConstructorEnv(env constructorEnv) constructorEnv {
 	}
 	out := make(constructorEnv, len(env))
 	for k, v := range env {
-		out[k] = append([]ast.Expr(nil), v...)
+		out[k] = append([]constructorReach(nil), v...)
 	}
 	return out
 }
@@ -1140,7 +1171,7 @@ func unionConstructorEnv(a, b constructorEnv) constructorEnv {
 	}
 	out := cloneConstructorEnv(a)
 	for k, vb := range b {
-		out[k] = uniqueExprs(append(append([]ast.Expr(nil), out[k]...), vb...))
+		out[k] = uniqueReaches(append(append([]constructorReach(nil), out[k]...), vb...))
 	}
 	return out
 }
@@ -1157,66 +1188,107 @@ func replaceConstructorEnv(dst, src constructorEnv) {
 	}
 }
 
-func uniqueExprs(exprs []ast.Expr) []ast.Expr {
-	if len(exprs) == 0 {
+func uniqueReaches(rs []constructorReach) []constructorReach {
+	if len(rs) == 0 {
 		return nil
 	}
-	seen := make(map[ast.Expr]bool, len(exprs))
-	out := make([]ast.Expr, 0, len(exprs))
-	for _, e := range exprs {
-		if e == nil || seen[e] {
+	type key struct {
+		e ast.Expr
+		i int
+	}
+	seen := make(map[key]bool, len(rs))
+	out := make([]constructorReach, 0, len(rs))
+	for _, r := range rs {
+		if r.expr == nil {
 			continue
 		}
-		seen[e] = true
-		out = append(out, e)
+		k := key{e: r.expr, i: r.resultIdx}
+		if seen[k] {
+			continue
+		}
+		seen[k] = true
+		out = append(out, r)
 	}
 	return out
 }
 
-func (p *Program) walkConstructorStmts(pkg *packages.Package, stmts []ast.Stmt, env constructorEnv, out map[token.Pos]bool, seen map[rootHandlerVisit]int, depth int, elemIdx int) bool {
+func unionConstructorEnvs(envs ...constructorEnv) constructorEnv {
+	var joined constructorEnv
+	for _, e := range envs {
+		joined = unionConstructorEnv(joined, e)
+	}
+	return joined
+}
+
+func namedResultVars(pkg *packages.Package, ft *ast.FuncType) []types.Object {
+	if pkg == nil || pkg.TypesInfo == nil || ft == nil || ft.Results == nil {
+		return nil
+	}
+	var out []types.Object
+	for _, field := range ft.Results.List {
+		if len(field.Names) == 0 {
+			out = append(out, nil)
+			continue
+		}
+		for _, name := range field.Names {
+			if name == nil {
+				out = append(out, nil)
+				continue
+			}
+			out = append(out, pkg.TypesInfo.ObjectOf(name))
+		}
+	}
+	return out
+}
+
+func (w *constructorWalker) walkStmts(stmts []ast.Stmt, env constructorEnv, breaks *[]constructorEnv) bool {
 	for _, stmt := range stmts {
-		if p.walkConstructorStmt(pkg, stmt, env, out, seen, depth, elemIdx) {
+		if w.walkStmt(stmt, env, breaks) {
 			return true
 		}
 	}
 	return false
 }
 
-func (p *Program) walkConstructorStmt(pkg *packages.Package, stmt ast.Stmt, env constructorEnv, out map[token.Pos]bool, seen map[rootHandlerVisit]int, depth int, elemIdx int) bool {
+func (w *constructorWalker) walkStmt(stmt ast.Stmt, env constructorEnv, breaks *[]constructorEnv) bool {
 	if stmt == nil {
 		return false
 	}
 	switch s := stmt.(type) {
 	case *ast.AssignStmt:
-		p.recordConstructorAssign(pkg, s, env)
+		w.recordAssign(s, env)
 		return false
 	case *ast.DeclStmt:
-		p.recordConstructorDecl(pkg, s, env)
+		w.recordDecl(s, env)
 		return false
 	case *ast.ReturnStmt:
-		for _, r := range s.Results {
-			p.markConstructorReturnExpr(pkg, r, env, out, seen, depth, elemIdx)
-		}
+		w.markReturn(s, env)
 		return true
 	case *ast.BlockStmt:
-		return p.walkConstructorStmts(pkg, s.List, env, out, seen, depth, elemIdx)
+		return w.walkStmts(s.List, env, breaks)
 	case *ast.LabeledStmt:
-		return p.walkConstructorStmt(pkg, s.Stmt, env, out, seen, depth, elemIdx)
+		return w.walkStmt(s.Stmt, env, breaks)
+	case *ast.BranchStmt:
+		if s.Tok == token.BREAK && s.Label == nil && breaks != nil {
+			*breaks = append(*breaks, cloneConstructorEnv(env))
+			return true
+		}
+		return false
 	case *ast.IfStmt:
 		if s.Init != nil {
-			if p.walkConstructorStmt(pkg, s.Init, env, out, seen, depth, elemIdx) {
+			if w.walkStmt(s.Init, env, breaks) {
 				return true
 			}
 		}
 		thenEnv := cloneConstructorEnv(env)
 		thenRet := false
 		if s.Body != nil {
-			thenRet = p.walkConstructorStmts(pkg, s.Body.List, thenEnv, out, seen, depth, elemIdx)
+			thenRet = w.walkStmts(s.Body.List, thenEnv, breaks)
 		}
 		elseEnv := cloneConstructorEnv(env)
 		elseRet := false
 		if s.Else != nil {
-			elseRet = p.walkConstructorStmt(pkg, s.Else, elseEnv, out, seen, depth, elemIdx)
+			elseRet = w.walkStmt(s.Else, elseEnv, breaks)
 		}
 		if thenRet && elseRet {
 			return true
@@ -1232,106 +1304,84 @@ func (p *Program) walkConstructorStmt(pkg *packages.Package, stmt ast.Stmt, env 
 		return false
 	case *ast.SwitchStmt:
 		if s.Init != nil {
-			if p.walkConstructorStmt(pkg, s.Init, env, out, seen, depth, elemIdx) {
+			if w.walkStmt(s.Init, env, breaks) {
 				return true
 			}
 		}
-		return p.walkConstructorCases(pkg, s.Body, env, out, seen, depth, elemIdx)
+		return w.walkBreakTarget(env, func(inner *[]constructorEnv) bool {
+			return w.walkCases(s.Body, env, inner)
+		})
 	case *ast.TypeSwitchStmt:
 		if s.Init != nil {
-			if p.walkConstructorStmt(pkg, s.Init, env, out, seen, depth, elemIdx) {
+			if w.walkStmt(s.Init, env, breaks) {
 				return true
 			}
 		}
-		return p.walkConstructorCases(pkg, s.Body, env, out, seen, depth, elemIdx)
+		return w.walkBreakTarget(env, func(inner *[]constructorEnv) bool {
+			return w.walkCases(s.Body, env, inner)
+		})
 	case *ast.SelectStmt:
-		if s.Body == nil {
-			return false
-		}
-		var continuing []constructorEnv
-		anyClause := false
-		allRet := true
-		for _, clause := range s.Body.List {
-			cc, ok := clause.(*ast.CommClause)
-			if !ok {
-				continue
-			}
-			anyClause = true
-			clauseEnv := cloneConstructorEnv(env)
-			if cc.Comm != nil {
-				p.walkConstructorStmt(pkg, cc.Comm, clauseEnv, out, seen, depth, elemIdx)
-			}
-			if !p.walkConstructorStmts(pkg, cc.Body, clauseEnv, out, seen, depth, elemIdx) {
-				allRet = false
-				continuing = append(continuing, clauseEnv)
-			}
-		}
-		if !anyClause {
-			return false
-		}
-		if allRet {
-			return true
-		}
-		var joined constructorEnv
-		for _, e := range continuing {
-			joined = unionConstructorEnv(joined, e)
-		}
-		replaceConstructorEnv(env, joined)
-		return false
+		return w.walkBreakTarget(env, func(inner *[]constructorEnv) bool {
+			return w.walkSelect(s, env, inner)
+		})
 	case *ast.ForStmt:
 		if s.Init != nil {
-			if p.walkConstructorStmt(pkg, s.Init, env, out, seen, depth, elemIdx) {
+			if w.walkStmt(s.Init, env, breaks) {
 				return true
 			}
 		}
-		p.walkConstructorLoopBody(pkg, s.Body, env, out, seen, depth, elemIdx)
+		w.walkLoopBody(s.Body, env)
 		return false
 	case *ast.RangeStmt:
-		p.walkConstructorLoopBody(pkg, s.Body, env, out, seen, depth, elemIdx)
+		w.walkLoopBody(s.Body, env)
 		return false
 	}
 	return false
 }
 
-func (p *Program) walkConstructorLoopBody(pkg *packages.Package, body *ast.BlockStmt, env constructorEnv, out map[token.Pos]bool, seen map[rootHandlerVisit]int, depth int, elemIdx int) {
-	bodyEnv := cloneConstructorEnv(env)
-	bodyRet := false
-	if body != nil {
-		bodyRet = p.walkConstructorStmts(pkg, body.List, bodyEnv, out, seen, depth, elemIdx)
+func (w *constructorWalker) walkBreakTarget(env constructorEnv, walk func(*[]constructorEnv) bool) bool {
+	var inner []constructorEnv
+	ret := walk(&inner)
+	if len(inner) == 0 {
+		return ret
 	}
-	if bodyRet && !containsLoopExitBranch(body) {
-		return
-	}
-	replaceConstructorEnv(env, unionConstructorEnv(env, bodyEnv))
+	replaceConstructorEnv(env, unionConstructorEnv(env, unionConstructorEnvs(inner...)))
+	return false
 }
 
-func containsLoopExitBranch(node ast.Node) bool {
-	if node == nil {
+func (w *constructorWalker) walkSelect(s *ast.SelectStmt, env constructorEnv, breaks *[]constructorEnv) bool {
+	if s == nil || s.Body == nil {
 		return false
 	}
-	found := false
-	ast.Inspect(node, func(n ast.Node) bool {
-		if n == nil || found {
-			return false
-		}
-		if _, ok := n.(*ast.FuncLit); ok {
-			return false
-		}
-		br, ok := n.(*ast.BranchStmt)
+	var continuing []constructorEnv
+	anyClause := false
+	allRet := true
+	for _, clause := range s.Body.List {
+		cc, ok := clause.(*ast.CommClause)
 		if !ok {
-			return true
+			continue
 		}
-		// token.FALLTHROUGH is not a loop exit.
-		if br.Tok == token.BREAK || br.Tok == token.CONTINUE || br.Tok == token.GOTO {
-			found = true
-			return false
+		anyClause = true
+		clauseEnv := cloneConstructorEnv(env)
+		if cc.Comm != nil {
+			w.walkStmt(cc.Comm, clauseEnv, breaks)
 		}
+		if !w.walkStmts(cc.Body, clauseEnv, breaks) {
+			allRet = false
+			continuing = append(continuing, clauseEnv)
+		}
+	}
+	if !anyClause {
+		return false
+	}
+	if allRet && (breaks == nil || len(*breaks) == 0) {
 		return true
-	})
-	return found
+	}
+	replaceConstructorEnv(env, unionConstructorEnvs(append(continuing, derefBreaks(breaks)...)...))
+	return false
 }
 
-func (p *Program) walkConstructorCases(pkg *packages.Package, body *ast.BlockStmt, env constructorEnv, out map[token.Pos]bool, seen map[rootHandlerVisit]int, depth int, elemIdx int) bool {
+func (w *constructorWalker) walkCases(body *ast.BlockStmt, env constructorEnv, breaks *[]constructorEnv) bool {
 	if body == nil {
 		return false
 	}
@@ -1349,7 +1399,7 @@ func (p *Program) walkConstructorCases(pkg *packages.Package, body *ast.BlockStm
 			hasDefault = true
 		}
 		caseEnv := cloneConstructorEnv(env)
-		if !p.walkConstructorStmts(pkg, cc.Body, caseEnv, out, seen, depth, elemIdx) {
+		if !w.walkStmts(cc.Body, caseEnv, breaks) {
 			allRet = false
 			continuing = append(continuing, caseEnv)
 		}
@@ -1361,31 +1411,114 @@ func (p *Program) walkConstructorCases(pkg *packages.Package, body *ast.BlockStm
 		allRet = false
 		continuing = append(continuing, cloneConstructorEnv(env))
 	}
-	if allRet {
+	if allRet && (breaks == nil || len(*breaks) == 0) {
 		return true
 	}
-	var joined constructorEnv
-	for _, e := range continuing {
-		joined = unionConstructorEnv(joined, e)
-	}
-	replaceConstructorEnv(env, joined)
+	replaceConstructorEnv(env, unionConstructorEnvs(append(continuing, derefBreaks(breaks)...)...))
 	return false
 }
 
-func (p *Program) recordConstructorAssign(pkg *packages.Package, stmt *ast.AssignStmt, env constructorEnv) {
-	if stmt == nil || env == nil {
+func derefBreaks(breaks *[]constructorEnv) []constructorEnv {
+	if breaks == nil {
+		return nil
+	}
+	return *breaks
+}
+
+func (w *constructorWalker) walkLoopBody(body *ast.BlockStmt, env constructorEnv) {
+	bodyEnv := cloneConstructorEnv(env)
+	var loopBreaks []constructorEnv
+	bodyRet := false
+	if body != nil {
+		bodyRet = w.walkStmts(body.List, bodyEnv, &loopBreaks)
+	}
+	if bodyRet && !containsLoopExitBranch(body) && len(loopBreaks) == 0 {
+		return
+	}
+	replaceConstructorEnv(env, unionConstructorEnv(unionConstructorEnv(env, bodyEnv), unionConstructorEnvs(loopBreaks...)))
+}
+
+func containsLoopExitBranch(node ast.Node) bool {
+	return stmtHasLoopExit(node, 0, 0)
+}
+
+func stmtHasLoopExit(n ast.Node, breakDepth, loopDepth int) bool {
+	if n == nil {
+		return false
+	}
+	switch s := n.(type) {
+	case *ast.FuncLit:
+		return false
+	case *ast.BlockStmt:
+		for _, st := range s.List {
+			if stmtHasLoopExit(st, breakDepth, loopDepth) {
+				return true
+			}
+		}
+	case *ast.LabeledStmt:
+		return stmtHasLoopExit(s.Stmt, breakDepth, loopDepth)
+	case *ast.IfStmt:
+		return stmtHasLoopExit(s.Init, breakDepth, loopDepth) ||
+			stmtHasLoopExit(s.Body, breakDepth, loopDepth) ||
+			stmtHasLoopExit(s.Else, breakDepth, loopDepth)
+	case *ast.ForStmt:
+		return stmtHasLoopExit(s.Init, breakDepth, loopDepth) ||
+			stmtHasLoopExit(s.Body, breakDepth+1, loopDepth+1)
+	case *ast.RangeStmt:
+		return stmtHasLoopExit(s.Body, breakDepth+1, loopDepth+1)
+	case *ast.SwitchStmt:
+		return stmtHasLoopExit(s.Init, breakDepth, loopDepth) ||
+			stmtHasLoopExit(s.Body, breakDepth+1, loopDepth)
+	case *ast.TypeSwitchStmt:
+		return stmtHasLoopExit(s.Init, breakDepth, loopDepth) ||
+			stmtHasLoopExit(s.Assign, breakDepth, loopDepth) ||
+			stmtHasLoopExit(s.Body, breakDepth+1, loopDepth)
+	case *ast.SelectStmt:
+		return stmtHasLoopExit(s.Body, breakDepth+1, loopDepth)
+	case *ast.CaseClause:
+		for _, st := range s.Body {
+			if stmtHasLoopExit(st, breakDepth, loopDepth) {
+				return true
+			}
+		}
+	case *ast.CommClause:
+		if stmtHasLoopExit(s.Comm, breakDepth, loopDepth) {
+			return true
+		}
+		for _, st := range s.Body {
+			if stmtHasLoopExit(st, breakDepth, loopDepth) {
+				return true
+			}
+		}
+	case *ast.BranchStmt:
+		if s.Tok == token.GOTO {
+			return true
+		}
+		if s.Tok == token.BREAK {
+			return s.Label != nil || breakDepth == 0
+		}
+		if s.Tok == token.CONTINUE {
+			return s.Label != nil || loopDepth == 0
+		}
+	}
+	return false
+}
+
+func (w *constructorWalker) recordAssign(stmt *ast.AssignStmt, env constructorEnv) {
+	if stmt == nil || env == nil || w.pkg == nil {
 		return
 	}
 	if stmt.Tok != token.ASSIGN && stmt.Tok != token.DEFINE {
 		return
 	}
 	snap := cloneConstructorEnv(env)
+	tuple := len(stmt.Rhs) == 1 && len(stmt.Lhs) > 1
 	for i, lhs := range stmt.Lhs {
 		ident, ok := unparen(lhs).(*ast.Ident)
 		if !ok || ident.Name == "_" {
 			continue
 		}
-		obj := p.objectOf(pkg, ident)
+		obj := w.p.objectOf(w.pkg, ident)
 		if obj == nil {
 			continue
 		}
@@ -1397,12 +1530,16 @@ func (p *Program) recordConstructorAssign(pkg *packages.Package, stmt *ast.Assig
 		} else {
 			continue
 		}
-		env[obj] = p.reachingConstructorExprs(pkg, rhs, snap)
+		reaches := w.reachingExprs(rhs, snap)
+		if tuple {
+			reaches = withResultIdx(reaches, i)
+		}
+		env[obj] = reaches
 	}
 }
 
-func (p *Program) recordConstructorDecl(pkg *packages.Package, stmt *ast.DeclStmt, env constructorEnv) {
-	if stmt == nil || env == nil || pkg == nil || pkg.TypesInfo == nil {
+func (w *constructorWalker) recordDecl(stmt *ast.DeclStmt, env constructorEnv) {
+	if stmt == nil || env == nil || w.pkg == nil || w.pkg.TypesInfo == nil {
 		return
 	}
 	gd, ok := stmt.Decl.(*ast.GenDecl)
@@ -1415,11 +1552,12 @@ func (p *Program) recordConstructorDecl(pkg *packages.Package, stmt *ast.DeclStm
 			continue
 		}
 		snap := cloneConstructorEnv(env)
+		tuple := len(vs.Values) == 1 && len(vs.Names) > 1
 		for i, name := range vs.Names {
 			if name == nil || name.Name == "_" {
 				continue
 			}
-			obj := pkg.TypesInfo.ObjectOf(name)
+			obj := w.pkg.TypesInfo.ObjectOf(name)
 			if obj == nil {
 				continue
 			}
@@ -1431,43 +1569,101 @@ func (p *Program) recordConstructorDecl(pkg *packages.Package, stmt *ast.DeclStm
 			} else {
 				continue
 			}
-			env[obj] = p.reachingConstructorExprs(pkg, rhs, snap)
+			reaches := w.reachingExprs(rhs, snap)
+			if tuple {
+				reaches = withResultIdx(reaches, i)
+			}
+			env[obj] = reaches
 		}
 	}
 }
 
-func (p *Program) reachingConstructorExprs(pkg *packages.Package, rhs ast.Expr, snap constructorEnv) []ast.Expr {
+func withResultIdx(rs []constructorReach, idx int) []constructorReach {
+	out := append([]constructorReach(nil), rs...)
+	for i := range out {
+		if out[i].resultIdx < 0 {
+			out[i].resultIdx = idx
+		}
+	}
+	return out
+}
+
+func (w *constructorWalker) reachingExprs(rhs ast.Expr, snap constructorEnv) []constructorReach {
 	rhs = unparen(rhs)
 	if rhs == nil {
 		return nil
 	}
 	ident, ok := rhs.(*ast.Ident)
 	if !ok {
-		return []ast.Expr{rhs}
+		return []constructorReach{{expr: rhs, resultIdx: -1}}
 	}
-	obj := p.objectOf(pkg, ident)
+	obj := w.p.objectOf(w.pkg, ident)
 	if _, ok := obj.(*types.Var); ok {
-		if rhss := uniqueExprs(snap[obj]); len(rhss) > 0 {
-			return append([]ast.Expr(nil), rhss...)
+		if rhss := uniqueReaches(snap[obj]); len(rhss) > 0 {
+			return append([]constructorReach(nil), rhss...)
 		}
 	}
-	return []ast.Expr{rhs}
+	return []constructorReach{{expr: rhs, resultIdx: -1}}
 }
 
-func (p *Program) markConstructorReturnExpr(pkg *packages.Package, expr ast.Expr, env constructorEnv, out map[token.Pos]bool, seen map[rootHandlerVisit]int, depth int, elemIdx int) {
+func (w *constructorWalker) markReturn(s *ast.ReturnStmt, env constructorEnv) {
+	if s == nil {
+		return
+	}
+	if len(s.Results) == 0 {
+		w.markNamedResults(env)
+		return
+	}
+	if w.elemIdx >= 0 && w.elemIdx < len(s.Results) {
+		w.markReturnExpr(s.Results[w.elemIdx], env, -1)
+		return
+	}
+	for _, r := range s.Results {
+		w.markReturnExpr(r, env, -1)
+	}
+}
+
+func (w *constructorWalker) markNamedResults(env constructorEnv) {
+	if w.elemIdx >= 0 {
+		if w.elemIdx < len(w.named) {
+			w.markObj(w.named[w.elemIdx], env)
+		}
+		return
+	}
+	for _, obj := range w.named {
+		w.markObj(obj, env)
+	}
+}
+
+func (w *constructorWalker) markObj(obj types.Object, env constructorEnv) {
+	if obj == nil {
+		return
+	}
+	if rhss := uniqueReaches(env[obj]); len(rhss) > 0 {
+		for _, r := range rhss {
+			w.p.markRootHandlerExprAt(w.pkg, r.expr, w.out, w.seen, w.depth+1, r.resultIdx)
+		}
+	}
+}
+
+func (w *constructorWalker) markReturnExpr(expr ast.Expr, env constructorEnv, fallbackIdx int) {
 	expr = unparen(expr)
 	if ident, ok := expr.(*ast.Ident); ok {
-		obj := p.objectOf(pkg, ident)
+		obj := w.p.objectOf(w.pkg, ident)
 		if obj != nil {
-			if rhss := uniqueExprs(env[obj]); len(rhss) > 0 {
-				for _, rhs := range rhss {
-					p.markRootHandlerExprAt(pkg, rhs, out, seen, depth+1, elemIdx)
+			if rhss := uniqueReaches(env[obj]); len(rhss) > 0 {
+				for _, r := range rhss {
+					idx := r.resultIdx
+					if idx < 0 {
+						idx = fallbackIdx
+					}
+					w.p.markRootHandlerExprAt(w.pkg, r.expr, w.out, w.seen, w.depth+1, idx)
 				}
 				return
 			}
 		}
 	}
-	p.markRootHandlerExprAt(pkg, expr, out, seen, depth+1, elemIdx)
+	w.p.markRootHandlerExprAt(w.pkg, expr, w.out, w.seen, w.depth+1, fallbackIdx)
 }
 
 func (p *Program) selectorBaseIsPkgName(pkg *packages.Package, sel *ast.SelectorExpr) bool {
