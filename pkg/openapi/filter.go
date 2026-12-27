@@ -20,7 +20,8 @@ func FilterSecondaryPaths(primary, secondary *openapi3.T) (*openapi3.T, error) {
 		Info:    primary.Info,
 		Servers: primary.Servers,
 		Components: &openapi3.Components{
-			Schemas: make(map[string]*openapi3.SchemaRef),
+			Schemas:         make(map[string]*openapi3.SchemaRef),
+			SecuritySchemes: make(openapi3.SecuritySchemes),
 		},
 		Security:     primary.Security,
 		Tags:         primary.Tags,
@@ -44,6 +45,19 @@ func FilterSecondaryPaths(primary, secondary *openapi3.T) (*openapi3.T, error) {
 		}
 	}
 
+	if primary.Components != nil && primary.Components.SecuritySchemes != nil {
+		for name, scheme := range primary.Components.SecuritySchemes {
+			filtered.Components.SecuritySchemes[name] = scheme
+		}
+	}
+	if secondary.Components != nil && secondary.Components.SecuritySchemes != nil {
+		for name, scheme := range secondary.Components.SecuritySchemes {
+			if _, exists := filtered.Components.SecuritySchemes[name]; !exists {
+				filtered.Components.SecuritySchemes[name] = scheme
+			}
+		}
+	}
+
 	// Only keep paths from secondary that exist in primary
 	if primary.Paths != nil && secondary.Paths != nil {
 		primaryPaths := primary.Paths.Map()
@@ -56,6 +70,8 @@ func FilterSecondaryPaths(primary, secondary *openapi3.T) (*openapi3.T, error) {
 			}
 		}
 	}
+
+	pruneUnusedSecuritySchemes(filtered)
 
 	// // Validate the resulting document // TODO(adam):
 	// if err := filtered.Validate(context.Background()); err != nil {

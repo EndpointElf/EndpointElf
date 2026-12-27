@@ -79,6 +79,9 @@ type Program struct {
 	warnings     []string
 	flagDefaults map[types.Object]string
 	varInits     map[types.Object][]varInit
+	// fieldInits indexes struct-field initializers (composite-lit keys and
+	// assignments) by named type and field. Built lazily once from p.pkgs.
+	fieldInits map[fieldInitKey][]fieldInit
 	// varMuts records field, index, pointer, and address-taken writes
 	// against a variable so JSON examples can refuse stale aggregate
 	// contents after a mutation.
@@ -1325,52 +1328,57 @@ func (p *Program) indexCallArgs(pkg *packages.Package, call *ast.CallExpr) bool 
 		return false
 	}
 	obj := p.objectOf(pkg, call.Fun)
-	fn, ok := obj.(*types.Func)
-	if !ok {
+	if fn, ok := obj.(*types.Func); ok {
+		if fn.Pkg() != nil && (fn.Pkg().Path() == pkgGorillaMux || fn.Pkg().Path() == pkgNetHTTP || fn.Pkg().Path() == pkgGin || fn.Pkg().Path() == pkgHttpRouter || isChiPkgPath(fn.Pkg().Path())) {
+			return false
+		}
+	}
+	decls := p.calleeFuncDecls(pkg, call)
+	if len(decls) == 0 {
 		return false
-	}
-	if fn.Pkg() != nil && (fn.Pkg().Path() == pkgGorillaMux || fn.Pkg().Path() == pkgNetHTTP || fn.Pkg().Path() == pkgGin || fn.Pkg().Path() == pkgHttpRouter || isChiPkgPath(fn.Pkg().Path())) {
-		return false
-	}
-	pkg2, decl := p.findFuncDecl(fn)
-	if decl == nil || decl.Type == nil || decl.Type.Params == nil {
-		return false
-	}
-	if pkg2 == nil {
-		pkg2 = pkg
-	}
-	var params []*ast.Ident
-	for _, field := range decl.Type.Params.List {
-		params = append(params, field.Names...)
 	}
 	changed := false
-	for i, arg := range sc.Args {
-		if i >= len(params) {
-			break
-		}
-		if params[i] == nil || params[i].Name == "_" {
+	for _, ref := range decls {
+		decl := ref.decl
+		if decl == nil || decl.Type == nil || decl.Type.Params == nil {
 			continue
 		}
-		st, ok := p.stateFromExpr(pkg, arg)
-		if !ok || !isTrackedRouter(st) {
-			continue
+		pkg2 := ref.pkg
+		if pkg2 == nil {
+			pkg2 = pkg
 		}
-		paramObj := pkg2.TypesInfo.Defs[params[i]]
-		if paramObj == nil {
-			paramObj = pkg2.TypesInfo.ObjectOf(params[i])
+		var params []*ast.Ident
+		for _, field := range decl.Type.Params.List {
+			params = append(params, field.Names...)
 		}
-		if p.bindRouterState(paramObj, st) {
-			changed = true
-		}
-		if argObj := p.objectOf(pkg, arg); argObj != nil {
-			for _, extra := range p.extraRouters[argObj] {
-				if p.bindRouterState(paramObj, extra) {
-					changed = true
+		for i, arg := range sc.Args {
+			if i >= len(params) {
+				break
+			}
+			if params[i] == nil || params[i].Name == "_" {
+				continue
+			}
+			st, ok := p.stateFromExpr(pkg, arg)
+			if !ok || !isTrackedRouter(st) {
+				continue
+			}
+			paramObj := pkg2.TypesInfo.Defs[params[i]]
+			if paramObj == nil {
+				paramObj = pkg2.TypesInfo.ObjectOf(params[i])
+			}
+			if p.bindRouterState(paramObj, st) {
+				changed = true
+			}
+			if argObj := p.objectOf(pkg, arg); argObj != nil {
+				for _, extra := range p.extraRouters[argObj] {
+					if p.bindRouterState(paramObj, extra) {
+						changed = true
+					}
 				}
 			}
-		}
-		if p.bindExtraCallStates(paramObj, arg) {
-			changed = true
+			if p.bindExtraCallStates(paramObj, arg) {
+				changed = true
+			}
 		}
 	}
 	return changed

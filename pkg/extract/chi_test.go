@@ -119,7 +119,7 @@ func TestExtract_ChiMiddleware(t *testing.T) {
 	require.Contains(t, got, "GET /gate/ping")
 
 	secret := got["GET /secret"]
-	require.True(t, hasParam(secret, extract.InHeader, "Authorization"))
+	requireBearerAuth(t, secret)
 	require.True(t, hasStatus(secret, http.StatusUnauthorized))
 	require.True(t, hasStatus(secret, http.StatusOK))
 	ok := responseByStatus(secret, http.StatusOK)
@@ -128,29 +128,29 @@ func TestExtract_ChiMiddleware(t *testing.T) {
 	require.Equal(t, "Secret", ok.Body.Schema.Ref)
 
 	open := got["GET /open"]
-	require.True(t, hasParam(open, extract.InHeader, "Authorization"))
+	requireBearerAuth(t, open)
 	require.True(t, hasStatus(open, http.StatusUnauthorized))
 	require.True(t, hasStatus(open, http.StatusNoContent))
 
 	inline := got["GET /inline"]
-	require.True(t, hasParam(inline, extract.InHeader, "Authorization"))
+	requireBearerAuth(t, inline)
 	require.True(t, hasStatus(inline, http.StatusUnauthorized))
 	require.True(t, hasStatus(inline, http.StatusOK))
 
 	admin := got["GET /admin/users"]
-	require.True(t, hasParam(admin, extract.InHeader, "Authorization"))
+	requireBearerAuth(t, admin)
 	require.True(t, hasParam(admin, extract.InHeader, "X-Admin"))
 	require.True(t, hasStatus(admin, http.StatusUnauthorized))
 	require.True(t, hasStatus(admin, http.StatusForbidden))
 	require.True(t, hasStatus(admin, http.StatusOK))
 
 	dup := got["GET /dup/again"]
-	require.True(t, hasParam(dup, extract.InHeader, "Authorization"))
+	requireBearerAuth(t, dup)
 	require.True(t, hasStatus(dup, http.StatusUnauthorized))
 	require.True(t, hasStatus(dup, http.StatusOK))
 
 	gate := got["GET /gate/ping"]
-	require.True(t, hasParam(gate, extract.InHeader, "Authorization"))
+	requireBearerAuth(t, gate)
 	require.True(t, hasStatus(gate, http.StatusUnauthorized))
 	require.True(t, hasStatus(gate, http.StatusNoContent))
 	assertRouteOrder(t, spec)
@@ -256,7 +256,7 @@ func testExtractChiReviewFixes(t *testing.T, spec *extract.Spec, got map[string]
 	require.NotContains(t, got, "GET /in")
 
 	early := got["GET /early"]
-	require.True(t, hasParam(early, extract.InHeader, "Authorization"))
+	requireBearerAuth(t, early)
 	require.True(t, hasParam(early, extract.InHeader, "X-Late"))
 	require.True(t, hasStatus(early, http.StatusUnauthorized))
 	require.True(t, hasStatus(early, http.StatusTeapot))
@@ -272,7 +272,7 @@ func testExtractChiReviewFixes(t *testing.T, spec *extract.Spec, got map[string]
 		"GET /rt/in",
 	} {
 		rt := got[key]
-		require.True(t, hasParam(rt, extract.InHeader, "Authorization"), "%s missing Authorization", key)
+		requireBearerAuth(t, rt)
 		require.True(t, hasParam(rt, extract.InHeader, "X-Late"), "%s missing X-Late", key)
 		require.True(t, hasStatus(rt, http.StatusUnauthorized), "%s missing 401", key)
 		require.True(t, hasStatus(rt, http.StatusTeapot), "%s missing 418", key)
@@ -282,7 +282,7 @@ func testExtractChiReviewFixes(t *testing.T, spec *extract.Spec, got map[string]
 	c := got["GET /c/ping"]
 	require.True(t, hasParam(c, extract.InHeader, "X-Other"))
 	require.True(t, hasStatus(c, http.StatusForbidden))
-	require.False(t, hasParam(c, extract.InHeader, "Authorization"))
+	requireNoBearerAuth(t, c)
 	require.False(t, hasParam(c, extract.InHeader, "X-Late"))
 	assertRouteOrder(t, spec)
 }
@@ -350,7 +350,7 @@ func TestExtract_ChiStdlibMount(t *testing.T) {
 			} {
 				rt := got[key]
 				require.Equal(t, extract.FrameworkStdlib, rt.Framework, "%s", key)
-				require.True(t, hasParam(rt, extract.InHeader, "Authorization"), "%s missing Authorization", key)
+				requireBearerAuth(t, rt)
 				require.True(t, hasStatus(rt, http.StatusUnauthorized), "%s missing 401", key)
 				require.True(t, hasStatus(rt, http.StatusOK), "%s missing 200", key)
 			}
@@ -368,13 +368,13 @@ func TestExtract_ChiRouterUsesClearedBetweenCalls(t *testing.T) {
 	require.NoError(t, err)
 	firstGot := indexRoutes(first)
 	require.Contains(t, firstGot, "GET /ok")
-	require.True(t, hasParam(firstGot["GET /ok"], extract.InHeader, "Authorization"))
+	requireBearerAuth(t, firstGot["GET /ok"])
 
 	second, err := prog.Extract(extract.Options{Engine: "chi", ExcludePaths: []string{"mw"}})
 	require.NoError(t, err)
 	secondGot := indexRoutes(second)
 	require.Contains(t, secondGot, "GET /ok")
-	require.False(t, hasParam(secondGot["GET /ok"], extract.InHeader, "Authorization"))
+	requireNoBearerAuth(t, secondGot["GET /ok"])
 }
 
 func TestExtract_ChiStdlibNestedMount(t *testing.T) {
@@ -401,7 +401,7 @@ func TestExtract_ChiStdlibNestedMount(t *testing.T) {
 			} {
 				rt := got[key]
 				require.Equal(t, extract.FrameworkStdlib, rt.Framework, "%s", key)
-				require.True(t, hasParam(rt, extract.InHeader, "Authorization"), "%s missing Authorization", key)
+				requireBearerAuth(t, rt)
 				require.True(t, hasStatus(rt, http.StatusUnauthorized), "%s missing 401", key)
 				require.True(t, hasStatus(rt, http.StatusOK), "%s missing 200", key)
 			}
@@ -518,26 +518,26 @@ func TestExtract_ChiWithCopy(t *testing.T) {
 			require.Contains(t, got, "GET /gc")
 
 			x := got["GET /x"]
-			require.False(t, hasParam(x, extract.InHeader, "Authorization"), "/x must not inherit later Use on inline parent")
+			requireNoBearerAuth(t, x)
 			require.False(t, hasStatus(x, http.StatusUnauthorized))
 			require.True(t, hasStatus(x, http.StatusOK))
 
 			g := got["GET /g"]
-			require.True(t, hasParam(g, extract.InHeader, "Authorization"))
+			requireBearerAuth(t, g)
 			require.True(t, hasStatus(g, http.StatusUnauthorized))
 
 			inline := got["GET /inline"]
-			require.True(t, hasParam(inline, extract.InHeader, "Authorization"))
+			requireBearerAuth(t, inline)
 			require.True(t, hasStatus(inline, http.StatusUnauthorized))
 
 			ab := got["GET /ab"]
-			require.True(t, hasParam(ab, extract.InHeader, "Authorization"))
+			requireBearerAuth(t, ab)
 			require.True(t, hasParam(ab, extract.InHeader, "X-Late"))
 			require.True(t, hasStatus(ab, http.StatusUnauthorized))
 			require.True(t, hasStatus(ab, http.StatusTeapot))
 
 			gg := got["GET /gg"]
-			require.True(t, hasParam(gg, extract.InHeader, "Authorization"), "/gg copies With(auth) at Group time")
+			requireBearerAuth(t, gg)
 			require.False(t, hasParam(gg, extract.InHeader, "X-Late"), "/gg must not see later Use on inline parent")
 			require.False(t, hasParam(gg, extract.InHeader, "X-Extra"))
 			require.True(t, hasStatus(gg, http.StatusUnauthorized))
@@ -545,14 +545,14 @@ func TestExtract_ChiWithCopy(t *testing.T) {
 			require.False(t, hasStatus(gg, http.StatusForbidden))
 
 			g2 := got["GET /g2"]
-			require.True(t, hasParam(g2, extract.InHeader, "Authorization"))
+			requireBearerAuth(t, g2)
 			require.True(t, hasParam(g2, extract.InHeader, "X-Late"))
 			require.False(t, hasParam(g2, extract.InHeader, "X-Extra"))
 			require.True(t, hasStatus(g2, http.StatusUnauthorized))
 			require.True(t, hasStatus(g2, http.StatusTeapot))
 
 			gc := got["GET /gc"]
-			require.True(t, hasParam(gc, extract.InHeader, "Authorization"))
+			requireBearerAuth(t, gc)
 			require.True(t, hasParam(gc, extract.InHeader, "X-Late"), "/gc With after Use sees late")
 			require.True(t, hasParam(gc, extract.InHeader, "X-Extra"))
 			require.True(t, hasStatus(gc, http.StatusUnauthorized))
@@ -593,20 +593,20 @@ func TestExtract_ChiIndependentlyServedMux(t *testing.T) {
 
 			direct := got["GET /ok"]
 			require.Equal(t, extract.FrameworkStdlib, direct.Framework)
-			require.False(t, hasParam(direct, extract.InHeader, "Authorization"))
+			requireNoBearerAuth(t, direct)
 			require.False(t, hasStatus(direct, http.StatusUnauthorized))
 			require.True(t, hasStatus(direct, http.StatusOK))
 
 			mounted := got["GET /api/ok"]
 			require.Equal(t, extract.FrameworkStdlib, mounted.Framework)
-			require.True(t, hasParam(mounted, extract.InHeader, "Authorization"))
+			requireBearerAuth(t, mounted)
 			require.True(t, hasStatus(mounted, http.StatusUnauthorized))
 			require.True(t, hasStatus(mounted, http.StatusOK))
 
 			for _, key := range []string{"GET /lit", "GET /assign"} {
 				rt := got[key]
 				require.Equal(t, extract.FrameworkStdlib, rt.Framework, "%s", key)
-				require.False(t, hasParam(rt, extract.InHeader, "Authorization"), "%s should not have chi mw", key)
+				requireNoBearerAuth(t, rt)
 				require.False(t, hasStatus(rt, http.StatusUnauthorized), "%s", key)
 				require.True(t, hasStatus(rt, http.StatusOK), "%s", key)
 			}

@@ -42,6 +42,7 @@ type handlerInfo struct {
 	// methodOut is the live r.Method / c.Request.Method after walking this
 	// function. Middleware chains seed the next function with it.
 	methodOut methodKnow
+	auth      authObs
 }
 
 type resolvedHandler struct {
@@ -92,6 +93,7 @@ func (p *Program) inspectHandlerRawFilterIn(pkg *packages.Package, expr ast.Expr
 		info.body = mergeRequestBody(info.body, got.body)
 		info.responses = mergeResponses(info.responses, got.responses, schemas)
 		info.methods = sortMethods(append(info.methods, got.methods...))
+		info.auth.merge(got.auth)
 		if got.unknownStatus {
 			info.unknownStatus = true
 		}
@@ -300,6 +302,7 @@ func (p *Program) inspectResolvedBoundIn(h resolvedHandler, schemas map[string]*
 	info.alwaysWrites = in.wroteDefinite && !in.fallOpen
 	info.wroteAll = in.mustWrite
 	info.methodOut = in.snapshotMethodKnow()
+	info.auth = in.auth
 	visited.finish(key, info)
 	return info
 }
@@ -542,6 +545,7 @@ type inspector struct {
 	headers   []Header
 	params    []Param
 	reqBody   *Body
+	auth      authObs
 	responses []Response
 	methods   []string
 	sawWrite  bool
@@ -2078,6 +2082,7 @@ func (in *inspector) mergeChild(child handlerInfo) {
 }
 
 func (in *inspector) mergeChildKeep(child handlerInfo, applyWrite bool) {
+	in.auth.merge(child.auth)
 	in.params = mergeParams(in.params, child.params)
 	if in.ginRelated {
 		in.setGinRequestBody(child.body)
@@ -2138,6 +2143,10 @@ func (in *inspector) handleCall(call *ast.CallExpr) {
 	}
 	sc := in.p.resolveCall(in.pkg, call)
 	in.walkCallArgs(call)
+	in.observeAuthPrefixCall(sc)
+	if sc.Name == "BasicAuth" && in.isRequestIdent(sc.RecvExpr) {
+		in.auth.basicAuth = true
+	}
 
 	if in.clearBufferOnCall(sc, call) {
 		return
@@ -2706,13 +2715,25 @@ func (in *inspector) stringValue(expr ast.Expr) (string, bool) {
 }
 
 func (in *inspector) calleeTargets(call *ast.CallExpr, sc staticCall) []resolvedHandler {
-	// Don't follow well-known stdlib helpers we already handled.
-	if sc.PkgPath == pkgNetHTTP || sc.PkgPath == pkgNetURL || sc.PkgPath == pkgEncodingJSON || sc.PkgPath == pkgEncodingXML || sc.PkgPath == pkgFmt || sc.PkgPath == pkgIO || sc.PkgPath == pkgGin || isChiPkgPath(sc.PkgPath) {
+	// Don't follow well-known stdlib helpers we already handled, except
+	// ServeHTTP on a middleware factory result (c.x402HTTP(inner).ServeHTTP).
+	if sc.PkgPath == pkgNetHTTP {
+		if sc.Name == "ServeHTTP" {
+			return in.p.middlewareRecvTargets(in.pkg, sc.RecvExpr, in.depth+1)
+		}
+		return nil
+	}
+	if sc.PkgPath == pkgNetURL || sc.PkgPath == pkgEncodingJSON || sc.PkgPath == pkgEncodingXML || sc.PkgPath == pkgFmt || sc.PkgPath == pkgIO || sc.PkgPath == pkgGin || isChiPkgPath(sc.PkgPath) {
 		return nil
 	}
 	targets := in.p.resolveHandler(in.pkg, call.Fun, in.depth+1)
 	if len(targets) > 0 {
 		return targets
+	}
+	if sel, ok := unparen(call.Fun).(*ast.SelectorExpr); ok {
+		if hs := in.p.resolveFuncFieldInit(in.pkg, sel); len(hs) > 0 {
+			return hs
+		}
 	}
 	// Factory-style: foo() where foo returns a handler? Already resolved at registration.
 	// Try resolving the call itself if Fun is an ident/selector of a function.
@@ -2730,6 +2751,31 @@ func (in *inspector) calleeTargets(call *ast.CallExpr, sc staticCall) []resolved
 		}
 	}
 	return nil
+}
+
+func (in *inspector) observeAuthPrefixCall(sc staticCall) {
+	switch sc.Name {
+	case "HasPrefix", "TrimPrefix", "Cut", "CutPrefix":
+	default:
+		return
+	}
+	if sc.PkgPath != pkgStrings && sc.PkgPath != "" {
+		return
+	}
+	if len(sc.Args) < 2 {
+		return
+	}
+	s, ok := in.stringValue(sc.Args[1])
+	if !ok {
+		return
+	}
+	bearer, basic := isAuthPrefixLiteral(s)
+	if bearer {
+		in.auth.bearerPrefix = true
+	}
+	if basic {
+		in.auth.basicPrefix = true
+	}
 }
 
 func (in *inspector) recordAssign(stmt *ast.AssignStmt) {
@@ -5940,6 +5986,36 @@ func (p *Program) resolveSelectorHandler(pkg *packages.Package, sel *ast.Selecto
 				}}
 			}
 		}
+	}
+	// Interface method value: resolve the concrete type flowing into sel.X.
+	// Only HTTP-related methods (ServeHTTP, ResponseWriter/*Request params,
+	// Handler results). Walking every interface method (ForwardMessage) leaks
+	// unreferenced schemas from json.Marshal of internal types.
+	seen := map[token.Pos]bool{}
+	var out []resolvedHandler
+	for _, t := range p.concreteRecvTypes(pkg, sel.X, depth) {
+		fn := lookupMethod(t, sel.Sel.Name)
+		if fn == nil || !isHTTPRelatedFunc(fn) {
+			continue
+		}
+		pkg2, decl := p.findFuncDecl(fn)
+		if decl == nil || seen[decl.Pos()] {
+			continue
+		}
+		seen[decl.Pos()] = true
+		out = append(out, resolvedHandler{
+			pkg:  pkg2,
+			file: p.fileContaining(pkg2, decl.Pos()),
+			body: decl.Body,
+			fn:   decl,
+			name: decl.Name.Name,
+		})
+	}
+	if len(out) > 0 {
+		return out
+	}
+	if hs := p.resolveFuncFieldInit(pkg, sel); len(hs) > 0 {
+		return hs
 	}
 	return nil
 }

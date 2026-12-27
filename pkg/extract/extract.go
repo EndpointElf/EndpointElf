@@ -73,11 +73,12 @@ func (p *Program) Extract(opts Options) (*Spec, error) {
 		p.warnings = append(p.warnings, mergeWarns...)
 	}
 	spec := &Spec{
-		Title:    p.title(),
-		Version:  "1.0.0",
-		Routes:   deduped,
-		Schemas:  schemas,
-		Warnings: sortedWarnings(p.warnings),
+		Title:           p.title(),
+		Version:         "1.0.0",
+		Routes:          deduped,
+		Schemas:         schemas,
+		SecuritySchemes: collectSecuritySchemes(deduped),
+		Warnings:        sortedWarnings(p.warnings),
 	}
 	return spec, nil
 }
@@ -225,6 +226,7 @@ func mergeRoute(a, b Route, schemas map[string]*Schema) (Route, string) {
 	if a.Framework == "" {
 		a.Framework = b.Framework
 	}
+	a.Security = mergeSecurity(a.Security, b.Security)
 	a.MethodDefaulted = a.MethodDefaulted && b.MethodDefaulted
 	return a, warn
 }

@@ -182,7 +182,7 @@ func (p *Program) routesFromHttpRouterCall(pkg *packages.Package, file *ast.File
 		for _, method := range methods {
 			scoped := p.infoForMethod(pkg, handler, schemas, method, info)
 			params := mergeHttpRouterParams(pathParams, scoped.params)
-			routes = append(routes, Route{
+			routes = append(routes, finishRoute(Route{
 				Method:      method,
 				Path:        path,
 				Summary:     summary,
@@ -191,7 +191,7 @@ func (p *Program) routesFromHttpRouterCall(pkg *packages.Package, file *ast.File
 				RequestBody: scoped.body,
 				Responses:   append([]Response(nil), scoped.responses...),
 				Source:      src,
-			})
+			}, scoped))
 		}
 	}
 	return routes
@@ -215,7 +215,7 @@ func (p *Program) httpRouterStaticRoutes(pkg *packages.Package, file *ast.File, 
 		path, pathParams := httpRouterOpenAPIPath(full)
 		params := mergeParams(pathParams, info.params)
 		for _, method := range methods {
-			routes = append(routes, Route{
+			routes = append(routes, finishRoute(Route{
 				Method:    method,
 				Path:      path,
 				Summary:   summary,
@@ -223,7 +223,7 @@ func (p *Program) httpRouterStaticRoutes(pkg *packages.Package, file *ast.File, 
 				Params:    append([]Param(nil), params...),
 				Responses: append([]Response(nil), info.responses...),
 				Source:    src,
-			})
+			}, info))
 		}
 	}
 	return routes

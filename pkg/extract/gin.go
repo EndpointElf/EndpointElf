@@ -213,7 +213,7 @@ func (p *Program) routesFromGinCall(pkg *packages.Package, file *ast.File, call 
 			scoped := p.applyGinHandlersFilter(pkg, handlers, schemas, method, mwInfo.methodOut)
 			refInfo := overlayHandlerInfo(mwInfo, scoped, schemas)
 			params := mergeParams(pathParams, refInfo.params)
-			routes = append(routes, Route{
+			routes = append(routes, finishRoute(Route{
 				Method:      method,
 				Path:        path,
 				Summary:     summary,
@@ -222,7 +222,7 @@ func (p *Program) routesFromGinCall(pkg *packages.Package, file *ast.File, call 
 				RequestBody: refInfo.body,
 				Responses:   append([]Response(nil), refInfo.responses...),
 				Source:      src,
-			})
+			}, refInfo))
 		}
 	}
 	return routes
@@ -252,7 +252,7 @@ func (p *Program) ginStaticRoutes(pkg *packages.Package, file *ast.File, call *a
 			for _, method := range methods {
 				refInfo := p.applyRouterMiddlewareAt(ref.routerID, info, schemas, call.Pos(), method)
 				params := mergeParams(pathParams, refInfo.params)
-				routes = append(routes, Route{
+				routes = append(routes, finishRoute(Route{
 					Method:      method,
 					Path:        path,
 					Summary:     summary,
@@ -261,7 +261,7 @@ func (p *Program) ginStaticRoutes(pkg *packages.Package, file *ast.File, call *a
 					RequestBody: refInfo.body,
 					Responses:   append([]Response(nil), refInfo.responses...),
 					Source:      src,
-				})
+				}, refInfo))
 			}
 		}
 	}

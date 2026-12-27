@@ -450,7 +450,7 @@ func TestExtract_StdlibMiddleware(t *testing.T) {
 	require.Contains(t, got, "GET /nested")
 
 	secret := got["GET /secret"]
-	require.True(t, hasParam(secret, extract.InHeader, "Authorization"))
+	requireBearerAuth(t, secret)
 	require.True(t, hasStatus(secret, http.StatusUnauthorized))
 	require.True(t, hasStatus(secret, http.StatusOK))
 	ok := responseByStatus(secret, http.StatusOK)
@@ -466,7 +466,7 @@ func TestExtract_StdlibMiddleware(t *testing.T) {
 	require.True(t, hasStatus(timeout, http.StatusOK))
 
 	nested := got["GET /nested"]
-	require.True(t, hasParam(nested, extract.InHeader, "Authorization"))
+	requireBearerAuth(t, nested)
 	require.True(t, hasStatus(nested, http.StatusUnauthorized))
 	require.True(t, hasStatus(nested, http.StatusOK))
 }
@@ -944,7 +944,7 @@ func TestExtract_GorillaMiddleware(t *testing.T) {
 	require.Contains(t, got, "GET /dup/again")
 
 	secret := got["GET /secret"]
-	require.True(t, hasParam(secret, extract.InHeader, "Authorization"))
+	requireBearerAuth(t, secret)
 	require.True(t, hasStatus(secret, http.StatusUnauthorized))
 	require.True(t, hasStatus(secret, http.StatusOK))
 	ok := responseByStatus(secret, http.StatusOK)
@@ -953,19 +953,19 @@ func TestExtract_GorillaMiddleware(t *testing.T) {
 	require.Equal(t, "Secret", ok.Body.Schema.Ref)
 
 	open := got["GET /open"]
-	require.True(t, hasParam(open, extract.InHeader, "Authorization"))
+	requireBearerAuth(t, open)
 	require.True(t, hasStatus(open, http.StatusUnauthorized))
 	require.True(t, hasStatus(open, http.StatusNoContent))
 
 	admin := got["GET /admin/users"]
-	require.True(t, hasParam(admin, extract.InHeader, "Authorization"))
+	requireBearerAuth(t, admin)
 	require.True(t, hasParam(admin, extract.InHeader, "X-Admin"))
 	require.True(t, hasStatus(admin, http.StatusUnauthorized))
 	require.True(t, hasStatus(admin, http.StatusForbidden))
 	require.True(t, hasStatus(admin, http.StatusOK))
 
 	dup := got["GET /dup/again"]
-	require.True(t, hasParam(dup, extract.InHeader, "Authorization"))
+	requireBearerAuth(t, dup)
 	require.True(t, hasStatus(dup, http.StatusUnauthorized))
 	require.True(t, hasStatus(dup, http.StatusOK))
 	assertRouteOrder(t, spec)
@@ -983,12 +983,12 @@ func TestExtract_GorillaWrappers(t *testing.T) {
 	require.Contains(t, got, "GET /fn")
 
 	secret := got["GET /secret"]
-	require.True(t, hasParam(secret, extract.InHeader, "Authorization"))
+	requireBearerAuth(t, secret)
 	require.True(t, hasStatus(secret, http.StatusUnauthorized))
 	require.True(t, hasStatus(secret, http.StatusOK))
 
 	nested := got["GET /nested"]
-	require.True(t, hasParam(nested, extract.InHeader, "Authorization"))
+	requireBearerAuth(t, nested)
 	require.True(t, hasStatus(nested, http.StatusUnauthorized))
 	require.True(t, hasStatus(nested, http.StatusOK))
 
@@ -1016,11 +1016,11 @@ func TestExtract_GorillaReviewFixes(t *testing.T) {
 	require.Contains(t, got, "GET /ok")
 
 	apiUsers := got["GET /api/users"]
-	require.True(t, hasParam(apiUsers, extract.InHeader, "Authorization"))
+	requireBearerAuth(t, apiUsers)
 	require.True(t, hasStatus(apiUsers, http.StatusUnauthorized))
 
 	both := got["GET /both"]
-	require.True(t, hasParam(both, extract.InHeader, "Authorization"))
+	requireBearerAuth(t, both)
 	require.True(t, hasParam(both, extract.InHeader, "X-Audit"))
 	require.True(t, hasStatus(both, http.StatusUnauthorized))
 	require.True(t, hasStatus(both, http.StatusForbidden))
@@ -1504,7 +1504,7 @@ func TestExtract_GinMiddleware(t *testing.T) {
 	require.Contains(t, got, "GET /factory")
 
 	secret := got["GET /secret"]
-	require.True(t, hasParam(secret, extract.InHeader, "Authorization"))
+	requireBearerAuth(t, secret)
 	require.True(t, hasStatus(secret, http.StatusUnauthorized))
 	require.True(t, hasStatus(secret, http.StatusOK))
 	ok := responseByStatus(secret, http.StatusOK)
@@ -1513,34 +1513,34 @@ func TestExtract_GinMiddleware(t *testing.T) {
 	require.Equal(t, "Secret", ok.Body.Schema.Ref)
 
 	open := got["GET /open"]
-	require.True(t, hasParam(open, extract.InHeader, "Authorization"))
+	requireBearerAuth(t, open)
 	require.True(t, hasStatus(open, http.StatusUnauthorized))
 	require.True(t, hasStatus(open, http.StatusNoContent))
 
 	inline := got["GET /inline"]
-	require.True(t, hasParam(inline, extract.InHeader, "Authorization"))
+	requireBearerAuth(t, inline)
 	require.True(t, hasStatus(inline, http.StatusUnauthorized))
 	require.True(t, hasStatus(inline, http.StatusOK))
 
 	admin := got["GET /admin/users"]
-	require.True(t, hasParam(admin, extract.InHeader, "Authorization"))
+	requireBearerAuth(t, admin)
 	require.True(t, hasParam(admin, extract.InHeader, "X-Admin"))
 	require.True(t, hasStatus(admin, http.StatusUnauthorized))
 	require.True(t, hasStatus(admin, http.StatusForbidden))
 	require.True(t, hasStatus(admin, http.StatusOK))
 
 	gate := got["GET /gate/ping"]
-	require.True(t, hasParam(gate, extract.InHeader, "Authorization"))
+	requireBearerAuth(t, gate)
 	require.True(t, hasStatus(gate, http.StatusUnauthorized))
 	require.True(t, hasStatus(gate, http.StatusNoContent))
 
 	dup := got["GET /dup/again"]
-	require.True(t, hasParam(dup, extract.InHeader, "Authorization"))
+	requireBearerAuth(t, dup)
 	require.True(t, hasStatus(dup, http.StatusUnauthorized))
 	require.True(t, hasStatus(dup, http.StatusOK))
 
 	factory := got["GET /factory"]
-	require.True(t, hasParam(factory, extract.InHeader, "Authorization"))
+	requireBearerAuth(t, factory)
 	require.True(t, hasParam(factory, extract.InHeader, "X-Factory"))
 	require.True(t, hasStatus(factory, http.StatusUnauthorized))
 	assertRouteOrder(t, spec)
@@ -1564,16 +1564,16 @@ func TestExtract_GinReviewFixes(t *testing.T) {
 	require.NotContains(t, got, "GET /api/../gone/x")
 
 	slice := got["GET /slice"]
-	require.True(t, hasParam(slice, extract.InHeader, "Authorization"))
+	requireBearerAuth(t, slice)
 	require.True(t, hasStatus(slice, http.StatusUnauthorized))
 
 	gslice := got["GET /gslice/in"]
-	require.True(t, hasParam(gslice, extract.InHeader, "Authorization"))
+	requireBearerAuth(t, gslice)
 
 	early := got["GET /early"]
-	require.False(t, hasParam(early, extract.InHeader, "Authorization"))
+	requireNoBearerAuth(t, early)
 	late := got["GET /late"]
-	require.True(t, hasParam(late, extract.InHeader, "Authorization"))
+	requireBearerAuth(t, late)
 	require.True(t, hasStatus(late, http.StatusUnauthorized))
 
 	require.Contains(t, got, "GET /local/users")
@@ -1686,7 +1686,7 @@ func TestExtract_GinConditionalMiddleware(t *testing.T) {
 	require.Equal(t, "application/json", postItems.RequestBody.ContentType)
 
 	adminGET := got["GET /admin/users"]
-	require.True(t, hasParam(adminGET, extract.InHeader, "Authorization"))
+	requireBearerAuth(t, adminGET)
 	require.True(t, hasParam(adminGET, extract.InHeader, "X-Admin"))
 	require.True(t, hasStatus(adminGET, http.StatusForbidden))
 	require.True(t, hasStatus(adminGET, http.StatusOK))
@@ -1935,6 +1935,38 @@ func hasParam(r extract.Route, in, name string) bool {
 		}
 	}
 	return false
+}
+
+func hasSecurityScheme(r extract.Route, name string) bool {
+	for _, req := range r.Security {
+		if _, ok := req[name]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func hasBearerAuth(r extract.Route) bool {
+	return hasSecurityScheme(r, "bearerAuth")
+}
+
+func requireBearerAuth(t *testing.T, r extract.Route) {
+	t.Helper()
+	require.True(t, hasBearerAuth(r), "%s %s missing bearerAuth", r.Method, r.Path)
+	require.False(t, hasParam(r, extract.InHeader, "Authorization"), "%s %s Authorization should be a security scheme", r.Method, r.Path)
+}
+
+func requireNoBearerAuth(t *testing.T, r extract.Route) {
+	t.Helper()
+	require.False(t, hasBearerAuth(r), "%s %s unexpected bearerAuth", r.Method, r.Path)
+	require.False(t, hasParam(r, extract.InHeader, "Authorization"), "%s %s unexpected Authorization param", r.Method, r.Path)
+}
+
+func requireAPIKeyAuth(t *testing.T, r extract.Route) {
+	t.Helper()
+	require.True(t, hasSecurityScheme(r, "apiKeyAuth"), "%s %s missing apiKeyAuth", r.Method, r.Path)
+	require.False(t, hasParam(r, extract.InHeader, "X-API-Key"), "%s %s X-API-Key should be a security scheme", r.Method, r.Path)
+	require.False(t, hasParam(r, extract.InHeader, "X-Api-Key"), "%s %s X-Api-Key should be a security scheme", r.Method, r.Path)
 }
 
 func assertRouteOrder(t *testing.T, spec *extract.Spec) {

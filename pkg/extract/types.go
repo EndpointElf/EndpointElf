@@ -141,6 +141,42 @@ func isHTTPRequestType(t types.Type) bool {
 	return isNamed(t, pkgNetHTTP, "Request")
 }
 
+func isHTTPResponseWriterType(t types.Type) bool {
+	return isNamed(t, pkgNetHTTP, "ResponseWriter")
+}
+
+// isHTTPRelatedFunc reports whether fn is an HTTP handler, middleware, or
+// helper that takes/returns net/http or gin types. Interface method bodies
+// that are not HTTP-related (cluster.ForwardMessage, etc.) must not be
+// walked as handlers — they can leak unreferenced schemas from json.Marshal.
+func isHTTPRelatedFunc(fn *types.Func) bool {
+	if fn == nil {
+		return false
+	}
+	if fn.Name() == "ServeHTTP" {
+		return true
+	}
+	sig, ok := fn.Type().(*types.Signature)
+	if !ok {
+		return false
+	}
+	httpish := func(t types.Type) bool {
+		return isHTTPHandlerType(t) || isHTTPRequestType(t) || isHTTPResponseWriterType(t) ||
+			isGinContextType(t) || isHandlerMiddlewareType(t)
+	}
+	for i := 0; i < sig.Params().Len(); i++ {
+		if httpish(sig.Params().At(i).Type()) {
+			return true
+		}
+	}
+	for i := 0; i < sig.Results().Len(); i++ {
+		if httpish(sig.Results().At(i).Type()) {
+			return true
+		}
+	}
+	return false
+}
+
 func (p *Program) isChiPkgName(pkg *packages.Package, expr ast.Expr) bool {
 	ident, ok := unparen(expr).(*ast.Ident)
 	if !ok {

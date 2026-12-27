@@ -1,0 +1,182 @@
+package extract_test
+
+import (
+	"net/http"
+	"testing"
+	"time"
+
+	"github.com/EndpointElf/EndpointElf/pkg/extract"
+	"github.com/stretchr/testify/require"
+)
+
+func TestExtract_StdlibAuthSecurity(t *testing.T) {
+	spec := mustExtract(t, "stdlib/authsecurity", extract.Options{Engine: "stdlib"})
+	got := indexRoutes(spec)
+
+	require.Contains(t, got, "GET /apikey")
+	require.Contains(t, got, "GET /bearer")
+	require.Contains(t, got, "GET /basic")
+	require.Contains(t, got, "GET /decoy")
+	require.Contains(t, got, "GET /ratelimit")
+	require.Contains(t, got, "GET /payment")
+	require.Contains(t, got, "GET /passthrough")
+	require.Contains(t, got, "GET /public")
+
+	apikey := got["GET /apikey"]
+	requireAPIKeyAuth(t, apikey)
+	require.True(t, hasStatus(apikey, http.StatusUnauthorized))
+	require.True(t, hasStatus(apikey, http.StatusOK))
+	require.False(t, hasBearerAuth(apikey))
+
+	bearer := got["GET /bearer"]
+	requireBearerAuth(t, bearer)
+	require.True(t, hasStatus(bearer, http.StatusUnauthorized))
+	require.True(t, hasStatus(bearer, http.StatusOK))
+	require.False(t, hasSecurityScheme(bearer, "apiKeyAuth"))
+
+	basic := got["GET /basic"]
+	require.True(t, hasSecurityScheme(basic, "basicAuth"))
+	require.True(t, hasStatus(basic, http.StatusUnauthorized))
+	require.True(t, hasStatus(basic, http.StatusOK))
+	require.False(t, hasBearerAuth(basic))
+	require.False(t, hasParam(basic, extract.InHeader, "Authorization"))
+
+	decoy := got["GET /decoy"]
+	require.True(t, hasStatus(decoy, http.StatusUnauthorized))
+	require.True(t, hasStatus(decoy, http.StatusOK))
+	require.Empty(t, decoy.Security)
+	requireNoBearerAuth(t, decoy)
+	require.True(t, hasParam(decoy, extract.InQuery, "q"))
+
+	ratelimit := got["GET /ratelimit"]
+	require.True(t, hasStatus(ratelimit, http.StatusTooManyRequests))
+	require.True(t, hasStatus(ratelimit, http.StatusOK))
+	require.Empty(t, ratelimit.Security)
+	requireNoBearerAuth(t, ratelimit)
+
+	payment := got["GET /payment"]
+	require.True(t, hasStatus(payment, http.StatusPaymentRequired))
+	require.True(t, hasStatus(payment, http.StatusOK))
+	require.True(t, hasParam(payment, extract.InHeader, "X-Payment"))
+	require.True(t, hasParam(payment, extract.InHeader, "PAYMENT-SIGNATURE"))
+	require.Empty(t, payment.Security)
+
+	passthrough := got["GET /passthrough"]
+	require.True(t, hasStatus(passthrough, http.StatusOK))
+	require.False(t, hasStatus(passthrough, http.StatusUnauthorized))
+	require.False(t, hasStatus(passthrough, http.StatusPaymentRequired))
+	require.Empty(t, passthrough.Security)
+	require.Empty(t, passthrough.Params)
+
+	public := got["GET /public"]
+	require.True(t, hasStatus(public, http.StatusOK))
+	require.False(t, hasStatus(public, http.StatusUnauthorized))
+	require.False(t, hasStatus(public, http.StatusForbidden))
+	require.False(t, hasStatus(public, http.StatusPaymentRequired))
+	require.Empty(t, public.Security)
+	require.Empty(t, public.Params)
+
+	require.Len(t, spec.SecuritySchemes, 3)
+	names := map[string]extract.SecurityScheme{}
+	for _, s := range spec.SecuritySchemes {
+		names[s.Name] = s
+	}
+	require.Equal(t, "http", names["bearerAuth"].Type)
+	require.Equal(t, "bearer", names["bearerAuth"].Scheme)
+	require.Equal(t, "http", names["basicAuth"].Type)
+	require.Equal(t, "basic", names["basicAuth"].Scheme)
+	require.Equal(t, "apiKey", names["apiKeyAuth"].Type)
+	require.Equal(t, "header", names["apiKeyAuth"].In)
+	require.Equal(t, "X-Api-Key", names["apiKeyAuth"].HeaderName)
+}
+
+func TestExtract_GorillaAuthSecurity(t *testing.T) {
+	spec := mustExtract(t, "gorilla/authsecurity", extract.Options{Engine: "gorilla"})
+	got := indexRoutes(spec)
+
+	require.Contains(t, got, "GET /api/sources")
+	require.Contains(t, got, "GET /api/recalls/{id}")
+	require.Contains(t, got, "GET /admin/users")
+	require.Contains(t, got, "POST /mcp")
+
+	sources := got["GET /api/sources"]
+	require.True(t, hasStatus(sources, http.StatusUnauthorized))
+	require.True(t, hasStatus(sources, http.StatusPaymentRequired))
+	require.True(t, hasStatus(sources, http.StatusOK))
+	require.False(t, hasStatus(sources, http.StatusNoContent), "OPTIONS preflight 204 must not attach to GET")
+	requireBearerAuth(t, sources)
+	requireAPIKeyAuth(t, sources)
+	require.True(t, hasParam(sources, extract.InHeader, "X-Payment"))
+	require.Equal(t, []extract.SecurityRequirement{
+		{"apiKeyAuth": {}},
+		{"bearerAuth": {}},
+	}, sources.Security)
+
+	public := got["GET /api/recalls/{id}"]
+	require.True(t, hasStatus(public, http.StatusOK))
+	require.False(t, hasStatus(public, http.StatusUnauthorized))
+	require.False(t, hasStatus(public, http.StatusPaymentRequired))
+	require.False(t, hasStatus(public, http.StatusForbidden))
+	require.Empty(t, public.Security)
+	require.False(t, hasParam(public, extract.InHeader, "Authorization"))
+	require.False(t, hasParam(public, extract.InHeader, "X-API-Key"))
+	require.False(t, hasParam(public, extract.InHeader, "X-Payment"))
+
+	admin := got["GET /admin/users"]
+	requireBearerAuth(t, admin)
+	require.True(t, hasStatus(admin, http.StatusUnauthorized))
+	require.False(t, hasSecurityScheme(admin, "apiKeyAuth"))
+
+	mcp := got["POST /mcp"]
+	require.True(t, hasStatus(mcp, http.StatusUnauthorized))
+	require.True(t, hasStatus(mcp, http.StatusPaymentRequired))
+	requireBearerAuth(t, mcp)
+	requireAPIKeyAuth(t, mcp)
+	require.True(t, hasParam(mcp, extract.InHeader, "X-Payment"))
+}
+
+func TestExtract_ChiAuthSecurity(t *testing.T) {
+	spec := mustExtract(t, "chi/authsecurity", extract.Options{Engine: "chi"})
+	got := indexRoutes(spec)
+
+	require.Contains(t, got, "GET /public")
+	require.Contains(t, got, "GET /search/sources")
+	require.Contains(t, got, "GET /secret")
+
+	public := got["GET /public"]
+	require.True(t, hasStatus(public, http.StatusNoContent))
+	require.False(t, hasStatus(public, http.StatusUnauthorized))
+	require.False(t, hasStatus(public, http.StatusPaymentRequired))
+	require.Empty(t, public.Security)
+	requireNoBearerAuth(t, public)
+
+	sources := got["GET /search/sources"]
+	require.True(t, hasStatus(sources, http.StatusUnauthorized))
+	require.True(t, hasStatus(sources, http.StatusPaymentRequired))
+	require.True(t, hasStatus(sources, http.StatusOK))
+	require.False(t, hasStatus(sources, http.StatusNoContent), "OPTIONS preflight 204 must not attach to GET")
+	requireBearerAuth(t, sources)
+	requireAPIKeyAuth(t, sources)
+	require.True(t, hasParam(sources, extract.InHeader, "X-Payment"))
+
+	secret := got["GET /secret"]
+	requireBearerAuth(t, secret)
+	require.True(t, hasStatus(secret, http.StatusUnauthorized))
+	require.False(t, hasSecurityScheme(secret, "apiKeyAuth"))
+}
+
+func TestExtract_CyclicMiddlewareFieldInit(t *testing.T) {
+	spec := mustExtractWithin(t, "stdlib/cyclemw", extract.Options{Engine: "stdlib"}, 10*time.Second, "cyclic a.mw = b.mw; b.mw = a.mw must not infinite-loop")
+	got := indexRoutes(spec)
+	require.Contains(t, got, "GET /cycle")
+	require.True(t, hasStatus(got["GET /cycle"], http.StatusOK))
+}
+
+func TestExtract_InterfaceNonHTTPMethodDoesNotLeakSchema(t *testing.T) {
+	spec := mustExtract(t, "stdlib/ifacejson", extract.Options{Engine: "stdlib"})
+	got := indexRoutes(spec)
+	require.Contains(t, got, "POST /pub")
+	require.True(t, hasStatus(got["POST /pub"], http.StatusOK))
+	require.NotContains(t, spec.Schemas, "apiMessage")
+	require.Empty(t, got["POST /pub"].RequestBody)
+}

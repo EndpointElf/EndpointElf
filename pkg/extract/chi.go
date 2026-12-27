@@ -253,9 +253,9 @@ func (p *Program) routesFromChiCall(pkg *packages.Package, file *ast.File, call 
 			path, pathParams := chiOpenAPIPath(full)
 			for _, method := range methods {
 				scoped := p.infoForMethod(pkg, handler, schemas, method, info)
-				refInfo := p.applyChiMiddleware(site.mwIDs, scoped, schemas)
+				refInfo := p.applyChiMiddleware(site.mwIDs, scoped, schemas, method)
 				params := mergeParams(pathParams, refInfo.params)
-				routes = append(routes, Route{
+				routes = append(routes, finishRoute(Route{
 					Method:      method,
 					Path:        path,
 					Summary:     summary,
@@ -264,7 +264,7 @@ func (p *Program) routesFromChiCall(pkg *packages.Package, file *ast.File, call 
 					RequestBody: refInfo.body,
 					Responses:   append([]Response(nil), refInfo.responses...),
 					Source:      src,
-				})
+				}, refInfo))
 			}
 		}
 	}

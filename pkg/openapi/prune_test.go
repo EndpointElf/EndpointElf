@@ -41,3 +41,23 @@ func TestResolveNestedSchema(t *testing.T) {
 	require.Nil(t, resolveNestedSchema(envelope, "properties/missing"))
 	require.Equal(t, envelope, resolveNestedSchema(envelope, ""))
 }
+
+func TestPruneUnusedSecuritySchemes(t *testing.T) {
+	doc := &openapi3.T{
+		Paths: openapi3.NewPaths(),
+		Components: &openapi3.Components{
+			SecuritySchemes: openapi3.SecuritySchemes{
+				"bearerAuth": {Value: &openapi3.SecurityScheme{Type: "http", Scheme: "bearer"}},
+				"apiKeyAuth": {Value: &openapi3.SecurityScheme{Type: "apiKey", In: "header", Name: "X-Api-Key"}},
+			},
+		},
+	}
+	item := &openapi3.PathItem{}
+	sec := openapi3.SecurityRequirements{{"bearerAuth": []string{}}}
+	item.Get = &openapi3.Operation{Security: &sec, Responses: openapi3.NewResponses()}
+	doc.Paths.Set("/secret", item)
+
+	pruneUnusedSecuritySchemes(doc)
+	require.Contains(t, doc.Components.SecuritySchemes, "bearerAuth")
+	require.NotContains(t, doc.Components.SecuritySchemes, "apiKeyAuth")
+}

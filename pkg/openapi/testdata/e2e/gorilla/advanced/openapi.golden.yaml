@@ -7,10 +7,6 @@ paths:
     get:
       operationId: getAdminStats
       parameters:
-        - name: Authorization
-          in: header
-          schema:
-            type: string
         - name: X-Admin
           in: header
           schema:
@@ -22,41 +18,32 @@ paths:
           description: Unauthorized
         "403":
           description: Forbidden
+      security:
+        - bearerAuth: []
   /api/status:
     get:
       operationId: getApiStatus
-      parameters:
-        - name: Authorization
-          in: header
-          schema:
-            type: string
       responses:
         "204":
           description: No Content
         "401":
           description: Unauthorized
+      security:
+        - bearerAuth: []
   /files:
     get:
       description: HTTP method was not specified in source; defaulted to GET.
       operationId: getFiles
-      parameters:
-        - name: Authorization
-          in: header
-          schema:
-            type: string
       responses:
         "200":
           description: OK
         "401":
           description: Unauthorized
+      security:
+        - bearerAuth: []
   /items:
     post:
       operationId: postItems
-      parameters:
-        - name: Authorization
-          in: header
-          schema:
-            type: string
       requestBody:
         required: true
         content:
@@ -79,6 +66,8 @@ paths:
           description: Bad Request
         "401":
           description: Unauthorized
+      security:
+        - bearerAuth: []
   "/items/{id}":
     get:
       operationId: getItemsId
@@ -91,15 +80,6 @@ paths:
             pattern: "^(?:[0-9]+)$"
         - name: format
           in: query
-          required: true
-          schema:
-            type: string
-        - name: Authorization
-          in: header
-          schema:
-            type: string
-        - name: X-Api-Key
-          in: header
           required: true
           schema:
             type: string
@@ -117,28 +97,24 @@ paths:
                 $ref: "#/components/schemas/Item"
         "401":
           description: Unauthorized
+      security:
+        - apiKeyAuth: []
+        - bearerAuth: []
   /struct:
     get:
       description: HTTP method was not specified in source; defaulted to GET.
       operationId: getStruct
-      parameters:
-        - name: Authorization
-          in: header
-          schema:
-            type: string
       responses:
         "202":
           description: Accepted
         "401":
           description: Unauthorized
+      security:
+        - bearerAuth: []
   /traced:
     get:
       operationId: getTraced
       parameters:
-        - name: Authorization
-          in: header
-          schema:
-            type: string
         - name: X-Request-Id
           in: header
           required: true
@@ -150,14 +126,11 @@ paths:
           description: OK
         "401":
           description: Unauthorized
+      security:
+        - bearerAuth: []
   /v1/users:
     get:
       operationId: getV1Users
-      parameters:
-        - name: Authorization
-          in: header
-          schema:
-            type: string
       responses:
         "200":
           description: OK
@@ -177,6 +150,8 @@ paths:
                   name: Ada
         "401":
           description: Unauthorized
+      security:
+        - bearerAuth: []
   "/v1/users/{id}":
     get:
       operationId: getV1UsersId
@@ -187,10 +162,6 @@ paths:
           schema:
             type: string
             pattern: "^(?:[0-9]+)$"
-        - name: Authorization
-          in: header
-          schema:
-            type: string
       responses:
         "200":
           description: OK
@@ -205,15 +176,12 @@ paths:
                 $ref: "#/components/schemas/Item"
         "401":
           description: Unauthorized
+      security:
+        - bearerAuth: []
   /wrapped:
     get:
       description: HTTP method was not specified in source; defaulted to GET.
       operationId: getWrapped
-      parameters:
-        - name: Authorization
-          in: header
-          schema:
-            type: string
       responses:
         "200":
           description: OK
@@ -231,6 +199,8 @@ paths:
                 name: secret
         "401":
           description: Unauthorized
+      security:
+        - bearerAuth: []
 components:
   schemas:
     CreateItem:
@@ -250,3 +220,11 @@ components:
       required:
         - id
         - name
+  securitySchemes:
+    apiKeyAuth:
+      type: apiKey
+      name: X-Api-Key
+      in: header
+    bearerAuth:
+      type: http
+      scheme: bearer
