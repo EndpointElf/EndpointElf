@@ -1,10 +1,90 @@
 package extract
 
 import (
+	"net/http"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 )
+
+func TestApplyAuthSecurity_OnPathProvenance(t *testing.T) {
+	keyParam := Param{Name: "X-API-Key", In: InHeader, Schema: &Schema{Type: "string"}}
+	authzParam := Param{Name: "Authorization", In: InHeader, Schema: &Schema{Type: "string"}}
+	resps := []Response{{Status: http.StatusUnauthorized}, {Status: http.StatusOK}}
+
+	unusedKey := Route{
+		Params:    []Param{keyParam},
+		Responses: resps,
+	}
+	applyAuthSecurity(&unusedKey, handlerInfo{
+		params:    unusedKey.Params,
+		responses: resps,
+	})
+	require.Empty(t, unusedKey.Security, "off-path X-API-Key + 401 must not infer security")
+	require.Len(t, unusedKey.Params, 1, "documented header param stays")
+
+	unusedAuthz := Route{
+		Params:    []Param{authzParam},
+		Responses: resps,
+	}
+	applyAuthSecurity(&unusedAuthz, handlerInfo{
+		params:    unusedAuthz.Params,
+		responses: resps,
+	})
+	require.Empty(t, unusedAuthz.Security, "off-path Authorization + 401 must not infer bearerAuth")
+	require.Len(t, unusedAuthz.Params, 1)
+
+	onPathKey := Route{
+		Params:    []Param{keyParam},
+		Responses: resps,
+	}
+	applyAuthSecurity(&onPathKey, handlerInfo{
+		params:         onPathKey.Params,
+		responses:      resps,
+		onPathHeaders:  []string{"X-Api-Key"},
+		onPathAuthGate: true,
+	})
+	require.Equal(t, []SecurityRequirement{{schemeAPIKeyAuth: {}}}, onPathKey.Security)
+	require.Empty(t, onPathKey.Params, "on-path API key header is stripped into the scheme")
+
+	onPathAuthz := Route{
+		Params:    []Param{authzParam},
+		Responses: resps,
+	}
+	applyAuthSecurity(&onPathAuthz, handlerInfo{
+		params:         onPathAuthz.Params,
+		responses:      resps,
+		onPathHeaders:  []string{"Authorization"},
+		onPathAuthGate: true,
+	})
+	require.Equal(t, []SecurityRequirement{{schemeBearerAuth: {}}}, onPathAuthz.Security)
+	require.Empty(t, onPathAuthz.Params)
+
+	matcher := Route{
+		Params:         []Param{keyParam},
+		Responses:      resps,
+		matcherHeaders: []string{"X-Api-Key"},
+	}
+	applyAuthSecurity(&matcher, handlerInfo{
+		params:         matcher.Params,
+		responses:      resps,
+		onPathAuthGate: true,
+	})
+	require.Equal(t, []SecurityRequirement{{schemeAPIKeyAuth: {}}}, matcher.Security)
+
+	gateOnly := Route{
+		Params:    []Param{keyParam},
+		Responses: resps,
+	}
+	applyAuthSecurity(&gateOnly, handlerInfo{
+		params:         gateOnly.Params,
+		responses:      resps,
+		onPathHeaders:  []string{"X-Api-Key"},
+		onPathAuthGate: false,
+	})
+	require.Empty(t, gateOnly.Security, "header without on-path 401/403 must not infer security")
+	require.Len(t, gateOnly.Params, 1)
+}
 
 func TestMergeSecurity_PublicOrProtected(t *testing.T) {
 	protected := []SecurityRequirement{{"bearerAuth": {}}}

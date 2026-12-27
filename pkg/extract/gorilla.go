@@ -660,6 +660,7 @@ func (p *Program) inspectMiddlewareChain(chain []gorillaMW, schemas map[string]*
 		mwInfo.params = mergeParams(mwInfo.params, got.params)
 		mwInfo.responses = mergeResponses(mwInfo.responses, got.responses, schemas)
 		mwInfo.auth.merge(got.auth)
+		mwInfo.mergeSecurityProvenance(got)
 		if mwInfo.body == nil {
 			mwInfo.body = got.body
 		}
@@ -675,6 +676,7 @@ func overlayHandlerInfo(mw, info handlerInfo, schemas map[string]*Schema) handle
 	info.params = mergeParams(mw.params, info.params)
 	info.responses = mergeResponses(mw.responses, info.responses, schemas)
 	info.auth.merge(mw.auth)
+	info.mergeSecurityProvenance(mw)
 	if info.body == nil {
 		info.body = mw.body
 	}

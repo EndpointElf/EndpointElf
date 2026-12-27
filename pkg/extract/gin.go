@@ -288,6 +288,7 @@ func (p *Program) applyGinHandlersFilter(pkg *packages.Package, handlers []ast.E
 			mwInfo.params = mergeParams(mwInfo.params, got.params)
 			mwInfo.responses = mergeResponses(mwInfo.responses, got.responses, schemas)
 			mwInfo.auth.merge(got.auth)
+			mwInfo.mergeSecurityProvenance(got)
 			if mwInfo.body == nil {
 				mwInfo.body = got.body
 			}
@@ -300,6 +301,7 @@ func (p *Program) applyGinHandlersFilter(pkg *packages.Package, handlers []ast.E
 	info.params = mergeParams(mwInfo.params, info.params)
 	info.responses = mergeResponses(mwInfo.responses, info.responses, schemas)
 	info.auth.merge(mwInfo.auth)
+	info.mergeSecurityProvenance(mwInfo)
 	if info.body == nil {
 		info.body = mwInfo.body
 	}
@@ -581,7 +583,7 @@ func (in *inspector) handleGinCall(call *ast.CallExpr, sc staticCall) bool {
 	case "Param":
 		if len(sc.Args) >= 1 {
 			if key, ok := in.stringValue(sc.Args[0]); ok && key != "" {
-				in.params = mergeParams(in.params, []Param{{
+				in.addParams([]Param{{
 					Name:     key,
 					In:       InPath,
 					Required: true,
@@ -603,14 +605,14 @@ func (in *inspector) handleGinCall(call *ast.CallExpr, sc staticCall) bool {
 						p.Example = def
 					}
 				}
-				in.params = mergeParams(in.params, []Param{p})
+				in.addParams([]Param{p})
 			}
 		}
 		return true
 	case "GetHeader":
 		if len(sc.Args) >= 1 {
 			if key, ok := in.stringValue(sc.Args[0]); ok && key != "" {
-				in.params = mergeParams(in.params, []Param{{
+				in.addParams([]Param{{
 					Name:     http.CanonicalHeaderKey(key),
 					In:       InHeader,
 					Required: false,
@@ -1124,7 +1126,7 @@ func (in *inspector) addGinBindParamsSeen(t types.Type, loc string, tagKeys []st
 			Schema:   sch,
 		})
 	}
-	in.params = mergeParams(in.params, params)
+	in.addParams(params)
 }
 
 func ginParamName(tag, fieldName string, tagKeys []string) (string, bool) {

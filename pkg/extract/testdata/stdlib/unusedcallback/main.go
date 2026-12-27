@@ -5,6 +5,10 @@ import "net/http"
 func main() {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /public", public)
+	mux.HandleFunc("GET /unused-apikey", unusedAPIKey)
+	mux.HandleFunc("GET /unused-bearer", unusedBearer)
+	mux.HandleFunc("GET /used-apikey", usedAPIKey)
+	mux.HandleFunc("GET /used-bearer", usedBearer)
 	http.ListenAndServe(":8080", mux)
 }
 
@@ -18,4 +22,48 @@ func public(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = callback
 	w.WriteHeader(http.StatusOK)
+}
+
+func unusedAPIKey(w http.ResponseWriter, r *http.Request) {
+	callback := func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-API-Key") == "" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}
+	_ = callback
+	w.WriteHeader(http.StatusOK)
+}
+
+func unusedBearer(w http.ResponseWriter, r *http.Request) {
+	callback := func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") == "" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}
+	_ = callback
+	w.WriteHeader(http.StatusOK)
+}
+
+func usedAPIKey(w http.ResponseWriter, r *http.Request) {
+	http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-API-Key") == "" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}).ServeHTTP(w, r)
+}
+
+func usedBearer(w http.ResponseWriter, r *http.Request) {
+	(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") == "" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})(w, r)
 }

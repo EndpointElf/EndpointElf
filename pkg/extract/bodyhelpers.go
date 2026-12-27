@@ -414,7 +414,7 @@ func (in *inspector) applyBodyHelperResult(call *ast.CallExpr, res bodyHelperRes
 	in.bodyRawReader = in.bodyRawReader || res.bodyRawReader
 	in.bodyRawParser = in.bodyRawParser || res.bodyRawParser
 	in.bodyDecoded = in.bodyDecoded || res.bodyDecoded
-	in.params = mergeParams(in.params, res.params)
+	in.addParams(res.params)
 	if res.unknownStatus {
 		in.unknownStatus = true
 	}

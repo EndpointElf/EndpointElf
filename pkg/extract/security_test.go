@@ -308,6 +308,34 @@ func TestExtract_UnusedCallbackAuthNotMerged(t *testing.T) {
 	require.True(t, hasStatus(pub, http.StatusOK))
 	require.False(t, hasSecurityScheme(pub, "basicAuth"), "uncalled nested BasicAuth closure must not set basicAuth")
 	require.Empty(t, pub.Security)
+
+	require.Contains(t, got, "GET /unused-apikey")
+	unusedKey := got["GET /unused-apikey"]
+	require.True(t, hasStatus(unusedKey, http.StatusOK))
+	require.True(t, hasStatus(unusedKey, http.StatusUnauthorized), "documented 401 from unused callback is kept")
+	require.False(t, hasSecurityScheme(unusedKey, "apiKeyAuth"), "uncalled nested X-API-Key closure must not infer apiKeyAuth")
+	require.Empty(t, unusedKey.Security)
+	require.True(t, hasParam(unusedKey, extract.InHeader, "X-API-Key"), "documented unused-callback header param is kept")
+
+	require.Contains(t, got, "GET /unused-bearer")
+	unusedBearer := got["GET /unused-bearer"]
+	require.True(t, hasStatus(unusedBearer, http.StatusOK))
+	require.True(t, hasStatus(unusedBearer, http.StatusUnauthorized), "documented 401 from unused callback is kept")
+	require.False(t, hasBearerAuth(unusedBearer), "uncalled nested Authorization closure must not infer bearerAuth")
+	require.Empty(t, unusedBearer.Security)
+	require.True(t, hasParam(unusedBearer, extract.InHeader, "Authorization"), "documented unused-callback Authorization param is kept")
+
+	require.Contains(t, got, "GET /used-apikey")
+	usedKey := got["GET /used-apikey"]
+	requireAPIKeyAuth(t, usedKey)
+	require.True(t, hasStatus(usedKey, http.StatusUnauthorized))
+	require.True(t, hasStatus(usedKey, http.StatusOK))
+
+	require.Contains(t, got, "GET /used-bearer")
+	usedBearer := got["GET /used-bearer"]
+	requireBearerAuth(t, usedBearer)
+	require.True(t, hasStatus(usedBearer, http.StatusUnauthorized))
+	require.True(t, hasStatus(usedBearer, http.StatusOK))
 }
 
 func TestExtract_DiscardedRewriteClosureDoesNotChangeCallerMethod(t *testing.T) {

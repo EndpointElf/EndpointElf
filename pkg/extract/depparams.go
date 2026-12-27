@@ -90,7 +90,7 @@ func (in *inspector) followDepParams(call *ast.CallExpr, sc staticCall) {
 		return
 	}
 	params := in.p.depCallParams(in.pkg, sc, kinds)
-	in.params = mergeParams(in.params, params)
+	in.addParams(params)
 }
 
 // callPassesDepSource reports whether a call passes a request, URL, query,

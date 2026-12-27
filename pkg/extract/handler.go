@@ -50,6 +50,12 @@ type handlerInfo struct {
 	// into the caller.
 	methodLive methodKnow
 	auth       authObs
+	// onPathHeaders are canonical names of header params observed on the
+	// request path. Uncalled nested function literals still contribute to
+	// params (response/param over-approximation) but not to this set.
+	onPathHeaders []string
+	// onPathAuthGate is true when a 401/403 was observed on the request path.
+	onPathAuthGate bool
 }
 
 type resolvedHandler struct {
@@ -101,6 +107,7 @@ func (p *Program) inspectHandlerRawFilterIn(pkg *packages.Package, expr ast.Expr
 		info.responses = mergeResponses(info.responses, got.responses, schemas)
 		info.methods = sortMethods(append(info.methods, got.methods...))
 		info.auth.merge(got.auth)
+		info.mergeSecurityProvenance(got)
 		if got.unknownStatus {
 			info.unknownStatus = true
 		}
@@ -263,10 +270,12 @@ func (p *Program) inspectResolvedBoundIn(h resolvedHandler, schemas map[string]*
 				Status:      code,
 				Description: statusText(code),
 			}}, schemas)
+			in.noteOnPathAuthGate(code)
 		}
 	} else if h.inheritedStatus > 0 && !isInformationalStatus(h.inheritedStatus) {
 		in.sawWrite = true
 		in.activeStatus = h.inheritedStatus
+		in.noteOnPathAuthGate(h.inheritedStatus)
 	} else if h.inheritedStatus < 0 {
 		// Caller already committed WriteHeader with an unresolved code
 		// (ErrorResponseStatus(w, status, err) then encodeError). Seed
@@ -317,6 +326,8 @@ func (p *Program) inspectResolvedBoundIn(h resolvedHandler, schemas map[string]*
 		info.methodOut = in.methodAtDelegation
 	}
 	info.auth = in.auth
+	info.onPathHeaders = in.onPathHeaders
+	info.onPathAuthGate = in.onPathAuthGate
 	visited.finish(key, info)
 	return info
 }
@@ -562,13 +573,17 @@ type inspector struct {
 	breakTargets  []breakTarget
 	pendingLabels []string
 
-	headers   []Header
-	params    []Param
-	reqBody   *Body
-	auth      authObs
-	responses []Response
-	methods   []string
-	sawWrite  bool
+	headers []Header
+	params  []Param
+	reqBody *Body
+	auth    authObs
+	// onPathHeaders / onPathAuthGate are request-path security provenance
+	// copied onto handlerInfo at the end of inspection.
+	onPathHeaders  []string
+	onPathAuthGate bool
+	responses      []Response
+	methods        []string
+	sawWrite       bool
 	// activeStatus is the WriteHeader code on the current control-flow path.
 	// 0 means no status has been committed (implicit 200 on the next body write).
 	activeStatus int
@@ -2019,9 +2034,10 @@ func (in *inspector) walkExpr(expr ast.Expr) {
 		// params, but do not treat the literal as an unconditional write:
 		// the callee may skip the callback. Method rewrites stay in the
 		// child unless this literal is the returned request-path handler
-		// (adoptReturnedHandlerMethod). Auth from an uncalled closure is
-		// not merged; walkCallArgs / adoptReturnedHandlerMethod / inspectCallee
-		// merge auth when the literal runs on the request path.
+		// (adoptReturnedHandlerMethod). Auth and security provenance from
+		// an uncalled closure are not merged; walkCallArgs /
+		// adoptReturnedHandlerMethod / inspectCallee merge them when the
+		// literal runs on the request path.
 		in.mergeNestedFuncLit(e, false)
 	case *ast.ParenExpr:
 		in.walkExpr(e.X)
@@ -2112,27 +2128,33 @@ func (in *inspector) inspectNestedFuncLit(lit *ast.FuncLit) handlerInfo {
 }
 
 // mergeNestedFuncLit inspects a nested function literal for responses and
-// params. Auth is merged only when mergeAuth is true: the literal is
-// executed on the request path (immediately invoked, passed to a callee,
-// or returned as a request-path handler via adoptReturnedHandlerMethod).
+// params. Auth and security provenance are merged only when mergeAuth is
+// true: the literal is executed on the request path (immediately invoked,
+// passed to a callee, or returned as a request-path handler via
+// adoptReturnedHandlerMethod). Off-path nested literals keep documented
+// params/responses but do not count as on-path evidence.
 func (in *inspector) mergeNestedFuncLit(lit *ast.FuncLit, mergeAuth bool) {
 	child := in.inspectNestedFuncLit(lit)
 	if !mergeAuth {
 		child.auth = authObs{}
+		child.onPathHeaders = nil
+		child.onPathAuthGate = false
 	}
 	in.mergeChildKeep(child, false)
 }
 
-// adoptReturnedHandlerMethod records downstream method state and auth from a
-// closure that the current function returns as the request-path handler.
-// Live method state of this function is left unchanged so callers that
-// merely construct the closure do not inherit its rewrites.
+// adoptReturnedHandlerMethod records downstream method state, auth, and
+// security provenance from a closure that the current function returns as
+// the request-path handler. Live method state of this function is left
+// unchanged so callers that merely construct the closure do not inherit
+// its rewrites.
 func (in *inspector) adoptReturnedHandlerMethod(expr ast.Expr) {
 	info, ok := in.returnedHandlerInfo(expr, 0, nil)
 	if !ok {
 		return
 	}
 	in.auth.merge(info.auth)
+	in.mergeSecurityProvenance(info)
 	if in.filterMethod == "" {
 		return
 	}
@@ -2190,6 +2212,7 @@ func (in *inspector) returnedHandlerInfo(expr ast.Expr, depth int, seen map[type
 			continue
 		}
 		info.auth.merge(got.auth)
+		info.mergeSecurityProvenance(got)
 		info.methodOut = joinMethodKnow(info.methodOut, got.methodOut)
 	}
 	return info, had
@@ -2201,6 +2224,7 @@ func (in *inspector) mergeChild(child handlerInfo) {
 
 func (in *inspector) mergeChildKeep(child handlerInfo, applyWrite bool) {
 	in.auth.merge(child.auth)
+	in.mergeSecurityProvenance(child)
 	in.params = mergeParams(in.params, child.params)
 	if in.ginRelated {
 		in.setGinRequestBody(child.body)
@@ -4473,6 +4497,7 @@ func (in *inspector) recordResponse(code int, body *Body) {
 		Body:        body,
 	}
 	in.responses = mergeResponses(in.responses, []Response{resp}, in.schemas)
+	in.noteOnPathAuthGate(code)
 }
 
 func (in *inspector) attachBody(body *Body) {
@@ -4795,11 +4820,42 @@ func (in *inspector) addQueryParam(name string) {
 	if name == "" {
 		return
 	}
-	in.params = mergeParams(in.params, []Param{{
+	in.addParams([]Param{{
 		Name:   name,
 		In:     InQuery,
 		Schema: &Schema{Type: "string"},
 	}})
+}
+
+// addParams merges params observed on the current function's request path
+// and records header names as on-path security provenance. Off-path nested
+// literals go through mergeChildKeep after their provenance is cleared.
+func (in *inspector) addParams(params []Param) {
+	if len(params) == 0 {
+		return
+	}
+	in.params = mergeParams(in.params, params)
+	in.noteOnPathHeaderParams(params)
+}
+
+func (in *inspector) noteOnPathHeaderParams(params []Param) {
+	for _, p := range params {
+		if p.In != InHeader || p.Name == "" {
+			continue
+		}
+		in.onPathHeaders = mergeHeaderNames(in.onPathHeaders, []string{http.CanonicalHeaderKey(p.Name)})
+	}
+}
+
+func (in *inspector) noteOnPathAuthGate(code int) {
+	if code == http.StatusUnauthorized || code == http.StatusForbidden {
+		in.onPathAuthGate = true
+	}
+}
+
+func (in *inspector) mergeSecurityProvenance(src handlerInfo) {
+	in.onPathHeaders = mergeHeaderNames(in.onPathHeaders, src.onPathHeaders)
+	in.onPathAuthGate = in.onPathAuthGate || src.onPathAuthGate
 }
 
 func (in *inspector) recordQueryAssign(stmt *ast.AssignStmt) {
@@ -5383,6 +5439,8 @@ func (in *inspector) followQueryHelper(call *ast.CallExpr, sc staticCall) {
 		in.seedQueryTracking(child, h, call, sc)
 		child.walkBlock(h.body)
 		in.params = mergeParams(in.params, child.params)
+		in.onPathHeaders = mergeHeaderNames(in.onPathHeaders, child.onPathHeaders)
+		in.onPathAuthGate = in.onPathAuthGate || child.onPathAuthGate
 	}
 }
 

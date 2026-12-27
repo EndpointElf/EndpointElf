@@ -29,16 +29,26 @@ func (a *authObs) merge(b authObs) {
 	a.basicAuth = a.basicAuth || b.basicAuth
 }
 
+func (info *handlerInfo) mergeSecurityProvenance(src handlerInfo) {
+	if info == nil {
+		return
+	}
+	info.onPathHeaders = mergeHeaderNames(info.onPathHeaders, src.onPathHeaders)
+	info.onPathAuthGate = info.onPathAuthGate || src.onPathAuthGate
+}
+
 func finishRoute(r Route, info handlerInfo) Route {
-	applyAuthSecurity(&r, info.auth)
+	applyAuthSecurity(&r, info)
 	return r
 }
 
-func applyAuthSecurity(r *Route, obs authObs) {
+func applyAuthSecurity(r *Route, info handlerInfo) {
 	if r == nil {
 		return
 	}
-	if !routeHasAuthGate(*r) {
+	// Security schemes come only from request-path evidence. Documented
+	// params and responses still include uncalled nested literals.
+	if !info.onPathAuthGate {
 		return
 	}
 
@@ -55,7 +65,8 @@ func applyAuthSecurity(r *Route, obs authObs) {
 		schemes = append(schemes, s)
 	}
 
-	hasAuthz := hasHeaderParam(*r, "Authorization")
+	obs := info.auth
+	hasAuthz := onPathOrMatcherHeader(*r, info, "Authorization")
 	// r.BasicAuth() reads Authorization internally, so basicAuth does not
 	// require a recorded header param. Prefix checks do: an unrelated
 	// strings.HasPrefix(other, "Bearer ") on a 401/403 route must not
@@ -67,11 +78,10 @@ func applyAuthSecurity(r *Route, obs authObs) {
 	if (obs.bearerPrefix && hasAuthz) || (hasAuthz && !hasBasic) {
 		add(bearerAuthScheme())
 	}
-	for _, p := range r.Params {
-		if p.In != InHeader {
-			continue
-		}
-		if s, ok := apiKeySchemeForHeader(p.Name); ok {
+	// Header params added outside inspection (gorilla matcher Headers)
+	// still count; unused nested-literal headers do not.
+	for _, name := range mergeHeaderNames(info.onPathHeaders, r.matcherHeaders) {
+		if s, ok := apiKeySchemeForHeader(name); ok {
 			add(s)
 		}
 	}
@@ -200,19 +210,15 @@ func mergeHeaderNames(a, b []string) []string {
 	return out
 }
 
-func routeHasAuthGate(r Route) bool {
-	for _, resp := range r.Responses {
-		if resp.Status == http.StatusUnauthorized || resp.Status == http.StatusForbidden {
+func onPathOrMatcherHeader(r Route, info handlerInfo, name string) bool {
+	want := http.CanonicalHeaderKey(name)
+	for _, n := range info.onPathHeaders {
+		if n == want {
 			return true
 		}
 	}
-	return false
-}
-
-func hasHeaderParam(r Route, name string) bool {
-	want := http.CanonicalHeaderKey(name)
-	for _, p := range r.Params {
-		if p.In == InHeader && http.CanonicalHeaderKey(p.Name) == want {
+	for _, h := range r.matcherHeaders {
+		if http.CanonicalHeaderKey(h) == want {
 			return true
 		}
 	}

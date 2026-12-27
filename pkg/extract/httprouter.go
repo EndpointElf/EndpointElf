@@ -371,7 +371,7 @@ func (in *inspector) handleHttpRouterCall(call *ast.CallExpr, sc staticCall) boo
 	case "ByName":
 		if len(sc.Args) >= 1 {
 			if key, ok := in.p.stringValue(in.pkg, sc.Args[0]); ok && key != "" {
-				in.params = mergeParams(in.params, []Param{{
+				in.addParams([]Param{{
 					Name:     key,
 					In:       InPath,
 					Required: true,
