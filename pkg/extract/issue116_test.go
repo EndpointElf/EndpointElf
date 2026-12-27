@@ -365,7 +365,67 @@ func TestExtract_HTTPServerTypeAliasLit(t *testing.T) {
 func TestExtract_ParallelBufferAssignCopiesPreAssignState(t *testing.T) {
 	spec := mustExtract(t, "stdlib/parassign", extract.Options{Engine: "stdlib"})
 	got := indexRoutes(spec)
-	for _, path := range []string{"/ping", "/ping-swap", "/ping-self"} {
+	for _, path := range []string{"/ping", "/ping-swap", "/ping-self", "/ping-triple"} {
+		require.Contains(t, got, "GET "+path, path)
+		assertPongBody(t, spec, got["GET "+path])
+	}
+	require.NotContains(t, spec.Schemas, "problem")
+}
+
+func TestExtract_RootHandlerConstructorLocalInit(t *testing.T) {
+	spec := mustExtract(t, "stdlib/rootctorlocal", extract.Options{Engine: "stdlib"})
+	got := indexRoutes(spec)
+	require.Contains(t, got, "GET /ping")
+	require.True(t, hasStatus(got["GET /ping"], http.StatusOK))
+	require.NotContains(t, got, "GET /logged")
+}
+
+func TestExtract_ServeTLSSelectsHandlerArg(t *testing.T) {
+	assertPathPing(t, mustExtract(t, "stdlib/servetls", extract.Options{Engine: "stdlib"}))
+}
+
+func TestExtract_EncoderBranchKeepsWriterDest(t *testing.T) {
+	spec := mustExtract(t, "stdlib/encbranch", extract.Options{Engine: "stdlib"})
+	assertPongPing(t, spec)
+	got := indexRoutes(spec)
+	require.Contains(t, got, "GET /ping-buf-ret")
+	for _, resp := range got["GET /ping-buf-ret"].Responses {
+		if resp.Body == nil || resp.Body.Schema == nil {
+			continue
+		}
+		require.NotEqual(t, "secret", resp.Body.Schema.Ref)
+		require.NotEqual(t, "secret", resp.Body.Schema.Name)
+	}
+	require.NotContains(t, spec.Schemas, "secret")
+}
+
+func TestExtract_BufferResetNoElseKeepsUncommittedPayload(t *testing.T) {
+	spec := mustExtract(t, "stdlib/bufresetnoelse", extract.Options{Engine: "stdlib"})
+	got := indexRoutes(spec)
+	require.Contains(t, got, "GET /ping")
+	ping := got["GET /ping"]
+	require.True(t, hasStatus(ping, http.StatusAccepted))
+	require.True(t, hasStatus(ping, http.StatusOK))
+	accepted := responseByStatus(ping, http.StatusAccepted)
+	require.NotNil(t, accepted)
+	require.Nil(t, accepted.Body)
+	assertPongBody(t, spec, ping)
+
+	require.Contains(t, got, "GET /ping-later")
+	later := got["GET /ping-later"]
+	require.True(t, hasStatus(later, http.StatusCreated))
+	created := responseByStatus(later, http.StatusCreated)
+	require.NotNil(t, created)
+	require.NotNil(t, created.Body)
+	require.NotNil(t, created.Body.Schema)
+	require.Equal(t, "pong", created.Body.Schema.Ref)
+	require.False(t, hasStatus(later, http.StatusOK))
+}
+
+func TestExtract_FieldBackedBufferKeepsSchema(t *testing.T) {
+	spec := mustExtract(t, "stdlib/buffield", extract.Options{Engine: "stdlib"})
+	got := indexRoutes(spec)
+	for _, path := range []string{"/ping", "/ping-two", "/ping-chain"} {
 		require.Contains(t, got, "GET "+path, path)
 		assertPongBody(t, spec, got["GET "+path])
 	}

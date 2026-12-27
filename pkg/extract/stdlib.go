@@ -360,8 +360,8 @@ func (p *Program) independentlyServedMuxes() map[string]bool {
 						if sc.PkgPath == "" && sc.RecvExpr != nil && !p.isPkgName(pkg, sc.RecvExpr, pkgNetHTTP) {
 							return true
 						}
-						if len(sc.Args) >= 2 {
-							mark(pkg, sc.Args[len(sc.Args)-1])
+						if h := netHTTPServeHandlerArg(sc); h != nil {
+							mark(pkg, h)
 						}
 					case "Handle", "HandleFunc":
 						if len(sc.Args) < 2 || sc.Recv == "ServeMux" {
@@ -935,8 +935,8 @@ func (p *Program) rootInstalledHandlerBodies() map[token.Pos]bool {
 						if sc.Recv == "Server" || !p.isNetHTTPServeCall(pkg, sc) {
 							return true
 						}
-						if len(sc.Args) >= 2 {
-							mark(pkg, sc.Args[len(sc.Args)-1])
+						if h := netHTTPServeHandlerArg(sc); h != nil {
+							mark(pkg, h)
 						}
 					case "Handle", "HandleFunc":
 						if !p.isDefaultMuxRootRegistration(pkg, node, sc) {
@@ -1066,6 +1066,64 @@ func (p *Program) markRootHandlerExprAt(pkg *packages.Package, expr ast.Expr, ou
 	for _, a := range sc.Args {
 		p.markRootHandlerExpr(pkg, a, out, seen, depth+1)
 	}
+	p.markRootHandlerConstructorReturns(pkg, call, out, seen, depth, elemIdx)
+}
+
+// netHTTPServeHandlerArg is the handler argument of a net/http serve
+// package function. ServeTLS takes (Listener, Handler, certFile, keyFile);
+// ListenAndServe, ListenAndServeTLS, and Serve take the handler last.
+func netHTTPServeHandlerArg(sc staticCall) ast.Expr {
+	switch sc.Name {
+	case "ServeTLS":
+		if len(sc.Args) >= 2 {
+			return sc.Args[1]
+		}
+	case "ListenAndServe", "ListenAndServeTLS", "Serve":
+		if len(sc.Args) >= 2 {
+			return sc.Args[len(sc.Args)-1]
+		}
+	}
+	return nil
+}
+
+// markRootHandlerConstructorReturns follows return expressions of a
+// constructor used as a root handler, so a local `h := HandlerFunc(...)`
+// returned as `return h` is marked. Middleware constructors that take an
+// http.Handler are left to argument unwrapping plus funcIsMiddleware.
+func (p *Program) markRootHandlerConstructorReturns(pkg *packages.Package, call *ast.CallExpr, out map[token.Pos]bool, seen map[rootHandlerVisit]int, depth int, elemIdx int) {
+	if call == nil {
+		return
+	}
+	fn, ok := p.objectOf(pkg, call.Fun).(*types.Func)
+	if !ok {
+		return
+	}
+	fnPkg, decl := p.findFuncDecl(fn)
+	if decl == nil || decl.Body == nil {
+		return
+	}
+	if fnPkg == nil {
+		fnPkg = pkg
+	}
+	if p.funcTypeTakesHTTPHandler(fnPkg, decl.Type) {
+		return
+	}
+	if skipRootHandlerVisit(seen, decl.Body.Pos(), elemIdx, depth) {
+		return
+	}
+	ast.Inspect(decl.Body, func(n ast.Node) bool {
+		if _, ok := n.(*ast.FuncLit); ok {
+			return false
+		}
+		ret, ok := n.(*ast.ReturnStmt)
+		if !ok {
+			return true
+		}
+		for _, r := range ret.Results {
+			p.markRootHandlerExprAt(fnPkg, r, out, seen, depth+1, elemIdx)
+		}
+		return true
+	})
 }
 
 func (p *Program) selectorBaseIsPkgName(pkg *packages.Package, sel *ast.SelectorExpr) bool {
