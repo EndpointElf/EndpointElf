@@ -41,6 +41,7 @@ type expandOpts struct {
 	allowedMethods     []string
 	stripPrefix        string
 	applyMW            func(handlerInfo, string) handlerInfo
+	headers            []Param
 }
 
 func methodList(method string) []string {
@@ -430,16 +431,19 @@ func (p *Program) routesFromDispatchArm(h resolvedHandler, arm dispatchArm, sche
 			raw = finalizeHandlerInfo(raw)
 		}
 		scoped := apply(raw, m)
+		params := mergeParams(append([]Param(nil), pathParams...), opts.headers)
+		params = mergeParams(params, scoped.params)
 		routes = append(routes, finishRoute(Route{
 			Method:          m,
 			Path:            path,
 			Summary:         opts.summary,
 			Framework:       opts.framework,
-			Params:          mergeParams(append([]Param(nil), pathParams...), scoped.params),
+			Params:          params,
 			RequestBody:     scoped.body,
 			Responses:       append([]Response(nil), scoped.responses...),
 			Source:          src,
 			MethodDefaulted: defaulted,
+			matcherHeaders:  headerParamNames(opts.headers),
 		}, scoped))
 	}
 	return routes
@@ -489,16 +493,19 @@ func (p *Program) fallbackDispatchRoutes(h resolvedHandler, stmts []ast.Stmt, sc
 			scoped = finalizeHandlerInfo(raw)
 		}
 		scoped = apply(scoped, m)
+		params := mergeParams(append([]Param(nil), pathParams...), opts.headers)
+		params = mergeParams(params, scoped.params)
 		routes = append(routes, finishRoute(Route{
 			Method:          m,
 			Path:            path,
 			Summary:         opts.summary,
 			Framework:       opts.framework,
-			Params:          mergeParams(append([]Param(nil), pathParams...), scoped.params),
+			Params:          params,
 			RequestBody:     scoped.body,
 			Responses:       append([]Response(nil), scoped.responses...),
 			Source:          opts.regSrc,
 			MethodDefaulted: defaulted,
+			matcherHeaders:  headerParamNames(opts.headers),
 		}, scoped))
 	}
 	return routes

@@ -121,6 +121,9 @@ func (p *Program) concreteRecvTypesSeen(pkg *packages.Package, expr ast.Expr, de
 			pkg2 = pkg
 		}
 		ast.Inspect(decl.Body, func(n ast.Node) bool {
+			if _, ok := n.(*ast.FuncLit); ok {
+				return false
+			}
 			ret, ok := n.(*ast.ReturnStmt)
 			if !ok {
 				return true
@@ -178,6 +181,9 @@ func isHandlerMiddlewareType(t types.Type) bool {
 type fieldInit struct {
 	pkg  *packages.Package
 	expr ast.Expr
+	// inst is the variable assigned into for x.field = rhs. Nil for
+	// composite-literal keys, which are type-wide.
+	inst types.Object
 }
 
 type fieldInitKey struct {
@@ -211,11 +217,6 @@ func (p *Program) resolveFuncFieldInitAt(pkg *packages.Package, sel *ast.Selecto
 		seen = map[fieldInitKey]bool{}
 	}
 	field := sel.Sel.Name
-	var typesToScan []types.Type
-	if t := p.typeOf(pkg, sel.X); t != nil {
-		typesToScan = append(typesToScan, t)
-	}
-	typesToScan = append(typesToScan, p.concreteRecvTypes(pkg, sel.X, 0)...)
 	var out []resolvedHandler
 	seenBody := map[token.Pos]bool{}
 	add := func(hs []resolvedHandler) {
@@ -227,6 +228,31 @@ func (p *Program) resolveFuncFieldInitAt(pkg *packages.Package, sel *ast.Selecto
 			out = append(out, h)
 		}
 	}
+	markSeen := func(t types.Type) bool {
+		fkey, ok := fieldInitKeyOf(t, field)
+		if !ok {
+			return false
+		}
+		if seen[fkey] {
+			return true
+		}
+		seen[fkey] = true
+		return false
+	}
+	if inits, ok := p.instanceFieldInits(pkg, sel); ok {
+		if t := p.typeOf(pkg, sel.X); markSeen(t) {
+			return nil
+		}
+		for _, init := range inits {
+			add(p.resolveMiddlewareFactoryAt(init.pkg, init.expr, depth+1, seen))
+		}
+		return out
+	}
+	var typesToScan []types.Type
+	if t := p.typeOf(pkg, sel.X); t != nil {
+		typesToScan = append(typesToScan, t)
+	}
+	typesToScan = append(typesToScan, p.concreteRecvTypes(pkg, sel.X, 0)...)
 	seenType := map[string]bool{}
 	for _, t := range typesToScan {
 		if t == nil {
@@ -241,16 +267,158 @@ func (p *Program) resolveFuncFieldInitAt(pkg *packages.Package, sel *ast.Selecto
 			continue
 		}
 		seenType[typeKey] = true
-		fkey, ok := fieldInitKeyOf(t, field)
-		if !ok || seen[fkey] {
+		if markSeen(t) {
 			continue
 		}
-		seen[fkey] = true
 		for _, init := range p.fieldInitsOf(t, field) {
 			add(p.resolveMiddlewareFactoryAt(init.pkg, init.expr, depth+1, seen))
 		}
 	}
 	return out
+}
+
+func (p *Program) instanceFieldInits(pkg *packages.Package, sel *ast.SelectorExpr) ([]fieldInit, bool) {
+	if sel == nil || sel.Sel == nil {
+		return nil, false
+	}
+	field := sel.Sel.Name
+	x := unparen(sel.X)
+	if lit := compositeLitOf(x); lit != nil {
+		var out []fieldInit
+		if v := kvField(lit, field); v != nil {
+			out = append(out, fieldInit{pkg: pkg, expr: v})
+		}
+		return out, true
+	}
+	if call, ok := x.(*ast.CallExpr); ok {
+		return p.constructorReturnedFieldInits(pkg, call, field)
+	}
+	id, ok := x.(*ast.Ident)
+	if !ok {
+		return nil, false
+	}
+	obj := p.objectOf(pkg, id)
+	if obj == nil {
+		return nil, false
+	}
+	found := false
+	var out []fieldInit
+	if inits := p.varInits[obj]; len(inits) > 0 {
+		for _, init := range inits {
+			if lit := compositeLitOf(init.expr); lit != nil {
+				found = true
+				if v := kvField(lit, field); v != nil {
+					out = append(out, fieldInit{pkg: pkg, expr: v})
+				}
+			}
+			if call, ok := unparen(init.expr).(*ast.CallExpr); ok {
+				if cinits, cok := p.constructorReturnedFieldInits(pkg, call, field); cok {
+					found = true
+					out = append(out, cinits...)
+				}
+			}
+		}
+	}
+	if t := p.typeOf(pkg, x); t != nil {
+		for _, init := range p.fieldInitsOf(t, field) {
+			if init.inst == obj {
+				found = true
+				out = append(out, init)
+			}
+		}
+	}
+	if !found {
+		return nil, false
+	}
+	return out, true
+}
+
+func kvField(lit *ast.CompositeLit, field string) ast.Expr {
+	if lit == nil || field == "" {
+		return nil
+	}
+	for _, elt := range lit.Elts {
+		kv, ok := elt.(*ast.KeyValueExpr)
+		if !ok {
+			continue
+		}
+		id, ok := kv.Key.(*ast.Ident)
+		if ok && id.Name == field {
+			return kv.Value
+		}
+	}
+	return nil
+}
+
+func fieldValueInExpr(expr ast.Expr, field string) ast.Expr {
+	return kvField(compositeLitOf(expr), field)
+}
+
+func (p *Program) constructorReturnedFieldInits(pkg *packages.Package, call *ast.CallExpr, field string) ([]fieldInit, bool) {
+	if call == nil || field == "" {
+		return nil, false
+	}
+	obj := p.objectOf(pkg, call.Fun)
+	fn, _ := obj.(*types.Func)
+	pkg2, decl := p.findFuncDecl(fn)
+	if decl == nil || decl.Body == nil {
+		return nil, false
+	}
+	if pkg2 == nil {
+		pkg2 = pkg
+	}
+	var out []fieldInit
+	determined := false
+	seenObj := map[types.Object]bool{}
+	ast.Inspect(decl.Body, func(n ast.Node) bool {
+		if _, ok := n.(*ast.FuncLit); ok {
+			return false
+		}
+		ret, ok := n.(*ast.ReturnStmt)
+		if !ok {
+			return true
+		}
+		for _, r := range ret.Results {
+			inits, ok := p.fieldInitsFromReturnExpr(pkg2, r, field, seenObj)
+			if !ok {
+				continue
+			}
+			determined = true
+			out = append(out, inits...)
+		}
+		return true
+	})
+	if !determined {
+		return nil, false
+	}
+	return out, true
+}
+
+func (p *Program) fieldInitsFromReturnExpr(pkg *packages.Package, expr ast.Expr, field string, seen map[types.Object]bool) ([]fieldInit, bool) {
+	if lit := compositeLitOf(expr); lit != nil {
+		if v := kvField(lit, field); v != nil {
+			return []fieldInit{{pkg: pkg, expr: v}}, true
+		}
+		return nil, true
+	}
+	id, ok := unparen(expr).(*ast.Ident)
+	if !ok {
+		return nil, false
+	}
+	obj := p.objectOf(pkg, id)
+	if obj == nil || seen[obj] {
+		return nil, false
+	}
+	seen[obj] = true
+	var out []fieldInit
+	determined := false
+	for _, init := range p.varInits[obj] {
+		if v := fieldValueInExpr(init.expr, field); v != nil {
+			out = append(out, fieldInit{pkg: pkg, expr: v})
+			determined = true
+		}
+	}
+	return out, determined
 }
 
 func (p *Program) fieldInitsOf(t types.Type, field string) []fieldInit {
@@ -305,7 +473,11 @@ func (p *Program) ensureFieldInits() {
 						if len(e.Rhs) > 1 && i < len(e.Rhs) {
 							rhs = e.Rhs[i]
 						}
-						p.fieldInits[key] = append(p.fieldInits[key], fieldInit{pkg: pkg, expr: rhs})
+						var inst types.Object
+						if id, ok := unparen(sel.X).(*ast.Ident); ok {
+							inst = p.objectOf(pkg, id)
+						}
+						p.fieldInits[key] = append(p.fieldInits[key], fieldInit{pkg: pkg, expr: rhs, inst: inst})
 					}
 				}
 				return true

@@ -287,6 +287,7 @@ func (p *Program) applyGinHandlersFilter(pkg *packages.Package, handlers []ast.E
 			got := p.inspectHandlerRawFilterIn(pkg, h, schemas, filterMethod, method)
 			mwInfo.params = mergeParams(mwInfo.params, got.params)
 			mwInfo.responses = mergeResponses(mwInfo.responses, got.responses, schemas)
+			mwInfo.auth.merge(got.auth)
 			if mwInfo.body == nil {
 				mwInfo.body = got.body
 			}
@@ -298,6 +299,7 @@ func (p *Program) applyGinHandlersFilter(pkg *packages.Package, handlers []ast.E
 	info := p.inspectHandlerFilterIn(pkg, handlers[len(handlers)-1], schemas, filterMethod, method)
 	info.params = mergeParams(mwInfo.params, info.params)
 	info.responses = mergeResponses(mwInfo.responses, info.responses, schemas)
+	info.auth.merge(mwInfo.auth)
 	if info.body == nil {
 		info.body = mwInfo.body
 	}

@@ -180,3 +180,123 @@ func TestExtract_InterfaceNonHTTPMethodDoesNotLeakSchema(t *testing.T) {
 	require.NotContains(t, spec.Schemas, "apiMessage")
 	require.Empty(t, got["POST /pub"].RequestBody)
 }
+
+func TestExtract_GinInlineBasicAuth(t *testing.T) {
+	spec := mustExtract(t, "gin/inlinebasic", extract.Options{Engine: "gin"})
+	got := indexRoutes(spec)
+	require.Contains(t, got, "GET /secret")
+	secret := got["GET /secret"]
+	require.True(t, hasSecurityScheme(secret, "basicAuth"))
+	require.True(t, hasStatus(secret, http.StatusUnauthorized))
+	require.True(t, hasStatus(secret, http.StatusOK))
+	require.False(t, hasParam(secret, extract.InHeader, "Authorization"))
+	require.False(t, hasBearerAuth(secret))
+}
+
+func TestExtract_AuthPrefixRequiresAuthorizationHeader(t *testing.T) {
+	spec := mustExtract(t, "stdlib/authprefix", extract.Options{Engine: "stdlib"})
+	got := indexRoutes(spec)
+
+	decoy := got["GET /decoy-with-authz"]
+	require.True(t, hasStatus(decoy, http.StatusUnauthorized))
+	require.True(t, hasStatus(decoy, http.StatusOK))
+	require.False(t, hasSecurityScheme(decoy, "basicAuth"), "query HasPrefix Basic must not set basicPrefix")
+	requireBearerAuth(t, decoy)
+	require.True(t, hasParam(decoy, extract.InQuery, "q"))
+
+	for _, key := range []string{"GET /alias-bearer", "GET /header-index", "GET /case"} {
+		require.Contains(t, got, key)
+		requireBearerAuth(t, got[key])
+		require.True(t, hasStatus(got[key], http.StatusUnauthorized), key)
+		require.True(t, hasStatus(got[key], http.StatusOK), key)
+	}
+}
+
+func TestExtract_GinAuthPrefixAliases(t *testing.T) {
+	spec := mustExtract(t, "gin/authprefix", extract.Options{Engine: "gin"})
+	got := indexRoutes(spec)
+	for _, key := range []string{"GET /alias", "GET /getheader"} {
+		require.Contains(t, got, key)
+		requireBearerAuth(t, got[key])
+		require.True(t, hasStatus(got[key], http.StatusUnauthorized), key)
+	}
+}
+
+func TestExtract_NestedCtorFuncLitDoesNotBleedReceiver(t *testing.T) {
+	spec := mustExtract(t, "stdlib/nestedctor", extract.Options{Engine: "stdlib"})
+	got := indexRoutes(spec)
+	require.Contains(t, got, "GET /pub")
+	pub := got["GET /pub"]
+	require.True(t, hasStatus(pub, http.StatusOK))
+	require.False(t, hasStatus(pub, http.StatusUnauthorized))
+	require.Empty(t, pub.Security)
+	requireNoBearerAuth(t, pub)
+}
+
+func TestExtract_GorillaMethodRewriteMiddleware(t *testing.T) {
+	spec := mustExtract(t, "gorilla/methodrewrite", extract.Options{Engine: "gorilla"})
+	got := indexRoutes(spec)
+
+	require.Contains(t, got, "GET /a/x")
+	require.Contains(t, got, "GET /b/x")
+
+	rewritten := got["GET /a/x"]
+	require.True(t, hasStatus(rewritten, http.StatusPaymentRequired), "rewrite GET->POST must keep later POST-only 402")
+	require.True(t, hasStatus(rewritten, http.StatusOK))
+
+	control := got["GET /b/x"]
+	require.True(t, hasStatus(control, http.StatusOK))
+	require.False(t, hasStatus(control, http.StatusPaymentRequired), "POST-only 402 must stay filtered out on GET without rewrite")
+}
+
+func TestExtract_InstanceFieldInitDoesNotMixNeighbors(t *testing.T) {
+	spec := mustExtract(t, "stdlib/fieldinitinst", extract.Options{Engine: "stdlib"})
+	got := indexRoutes(spec)
+
+	require.Contains(t, got, "GET /public")
+	require.Contains(t, got, "GET /private")
+	require.Contains(t, got, "GET /assigned")
+
+	pub := got["GET /public"]
+	require.True(t, hasStatus(pub, http.StatusOK))
+	require.False(t, hasStatus(pub, http.StatusUnauthorized))
+	require.Empty(t, pub.Security)
+	requireNoBearerAuth(t, pub)
+
+	priv := got["GET /private"]
+	requireBearerAuth(t, priv)
+	require.True(t, hasStatus(priv, http.StatusUnauthorized))
+	require.True(t, hasStatus(priv, http.StatusOK))
+
+	assigned := got["GET /assigned"]
+	requireBearerAuth(t, assigned)
+	require.True(t, hasStatus(assigned, http.StatusUnauthorized), "constructor field assign after composite must still resolve")
+	require.True(t, hasStatus(assigned, http.StatusOK))
+}
+
+func TestExtract_MergePublicAndProtected(t *testing.T) {
+	spec := mustExtract(t, "stdlib/publicorauth", extract.Options{Engine: "stdlib"})
+	got := indexRoutes(spec)
+
+	for _, key := range []string{"GET /items", "GET /other"} {
+		require.Contains(t, got, key)
+		r := got[key]
+		require.True(t, hasStatus(r, http.StatusOK), key)
+		require.True(t, hasStatus(r, http.StatusUnauthorized), key)
+		requireBearerAuth(t, r)
+		require.True(t, hasEmptySecurityRequirement(r), "%s missing public {} alternative", key)
+		require.Equal(t, []extract.SecurityRequirement{
+			{},
+			{"bearerAuth": {}},
+		}, r.Security, key)
+	}
+}
+
+func hasEmptySecurityRequirement(r extract.Route) bool {
+	for _, req := range r.Security {
+		if len(req) == 0 {
+			return true
+		}
+	}
+	return false
+}

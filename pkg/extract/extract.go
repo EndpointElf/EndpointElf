@@ -227,6 +227,7 @@ func mergeRoute(a, b Route, schemas map[string]*Schema) (Route, string) {
 		a.Framework = b.Framework
 	}
 	a.Security = mergeSecurity(a.Security, b.Security)
+	a.matcherHeaders = mergeHeaderNames(a.matcherHeaders, b.matcherHeaders)
 	a.MethodDefaulted = a.MethodDefaulted && b.MethodDefaulted
 	return a, warn
 }

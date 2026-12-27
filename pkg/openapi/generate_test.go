@@ -74,6 +74,37 @@ func TestFromSpec_SecuritySchemesAndOperationSecurity(t *testing.T) {
 	require.Nil(t, public.Security)
 }
 
+func TestFromSpec_EmptySecurityAlternative(t *testing.T) {
+	spec := &extract.Spec{
+		Title: "auth",
+		Routes: []extract.Route{
+			{
+				Method: http.MethodGet,
+				Path:   "/items",
+				Security: []extract.SecurityRequirement{
+					{},
+					{"bearerAuth": {}},
+				},
+				Responses: []extract.Response{{Status: http.StatusOK}, {Status: http.StatusUnauthorized}},
+			},
+		},
+		SecuritySchemes: []extract.SecurityScheme{
+			{Name: "bearerAuth", Type: "http", Scheme: "bearer"},
+		},
+	}
+	doc := openapi.FromSpec(spec)
+	op := doc.Paths.Find("/items").Get
+	require.NotNil(t, op.Security)
+	require.Equal(t, openapi3.SecurityRequirements{
+		{},
+		{"bearerAuth": []string{}},
+	}, *op.Security)
+	require.NoError(t, doc.Validate(context.Background()))
+	raw, err := json.Marshal(doc)
+	require.NoError(t, err)
+	require.Contains(t, string(raw), `"security":[{},{"bearerAuth":[]}]`)
+}
+
 func TestFromSpec_DefaultOpenAPI303AndNullable(t *testing.T) {
 	spec, err := extract.Extract([]string{filepath.Join("testdata", "e2e", "stdlib", "nullable")}, extract.Options{Engine: "stdlib"})
 	require.NoError(t, err)

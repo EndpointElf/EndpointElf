@@ -99,7 +99,7 @@ paths:
           description: Unauthorized
       security:
         - apiKeyAuth: []
-        - bearerAuth: []
+          bearerAuth: []
   /struct:
     get:
       description: HTTP method was not specified in source; defaulted to GET.

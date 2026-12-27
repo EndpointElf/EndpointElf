@@ -59,6 +59,7 @@ func MergePreserving(base, generated *openapi3.T) *openapi3.T {
 
 	generated = cloneOpenAPIDoc(generated)
 	generated = isolateGeneratedSchemaCollisions(base, generated)
+	generated = isolateGeneratedSecuritySchemeCollisions(base, generated)
 	ctx := &schemaMergeCtx{base: base.Components, gen: generated.Components}
 
 	out := *generated
@@ -98,9 +99,9 @@ func MergePreserving(base, generated *openapi3.T) *openapi3.T {
 			if baseItem != nil && basePath != canonical {
 				baseItem = rewritePathItemTemplateNames(baseItem, basePath, canonical)
 			}
-			merged := mergePathItem(baseItem, genItem, ctx)
+			merged := mergePathItem(baseItem, genItem, ctx, len(base.Security) > 0)
 			if existing := out.Paths.Value(canonical); existing != nil {
-				merged = mergePathItem(existing, merged, ctx)
+				merged = mergePathItem(existing, merged, ctx, len(base.Security) > 0)
 			}
 			out.Paths.Set(canonical, merged)
 			seenShape[templatedPathShape(canonical)] = true
@@ -1143,7 +1144,7 @@ func rewriteOpenAPIParameters(params openapi3.Parameters, fromPath, toPath strin
 	return out
 }
 
-func mergePathItem(base, gen *openapi3.PathItem, ctx *schemaMergeCtx) *openapi3.PathItem {
+func mergePathItem(base, gen *openapi3.PathItem, ctx *schemaMergeCtx, inheritDocSecurity bool) *openapi3.PathItem {
 	if gen == nil {
 		return base
 	}
@@ -1160,7 +1161,7 @@ func mergePathItem(base, gen *openapi3.PathItem, ctx *schemaMergeCtx) *openapi3.
 
 	ops := map[string]*openapi3.Operation{}
 	for method, op := range gen.Operations() {
-		ops[method] = mergeOperation(base.GetOperation(method), op, out.Parameters, ctx)
+		ops[method] = mergeOperation(base.GetOperation(method), op, out.Parameters, ctx, inheritDocSecurity)
 	}
 	// Keep extra methods the user documented that we did not generate.
 	for method, op := range base.Operations() {
@@ -1177,7 +1178,7 @@ func mergePathItem(base, gen *openapi3.PathItem, ctx *schemaMergeCtx) *openapi3.
 	return &out
 }
 
-func mergeOperation(base, gen *openapi3.Operation, pathParams openapi3.Parameters, ctx *schemaMergeCtx) *openapi3.Operation {
+func mergeOperation(base, gen *openapi3.Operation, pathParams openapi3.Parameters, ctx *schemaMergeCtx, inheritDocSecurity bool) *openapi3.Operation {
 	if gen == nil {
 		return base
 	}
@@ -1196,6 +1197,12 @@ func mergeOperation(base, gen *openapi3.Operation, pathParams openapi3.Parameter
 	out.Deprecated = base.Deprecated
 	if base.Security != nil {
 		out.Security = base.Security
+	} else if inheritDocSecurity {
+		// Base operation has no operation-level security and inherits a
+		// non-empty document-level policy. Leave security unset so the
+		// merged operation keeps inheriting; generated inferred schemes
+		// must not override that policy.
+		out.Security = nil
 	}
 	if base.Servers != nil && len(*base.Servers) > 0 {
 		out.Servers = base.Servers
@@ -1802,6 +1809,114 @@ func mergeSchemas(base, gen openapi3.Schemas, ctx *schemaMergeCtx) openapi3.Sche
 		if _, ok := out[k]; !ok {
 			out[k] = b
 		}
+	}
+	return out
+}
+
+// isolateGeneratedSecuritySchemeCollisions keeps colliding generated
+// security scheme definitions under a fresh name when the generated Value
+// is incompatible with the base scheme of the same name. Base operations
+// and base document-level security keep the original name. Generated
+// operations and generated document-level security are rewritten to the
+// new name. Compatible definitions share the name. generated is assumed
+// to already be a clone; base is not mutated.
+func isolateGeneratedSecuritySchemeCollisions(base, generated *openapi3.T) *openapi3.T {
+	if base == nil || generated == nil {
+		return generated
+	}
+	var genSchemes, baseSchemes openapi3.SecuritySchemes
+	if generated.Components != nil {
+		genSchemes = generated.Components.SecuritySchemes
+	}
+	if base.Components != nil {
+		baseSchemes = base.Components.SecuritySchemes
+	}
+	if len(genSchemes) == 0 || len(baseSchemes) == 0 {
+		return generated
+	}
+
+	taken := make(map[string]struct{}, len(genSchemes)+len(baseSchemes))
+	for k := range genSchemes {
+		taken[k] = struct{}{}
+	}
+	for k := range baseSchemes {
+		taken[k] = struct{}{}
+	}
+
+	mapping := map[string]string{}
+	for name, gs := range genSchemes {
+		bs, ok := baseSchemes[name]
+		if !ok {
+			continue
+		}
+		if securitySchemeDefsCompatible(bs, gs) {
+			continue
+		}
+		fresh := nextSchemaName(name, taken)
+		taken[fresh] = struct{}{}
+		mapping[name] = fresh
+	}
+	if len(mapping) == 0 {
+		return generated
+	}
+
+	newSchemes := make(openapi3.SecuritySchemes, len(genSchemes))
+	for k, v := range genSchemes {
+		if fresh, ok := mapping[k]; ok {
+			newSchemes[fresh] = v
+			continue
+		}
+		newSchemes[k] = v
+	}
+	if generated.Components == nil {
+		generated.Components = &openapi3.Components{}
+	}
+	generated.Components.SecuritySchemes = newSchemes
+	generated.Security = rewriteSecurityReqsValue(generated.Security, mapping)
+	rewriteDocOperationSecurityNames(generated, mapping)
+	return generated
+}
+
+func rewriteDocOperationSecurityNames(doc *openapi3.T, mapping map[string]string) {
+	if doc == nil || doc.Paths == nil || len(mapping) == 0 {
+		return
+	}
+	for _, item := range doc.Paths.Map() {
+		if item == nil {
+			continue
+		}
+		for method, op := range item.Operations() {
+			if op == nil || op.Security == nil {
+				continue
+			}
+			op.Security = rewriteSecurityReqs(op.Security, mapping)
+			item.SetOperation(method, op)
+		}
+	}
+}
+
+func rewriteSecurityReqs(sec *openapi3.SecurityRequirements, mapping map[string]string) *openapi3.SecurityRequirements {
+	if sec == nil {
+		return nil
+	}
+	out := rewriteSecurityReqsValue(*sec, mapping)
+	return &out
+}
+
+func rewriteSecurityReqsValue(sec openapi3.SecurityRequirements, mapping map[string]string) openapi3.SecurityRequirements {
+	if len(sec) == 0 {
+		return sec
+	}
+	out := make(openapi3.SecurityRequirements, len(sec))
+	for i, req := range sec {
+		nreq := make(openapi3.SecurityRequirement, len(req))
+		for k, v := range req {
+			if next, ok := mapping[k]; ok {
+				k = next
+			}
+			nreq[k] = v
+		}
+		out[i] = nreq
 	}
 	return out
 }

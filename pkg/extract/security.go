@@ -102,11 +102,87 @@ func applyAuthSecurity(r *Route, obs authObs) {
 	sort.Slice(schemes, func(i, j int) bool {
 		return schemes[i].Name < schemes[j].Name
 	})
+
+	matcherScheme := map[string]bool{}
+	for _, h := range r.matcherHeaders {
+		if s, ok := apiKeySchemeForHeader(h); ok {
+			matcherScheme[s.Name] = true
+		}
+		if http.CanonicalHeaderKey(h) == "Authorization" {
+			matcherScheme[schemeBearerAuth] = true
+			matcherScheme[schemeBasicAuth] = true
+		}
+	}
+	matcherCount := 0
+	otherCount := 0
+	for _, s := range schemes {
+		if matcherScheme[s.Name] {
+			matcherCount++
+		} else {
+			otherCount++
+		}
+	}
+	andAll := matcherCount > 0 && (otherCount > 0 || matcherCount > 1)
+	if andAll {
+		req := SecurityRequirement{}
+		for _, s := range schemes {
+			req[s.Name] = []string{}
+		}
+		r.Security = []SecurityRequirement{req}
+		return
+	}
 	reqs := make([]SecurityRequirement, 0, len(schemes))
 	for _, s := range schemes {
 		reqs = append(reqs, SecurityRequirement{s.Name: {}})
 	}
 	r.Security = reqs
+}
+
+func headerParamNames(params []Param) []string {
+	if len(params) == 0 {
+		return nil
+	}
+	seen := map[string]bool{}
+	var names []string
+	for _, p := range params {
+		if p.In != InHeader || p.Name == "" {
+			continue
+		}
+		n := http.CanonicalHeaderKey(p.Name)
+		if seen[n] {
+			continue
+		}
+		seen[n] = true
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	return names
+}
+
+func mergeHeaderNames(a, b []string) []string {
+	if len(b) == 0 {
+		return a
+	}
+	seen := map[string]bool{}
+	var out []string
+	for _, n := range a {
+		n = http.CanonicalHeaderKey(n)
+		if n == "" || seen[n] {
+			continue
+		}
+		seen[n] = true
+		out = append(out, n)
+	}
+	for _, n := range b {
+		n = http.CanonicalHeaderKey(n)
+		if n == "" || seen[n] {
+			continue
+		}
+		seen[n] = true
+		out = append(out, n)
+	}
+	sort.Strings(out)
+	return out
 }
 
 func routeHasAuthGate(r Route) bool {
@@ -196,29 +272,45 @@ func collectSecuritySchemes(routes []Route) []SecurityScheme {
 }
 
 func mergeSecurity(a, b []SecurityRequirement) []SecurityRequirement {
-	if len(a) == 0 {
-		return append([]SecurityRequirement(nil), b...)
+	aEmpty, bEmpty := len(a) == 0, len(b) == 0
+	if aEmpty && bEmpty {
+		return nil
 	}
-	if len(b) == 0 {
-		return append([]SecurityRequirement(nil), a...)
-	}
-	seen := map[string]SecurityRequirement{}
-	add := func(reqs []SecurityRequirement) {
-		for _, req := range reqs {
-			keys := make([]string, 0, len(req))
-			for k := range req {
-				keys = append(keys, k)
-			}
-			sort.Strings(keys)
-			id := strings.Join(keys, "\x00")
-			if _, ok := seen[id]; ok {
-				continue
-			}
-			seen[id] = req
+	var reqs []SecurityRequirement
+	if aEmpty || bEmpty {
+		// Public (no security) OR a protected registration of the same
+		// method+path: keep an empty requirement object as an alternative.
+		reqs = append(reqs, SecurityRequirement{})
+		if aEmpty {
+			reqs = append(reqs, b...)
+		} else {
+			reqs = append(reqs, a...)
 		}
+	} else {
+		reqs = append(reqs, a...)
+		reqs = append(reqs, b...)
 	}
-	add(a)
-	add(b)
+	return uniqueSecurityReqs(reqs)
+}
+
+func uniqueSecurityReqs(reqs []SecurityRequirement) []SecurityRequirement {
+	seen := map[string]SecurityRequirement{}
+	for _, req := range reqs {
+		keys := make([]string, 0, len(req))
+		for k := range req {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		id := strings.Join(keys, "\x00")
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		if len(req) == 0 {
+			seen[id] = SecurityRequirement{}
+			continue
+		}
+		seen[id] = req
+	}
 	ids := make([]string, 0, len(seen))
 	for id := range seen {
 		ids = append(ids, id)

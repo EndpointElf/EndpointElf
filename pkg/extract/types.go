@@ -147,14 +147,13 @@ func isHTTPResponseWriterType(t types.Type) bool {
 
 // isHTTPRelatedFunc reports whether fn is an HTTP handler, middleware, or
 // helper that takes/returns net/http or gin types. Interface method bodies
-// that are not HTTP-related (cluster.ForwardMessage, etc.) must not be
-// walked as handlers — they can leak unreferenced schemas from json.Marshal.
+// that are not HTTP-related (cluster.ForwardMessage, ServeHTTP(*Msg), etc.)
+// must not be walked as handlers — they can leak unreferenced schemas from
+// json.Marshal. A net/http ServeHTTP(ResponseWriter, *Request) still
+// matches via its parameter types.
 func isHTTPRelatedFunc(fn *types.Func) bool {
 	if fn == nil {
 		return false
-	}
-	if fn.Name() == "ServeHTTP" {
-		return true
 	}
 	sig, ok := fn.Type().(*types.Signature)
 	if !ok {

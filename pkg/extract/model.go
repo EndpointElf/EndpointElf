@@ -29,10 +29,16 @@ type Route struct {
 	Params      []Param
 	RequestBody *Body
 	Responses   []Response
-	// Security is the OpenAPI OR-list of alternative requirements
-	// ([{bearerAuth: []}, {apiKeyAuth: []}]). Empty means no security.
+	// Security is the OpenAPI list of alternative requirement objects
+	// ([{bearerAuth: []}, {apiKeyAuth: []}] is OR; [{apiKeyAuth: [],
+	// bearerAuth: []}] is AND). Empty means no security. An empty
+	// requirement object {} is a public OR alternative.
 	Security []SecurityRequirement
-	Source   Source
+	// matcherHeaders are gorilla Headers/HeadersRegexp names that are
+	// route-match prerequisites. Schemes derived from them are conjunctive
+	// with other schemes on the operation.
+	matcherHeaders []string
+	Source         Source
 	// MethodDefaulted is true when the source did not specify an HTTP method
 	// and the extractor assumed GET.
 	MethodDefaulted bool

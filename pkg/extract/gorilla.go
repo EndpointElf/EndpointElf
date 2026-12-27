@@ -240,13 +240,13 @@ func (p *Program) routesFromGorillaCall(pkg *packages.Package, file *ast.File, c
 				registeredTemplate: full,
 				allowedMethods:     chain.methods,
 				applyMW:            applyMW,
+				headers:            append([]Param(nil), chain.headers...),
 			}); expanded != nil {
 				for i := range expanded {
 					expanded[i].Name = chain.name
 					if expanded[i].Name != "" && expanded[i].Summary == "" {
 						expanded[i].Summary = expanded[i].Name
 					}
-					expanded[i].Params = mergeParams(expanded[i].Params, chain.headers)
 					expanded[i].Params = mergeParams(expanded[i].Params, chain.queries)
 				}
 				routes = append(routes, expanded...)
@@ -280,6 +280,7 @@ func (p *Program) routesFromGorillaCall(pkg *packages.Package, file *ast.File, c
 				Responses:       append([]Response(nil), scoped.responses...),
 				Source:          src,
 				MethodDefaulted: defaulted,
+				matcherHeaders:  headerParamNames(chain.headers),
 			}, scoped)
 			if r.Name != "" && r.Summary == "" {
 				r.Summary = r.Name

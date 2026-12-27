@@ -236,6 +236,39 @@ func TestExtract_GorillaDispatch(t *testing.T) {
 	assertRouteOrder(t, spec)
 }
 
+func TestExtract_GorillaDispatchMatcherHeaders(t *testing.T) {
+	spec := mustExtract(t, "gorilla/dispatchheaders", extract.Options{Engine: "gorilla"})
+	got := indexRoutes(spec)
+
+	require.Contains(t, got, "GET /api/denied")
+	require.Contains(t, got, "GET /api/checked")
+	require.Contains(t, got, "GET /api/inside")
+	require.Contains(t, got, "GET /traced/ok")
+
+	denied := got["GET /api/denied"]
+	requireAPIKeyAuth(t, denied)
+	require.True(t, hasStatus(denied, http.StatusUnauthorized))
+	require.False(t, hasParam(denied, extract.InHeader, "X-Api-Key"))
+	require.False(t, hasParam(denied, extract.InHeader, "X-API-Key"))
+
+	checked := got["GET /api/checked"]
+	requireAPIKeyAuth(t, checked)
+	require.True(t, hasStatus(checked, http.StatusUnauthorized))
+	require.True(t, hasStatus(checked, http.StatusOK))
+	require.False(t, hasParam(checked, extract.InHeader, "X-Api-Key"))
+
+	inside := got["GET /api/inside"]
+	require.True(t, hasStatus(inside, http.StatusOK))
+	require.False(t, hasStatus(inside, http.StatusUnauthorized))
+	require.Empty(t, inside.Security)
+	require.True(t, hasParam(inside, extract.InHeader, "X-Api-Key"), "matcher header that is not a security scheme must remain a param")
+
+	traced := got["GET /traced/ok"]
+	require.True(t, hasParam(traced, extract.InHeader, "X-Request-Id"))
+	require.Equal(t, "^[0-9a-f]+$", paramPattern(traced, extract.InHeader, "X-Request-Id"))
+	require.Empty(t, traced.Security)
+}
+
 func TestExtract_GorillaDispatchExactHandleFuncDoesNotExpand(t *testing.T) {
 	spec := mustExtract(t, "gorilla/dispatchexact", extract.Options{Engine: "gorilla"})
 	got := indexRoutes(spec)
