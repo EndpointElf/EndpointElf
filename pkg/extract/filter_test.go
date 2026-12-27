@@ -2,6 +2,7 @@ package extract
 
 import (
 	"go/ast"
+	"go/parser"
 	"go/token"
 	"os"
 	"path/filepath"
@@ -149,6 +150,107 @@ func TestSkipSecondaryMains_WatchmanLike(t *testing.T) {
 	require.False(t, skipped[uiLib], "UI libraries stay with the UI client")
 	require.False(t, skipped[astLib])
 	require.False(t, skipped[orphan], "library not imported by any main stays")
+}
+
+func TestSkipSecondaryMains_HTTPServingSubsetKeptWhenCovererIsNot(t *testing.T) {
+	t.Parallel()
+	mod := filepath.FromSlash("/mod")
+	lib := synthPkg("lib", "example.com/app/lib", mod, "/mod/lib/lib.go")
+	extra := synthPkg("workerpkg", "example.com/app/internal/worker", mod, "/mod/internal/worker/w.go")
+	server := synthPkg("main", "example.com/app/cmd/server", mod, "/mod/cmd/server/main.go")
+	worker := synthPkg("main", "example.com/app/cmd/worker", mod, "/mod/cmd/worker/main.go")
+	server.Imports = map[string]*packages.Package{"example.com/app/lib": lib}
+	worker.Imports = map[string]*packages.Package{
+		"example.com/app/lib":             lib,
+		"example.com/app/internal/worker": extra,
+	}
+	server.Syntax = []*ast.File{mustParseFile(t, "/mod/cmd/server/main.go", `package main
+import "net/http"
+func main() {
+	http.HandleFunc("/api/ping", func(http.ResponseWriter, *http.Request) {})
+	http.ListenAndServe(":8080", nil)
+}
+`)}
+	worker.Syntax = []*ast.File{mustParseFile(t, "/mod/cmd/worker/main.go", `package main
+import "net/http"
+func main() {
+	http.Get("https://example.com")
+}
+`)}
+
+	p := &Program{
+		pkgs:  []*packages.Package{server, worker, lib, extra},
+		roots: []string{mod},
+	}
+	skipped := p.computeSkipped()
+	require.False(t, skipped[server], "HTTP-serving cmd/server stays when the covering worker is not HTTP-serving")
+	require.False(t, skipped[worker])
+}
+
+func TestSkipSecondaryMains_HTTPServingCoveredByHTTPStillSkipped(t *testing.T) {
+	t.Parallel()
+	mod := filepath.FromSlash("/mod")
+	api := synthPkg("api", "example.com/app/pkg/api", mod, "/mod/pkg/api/api.go")
+	postal := synthPkg("postal", "example.com/app/pkg/postal", mod, "/mod/pkg/postal/postal.go")
+	server := synthPkg("main", "example.com/app/cmd/server", mod, "/mod/cmd/server/main.go")
+	postalMain := synthPkg("main", "example.com/app/cmd/postal-server", mod, "/mod/cmd/postal-server/main.go")
+	server.Imports = map[string]*packages.Package{
+		"example.com/app/pkg/api":    api,
+		"example.com/app/pkg/postal": postal,
+	}
+	postalMain.Imports = map[string]*packages.Package{
+		"example.com/app/pkg/postal": postal,
+	}
+	server.Syntax = []*ast.File{mustParseFile(t, "/mod/cmd/server/main.go", `package main
+import "net/http"
+func main() {
+	http.HandleFunc("/search", func(http.ResponseWriter, *http.Request) {})
+	http.ListenAndServe(":8080", nil)
+}
+`)}
+	postalMain.Syntax = []*ast.File{mustParseFile(t, "/mod/cmd/postal-server/main.go", `package main
+import "net/http"
+func main() {
+	http.HandleFunc("/parse", func(http.ResponseWriter, *http.Request) {})
+	http.ListenAndServe(":8081", nil)
+}
+`)}
+
+	p := &Program{
+		pkgs:  []*packages.Package{server, postalMain, api, postal},
+		roots: []string{mod},
+	}
+	skipped := p.computeSkipped()
+	require.False(t, skipped[server])
+	require.True(t, skipped[postalMain], "secondary HTTP main covered by an HTTP-serving main stays skipped")
+}
+
+func TestPackageIsHTTPServing_ClientGetIsNotServing(t *testing.T) {
+	t.Parallel()
+	pkg := synthPkg("main", "example.com/app/cmd/worker", "/mod", "/mod/cmd/worker/main.go")
+	pkg.Syntax = []*ast.File{mustParseFile(t, "/mod/cmd/worker/main.go", `package main
+import "net/http"
+func main() {
+	http.Get("https://example.com")
+	c := &http.Client{}
+	c.Do(nil)
+}
+`)}
+	p := &Program{}
+	require.False(t, p.packageIsHTTPServing(pkg))
+}
+
+func TestPackageIsHTTPServing_ServerLitAndListen(t *testing.T) {
+	t.Parallel()
+	pkg := synthPkg("main", "example.com/app/cmd/server", "/mod", "/mod/cmd/server/main.go")
+	pkg.Syntax = []*ast.File{mustParseFile(t, "/mod/cmd/server/main.go", `package main
+import "net/http"
+func main() {
+	_ = &http.Server{Addr: ":8080"}
+}
+`)}
+	p := &Program{}
+	require.True(t, p.packageIsHTTPServing(pkg))
 }
 
 func TestSkipSecondaryMains_IndependentMains(t *testing.T) {
@@ -550,4 +652,11 @@ func synthPkg(name, pkgPath, modDir, file string) *packages.Package {
 		GoFiles: []string{filepath.FromSlash(file)},
 		Module:  &packages.Module{Dir: filepath.FromSlash(modDir), Path: "example.com/app"},
 	}
+}
+
+func mustParseFile(t *testing.T, filename, src string) *ast.File {
+	t.Helper()
+	f, err := parser.ParseFile(token.NewFileSet(), filename, src, 0)
+	require.NoError(t, err)
+	return f
 }

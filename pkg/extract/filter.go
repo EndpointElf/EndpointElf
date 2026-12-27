@@ -4,6 +4,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"go/types"
 	"os"
 	"path"
 	"path/filepath"
@@ -97,8 +98,11 @@ func (p *Program) computeSkipped() map[*packages.Package]bool {
 // falling back to Module.Path); a main in one requested module never suppresses
 // a main in another. Packages with no module form one group among themselves
 // and are not compared to packages that have a module. Secondary mains are
-// skipped. Library packages that no main imports stay. Independent mains (none
-// secondary) are unchanged. Explicit subpackage targets never apply this.
+// skipped, except an HTTP-serving main is kept when none of the mains that
+// cover it is HTTP-serving (so cmd/server is not dropped in favor of a worker
+// whose import set is a superset). Library packages that no main imports stay.
+// Independent mains (none secondary) are unchanged. Explicit subpackage
+// targets never apply this.
 func (p *Program) skipSecondaryMains(skipped map[*packages.Package]bool, rootDirs map[string]bool) {
 	if !p.analyzingModuleRoot() {
 		return
@@ -117,8 +121,10 @@ func (p *Program) skipSecondaryMains(skipped map[*packages.Package]bool, rootDir
 
 	user := userPkgSet(p.pkgs)
 	reach := make([]map[string]bool, len(mains))
+	serving := make([]bool, len(mains))
 	for i, m := range mains {
 		reach[i] = reachableUserPkgs(m, user, skipped)
+		serving[i] = p.packageIsHTTPServing(m)
 	}
 
 	secondary := make([]bool, len(mains))
@@ -134,10 +140,181 @@ func (p *Program) skipSecondaryMains(skipped map[*packages.Package]bool, rootDir
 	}
 
 	for i, m := range mains {
-		if secondary[i] {
-			p.markSkipped(skipped, rootDirs, m)
+		if !secondary[i] {
+			continue
+		}
+		if serving[i] && !coveringMainIsHTTPServing(i, mains, reach, rootDirs, serving) {
+			continue
+		}
+		p.markSkipped(skipped, rootDirs, m)
+	}
+}
+
+// coveringMainIsHTTPServing reports whether some main that covers mains[i]
+// (the reason it is secondary) is itself HTTP-serving.
+func coveringMainIsHTTPServing(i int, mains []*packages.Package, reach []map[string]bool, rootDirs map[string]bool, serving []bool) bool {
+	if len(reach[i]) == 0 {
+		return false
+	}
+	for j := range mains {
+		if i == j || !sameModule(mains[i], mains[j]) {
+			continue
+		}
+		if !isSubset(reach[i], reach[j]) {
+			continue
+		}
+		if isSubset(reach[j], reach[i]) && !preferredMain(mains[j], mains[i], rootDirs) {
+			continue
+		}
+		if serving[j] {
+			return true
 		}
 	}
+	return false
+}
+
+// packageIsHTTPServing reports whether pkg registers HTTP routes or
+// constructs/starts an HTTP server, including through resolved calls into
+// other analyzed user packages. Outbound clients (http.Get, Client.Do) do
+// not count. Imports alone do not count: only functions actually called
+// from pkg (and from those callees, bounded) are followed.
+func (p *Program) packageIsHTTPServing(pkg *packages.Package) bool {
+	if pkg == nil {
+		return false
+	}
+	visited := map[token.Pos]int{}
+	for _, file := range pkg.Syntax {
+		if p.nodeIsHTTPServing(pkg, file) {
+			return true
+		}
+	}
+	for _, file := range pkg.Syntax {
+		if p.followCallsHTTPServing(pkg, file, visited, 0) {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *Program) fileIsHTTPServing(pkg *packages.Package, file *ast.File) bool {
+	return p.nodeIsHTTPServing(pkg, file)
+}
+
+func (p *Program) nodeIsHTTPServing(pkg *packages.Package, n ast.Node) bool {
+	if n == nil {
+		return false
+	}
+	found := false
+	ast.Inspect(n, func(node ast.Node) bool {
+		if found {
+			return false
+		}
+		switch x := node.(type) {
+		case *ast.CallExpr:
+			if p.isHTTPServingCall(pkg, x) {
+				found = true
+				return false
+			}
+		case *ast.CompositeLit:
+			if p.isHTTPServerLit(pkg, x) {
+				found = true
+				return false
+			}
+		}
+		return true
+	})
+	return found
+}
+
+func (p *Program) followCallsHTTPServing(pkg *packages.Package, n ast.Node, visited map[token.Pos]int, depth int) bool {
+	if n == nil || depth > maxHandlerDepth {
+		return false
+	}
+	found := false
+	ast.Inspect(n, func(node ast.Node) bool {
+		if found {
+			return false
+		}
+		call, ok := node.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		if p.callTargetIsHTTPServing(pkg, call, visited, depth) {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+func (p *Program) callTargetIsHTTPServing(pkg *packages.Package, call *ast.CallExpr, visited map[token.Pos]int, depth int) bool {
+	if call == nil || depth > maxHandlerDepth {
+		return false
+	}
+	if lit, ok := unparen(call.Fun).(*ast.FuncLit); ok && lit.Body != nil {
+		return p.funcBodyIsHTTPServing(pkg, lit.Body, visited, depth)
+	}
+	obj := p.objectOf(pkg, call.Fun)
+	fn, ok := obj.(*types.Func)
+	if !ok || fn == nil {
+		return false
+	}
+	declPkg, decl := p.findFuncDecl(fn)
+	if decl == nil || decl.Body == nil {
+		return false
+	}
+	return p.funcBodyIsHTTPServing(declPkg, decl.Body, visited, depth)
+}
+
+func (p *Program) funcBodyIsHTTPServing(pkg *packages.Package, body *ast.BlockStmt, visited map[token.Pos]int, depth int) bool {
+	if body == nil {
+		return false
+	}
+	if skipVisitedAtDepth(visited, body.Pos(), depth) {
+		return false
+	}
+	if p.nodeIsHTTPServing(pkg, body) {
+		return true
+	}
+	return p.followCallsHTTPServing(pkg, body, visited, depth+1)
+}
+
+// skipVisitedAtDepth reports whether pos was already fully explored at an
+// equal or shallower depth. A later visit at a smaller depth is allowed so a
+// depth-truncated walk cannot hide a reachable HTTP server or handler.
+func skipVisitedAtDepth(seen map[token.Pos]int, pos token.Pos, depth int) bool {
+	if seen == nil || !pos.IsValid() {
+		return false
+	}
+	if prev, ok := seen[pos]; ok && prev <= depth {
+		return true
+	}
+	seen[pos] = depth
+	return false
+}
+
+func (p *Program) isHTTPServingCall(pkg *packages.Package, call *ast.CallExpr) bool {
+	if call == nil {
+		return false
+	}
+	sc := p.resolveCall(pkg, call)
+	if p.isNetHTTPServeCall(pkg, sc) {
+		return true
+	}
+	if p.isStdlibRegistration(pkg, call) {
+		return true
+	}
+	if p.isMuxChainMethod(pkg, call) && p.chainHasHandler(pkg, call) {
+		return true
+	}
+	if p.isGinRegistration(pkg, call) {
+		return true
+	}
+	if p.isChiRegistration(pkg, call) {
+		return true
+	}
+	return p.isHttpRouterRegistration(pkg, call)
 }
 
 // isSecondaryMain reports whether mains[i] is covered by some other main in
