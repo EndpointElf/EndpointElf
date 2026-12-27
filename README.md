@@ -28,6 +28,7 @@ endpointelf update --base existing.yaml --output api.yaml .
 endpointelf update --openapi-version 3.1.1 ./cmd/api
 endpointelf update --format typespec ./cmd/api
 endpointelf update -o api.tsp ./cmd/api
+endpointelf update --include-route '/api/inventory/**' --exclude-route 'POST /debug' ./cmd/api
 ```
 
 `update` writes `openapi.yaml` in the current directory unless `-o`/`outputPath` is set.
@@ -61,7 +62,19 @@ excludePaths: []
 # Directories to keep even if default skip rules would omit them
 # (e2e/, test/, tests/, testing/, testutil/, examples/, ...).
 includePaths: []
+
+# Keep only matching operations (PATH or "METHOD PATH"). Empty means no include filter.
+includeRoutes: []
+# Drop matching operations. Exclude wins over include. Applied before the operation cap.
+excludeRoutes: []
 ```
+
+Route filters match URL paths (and optional HTTP methods) after extraction and
+before the free-tier operation limit. `*` matches within one path segment, `**`
+matches across segments, and a trailing `/**` also matches the prefix path itself
+(`/api/inventory/**` keeps `/api/inventory`). Path parameters like `{id}` are
+literal template segments. CLI `--include-route` / `--exclude-route` override the
+corresponding config lists when set.
 
 ## How it works
 

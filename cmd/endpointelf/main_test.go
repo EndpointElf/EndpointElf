@@ -224,6 +224,106 @@ func TestUpdateHelp_OutputFormat(t *testing.T) {
 	require.Contains(t, help, "typespec")
 }
 
+func TestUpdateHelp_RouteFilters(t *testing.T) {
+	help := captureStdout(t, func() {
+		_ = newApp().Run([]string{"endpointelf", "update", "--help"})
+	})
+	require.Contains(t, help, "--include-route")
+	require.Contains(t, help, "--exclude-route")
+}
+
+func TestUpdate_RouteFilterFlags(t *testing.T) {
+	isolateLicenseSources(t)
+	src := filepath.Join("..", "..", "pkg", "extract", "testdata", "stdlib", "basic")
+
+	t.Run("include-route flag", func(t *testing.T) {
+		isolateLicenseSources(t)
+		dir := t.TempDir()
+		out := filepath.Join(dir, "openapi.yaml")
+		err := newApp().Run([]string{
+			"endpointelf", "update",
+			"--include-route", "/users/{id}",
+			"--output", out, "--engine", "stdlib", src,
+		})
+		require.NoError(t, err)
+		raw, err := os.ReadFile(out)
+		require.NoError(t, err)
+		text := string(raw)
+		require.Contains(t, text, "/users/{id}")
+		require.NotContains(t, text, "/home:")
+		require.NotContains(t, text, "/contact:")
+		require.Contains(t, text, "User:")
+		require.NotContains(t, text, "ContactRequest:")
+	})
+
+	t.Run("exclude-route flag", func(t *testing.T) {
+		isolateLicenseSources(t)
+		dir := t.TempDir()
+		out := filepath.Join(dir, "openapi.yaml")
+		err := newApp().Run([]string{
+			"endpointelf", "update",
+			"--exclude-route", "POST /contact",
+			"--output", out, "--engine", "stdlib", src,
+		})
+		require.NoError(t, err)
+		raw, err := os.ReadFile(out)
+		require.NoError(t, err)
+		text := string(raw)
+		require.Contains(t, text, "/home:")
+		require.NotContains(t, text, "/contact:")
+	})
+
+	t.Run("flag overrides config", func(t *testing.T) {
+		isolateLicenseSources(t)
+		dir := t.TempDir()
+		cfg := writeConfig(t, dir, "engine: stdlib\nincludeRoutes:\n  - /contact\n")
+		out := filepath.Join(dir, "openapi.yaml")
+		err := newApp().Run([]string{
+			"endpointelf", "update",
+			"--config", cfg,
+			"--include-route", "/home",
+			"--output", out, src,
+		})
+		require.NoError(t, err)
+		raw, err := os.ReadFile(out)
+		require.NoError(t, err)
+		text := string(raw)
+		require.Contains(t, text, "/home:")
+		require.NotContains(t, text, "/contact:")
+	})
+
+	t.Run("config without flag", func(t *testing.T) {
+		isolateLicenseSources(t)
+		dir := t.TempDir()
+		cfg := writeConfig(t, dir, "engine: stdlib\nexcludeRoutes:\n  - /about\n")
+		out := filepath.Join(dir, "openapi.yaml")
+		err := newApp().Run([]string{"endpointelf", "update", "--config", cfg, "--output", out, src})
+		require.NoError(t, err)
+		raw, err := os.ReadFile(out)
+		require.NoError(t, err)
+		text := string(raw)
+		require.Contains(t, text, "/home:")
+		require.NotContains(t, text, "/about:")
+	})
+
+	t.Run("invalid pattern does not overwrite", func(t *testing.T) {
+		isolateLicenseSources(t)
+		dir := t.TempDir()
+		out := filepath.Join(dir, "openapi.yaml")
+		require.NoError(t, os.WriteFile(out, []byte("sentinel\n"), 0o644))
+		err := newApp().Run([]string{
+			"endpointelf", "update",
+			"--include-route", "noleadingslash",
+			"--output", out, "--engine", "stdlib", src,
+		})
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "invalid route pattern")
+		raw, err := os.ReadFile(out)
+		require.NoError(t, err)
+		require.Equal(t, "sentinel\n", string(raw))
+	})
+}
+
 func TestUpdate_MissingEngine(t *testing.T) {
 	isolateLicenseSources(t)
 	err := newApp().Run([]string{"endpointelf", "update", "--engine", "echo", "."})

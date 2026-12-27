@@ -68,6 +68,8 @@ func Run(sourceDirs []string, options Options) error {
 			IncludePaths: options.Config.IncludePaths,
 		},
 		MaxOperations: options.Config.License.MaxOperations(),
+		IncludeRoutes: options.Config.IncludeRoutes,
+		ExcludeRoutes: options.Config.ExcludeRoutes,
 	}
 
 	if format != endpointelf.FormatTypeSpec {

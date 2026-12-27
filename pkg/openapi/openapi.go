@@ -10,12 +10,14 @@ import (
 	"github.com/getkin/kin-openapi/openapi3"
 )
 
-// GenerateOptions controls extraction, merge, and the operation cap.
-// MaxOperations 0 means unlimited (backwards compatible with Generate).
+// GenerateOptions controls extraction, merge, route include/exclude
+// filtering, and the operation cap. MaxOperations 0 means unlimited
+// (backwards compatible with Generate).
 //
-// The operation cap limits operations generated from source in this run.
-// Operations preserved from a base document by MergePreserving are retained
-// as-is and are not refreshed; they do not count against the cap.
+// The operation cap limits operations generated from source in this run
+// after IncludeRoutes / ExcludeRoutes filtering. Operations preserved from
+// a base document by MergePreserving are retained as-is and are not
+// refreshed; they do not count against the cap.
 type GenerateOptions struct {
 	Extract       extract.Options
 	BaseFilename  string
@@ -25,15 +27,23 @@ type GenerateOptions struct {
 	// 3.1.x base document (emitting 3.1.1) so re-running update does not
 	// silently downgrade it.
 	OpenAPIVersion string
+	// IncludeRoutes keeps only operations matching at least one pattern.
+	// Each pattern is PATH (any method) or "METHOD PATH". Empty means no
+	// include filter. Applied before MaxOperations.
+	IncludeRoutes []string
+	// ExcludeRoutes drops operations matching any pattern. Exclude wins
+	// over IncludeRoutes. Empty means no exclude filter. Applied before
+	// MaxOperations.
+	ExcludeRoutes []string
 }
 
 // GenerateResult is the document produced by GenerateWithOptions plus cap and
 // merge metadata.
 //
 // TotalOperations is the number of unique valid operations detected from
-// source. EmittedOperations is the number generated from source this run
-// (after the cap). Truncated is true when some detected source operations
-// were not regenerated because of the cap.
+// source after include/exclude filtering. EmittedOperations is the number
+// generated from source this run (after the cap). Truncated is true when
+// some remaining source operations were not regenerated because of the cap.
 //
 // After a merge, DocumentOperations is the number of operations in the final
 // document, which can exceed EmittedOperations when base-only operations are
@@ -67,10 +77,20 @@ func Generate(sourceDirs []string, opts extract.Options, baseFilename string) (*
 
 // GenerateWithOptions extracts routes and optionally caps the number of
 // operations generated from source this run. Cap application happens after
-// route sorting and canonical path deduplication. Operations preserved from
-// a base document by the merge are retained and not refreshed.
+// route include/exclude filtering, route sorting, and canonical path
+// deduplication. IncludeRoutes and ExcludeRoutes are validated before
+// extraction so invalid patterns fail without writing output. Operations
+// preserved from a base document by the merge are retained and not refreshed.
 func GenerateWithOptions(sourceDirs []string, opts GenerateOptions) (GenerateResult, error) {
 	target, specified, err := ParseOpenAPIVersion(opts.OpenAPIVersion)
+	if err != nil {
+		return GenerateResult{}, err
+	}
+	include, err := compileRoutePatterns(opts.IncludeRoutes)
+	if err != nil {
+		return GenerateResult{}, err
+	}
+	exclude, err := compileRoutePatterns(opts.ExcludeRoutes)
 	if err != nil {
 		return GenerateResult{}, err
 	}
@@ -78,7 +98,7 @@ func GenerateWithOptions(sourceDirs []string, opts GenerateOptions) (GenerateRes
 	if err != nil {
 		return GenerateResult{}, err
 	}
-	res := FromSpecWithOptions(spec, opts.MaxOperations)
+	res := fromSpec(spec, opts.MaxOperations, include, exclude)
 	var base *openapi3.T
 	if opts.BaseFilename != "" {
 		base, err = OpenDocument(opts.BaseFilename)
