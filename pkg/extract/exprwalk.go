@@ -44,6 +44,12 @@ func (in *inspector) walkCallArgs(call *ast.CallExpr) {
 		return
 	}
 	for _, a := range call.Args {
+		if lit, ok := unparen(a).(*ast.FuncLit); ok {
+			// Passed to a callee that typically invokes it (HandlerFunc,
+			// middleware, gin handlers). Merge auth from the literal.
+			in.mergeNestedFuncLit(lit, true)
+			continue
+		}
 		in.walkExpr(a)
 	}
 }

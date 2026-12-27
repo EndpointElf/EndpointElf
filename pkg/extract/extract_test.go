@@ -1757,6 +1757,9 @@ func TestExtract_GinMethodState(t *testing.T) {
 	// Finding 3: method state carries through middleware in execution order.
 	require.True(t, hasStatus(got["GET /global-rewrite"], http.StatusTeapot), "global MW rewrite GET->POST then POST 418")
 	require.True(t, hasStatus(got["GET /inline-rewrite"], http.StatusTeapot), "inline MW rewrite then handler branch")
+	require.Contains(t, got, "GET /after-next")
+	require.False(t, hasStatus(got["GET /after-next"], http.StatusTeapot), "method rewrite after c.Next() must not reach later handler")
+	require.True(t, hasStatus(got["GET /after-next"], http.StatusOK))
 	require.True(t, hasStatus(got["GET /unknown-rewrite"], http.StatusTeapot), "unknown method rewrite must not prune later 418")
 
 	public := got["GET /public/{filepath}"]

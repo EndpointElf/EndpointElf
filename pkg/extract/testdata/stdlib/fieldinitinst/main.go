@@ -26,6 +26,12 @@ func NewAssigned() *API {
 	return a
 }
 
+func NewPublicAssigned() *API {
+	a := &API{}
+	a.mw = passThrough
+	return a
+}
+
 func main() {
 	public := &API{mw: passThrough}
 	private := &API{mw: requireBearer}
@@ -48,6 +54,12 @@ func main() {
 			w.WriteHeader(http.StatusOK)
 		})
 		NewAssigned().mw(inner).ServeHTTP(w, r)
+	})
+	mux.HandleFunc("GET /public-assigned", func(w http.ResponseWriter, r *http.Request) {
+		inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		})
+		NewPublicAssigned().mw(inner).ServeHTTP(w, r)
 	})
 	http.ListenAndServe(":8080", mux)
 }

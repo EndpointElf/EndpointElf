@@ -5,13 +5,40 @@ import (
 	"strings"
 )
 
+func HasPrefix(s, prefix string) bool {
+	return strings.HasPrefix(s, prefix)
+}
+
 func main() {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /decoy-with-authz", decoyWithAuthz)
 	mux.HandleFunc("GET /alias-bearer", aliasBearer)
 	mux.HandleFunc("GET /header-index", headerIndex)
 	mux.HandleFunc("GET /case", caseHeader)
+	mux.HandleFunc("GET /local-hasprefix", localHasPrefix)
+	mux.HandleFunc("GET /local-alias", localAliasHasPrefix)
 	http.ListenAndServe(":8080", mux)
+}
+
+func localHasPrefix(w http.ResponseWriter, r *http.Request) {
+	auth := r.Header.Get("Authorization")
+	_ = HasPrefix(auth, "Bearer ")
+	if _, _, ok := r.BasicAuth(); !ok {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
+func localAliasHasPrefix(w http.ResponseWriter, r *http.Request) {
+	HasPrefix := strings.HasPrefix
+	auth := r.Header.Get("Authorization")
+	_ = HasPrefix(auth, "Bearer ")
+	if _, _, ok := r.BasicAuth(); !ok {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
 }
 
 func decoyWithAuthz(w http.ResponseWriter, r *http.Request) {

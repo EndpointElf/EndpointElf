@@ -210,6 +210,15 @@ func TestExtract_AuthPrefixRequiresAuthorizationHeader(t *testing.T) {
 		require.True(t, hasStatus(got[key], http.StatusUnauthorized), key)
 		require.True(t, hasStatus(got[key], http.StatusOK), key)
 	}
+
+	for _, key := range []string{"GET /local-hasprefix", "GET /local-alias"} {
+		require.Contains(t, got, key)
+		r := got[key]
+		require.True(t, hasSecurityScheme(r, "basicAuth"), key)
+		require.False(t, hasBearerAuth(r), "%s local HasPrefix must not set bearerPrefix", key)
+		require.True(t, hasStatus(r, http.StatusUnauthorized), key)
+		require.True(t, hasStatus(r, http.StatusOK), key)
+	}
 }
 
 func TestExtract_GinAuthPrefixAliases(t *testing.T) {
@@ -247,6 +256,16 @@ func TestExtract_GorillaMethodRewriteMiddleware(t *testing.T) {
 	control := got["GET /b/x"]
 	require.True(t, hasStatus(control, http.StatusOK))
 	require.False(t, hasStatus(control, http.StatusPaymentRequired), "POST-only 402 must stay filtered out on GET without rewrite")
+
+	require.Contains(t, got, "GET /c/x")
+	after := got["GET /c/x"]
+	require.True(t, hasStatus(after, http.StatusOK))
+	require.False(t, hasStatus(after, http.StatusPaymentRequired), "method rewrite after next.ServeHTTP must not reach later middleware")
+
+	require.Contains(t, got, "GET /d/x")
+	afterIdent := got["GET /d/x"]
+	require.True(t, hasStatus(afterIdent, http.StatusOK))
+	require.False(t, hasStatus(afterIdent, http.StatusPaymentRequired), "method rewrite after next(w, r) must not reach later middleware")
 }
 
 func TestExtract_InstanceFieldInitDoesNotMixNeighbors(t *testing.T) {
@@ -272,6 +291,45 @@ func TestExtract_InstanceFieldInitDoesNotMixNeighbors(t *testing.T) {
 	requireBearerAuth(t, assigned)
 	require.True(t, hasStatus(assigned, http.StatusUnauthorized), "constructor field assign after composite must still resolve")
 	require.True(t, hasStatus(assigned, http.StatusOK))
+
+	require.Contains(t, got, "GET /public-assigned")
+	pubAssigned := got["GET /public-assigned"]
+	require.True(t, hasStatus(pubAssigned, http.StatusOK))
+	require.False(t, hasStatus(pubAssigned, http.StatusUnauthorized), "constructor-assigned passThrough must not mix private bearer")
+	require.Empty(t, pubAssigned.Security)
+	requireNoBearerAuth(t, pubAssigned)
+}
+
+func TestExtract_UnusedCallbackAuthNotMerged(t *testing.T) {
+	spec := mustExtract(t, "stdlib/unusedcallback", extract.Options{Engine: "stdlib"})
+	got := indexRoutes(spec)
+	require.Contains(t, got, "GET /public")
+	pub := got["GET /public"]
+	require.True(t, hasStatus(pub, http.StatusOK))
+	require.False(t, hasSecurityScheme(pub, "basicAuth"), "uncalled nested BasicAuth closure must not set basicAuth")
+	require.Empty(t, pub.Security)
+}
+
+func TestExtract_DiscardedRewriteClosureDoesNotChangeCallerMethod(t *testing.T) {
+	spec := mustExtract(t, "stdlib/discardedrewrite", extract.Options{Engine: "stdlib"})
+	got := indexRoutes(spec)
+	require.Contains(t, got, "POST /created")
+	created := got["POST /created"]
+	require.True(t, hasStatus(created, http.StatusCreated), "discarded GET rewrite closure must not prune POST branch")
+}
+
+func TestExtract_GorillaMatcherOrHandlerSchemes(t *testing.T) {
+	spec := mustExtract(t, "gorilla/matcheror", extract.Options{Engine: "gorilla"})
+	got := indexRoutes(spec)
+	require.Contains(t, got, "GET /items/{id}")
+	item := got["GET /items/{id}"]
+	requireAPIKeyAuth(t, item)
+	require.True(t, hasSecurityScheme(item, "basicAuth"))
+	requireBearerAuth(t, item)
+	require.Equal(t, []extract.SecurityRequirement{
+		{"apiKeyAuth": {}, "basicAuth": {}},
+		{"apiKeyAuth": {}, "bearerAuth": {}},
+	}, item.Security)
 }
 
 func TestExtract_MergePublicAndProtected(t *testing.T) {

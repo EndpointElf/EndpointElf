@@ -113,29 +113,44 @@ func applyAuthSecurity(r *Route, obs authObs) {
 			matcherScheme[schemeBasicAuth] = true
 		}
 	}
-	matcherCount := 0
-	otherCount := 0
+	var matcher, others []SecurityScheme
 	for _, s := range schemes {
 		if matcherScheme[s.Name] {
-			matcherCount++
+			matcher = append(matcher, s)
 		} else {
-			otherCount++
+			others = append(others, s)
 		}
 	}
-	andAll := matcherCount > 0 && (otherCount > 0 || matcherCount > 1)
-	if andAll {
+	andMatcher := func(extra SecurityScheme) SecurityRequirement {
 		req := SecurityRequirement{}
-		for _, s := range schemes {
+		for _, s := range matcher {
 			req[s.Name] = []string{}
 		}
-		r.Security = []SecurityRequirement{req}
-		return
+		if extra.Name != "" {
+			req[extra.Name] = []string{}
+		}
+		return req
 	}
-	reqs := make([]SecurityRequirement, 0, len(schemes))
-	for _, s := range schemes {
-		reqs = append(reqs, SecurityRequirement{s.Name: {}})
+	switch {
+	case len(matcher) == 0:
+		reqs := make([]SecurityRequirement, 0, len(others))
+		for _, s := range others {
+			reqs = append(reqs, SecurityRequirement{s.Name: {}})
+		}
+		r.Security = reqs
+	case len(others) == 0:
+		if len(matcher) == 1 {
+			r.Security = []SecurityRequirement{{matcher[0].Name: {}}}
+			return
+		}
+		r.Security = []SecurityRequirement{andMatcher(SecurityScheme{})}
+	default:
+		reqs := make([]SecurityRequirement, 0, len(others))
+		for _, s := range others {
+			reqs = append(reqs, andMatcher(s))
+		}
+		r.Security = reqs
 	}
-	r.Security = reqs
 }
 
 func headerParamNames(params []Param) []string {

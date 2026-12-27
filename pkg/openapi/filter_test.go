@@ -70,6 +70,52 @@ func TestFilterSecondaryPaths(t *testing.T) {
 	})
 }
 
+func TestSecuritySchemeDefsCompatible_IgnoresOrigin(t *testing.T) {
+	yaml := []byte(`
+openapi: 3.0.3
+info:
+  title: t
+  version: "1"
+paths: {}
+components:
+  securitySchemes:
+    apiKeyAuth:
+      type: apiKey
+      in: header
+      name: X-Api-Key
+    oauth:
+      type: oauth2
+      flows:
+        clientCredentials:
+          tokenUrl: https://example.com/token
+          scopes:
+            read: read
+`)
+	loader := openapi3.NewLoader()
+	loader.IncludeOrigin = true
+	a, err := loader.LoadFromData(yaml)
+	require.NoError(t, err)
+	b, err := loader.LoadFromData(yaml)
+	require.NoError(t, err)
+
+	sa := a.Components.SecuritySchemes["apiKeyAuth"]
+	sb := b.Components.SecuritySchemes["apiKeyAuth"]
+	require.NotNil(t, sa.Value.Origin)
+	require.NotNil(t, sb.Value.Origin)
+	require.NotSame(t, sa.Value.Origin, sb.Value.Origin)
+	require.True(t, securitySchemeDefsCompatible(sa, sb))
+
+	oa := a.Components.SecuritySchemes["oauth"]
+	ob := b.Components.SecuritySchemes["oauth"]
+	require.NotNil(t, oa.Value.Flows.Origin)
+	require.NotNil(t, ob.Value.Flows.Origin)
+	require.NotSame(t, oa.Value.Flows.Origin, ob.Value.Flows.Origin)
+	require.True(t, securitySchemeDefsCompatible(oa, ob))
+
+	conflict := newSchemeDoc("apiKeyAuth", "X-Other", "/items", true)
+	require.False(t, securitySchemeDefsCompatible(sa, conflict.Components.SecuritySchemes["apiKeyAuth"]))
+}
+
 func TestFilterSecondaryPaths_ConflictingSecurityScheme(t *testing.T) {
 	primary := newSchemeDoc("apiKeyAuth", "X-Primary", "/items", true)
 	secondary := newSchemeDoc("apiKeyAuth", "X-Secondary", "/items", true)

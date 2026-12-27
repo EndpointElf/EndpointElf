@@ -137,6 +137,20 @@ func isHTTPHandlerType(t types.Type) bool {
 	return isNamed(t, pkgNetHTTP, "Handler") || isNamed(t, pkgNetHTTP, "HandlerFunc")
 }
 
+func isHTTPHandlerFuncType(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	if isNamed(t, pkgNetHTTP, "HandlerFunc") {
+		return true
+	}
+	sig, ok := types.Unalias(t).Underlying().(*types.Signature)
+	if !ok || sig.Recv() != nil || sig.Params().Len() != 2 || sig.Results().Len() != 0 {
+		return false
+	}
+	return isHTTPResponseWriterType(sig.Params().At(0).Type()) && isHTTPRequestType(sig.Params().At(1).Type())
+}
+
 func isHTTPRequestType(t types.Type) bool {
 	return isNamed(t, pkgNetHTTP, "Request")
 }

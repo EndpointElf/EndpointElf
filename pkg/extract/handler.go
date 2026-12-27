@@ -39,10 +39,17 @@ type handlerInfo struct {
 	// wroteAll is true when every path that returns to the caller wrote a
 	// status. mergeChild uses it to decide whether the caller has written.
 	wroteAll bool
-	// methodOut is the live r.Method / c.Request.Method after walking this
-	// function. Middleware chains seed the next function with it.
+	// methodOut is the method seen by the next middleware. For a returned
+	// request-path closure that delegates (next.ServeHTTP / next(w, r) /
+	// c.Next()), this is the method at delegation; otherwise it is the
+	// method at completion of this function or of a returned closure.
 	methodOut methodKnow
-	auth      authObs
+	// methodLive is this function's own r.Method / c.Request.Method after
+	// walking its body, not including method rewrites that live only inside
+	// a constructed/returned closure. Helper-call analysis restores this
+	// into the caller.
+	methodLive methodKnow
+	auth       authObs
 }
 
 type resolvedHandler struct {
@@ -224,6 +231,7 @@ func (p *Program) inspectResolvedIn(h resolvedHandler, schemas map[string]*Schem
 func (p *Program) inspectResolvedBoundIn(h resolvedHandler, schemas map[string]*Schema, visited *visitSet, depth int, filterMethod string, bind *argBindings, incoming methodKnow) handlerInfo {
 	var info handlerInfo
 	info.methodOut = incoming
+	info.methodLive = incoming
 	if h.body == nil || depth > maxHandlerDepth {
 		return info
 	}
@@ -301,7 +309,13 @@ func (p *Program) inspectResolvedBoundIn(h resolvedHandler, schemas map[string]*
 	info.fallOpen = in.fallOpen
 	info.alwaysWrites = in.wroteDefinite && !in.fallOpen
 	info.wroteAll = in.mustWrite
-	info.methodOut = in.snapshotMethodKnow()
+	info.methodLive = in.snapshotMethodKnow()
+	info.methodOut = info.methodLive
+	if in.hadAdoptedMethod {
+		info.methodOut = in.adoptedMethod
+	} else if in.delegated {
+		info.methodOut = in.methodAtDelegation
+	}
 	info.auth = in.auth
 	visited.finish(key, info)
 	return info
@@ -530,6 +544,12 @@ type inspector struct {
 	methodKnown   bool
 	knownMethod   string
 	methodInvalid bool
+	// delegated is true when this function called next.ServeHTTP, next(w, r),
+	// or c.Next(). methodAtDelegation is the live method at those calls.
+	delegated          bool
+	methodAtDelegation methodKnow
+	hadAdoptedMethod   bool
+	adoptedMethod      methodKnow
 	// methodSnapshots stores the method value captured by each alias
 	// (method := r.Method) separately from the live r.Method field.
 	methodSnapshots map[types.Object]methodKnow
@@ -1999,8 +2019,10 @@ func (in *inspector) walkExpr(expr ast.Expr) {
 		// params, but do not treat the literal as an unconditional write:
 		// the callee may skip the callback. Method rewrites stay in the
 		// child unless this literal is the returned request-path handler
-		// (adoptReturnedHandlerMethod).
-		in.mergeChildKeep(in.inspectNestedFuncLit(e), false)
+		// (adoptReturnedHandlerMethod). Auth from an uncalled closure is
+		// not merged; walkCallArgs / adoptReturnedHandlerMethod / inspectCallee
+		// merge auth when the literal runs on the request path.
+		in.mergeNestedFuncLit(e, false)
 	case *ast.ParenExpr:
 		in.walkExpr(e.X)
 	case *ast.UnaryExpr:
@@ -2061,7 +2083,8 @@ func (in *inspector) walkLitValue(expr ast.Expr) {
 
 func (in *inspector) inspectNestedFuncLit(lit *ast.FuncLit) handlerInfo {
 	if lit == nil || lit.Body == nil {
-		return handlerInfo{methodOut: in.snapshotMethodKnow()}
+		k := in.snapshotMethodKnow()
+		return handlerInfo{methodOut: k, methodLive: k}
 	}
 	// Share the enclosing status-bind map so captured helper params
 	// invalidated inside the literal stay invalidated (PR #71).
@@ -2088,66 +2111,88 @@ func (in *inspector) inspectNestedFuncLit(lit *ast.FuncLit) handlerInfo {
 	}, in.schemas, in.visited, in.depth+1, in.filterMethod, litBind, in.snapshotMethodKnow())
 }
 
-// adoptReturnedHandlerMethod copies method state from a closure that the
-// current function returns as the request-path handler. Nested callbacks
-// that are only walked as expressions keep their methodOut isolated.
+// mergeNestedFuncLit inspects a nested function literal for responses and
+// params. Auth is merged only when mergeAuth is true: the literal is
+// executed on the request path (immediately invoked, passed to a callee,
+// or returned as a request-path handler via adoptReturnedHandlerMethod).
+func (in *inspector) mergeNestedFuncLit(lit *ast.FuncLit, mergeAuth bool) {
+	child := in.inspectNestedFuncLit(lit)
+	if !mergeAuth {
+		child.auth = authObs{}
+	}
+	in.mergeChildKeep(child, false)
+}
+
+// adoptReturnedHandlerMethod records downstream method state and auth from a
+// closure that the current function returns as the request-path handler.
+// Live method state of this function is left unchanged so callers that
+// merely construct the closure do not inherit its rewrites.
 func (in *inspector) adoptReturnedHandlerMethod(expr ast.Expr) {
+	info, ok := in.returnedHandlerInfo(expr, 0, nil)
+	if !ok {
+		return
+	}
+	in.auth.merge(info.auth)
 	if in.filterMethod == "" {
 		return
 	}
-	if k, ok := in.returnedHandlerMethod(expr, 0, nil); ok {
-		in.restoreMethodKnow(k)
+	if !in.hadAdoptedMethod {
+		in.adoptedMethod = info.methodOut
+		in.hadAdoptedMethod = true
+		return
 	}
+	in.adoptedMethod = joinMethodKnow(in.adoptedMethod, info.methodOut)
 }
 
-func (in *inspector) returnedHandlerMethod(expr ast.Expr, depth int, seen map[types.Object]bool) (methodKnow, bool) {
+func (in *inspector) returnedHandlerInfo(expr ast.Expr, depth int, seen map[types.Object]bool) (handlerInfo, bool) {
 	if expr == nil || depth > maxHandlerDepth {
-		return methodKnow{}, false
+		return handlerInfo{}, false
 	}
 	if seen == nil {
 		seen = map[types.Object]bool{}
 	}
 	expr = unparen(expr)
 	if lit, ok := expr.(*ast.FuncLit); ok {
-		return in.inspectNestedFuncLit(lit).methodOut, true
+		return in.inspectNestedFuncLit(lit), true
 	}
 	if call, ok := expr.(*ast.CallExpr); ok {
 		sc := in.p.resolveCall(in.pkg, call)
 		if sc.Name == "HandlerFunc" && (sc.PkgPath == pkgNetHTTP || sc.PkgPath == "") && len(sc.Args) >= 1 {
-			return in.returnedHandlerMethod(sc.Args[0], depth+1, seen)
+			return in.returnedHandlerInfo(sc.Args[0], depth+1, seen)
 		}
-		return methodKnow{}, false
+		return handlerInfo{}, false
 	}
 	id, ok := expr.(*ast.Ident)
 	if !ok || id.Name == "" || id.Name == "_" {
-		return methodKnow{}, false
+		return handlerInfo{}, false
 	}
 	if next, ok := in.valueVars[id.Name]; ok && next != nil && next != id {
-		return in.returnedHandlerMethod(next, depth+1, seen)
+		return in.returnedHandlerInfo(next, depth+1, seen)
 	}
 	if in.pkg == nil || in.pkg.TypesInfo == nil {
-		return methodKnow{}, false
+		return handlerInfo{}, false
 	}
 	obj := in.pkg.TypesInfo.ObjectOf(id)
 	if obj == nil || seen[obj] {
-		return methodKnow{}, false
+		return handlerInfo{}, false
 	}
 	seen[obj] = true
-	var k methodKnow
+	var info handlerInfo
 	had := false
 	for _, init := range in.p.varInits[obj] {
-		mk, ok := in.returnedHandlerMethod(init.expr, depth+1, seen)
+		got, ok := in.returnedHandlerInfo(init.expr, depth+1, seen)
 		if !ok {
 			continue
 		}
 		if !had {
-			k = mk
+			info = got
 			had = true
 			continue
 		}
-		k = joinMethodKnow(k, mk)
+		info.auth.merge(got.auth)
+		info.methodOut = joinMethodKnow(info.methodOut, got.methodOut)
 	}
-	return k, had
+	return info, had
 }
 
 func (in *inspector) mergeChild(child handlerInfo) {
@@ -2216,6 +2261,7 @@ func (in *inspector) handleCall(call *ast.CallExpr) {
 	}
 	sc := in.p.resolveCall(in.pkg, call)
 	in.walkCallArgs(call)
+	in.observeDelegation(call, sc)
 	in.observeAuthPrefixCall(sc)
 	if sc.Name == "BasicAuth" && in.isRequestIdent(sc.RecvExpr) {
 		in.auth.basicAuth = true
@@ -2532,10 +2578,10 @@ func (in *inspector) inspectCallee(call *ast.CallExpr, sc staticCall) {
 		in.mergeChild(child)
 		if in.filterMethod != "" {
 			if !hadMethod {
-				out = child.methodOut
+				out = child.methodLive
 				hadMethod = true
 			} else {
-				out = joinMethodKnow(out, child.methodOut)
+				out = joinMethodKnow(out, child.methodLive)
 			}
 		}
 	}
@@ -2563,10 +2609,10 @@ func (in *inspector) inspectCallee(call *ast.CallExpr, sc staticCall) {
 		in.mergeChild(child)
 		if in.filterMethod != "" {
 			if !hadMethod {
-				out = child.methodOut
+				out = child.methodLive
 				hadMethod = true
 			} else {
-				out = joinMethodKnow(out, child.methodOut)
+				out = joinMethodKnow(out, child.methodLive)
 			}
 		}
 	}
@@ -2826,13 +2872,60 @@ func (in *inspector) calleeTargets(call *ast.CallExpr, sc staticCall) []resolved
 	return nil
 }
 
+func (in *inspector) stringsPkgAuthPrefixFunc(sc staticCall) bool {
+	if in.pkg == nil || in.pkg.TypesInfo == nil || sc.Call == nil {
+		return false
+	}
+	fun := unwrapGenericInstantiation(in.pkg, sc.Call.Fun)
+	var obj types.Object
+	switch f := fun.(type) {
+	case *ast.SelectorExpr:
+		if f.Sel != nil {
+			obj = in.pkg.TypesInfo.ObjectOf(f.Sel)
+		}
+	case *ast.Ident:
+		obj = in.pkg.TypesInfo.ObjectOf(f)
+	}
+	fn, ok := obj.(*types.Func)
+	if !ok || fn == nil || fn.Pkg() == nil {
+		return false
+	}
+	return fn.Pkg().Path() == pkgStrings
+}
+
+func (in *inspector) observeDelegation(call *ast.CallExpr, sc staticCall) {
+	if !in.isDelegationCall(call, sc) {
+		return
+	}
+	snap := in.snapshotMethodKnow()
+	if !in.delegated {
+		in.methodAtDelegation = snap
+		in.delegated = true
+		return
+	}
+	in.methodAtDelegation = joinMethodKnow(in.methodAtDelegation, snap)
+}
+
+func (in *inspector) isDelegationCall(call *ast.CallExpr, sc staticCall) bool {
+	if sc.Name == "Next" && in.isGinContext(sc.RecvExpr) {
+		return true
+	}
+	if sc.Name == "ServeHTTP" {
+		return true
+	}
+	if call == nil {
+		return false
+	}
+	return isHTTPHandlerFuncType(in.p.typeOf(in.pkg, call.Fun))
+}
+
 func (in *inspector) observeAuthPrefixCall(sc staticCall) {
 	switch sc.Name {
 	case "HasPrefix", "TrimPrefix", "Cut", "CutPrefix":
 	default:
 		return
 	}
-	if sc.PkgPath != pkgStrings && sc.PkgPath != "" {
+	if !in.stringsPkgAuthPrefixFunc(sc) {
 		return
 	}
 	if len(sc.Args) < 2 {

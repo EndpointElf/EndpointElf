@@ -99,9 +99,10 @@ func MergePreserving(base, generated *openapi3.T) *openapi3.T {
 			if baseItem != nil && basePath != canonical {
 				baseItem = rewritePathItemTemplateNames(baseItem, basePath, canonical)
 			}
-			merged := mergePathItem(baseItem, genItem, ctx, len(base.Security) > 0)
+			inheritDoc := len(base.Security) > 0
+			merged := mergePathItem(baseItem, genItem, ctx, inheritDoc)
 			if existing := out.Paths.Value(canonical); existing != nil {
-				merged = mergePathItem(existing, merged, ctx, len(base.Security) > 0)
+				merged = mergePathItem(existing, merged, ctx, inheritDoc)
 			}
 			out.Paths.Set(canonical, merged)
 			seenShape[templatedPathShape(canonical)] = true
@@ -1149,6 +1150,9 @@ func mergePathItem(base, gen *openapi3.PathItem, ctx *schemaMergeCtx, inheritDoc
 		return base
 	}
 	if base == nil {
+		if inheritDocSecurity {
+			clearGeneratedOperationSecurity(gen)
+		}
 		return gen
 	}
 	out := *gen
@@ -1183,6 +1187,11 @@ func mergeOperation(base, gen *openapi3.Operation, pathParams openapi3.Parameter
 		return base
 	}
 	if base == nil {
+		if inheritDocSecurity {
+			out := *gen
+			out.Security = nil
+			return &out
+		}
 		return gen
 	}
 	out := *gen
@@ -1215,6 +1224,20 @@ func mergeOperation(base, gen *openapi3.Operation, pathParams openapi3.Parameter
 	out.Responses = mergeResponsesPreserve(base.Responses, gen.Responses, ctx)
 	out.Callbacks = mergeOperationCallbacks(base.Callbacks, gen.Callbacks)
 	return &out
+}
+
+func clearGeneratedOperationSecurity(item *openapi3.PathItem) {
+	if item == nil {
+		return
+	}
+	for method, op := range item.Operations() {
+		if op == nil || op.Security == nil {
+			continue
+		}
+		cp := *op
+		cp.Security = nil
+		item.SetOperation(method, &cp)
+	}
 }
 
 // mergeOperationCallbacks keeps generated callback entries and fills in base
@@ -1852,6 +1875,10 @@ func isolateGeneratedSecuritySchemeCollisions(base, generated *openapi3.T) *open
 		if securitySchemeDefsCompatible(bs, gs) {
 			continue
 		}
+		if reused := compatibleSuffixedSchemeName(name, gs, baseSchemes, genSchemes); reused != "" {
+			mapping[name] = reused
+			continue
+		}
 		fresh := nextSchemaName(name, taken)
 		taken[fresh] = struct{}{}
 		mapping[name] = fresh
@@ -1862,12 +1889,21 @@ func isolateGeneratedSecuritySchemeCollisions(base, generated *openapi3.T) *open
 
 	newSchemes := make(openapi3.SecuritySchemes, len(genSchemes))
 	for k, v := range genSchemes {
-		if fresh, ok := mapping[k]; ok {
-			newSchemes[fresh] = v
+		if _, renamed := mapping[k]; renamed {
 			continue
 		}
 		newSchemes[k] = v
 	}
+	for old, fresh := range mapping {
+		if _, exists := newSchemes[fresh]; exists {
+			continue
+		}
+		if _, exists := baseSchemes[fresh]; exists {
+			continue
+		}
+		newSchemes[fresh] = genSchemes[old]
+	}
+	newSchemes = rewriteSecuritySchemeLocalRefs(newSchemes, mapping)
 	if generated.Components == nil {
 		generated.Components = &openapi3.Components{}
 	}
@@ -1877,21 +1913,140 @@ func isolateGeneratedSecuritySchemeCollisions(base, generated *openapi3.T) *open
 	return generated
 }
 
-func rewriteDocOperationSecurityNames(doc *openapi3.T, mapping map[string]string) {
-	if doc == nil || doc.Paths == nil || len(mapping) == 0 {
-		return
+const componentsSecuritySchemesPrefix = "#/components/securitySchemes/"
+
+func compatibleSuffixedSchemeName(name string, gs *openapi3.SecuritySchemeRef, base, gen openapi3.SecuritySchemes) string {
+	for i := 2; ; i++ {
+		cand := name + strconv.Itoa(i)
+		br, bok := base[cand]
+		gr, gok := gen[cand]
+		if !bok && !gok {
+			return ""
+		}
+		if bok && securitySchemeDefsCompatible(br, gs) {
+			return cand
+		}
+		if gok && securitySchemeDefsCompatible(gr, gs) {
+			return cand
+		}
 	}
-	for _, item := range doc.Paths.Map() {
-		if item == nil {
+}
+
+func rewriteSecuritySchemeLocalRefs(schemes openapi3.SecuritySchemes, mapping map[string]string) openapi3.SecuritySchemes {
+	if len(schemes) == 0 || len(mapping) == 0 {
+		return schemes
+	}
+	out := make(openapi3.SecuritySchemes, len(schemes))
+	for k, ref := range schemes {
+		if ref == nil {
+			out[k] = nil
 			continue
 		}
-		for method, op := range item.Operations() {
-			if op == nil || op.Security == nil {
-				continue
-			}
-			op.Security = rewriteSecurityReqs(op.Security, mapping)
+		name := securitySchemeNameFromLocalRef(ref.Ref)
+		next, ok := mapping[name]
+		if !ok {
+			out[k] = ref
+			continue
+		}
+		cp := *ref
+		cp.Ref = componentsSecuritySchemesPrefix + next
+		out[k] = &cp
+	}
+	return out
+}
+
+func securitySchemeNameFromLocalRef(ref string) string {
+	if ref == "" || !strings.HasPrefix(ref, componentsSecuritySchemesPrefix) {
+		return ""
+	}
+	rest := ref[len(componentsSecuritySchemesPrefix):]
+	if rest == "" || strings.Contains(rest, "/") {
+		return ""
+	}
+	return unescapeJSONPointerToken(rest)
+}
+
+func rewriteDocOperationSecurityNames(doc *openapi3.T, mapping map[string]string) {
+	if doc == nil || len(mapping) == 0 {
+		return
+	}
+	w := securityNameRewriter{
+		mapping:   mapping,
+		seenOps:   map[*openapi3.Operation]struct{}{},
+		seenCBs:   map[*openapi3.Callback]struct{}{},
+		seenItems: map[*openapi3.PathItem]struct{}{},
+	}
+	if doc.Paths != nil {
+		for _, item := range doc.Paths.Map() {
+			w.walkPathItem(item)
+		}
+	}
+	if doc.Components != nil {
+		for _, ref := range doc.Components.Callbacks {
+			w.walkCallbackRef(ref)
+		}
+	}
+	for _, item := range doc.Webhooks {
+		w.walkPathItem(item)
+	}
+}
+
+type securityNameRewriter struct {
+	mapping   map[string]string
+	seenOps   map[*openapi3.Operation]struct{}
+	seenCBs   map[*openapi3.Callback]struct{}
+	seenItems map[*openapi3.PathItem]struct{}
+}
+
+func (w *securityNameRewriter) walkPathItem(item *openapi3.PathItem) {
+	if item == nil {
+		return
+	}
+	if _, ok := w.seenItems[item]; ok {
+		return
+	}
+	w.seenItems[item] = struct{}{}
+	for method, op := range item.Operations() {
+		w.walkOperation(op)
+		if op != nil {
 			item.SetOperation(method, op)
 		}
+	}
+}
+
+func (w *securityNameRewriter) walkOperation(op *openapi3.Operation) {
+	if op == nil {
+		return
+	}
+	if _, ok := w.seenOps[op]; ok {
+		return
+	}
+	w.seenOps[op] = struct{}{}
+	if op.Security != nil {
+		op.Security = rewriteSecurityReqs(op.Security, w.mapping)
+	}
+	for _, ref := range op.Callbacks {
+		w.walkCallbackRef(ref)
+	}
+}
+
+func (w *securityNameRewriter) walkCallbackRef(ref *openapi3.CallbackRef) {
+	if ref == nil || ref.Value == nil {
+		return
+	}
+	w.walkCallback(ref.Value)
+}
+
+func (w *securityNameRewriter) walkCallback(cb *openapi3.Callback) {
+	if cb == nil {
+		return
+	}
+	if _, ok := w.seenCBs[cb]; ok {
+		return
+	}
+	w.seenCBs[cb] = struct{}{}
+	for _, item := range cb.Map() {
+		w.walkPathItem(item)
 	}
 }
 

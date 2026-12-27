@@ -412,6 +412,17 @@ func (p *Program) fieldInitsFromReturnExpr(pkg *packages.Package, expr ast.Expr,
 	seen[obj] = true
 	var out []fieldInit
 	determined := false
+	if t := obj.Type(); t != nil {
+		for _, init := range p.fieldInitsOf(t, field) {
+			if init.inst == obj {
+				out = append(out, init)
+				determined = true
+			}
+		}
+	}
+	if determined {
+		return out, true
+	}
 	for _, init := range p.varInits[obj] {
 		if v := fieldValueInExpr(init.expr, field); v != nil {
 			out = append(out, fieldInit{pkg: pkg, expr: v})

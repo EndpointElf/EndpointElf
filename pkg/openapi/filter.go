@@ -109,9 +109,50 @@ func securitySchemeDefsCompatible(a, b *openapi3.SecuritySchemeRef) bool {
 		return a == b
 	}
 	if a.Value != nil && b.Value != nil {
-		return reflect.DeepEqual(a.Value, b.Value)
+		return securitySchemeValuesCompatible(a.Value, b.Value)
 	}
-	return a.Ref == b.Ref && reflect.DeepEqual(a.Value, b.Value)
+	return a.Ref == b.Ref && securitySchemeValuesCompatible(a.Value, b.Value)
+}
+
+func securitySchemeValuesCompatible(a, b *openapi3.SecurityScheme) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	ac, bc := *a, *b
+	ac.Origin, bc.Origin = nil, nil
+	ac.Flows, bc.Flows = nil, nil
+	if !reflect.DeepEqual(&ac, &bc) {
+		return false
+	}
+	return oauthFlowsCompatible(a.Flows, b.Flows)
+}
+
+func oauthFlowsCompatible(a, b *openapi3.OAuthFlows) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	ac, bc := *a, *b
+	ac.Origin, bc.Origin = nil, nil
+	ac.Implicit, bc.Implicit = nil, nil
+	ac.Password, bc.Password = nil, nil
+	ac.ClientCredentials, bc.ClientCredentials = nil, nil
+	ac.AuthorizationCode, bc.AuthorizationCode = nil, nil
+	if !reflect.DeepEqual(&ac, &bc) {
+		return false
+	}
+	return oauthFlowCompatible(a.Implicit, b.Implicit) &&
+		oauthFlowCompatible(a.Password, b.Password) &&
+		oauthFlowCompatible(a.ClientCredentials, b.ClientCredentials) &&
+		oauthFlowCompatible(a.AuthorizationCode, b.AuthorizationCode)
+}
+
+func oauthFlowCompatible(a, b *openapi3.OAuthFlow) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	ac, bc := *a, *b
+	ac.Origin, bc.Origin = nil, nil
+	return reflect.DeepEqual(&ac, &bc)
 }
 
 func retainedOperationReferencesScheme(doc *openapi3.T, name string) bool {

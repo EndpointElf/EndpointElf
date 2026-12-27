@@ -13,6 +13,21 @@ func rewrite(next http.Handler) http.Handler {
 	})
 }
 
+func rewriteAfter(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		next.ServeHTTP(w, r)
+		r.Method = http.MethodPost
+	})
+}
+
+func rewriteAfterIdent(next http.Handler) http.Handler {
+	n := next.ServeHTTP
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n(w, r)
+		r.Method = http.MethodPost
+	})
+}
+
 func passthrough(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		next.ServeHTTP(w, r)
@@ -42,6 +57,14 @@ func main() {
 	b := r.PathPrefix("/b").Subrouter()
 	b.Use(passthrough, gate)
 	b.HandleFunc("/x", ok).Methods("GET")
+
+	c := r.PathPrefix("/c").Subrouter()
+	c.Use(rewriteAfter, gate)
+	c.HandleFunc("/x", ok).Methods("GET")
+
+	d := r.PathPrefix("/d").Subrouter()
+	d.Use(rewriteAfterIdent, gate)
+	d.HandleFunc("/x", ok).Methods("GET")
 
 	http.ListenAndServe(":8080", r)
 }
