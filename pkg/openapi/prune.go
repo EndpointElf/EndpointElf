@@ -10,22 +10,28 @@ import (
 const componentsSchemasPrefix = "#/components/schemas/"
 
 // pruneUnusedSchemas drops component schemas that are not transitively
-// referenced by the document's emitted operations. Nested $ref values inside
-// remaining component schemas (properties, items, additionalProperties,
-// allOf/oneOf/anyOf, not) are followed so the result stays valid.
+// referenced by the document's emitted operations, webhooks, or retained
+// reusable components. Nested $ref values inside remaining component
+// schemas (properties, items, additionalProperties, allOf/oneOf/anyOf, not)
+// are followed so the result stays valid.
 //
 // Reachable #/components/schemas/... refs also get their Value bound so
-// doc.Validate can resolve them.
+// doc.Validate can resolve them. Non-schema component maps are not pruned;
+// schemas they reference stay so leftover $refs remain resolvable.
 func pruneUnusedSchemas(doc *openapi3.T) {
 	if doc == nil || doc.Components == nil || len(doc.Components.Schemas) == 0 {
 		return
 	}
 	p := schemaPruner{
-		schemas: doc.Components.Schemas,
-		used:    make(map[string]struct{}),
-		seen:    make(map[*openapi3.Schema]struct{}),
+		schemas:       doc.Components.Schemas,
+		used:          make(map[string]struct{}),
+		seen:          make(map[*openapi3.Schema]struct{}),
+		seenPathItems: make(map[*openapi3.PathItem]struct{}),
+		seenCallbacks: make(map[*openapi3.Callback]struct{}),
 	}
 	p.walkPaths(doc.Paths)
+	p.walkWebhooks(doc.Webhooks)
+	p.walkComponents(doc.Components)
 	keep := make(openapi3.Schemas, len(p.used))
 	for name := range p.used {
 		if sr, ok := p.schemas[name]; ok {
@@ -36,9 +42,11 @@ func pruneUnusedSchemas(doc *openapi3.T) {
 }
 
 type schemaPruner struct {
-	schemas openapi3.Schemas
-	used    map[string]struct{}
-	seen    map[*openapi3.Schema]struct{}
+	schemas       openapi3.Schemas
+	used          map[string]struct{}
+	seen          map[*openapi3.Schema]struct{}
+	seenPathItems map[*openapi3.PathItem]struct{}
+	seenCallbacks map[*openapi3.Callback]struct{}
 }
 
 func (p *schemaPruner) walkPaths(paths *openapi3.Paths) {
@@ -50,10 +58,41 @@ func (p *schemaPruner) walkPaths(paths *openapi3.Paths) {
 	}
 }
 
+func (p *schemaPruner) walkWebhooks(webhooks map[string]*openapi3.PathItem) {
+	for _, item := range webhooks {
+		p.walkPathItem(item)
+	}
+}
+
+func (p *schemaPruner) walkComponents(c *openapi3.Components) {
+	if c == nil {
+		return
+	}
+	for _, ref := range c.Parameters {
+		p.walkParameter(ref)
+	}
+	for _, ref := range c.RequestBodies {
+		p.walkRequestBody(ref)
+	}
+	for _, ref := range c.Responses {
+		p.walkResponse(ref)
+	}
+	for _, ref := range c.Headers {
+		p.walkHeader(ref)
+	}
+	for _, ref := range c.Callbacks {
+		p.walkCallbackRef(ref)
+	}
+}
+
 func (p *schemaPruner) walkPathItem(item *openapi3.PathItem) {
 	if item == nil {
 		return
 	}
+	if _, ok := p.seenPathItems[item]; ok {
+		return
+	}
+	p.seenPathItems[item] = struct{}{}
 	for _, param := range item.Parameters {
 		p.walkParameter(param)
 	}
@@ -74,6 +113,30 @@ func (p *schemaPruner) walkOperation(op *openapi3.Operation) {
 		for _, resp := range op.Responses.Map() {
 			p.walkResponse(resp)
 		}
+	}
+	for _, cb := range op.Callbacks {
+		p.walkCallbackRef(cb)
+	}
+}
+
+func (p *schemaPruner) walkCallbackRef(ref *openapi3.CallbackRef) {
+	if ref == nil {
+		return
+	}
+	p.markRef(ref.Ref)
+	p.walkCallback(ref.Value)
+}
+
+func (p *schemaPruner) walkCallback(cb *openapi3.Callback) {
+	if cb == nil {
+		return
+	}
+	if _, ok := p.seenCallbacks[cb]; ok {
+		return
+	}
+	p.seenCallbacks[cb] = struct{}{}
+	for _, item := range cb.Map() {
+		p.walkPathItem(item)
 	}
 }
 
@@ -132,6 +195,15 @@ func (p *schemaPruner) walkContent(content openapi3.Content) {
 			continue
 		}
 		p.walkSchemaRef(mt.Schema)
+		p.walkSchemaRef(mt.ItemSchema)
+		for _, enc := range mt.Encoding {
+			if enc == nil {
+				continue
+			}
+			for _, h := range enc.Headers {
+				p.walkHeader(h)
+			}
+		}
 	}
 }
 

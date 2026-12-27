@@ -70,13 +70,28 @@ func fromSpec(spec *extract.Spec, maxOperations int, include, exclude []routePat
 
 	sorted := sortRoutes(routes)
 	unique := uniqueValidOperations(sorted)
+	filtering := len(include) > 0 || len(exclude) > 0
+	if filtering {
+		kept := make([]uniqueOperation, 0, len(unique))
+		for _, op := range unique {
+			if routeAllowed(op.route.Method, op.canonical, include, exclude) {
+				kept = append(kept, op)
+				continue
+			}
+			filteredOut = true
+		}
+		unique = kept
+	}
+
 	total := len(unique)
 
 	truncated := maxOperations > 0 && total > maxOperations
 	emitted := total
 	if truncated {
 		emitted = maxOperations
-		for _, op := range unique[:maxOperations] {
+	}
+	if truncated || filtering {
+		for _, op := range unique[:emitted] {
 			if doc.Paths.Value(op.canonical) == nil {
 				doc.Paths.Set(op.canonical, &openapi3.PathItem{})
 			}

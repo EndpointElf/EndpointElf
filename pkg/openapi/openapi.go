@@ -29,13 +29,15 @@ type GenerateOptions struct {
 	OpenAPIVersion string
 	// IncludeRoutes keeps only operations matching at least one pattern.
 	// Each pattern is PATH (any method) or "METHOD PATH". Empty means no
-	// include filter. Applied to extracted routes before MaxOperations, and
-	// again to the merged document so base-only operations are filtered too.
+	// include filter. Applied to extracted routes before MaxOperations, to
+	// each operation's canonical path after deduplication, to original
+	// base paths for base-only operations, and to the merged document.
 	IncludeRoutes []string
 	// ExcludeRoutes drops operations matching any pattern. Exclude wins
 	// over IncludeRoutes. Empty means no exclude filter. Applied to
-	// extracted routes before MaxOperations, and again to the merged
-	// document so base-only operations are filtered too.
+	// extracted routes before MaxOperations, to each operation's canonical
+	// path after deduplication, to original base paths for base-only
+	// operations, and to the merged document.
 	ExcludeRoutes []string
 }
 
@@ -82,9 +84,11 @@ func Generate(sourceDirs []string, opts extract.Options, baseFilename string) (*
 // route include/exclude filtering, route sorting, and canonical path
 // deduplication. IncludeRoutes and ExcludeRoutes are validated before
 // extraction so invalid patterns fail without writing output. After a
-// merge, the same filters are applied to the merged document so base-only
-// operations cannot reappear. Operations preserved from a base document by
-// the merge are retained and not refreshed unless a filter drops them.
+// merge, filters are applied to original base paths for base-only
+// operations (before MergePreserving rekeys them) and again to the merged
+// document so disallowed operations cannot reappear under a canonical path.
+// Operations preserved from a base document by the merge are retained and
+// not refreshed unless a filter drops them.
 func GenerateWithOptions(sourceDirs []string, opts GenerateOptions) (GenerateResult, error) {
 	target, specified, err := ParseOpenAPIVersion(opts.OpenAPIVersion)
 	if err != nil {
@@ -110,8 +114,10 @@ func GenerateWithOptions(sourceDirs []string, opts GenerateOptions) (GenerateRes
 			return GenerateResult{}, fmt.Errorf("opening base document: %w", err)
 		}
 		generated := res.Document
-		res.Document = MergePreserving(base, generated)
-		if filterDocumentPaths(res.Document, include, exclude) {
+		mergeBase, droppedBase := filterBaseOnlyOperations(base, generated, include, exclude)
+		res.Document = MergePreserving(mergeBase, generated)
+		droppedMerged := filterDocumentPaths(res.Document, include, exclude)
+		if droppedBase || droppedMerged {
 			pruneUnusedSchemas(res.Document)
 		}
 		reconcileMergeMetadata(&res, base, generated)

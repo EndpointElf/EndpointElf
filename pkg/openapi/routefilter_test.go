@@ -3,6 +3,7 @@ package openapi
 import (
 	"context"
 	"net/http"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -468,6 +469,255 @@ func TestGenerateWithOptions_FilterMergedBaseOperations(t *testing.T) {
 		require.Equal(t, 0, res.RetainedOperations)
 		require.Equal(t, 5, res.RefreshedOperations)
 	})
+}
+
+func TestGenerateWithOptions_PreservesBaseComponentSchemasAfterExclude(t *testing.T) {
+	t.Parallel()
+	src := filepath.Join("..", "extract", "testdata", "stdlib", "basic")
+	unlimited, err := GenerateWithOptions([]string{src}, GenerateOptions{
+		Extract: extract.Options{Engine: "stdlib"},
+	})
+	require.NoError(t, err)
+	doc := unlimited.Document
+	desc := "OK"
+	doc.Paths.Set("/remove", &openapi3.PathItem{
+		Get: &openapi3.Operation{
+			OperationID: "getRemove",
+			Responses:   openapi3.NewResponses(),
+		},
+	})
+	doc.Paths.Value("/remove").Get.Responses.Set("200", &openapi3.ResponseRef{
+		Ref: "#/components/responses/SavedResponse",
+	})
+	if doc.Components.Responses == nil {
+		doc.Components.Responses = make(openapi3.ResponseBodies)
+	}
+	doc.Components.Responses["SavedResponse"] = &openapi3.ResponseRef{
+		Value: &openapi3.Response{
+			Description: &desc,
+			Content: openapi3.Content{
+				"application/json": &openapi3.MediaType{
+					Schema: &openapi3.SchemaRef{Ref: "#/components/schemas/SavedPayload"},
+				},
+			},
+		},
+	}
+	doc.Components.Schemas["SavedPayload"] = &openapi3.SchemaRef{Value: openapi3.NewObjectSchema()}
+
+	basePath := filepath.Join(t.TempDir(), "base.yaml")
+	require.NoError(t, WriteDocument(doc, basePath))
+
+	res, err := GenerateWithOptions([]string{src}, GenerateOptions{
+		Extract:       extract.Options{Engine: "stdlib"},
+		BaseFilename:  basePath,
+		ExcludeRoutes: []string{"GET /remove"},
+	})
+	require.NoError(t, err)
+	require.Nil(t, res.Document.Paths.Find("/remove"))
+	require.NotNil(t, res.Document.Components.Responses["SavedResponse"])
+	require.NotNil(t, res.Document.Components.Schemas["SavedPayload"])
+
+	outPath := filepath.Join(t.TempDir(), "out.yaml")
+	require.NoError(t, WriteDocument(res.Document, outPath))
+	reloaded, err := OpenDocument(outPath)
+	require.NoError(t, err)
+	require.NotNil(t, reloaded.Components.Responses["SavedResponse"])
+	require.NotNil(t, reloaded.Components.Schemas["SavedPayload"])
+
+	res2, err := GenerateWithOptions([]string{src}, GenerateOptions{
+		Extract:       extract.Options{Engine: "stdlib"},
+		BaseFilename:  outPath,
+		ExcludeRoutes: []string{"GET /remove"},
+	})
+	require.NoError(t, err)
+	require.Nil(t, res2.Document.Paths.Find("/remove"))
+	require.NotNil(t, res2.Document.Components.Responses["SavedResponse"])
+	require.NotNil(t, res2.Document.Components.Schemas["SavedPayload"])
+}
+
+func TestGenerateWithOptions_PreservesCallbackSchemaAfterExcludeUnrelated(t *testing.T) {
+	t.Parallel()
+	src := filepath.Join("..", "extract", "testdata", "stdlib", "basic")
+	unlimited, err := GenerateWithOptions([]string{src}, GenerateOptions{
+		Extract: extract.Options{Engine: "stdlib"},
+	})
+	require.NoError(t, err)
+	doc := unlimited.Document
+	home := doc.Paths.Find("/home")
+	require.NotNil(t, home)
+	require.NotNil(t, home.Get)
+	desc := "OK"
+	home.Get.Callbacks = openapi3.Callbacks{
+		"onEvent": {Value: openapi3.NewCallback(openapi3.WithCallback("{$url}", &openapi3.PathItem{
+			Post: &openapi3.Operation{
+				OperationID: "onHomeEvent",
+				Responses:   openapi3.NewResponses(),
+			},
+		}))},
+	}
+	home.Get.Callbacks["onEvent"].Value.Value("{$url}").Post.Responses.Set("200", &openapi3.ResponseRef{
+		Value: &openapi3.Response{
+			Description: &desc,
+			Content: openapi3.Content{
+				"application/json": &openapi3.MediaType{
+					Schema: &openapi3.SchemaRef{Ref: "#/components/schemas/CallbackPayload"},
+				},
+			},
+		},
+	})
+	doc.Components.Schemas["CallbackPayload"] = &openapi3.SchemaRef{Value: openapi3.NewObjectSchema()}
+
+	basePath := filepath.Join(t.TempDir(), "base.yaml")
+	require.NoError(t, WriteDocument(doc, basePath))
+
+	res, err := GenerateWithOptions([]string{src}, GenerateOptions{
+		Extract:       extract.Options{Engine: "stdlib"},
+		BaseFilename:  basePath,
+		ExcludeRoutes: []string{"POST /contact"},
+	})
+	require.NoError(t, err)
+	require.Nil(t, res.Document.Paths.Find("/contact"))
+	require.NotNil(t, res.Document.Paths.Find("/home"))
+	require.NotNil(t, res.Document.Components.Schemas["CallbackPayload"])
+
+	outPath := filepath.Join(t.TempDir(), "out.yaml")
+	require.NoError(t, WriteDocument(res.Document, outPath))
+	reloaded, err := OpenDocument(outPath)
+	require.NoError(t, err)
+	require.NotNil(t, reloaded.Components.Schemas["CallbackPayload"])
+	require.NotNil(t, reloaded.Paths.Find("/home").Get.Callbacks["onEvent"])
+}
+
+func TestGenerateWithOptions_BasePathRekeyExcludeDropsBaseOnly(t *testing.T) {
+	t.Parallel()
+	src := writeFilesIDSource(t)
+	basePath := writeFilesRekeyBase(t, src, "PATCH only")
+
+	res, err := GenerateWithOptions([]string{src}, GenerateOptions{
+		Extract:       extract.Options{Engine: "stdlib"},
+		BaseFilename:  basePath,
+		ExcludeRoutes: []string{"PATCH /files/{fileID}"},
+	})
+	require.NoError(t, err)
+	files := res.Document.Paths.Find("/files/{id}")
+	require.NotNil(t, files)
+	require.NotNil(t, files.Get)
+	require.Nil(t, files.Patch)
+	require.Nil(t, res.Document.Paths.Value("/files/{fileID}"))
+	require.Equal(t, 1, res.DocumentOperations)
+	require.Equal(t, 0, res.RetainedOperations)
+	require.Equal(t, 1, res.RefreshedOperations)
+}
+
+func TestGenerateWithOptions_BasePathRekeyIncludeKeepsHandEditedSummary(t *testing.T) {
+	t.Parallel()
+	src := writeFilesIDSource(t)
+	basePath := writeFilesRekeyBase(t, src, "Hand-edited summary")
+
+	res, err := GenerateWithOptions([]string{src}, GenerateOptions{
+		Extract:       extract.Options{Engine: "stdlib"},
+		BaseFilename:  basePath,
+		IncludeRoutes: []string{"GET /files/{id}"},
+	})
+	require.NoError(t, err)
+	files := res.Document.Paths.Find("/files/{id}")
+	require.NotNil(t, files)
+	require.NotNil(t, files.Get)
+	require.Nil(t, files.Patch)
+	require.Equal(t, "Hand-edited summary", files.Get.Summary)
+	require.Equal(t, 1, res.DocumentOperations)
+	require.Equal(t, 0, res.RetainedOperations)
+	require.Equal(t, 1, res.RefreshedOperations)
+}
+
+func TestFromSpec_CanonicalPathFilterBeforeCap(t *testing.T) {
+	t.Parallel()
+	spec := &extract.Spec{
+		Title: "canonical-filter",
+		Routes: []extract.Route{
+			{Method: http.MethodGet, Path: "/files/{id}", Responses: []extract.Response{{Status: http.StatusOK, Description: "OK"}}},
+			{Method: http.MethodPatch, Path: "/files/{key}", Responses: []extract.Response{{Status: http.StatusOK, Description: "OK"}}},
+		},
+	}
+	exclude, err := compileRoutePatterns([]string{"PATCH /files/{id}"})
+	require.NoError(t, err)
+
+	res := fromSpec(spec, 1, nil, exclude)
+	require.False(t, res.Truncated)
+	require.Equal(t, 1, res.TotalOperations)
+	require.Equal(t, 1, res.EmittedOperations)
+	files := res.Document.Paths.Find("/files/{id}")
+	require.NotNil(t, files)
+	require.NotNil(t, files.Get)
+	require.Nil(t, files.Patch)
+	require.Nil(t, res.Document.Paths.Value("/files/{key}"))
+
+	unfiltered := fromSpec(spec, 1, nil, nil)
+	require.True(t, unfiltered.Truncated)
+	require.Equal(t, 2, unfiltered.TotalOperations)
+	require.Equal(t, 1, unfiltered.EmittedOperations)
+}
+
+func writeFilesIDSource(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/filesid\n\ngo 1.22\n"), 0o644))
+	src := `package main
+
+import "net/http"
+
+func main() {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /files/{id}", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	http.ListenAndServe(":8080", mux)
+}
+`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "main.go"), []byte(src), 0o644))
+	return dir
+}
+
+func writeFilesRekeyBase(t *testing.T, src, getSummary string) string {
+	t.Helper()
+	unlimited, err := GenerateWithOptions([]string{src}, GenerateOptions{
+		Extract: extract.Options{Engine: "stdlib"},
+	})
+	require.NoError(t, err)
+	doc := unlimited.Document
+	item := doc.Paths.Find("/files/{id}")
+	require.NotNil(t, item)
+	require.NotNil(t, item.Get)
+	item.Get.Summary = getSummary
+	for _, p := range item.Get.Parameters {
+		if p != nil && p.Value != nil && p.Value.Name == "id" {
+			p.Value.Name = "fileID"
+		}
+	}
+	desc := "OK"
+	item.Patch = &openapi3.Operation{
+		OperationID: "patchFilesFileID",
+		Parameters: openapi3.Parameters{
+			{
+				Value: &openapi3.Parameter{
+					Name:     "fileID",
+					In:       openapi3.ParameterInPath,
+					Required: true,
+					Schema:   &openapi3.SchemaRef{Value: openapi3.NewStringSchema()},
+				},
+			},
+		},
+		Responses: openapi3.NewResponses(),
+	}
+	item.Patch.Responses.Set("200", &openapi3.ResponseRef{
+		Value: &openapi3.Response{Description: &desc},
+	})
+	doc.Paths.Delete("/files/{id}")
+	doc.Paths.Set("/files/{fileID}", item)
+
+	path := filepath.Join(t.TempDir(), "base.yaml")
+	require.NoError(t, WriteDocument(doc, path))
+	return path
 }
 
 func writeMergeFilterBase(t *testing.T) string {

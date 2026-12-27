@@ -41,3 +41,140 @@ func TestResolveNestedSchema(t *testing.T) {
 	require.Nil(t, resolveNestedSchema(envelope, "properties/missing"))
 	require.Equal(t, envelope, resolveNestedSchema(envelope, ""))
 }
+
+func TestPruneUnusedSchemas_PreservesSchemasReferencedByRetainedComponents(t *testing.T) {
+	desc := "OK"
+	doc := pruneTestDoc()
+	doc.Paths.Set("/keep", &openapi3.PathItem{
+		Get: pruneJSONOp("KeepPayload"),
+	})
+	doc.Components.Schemas["KeepPayload"] = &openapi3.SchemaRef{Value: openapi3.NewObjectSchema()}
+	doc.Components.Schemas["SavedPayload"] = &openapi3.SchemaRef{Value: openapi3.NewObjectSchema()}
+	doc.Components.Schemas["Unused"] = &openapi3.SchemaRef{Value: openapi3.NewObjectSchema()}
+	doc.Components.Responses = openapi3.ResponseBodies{
+		"SavedResponse": {
+			Value: &openapi3.Response{
+				Description: &desc,
+				Content: openapi3.Content{
+					"application/json": &openapi3.MediaType{
+						Schema: &openapi3.SchemaRef{Ref: "#/components/schemas/SavedPayload"},
+					},
+				},
+			},
+		},
+	}
+
+	pruneUnusedSchemas(doc)
+
+	require.NotNil(t, doc.Components.Schemas["KeepPayload"])
+	require.NotNil(t, doc.Components.Schemas["SavedPayload"])
+	require.Nil(t, doc.Components.Schemas["Unused"])
+	require.NotNil(t, doc.Components.Responses["SavedResponse"])
+}
+
+func TestPruneUnusedSchemas_PreservesCallbackWebhookAndEncodingSchemas(t *testing.T) {
+	doc := pruneTestDoc()
+	cbPayload := &openapi3.SchemaRef{Value: openapi3.NewObjectSchema()}
+	hookPayload := &openapi3.SchemaRef{Value: openapi3.NewObjectSchema()}
+	encPayload := &openapi3.SchemaRef{Value: openapi3.NewObjectSchema()}
+	doc.Components.Schemas["CallbackPayload"] = cbPayload
+	doc.Components.Schemas["WebhookPayload"] = hookPayload
+	doc.Components.Schemas["EncodingHeader"] = encPayload
+	doc.Components.Schemas["Unused"] = &openapi3.SchemaRef{Value: openapi3.NewObjectSchema()}
+
+	cb := openapi3.NewCallback(openapi3.WithCallback("{$url}", &openapi3.PathItem{
+		Post: pruneJSONOp("CallbackPayload"),
+	}))
+	keep := pruneJSONOp("KeepPayload")
+	keep.Callbacks = openapi3.Callbacks{"onEvent": {Value: cb}}
+	keep.RequestBody = &openapi3.RequestBodyRef{
+		Value: &openapi3.RequestBody{
+			Content: openapi3.Content{
+				"multipart/form-data": {
+					Schema: &openapi3.SchemaRef{Value: openapi3.NewObjectSchema()},
+					Encoding: openapi3.Encodings{
+						"file": {
+							Headers: openapi3.Headers{
+								"X-Meta": {
+									Value: &openapi3.Header{
+										Parameter: openapi3.Parameter{
+											Schema: &openapi3.SchemaRef{Ref: "#/components/schemas/EncodingHeader"},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+	doc.Components.Schemas["KeepPayload"] = &openapi3.SchemaRef{Value: openapi3.NewObjectSchema()}
+	doc.Paths.Set("/keep", &openapi3.PathItem{Post: keep})
+	doc.Webhooks = map[string]*openapi3.PathItem{
+		"onFile": {Post: pruneJSONOp("WebhookPayload")},
+	}
+
+	pruneUnusedSchemas(doc)
+
+	require.NotNil(t, doc.Components.Schemas["CallbackPayload"])
+	require.NotNil(t, doc.Components.Schemas["WebhookPayload"])
+	require.NotNil(t, doc.Components.Schemas["EncodingHeader"])
+	require.NotNil(t, doc.Components.Schemas["KeepPayload"])
+	require.Nil(t, doc.Components.Schemas["Unused"])
+}
+
+func TestPruneUnusedSchemas_RecursiveSchemaAndCallback(t *testing.T) {
+	doc := pruneTestDoc()
+
+	node := &openapi3.Schema{Type: &openapi3.Types{"object"}}
+	node.Properties = openapi3.Schemas{
+		"children": {
+			Value: &openapi3.Schema{
+				Type:  &openapi3.Types{"array"},
+				Items: &openapi3.SchemaRef{Ref: "#/components/schemas/Node", Value: node},
+			},
+		},
+	}
+	doc.Components.Schemas["Node"] = &openapi3.SchemaRef{Value: node}
+	doc.Components.Schemas["Unused"] = &openapi3.SchemaRef{Value: openapi3.NewObjectSchema()}
+	doc.Paths.Set("/tree", &openapi3.PathItem{Get: pruneJSONOp("Node")})
+
+	cb := openapi3.NewCallback()
+	cbOp := pruneJSONOp("Node")
+	cbOp.Callbacks = openapi3.Callbacks{"again": {Value: cb}}
+	cb.Set("{$url}", &openapi3.PathItem{Post: cbOp})
+	doc.Paths.Value("/tree").Get.Callbacks = openapi3.Callbacks{"on": {Value: cb}}
+
+	pruneUnusedSchemas(doc)
+
+	require.NotNil(t, doc.Components.Schemas["Node"])
+	require.Nil(t, doc.Components.Schemas["Unused"])
+}
+
+func pruneTestDoc() *openapi3.T {
+	return &openapi3.T{
+		OpenAPI: Version303,
+		Info:    &openapi3.Info{Title: "API", Version: "1.0.0"},
+		Paths:   openapi3.NewPaths(),
+		Components: &openapi3.Components{
+			Schemas: make(openapi3.Schemas),
+		},
+	}
+}
+
+func pruneJSONOp(schemaName string) *openapi3.Operation {
+	desc := "OK"
+	op := &openapi3.Operation{Responses: openapi3.NewResponses()}
+	op.Responses.Set("200", &openapi3.ResponseRef{
+		Value: &openapi3.Response{
+			Description: &desc,
+			Content: openapi3.Content{
+				"application/json": &openapi3.MediaType{
+					Schema: &openapi3.SchemaRef{Ref: "#/components/schemas/" + schemaName},
+				},
+			},
+		},
+	})
+	return op
+}

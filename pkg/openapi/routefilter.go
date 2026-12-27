@@ -193,6 +193,59 @@ func filterRoutes(routes []extract.Route, include, exclude []routePattern) []ext
 	return out
 }
 
+// filterBaseOnlyOperations drops operations that exist only in base (their
+// templated path-shape + method is not in generated) when they are disallowed
+// against the original base path. Refreshed operations are kept so
+// MergePreserving can copy hand-edited metadata onto a rekeyed generated
+// path. The caller's base is not mutated; a clone is returned when anything
+// is dropped. When both pattern slices are empty, base is returned unchanged.
+func filterBaseOnlyOperations(base, generated *openapi3.T, include, exclude []routePattern) (*openapi3.T, bool) {
+	if base == nil || base.Paths == nil || (len(include) == 0 && len(exclude) == 0) {
+		return base, false
+	}
+	genKeys := operationIdentities(generated)
+	shouldDrop := func(path, method string) bool {
+		id := templatedPathShape(path) + "\x00" + strings.ToUpper(method)
+		if _, inGen := genKeys[id]; inGen {
+			return false
+		}
+		return !routeAllowed(method, path, include, exclude)
+	}
+	needed := false
+	for path, item := range base.Paths.Map() {
+		if item == nil {
+			continue
+		}
+		for method := range item.Operations() {
+			if shouldDrop(path, method) {
+				needed = true
+			}
+		}
+	}
+	if !needed {
+		return base, false
+	}
+	cloned := cloneOpenAPIDoc(base)
+	for _, path := range cloned.Paths.Keys() {
+		item := cloned.Paths.Value(path)
+		if item == nil {
+			continue
+		}
+		removed := false
+		for method := range item.Operations() {
+			if !shouldDrop(path, method) {
+				continue
+			}
+			item.SetOperation(method, nil)
+			removed = true
+		}
+		if removed && len(item.Operations()) == 0 {
+			cloned.Paths.Delete(path)
+		}
+	}
+	return cloned, true
+}
+
 // filterDocumentPaths drops operations that do not match include/exclude.
 // Empty PathItems are removed. Returns true when at least one operation was
 // removed. When both pattern slices are empty, the document is unchanged.
