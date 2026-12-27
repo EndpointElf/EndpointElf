@@ -1100,33 +1100,53 @@ func (p *Program) markRootHandlerConstructorReturns(pkg *packages.Package, call 
 	if call == nil {
 		return
 	}
-	fn, ok := p.objectOf(pkg, call.Fun).(*types.Func)
-	if !ok {
+	fnPkg, body, ft, _ := p.constructorCallBody(pkg, call)
+	if body == nil {
 		return
 	}
-	fnPkg, decl := p.findFuncDecl(fn)
-	if decl == nil || decl.Body == nil {
+	if p.funcTypeTakesHTTPHandler(fnPkg, ft) {
 		return
 	}
-	if fnPkg == nil {
-		fnPkg = pkg
-	}
-	if p.funcTypeTakesHTTPHandler(fnPkg, decl.Type) {
-		return
-	}
-	if skipRootHandlerVisit(seen, decl.Body.Pos(), elemIdx, depth) {
+	if skipRootHandlerVisit(seen, body.Pos(), elemIdx, depth) {
 		return
 	}
 	w := &constructorWalker{
 		p:       p,
 		pkg:     fnPkg,
-		named:   namedResultVars(fnPkg, decl.Type),
+		named:   namedResultVars(fnPkg, ft),
 		out:     out,
 		seen:    seen,
 		depth:   depth,
 		elemIdx: elemIdx,
 	}
-	w.walkStmts(decl.Body.List, constructorEnv{}, nil)
+	w.walkStmts(body.List, constructorEnv{}, nil, nil)
+}
+
+// constructorCallBody returns the body of a named function or an immediately
+// invoked function literal at call. Non-invoked nested FuncLits are not
+// constructors and are left to Inspect skip in resolveCallHandlerAt.
+func (p *Program) constructorCallBody(pkg *packages.Package, call *ast.CallExpr) (bodyPkg *packages.Package, body *ast.BlockStmt, ft *ast.FuncType, fn ast.Node) {
+	if call == nil {
+		return nil, nil, nil, nil
+	}
+	if lit, ok := unparen(call.Fun).(*ast.FuncLit); ok && lit.Body != nil {
+		if pkg == nil {
+			return nil, nil, nil, nil
+		}
+		return pkg, lit.Body, lit.Type, lit
+	}
+	fnObj, ok := p.objectOf(pkg, call.Fun).(*types.Func)
+	if !ok {
+		return nil, nil, nil, nil
+	}
+	fnPkg, decl := p.findFuncDecl(fnObj)
+	if decl == nil || decl.Body == nil {
+		return nil, nil, nil, nil
+	}
+	if fnPkg == nil {
+		fnPkg = pkg
+	}
+	return fnPkg, decl.Body, decl.Type, decl
 }
 
 // constructorReach is one assignment RHS that reaches a local, with an
@@ -1241,16 +1261,16 @@ func namedResultVars(pkg *packages.Package, ft *ast.FuncType) []types.Object {
 	return out
 }
 
-func (w *constructorWalker) walkStmts(stmts []ast.Stmt, env constructorEnv, breaks *[]constructorEnv) bool {
+func (w *constructorWalker) walkStmts(stmts []ast.Stmt, env constructorEnv, breaks, continues *[]constructorEnv) bool {
 	for _, stmt := range stmts {
-		if w.walkStmt(stmt, env, breaks) {
+		if w.walkStmt(stmt, env, breaks, continues) {
 			return true
 		}
 	}
 	return false
 }
 
-func (w *constructorWalker) walkStmt(stmt ast.Stmt, env constructorEnv, breaks *[]constructorEnv) bool {
+func (w *constructorWalker) walkStmt(stmt ast.Stmt, env constructorEnv, breaks, continues *[]constructorEnv) bool {
 	if stmt == nil {
 		return false
 	}
@@ -1265,30 +1285,37 @@ func (w *constructorWalker) walkStmt(stmt ast.Stmt, env constructorEnv, breaks *
 		w.markReturn(s, env)
 		return true
 	case *ast.BlockStmt:
-		return w.walkStmts(s.List, env, breaks)
+		return w.walkStmts(s.List, env, breaks, continues)
 	case *ast.LabeledStmt:
-		return w.walkStmt(s.Stmt, env, breaks)
+		return w.walkStmt(s.Stmt, env, breaks, continues)
 	case *ast.BranchStmt:
-		if s.Tok == token.BREAK && s.Label == nil && breaks != nil {
+		if s.Label != nil {
+			return false
+		}
+		if s.Tok == token.BREAK && breaks != nil {
 			*breaks = append(*breaks, cloneConstructorEnv(env))
+			return true
+		}
+		if s.Tok == token.CONTINUE && continues != nil {
+			*continues = append(*continues, cloneConstructorEnv(env))
 			return true
 		}
 		return false
 	case *ast.IfStmt:
 		if s.Init != nil {
-			if w.walkStmt(s.Init, env, breaks) {
+			if w.walkStmt(s.Init, env, breaks, continues) {
 				return true
 			}
 		}
 		thenEnv := cloneConstructorEnv(env)
 		thenRet := false
 		if s.Body != nil {
-			thenRet = w.walkStmts(s.Body.List, thenEnv, breaks)
+			thenRet = w.walkStmts(s.Body.List, thenEnv, breaks, continues)
 		}
 		elseEnv := cloneConstructorEnv(env)
 		elseRet := false
 		if s.Else != nil {
-			elseRet = w.walkStmt(s.Else, elseEnv, breaks)
+			elseRet = w.walkStmt(s.Else, elseEnv, breaks, continues)
 		}
 		if thenRet && elseRet {
 			return true
@@ -1304,29 +1331,29 @@ func (w *constructorWalker) walkStmt(stmt ast.Stmt, env constructorEnv, breaks *
 		return false
 	case *ast.SwitchStmt:
 		if s.Init != nil {
-			if w.walkStmt(s.Init, env, breaks) {
+			if w.walkStmt(s.Init, env, breaks, continues) {
 				return true
 			}
 		}
 		return w.walkBreakTarget(env, func(inner *[]constructorEnv) bool {
-			return w.walkCases(s.Body, env, inner)
+			return w.walkCases(s.Body, env, inner, continues)
 		})
 	case *ast.TypeSwitchStmt:
 		if s.Init != nil {
-			if w.walkStmt(s.Init, env, breaks) {
+			if w.walkStmt(s.Init, env, breaks, continues) {
 				return true
 			}
 		}
 		return w.walkBreakTarget(env, func(inner *[]constructorEnv) bool {
-			return w.walkCases(s.Body, env, inner)
+			return w.walkCases(s.Body, env, inner, continues)
 		})
 	case *ast.SelectStmt:
 		return w.walkBreakTarget(env, func(inner *[]constructorEnv) bool {
-			return w.walkSelect(s, env, inner)
+			return w.walkSelect(s, env, inner, continues)
 		})
 	case *ast.ForStmt:
 		if s.Init != nil {
-			if w.walkStmt(s.Init, env, breaks) {
+			if w.walkStmt(s.Init, env, breaks, continues) {
 				return true
 			}
 		}
@@ -1349,7 +1376,7 @@ func (w *constructorWalker) walkBreakTarget(env constructorEnv, walk func(*[]con
 	return false
 }
 
-func (w *constructorWalker) walkSelect(s *ast.SelectStmt, env constructorEnv, breaks *[]constructorEnv) bool {
+func (w *constructorWalker) walkSelect(s *ast.SelectStmt, env constructorEnv, breaks, continues *[]constructorEnv) bool {
 	if s == nil || s.Body == nil {
 		return false
 	}
@@ -1364,9 +1391,9 @@ func (w *constructorWalker) walkSelect(s *ast.SelectStmt, env constructorEnv, br
 		anyClause = true
 		clauseEnv := cloneConstructorEnv(env)
 		if cc.Comm != nil {
-			w.walkStmt(cc.Comm, clauseEnv, breaks)
+			w.walkStmt(cc.Comm, clauseEnv, breaks, continues)
 		}
-		if !w.walkStmts(cc.Body, clauseEnv, breaks) {
+		if !w.walkStmts(cc.Body, clauseEnv, breaks, continues) {
 			allRet = false
 			continuing = append(continuing, clauseEnv)
 		}
@@ -1381,7 +1408,7 @@ func (w *constructorWalker) walkSelect(s *ast.SelectStmt, env constructorEnv, br
 	return false
 }
 
-func (w *constructorWalker) walkCases(body *ast.BlockStmt, env constructorEnv, breaks *[]constructorEnv) bool {
+func (w *constructorWalker) walkCases(body *ast.BlockStmt, env constructorEnv, breaks, continues *[]constructorEnv) bool {
 	if body == nil {
 		return false
 	}
@@ -1399,7 +1426,7 @@ func (w *constructorWalker) walkCases(body *ast.BlockStmt, env constructorEnv, b
 			hasDefault = true
 		}
 		caseEnv := cloneConstructorEnv(env)
-		if !w.walkStmts(cc.Body, caseEnv, breaks) {
+		if !w.walkStmts(cc.Body, caseEnv, breaks, continues) {
 			allRet = false
 			continuing = append(continuing, caseEnv)
 		}
@@ -1428,14 +1455,20 @@ func derefBreaks(breaks *[]constructorEnv) []constructorEnv {
 func (w *constructorWalker) walkLoopBody(body *ast.BlockStmt, env constructorEnv) {
 	bodyEnv := cloneConstructorEnv(env)
 	var loopBreaks []constructorEnv
+	var loopContinues []constructorEnv
 	bodyRet := false
 	if body != nil {
-		bodyRet = w.walkStmts(body.List, bodyEnv, &loopBreaks)
+		bodyRet = w.walkStmts(body.List, bodyEnv, &loopBreaks, &loopContinues)
 	}
-	if bodyRet && !containsLoopExitBranch(body) && len(loopBreaks) == 0 {
+	if bodyRet && !containsLoopExitBranch(body) && len(loopBreaks) == 0 && len(loopContinues) == 0 {
 		return
 	}
-	replaceConstructorEnv(env, unionConstructorEnv(unionConstructorEnv(env, bodyEnv), unionConstructorEnvs(loopBreaks...)))
+	joined := unionConstructorEnv(env, unionConstructorEnvs(loopBreaks...))
+	joined = unionConstructorEnv(joined, unionConstructorEnvs(loopContinues...))
+	if !bodyRet {
+		joined = unionConstructorEnv(joined, bodyEnv)
+	}
+	replaceConstructorEnv(env, joined)
 }
 
 func containsLoopExitBranch(node ast.Node) bool {
@@ -1614,8 +1647,16 @@ func (w *constructorWalker) markReturn(s *ast.ReturnStmt, env constructorEnv) {
 		w.markNamedResults(env)
 		return
 	}
-	if w.elemIdx >= 0 && w.elemIdx < len(s.Results) {
-		w.markReturnExpr(s.Results[w.elemIdx], env, -1)
+	if w.elemIdx >= 0 {
+		if len(s.Results) == 1 {
+			// return pair() forwards the selected tuple slot.
+			w.markReturnExpr(s.Results[0], env, w.elemIdx)
+			return
+		}
+		if w.elemIdx < len(s.Results) {
+			w.markReturnExpr(s.Results[w.elemIdx], env, -1)
+			return
+		}
 		return
 	}
 	for _, r := range s.Results {

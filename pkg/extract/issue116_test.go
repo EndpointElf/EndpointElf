@@ -416,6 +416,21 @@ func TestExtract_RootHandlerConstructorLocalInit(t *testing.T) {
 	require.Contains(t, got, "GET /used")
 	require.True(t, hasStatus(got["GET /used"], http.StatusOK))
 	require.NotContains(t, got, "GET /discarded")
+
+	require.Contains(t, got, "GET /iife")
+	require.True(t, hasStatus(got["GET /iife"], http.StatusOK))
+
+	require.Contains(t, got, "GET /cont-a")
+	require.Contains(t, got, "GET /cont-x")
+	require.Contains(t, got, "GET /cont-other")
+	require.NotContains(t, got, "GET /cont-y")
+
+	require.Contains(t, got, "GET /fwd-used")
+	require.True(t, hasStatus(got["GET /fwd-used"], http.StatusOK))
+	require.NotContains(t, got, "GET /fwd-discarded")
+	require.Contains(t, got, "GET /fwd-second")
+	require.True(t, hasStatus(got["GET /fwd-second"], http.StatusOK))
+	require.NotContains(t, got, "GET /fwd-first")
 }
 
 func TestExtract_ServeTLSSelectsHandlerArg(t *testing.T) {

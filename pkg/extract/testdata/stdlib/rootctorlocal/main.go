@@ -18,6 +18,10 @@ func main() {
 	go http.ListenAndServe(":8089", makeSelectBreakHandler())
 	go http.ListenAndServe(":8090", makeNestedSwitchBreakHandler())
 	go http.ListenAndServe(":8091", makePairHandler())
+	go http.ListenAndServe(":8092", makeIIFEHandler())
+	go http.ListenAndServe(":8093", makeContinueAssignHandler())
+	go http.ListenAndServe(":8094", makeFwdSlot0Handler())
+	go http.ListenAndServe(":8095", makeFwdSlot1Handler())
 	http.ListenAndServe(":8080", log(makeHandler()))
 }
 
@@ -233,6 +237,96 @@ func pairHandlers() (http.Handler, http.Handler) {
 
 func makePairHandler() http.Handler {
 	h, _ := pairHandlers()
+	return h
+}
+
+func makeIIFEHandler() http.Handler {
+	return func() http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/iife" {
+				w.WriteHeader(http.StatusOK)
+			}
+		})
+	}()
+}
+
+func makeContinueAssignHandler() http.Handler {
+	a := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/cont-a" {
+			w.WriteHeader(http.StatusOK)
+		}
+	})
+	x := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/cont-x" {
+			w.WriteHeader(http.StatusOK)
+		}
+	})
+	y := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/cont-y" {
+			w.WriteHeader(http.StatusOK)
+		}
+	})
+	other := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/cont-other" {
+			w.WriteHeader(http.StatusOK)
+		}
+	})
+	xs := []skipItem{{skip: true}}
+	h := a
+	for _, item := range xs {
+		h = x
+		if item.skip {
+			continue
+		}
+		h = y
+		return other
+	}
+	return h
+}
+
+func pairFwdUsedDiscarded() (http.Handler, http.Handler) {
+	used := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/fwd-used" {
+			w.WriteHeader(http.StatusOK)
+		}
+	})
+	discarded := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/fwd-discarded" {
+			w.WriteHeader(http.StatusOK)
+		}
+	})
+	return used, discarded
+}
+
+func forwardUsedDiscarded() (http.Handler, http.Handler) {
+	return pairFwdUsedDiscarded()
+}
+
+func makeFwdSlot0Handler() http.Handler {
+	h, _ := forwardUsedDiscarded()
+	return h
+}
+
+func pairFwdFirstSecond() (http.Handler, http.Handler) {
+	first := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/fwd-first" {
+			w.WriteHeader(http.StatusOK)
+		}
+	})
+	second := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/fwd-second" {
+			w.WriteHeader(http.StatusOK)
+		}
+	})
+	return first, second
+}
+
+func forwardFirstSecond() (http.Handler, http.Handler) {
+	return pairFwdFirstSecond()
+}
+
+func makeFwdSlot1Handler() http.Handler {
+	_, h := forwardFirstSecond()
 	return h
 }
 

@@ -6387,45 +6387,65 @@ func (p *Program) resolveCallHandlerAt(pkg *packages.Package, call *ast.CallExpr
 	}
 
 	// Factory: search() http.HandlerFunc { return func(...) { ... } }
-	if obj := p.objectOf(pkg, call.Fun); obj != nil {
-		if fn, ok := obj.(*types.Func); ok {
-			if pkg2, decl := p.findFuncDecl(fn); decl != nil && decl.Body != nil {
-				var fromRet []resolvedHandler
-				ast.Inspect(decl.Body, func(n ast.Node) bool {
-					if n == nil {
-						return false
-					}
-					if _, isLit := n.(*ast.FuncLit); isLit {
-						return false
-					}
-					ret, ok := n.(*ast.ReturnStmt)
-					if !ok {
-						return true
-					}
-					if resultIdx >= 0 {
-						if resultIdx < len(ret.Results) {
-							fromRet = append(fromRet, p.resolveHandler(pkg2, ret.Results[resultIdx], depth+1)...)
-						}
-						return true
-					}
-					for _, r := range ret.Results {
-						fromRet = append(fromRet, p.resolveHandler(pkg2, r, depth+1)...)
-					}
-					return true
-				})
-				if len(fromRet) > 0 {
-					add(fromRet)
-				} else if len(out) == 0 && resultIdx < 0 {
-					add([]resolvedHandler{{
-						pkg:  pkg2,
-						file: p.fileContaining(pkg2, decl.Pos()),
-						body: decl.Body,
-						fn:   decl,
-						name: decl.Name.Name,
-					}})
-				}
+	// Immediately invoked function literals are constructors too.
+	if bodyPkg, body, _, fn := p.constructorCallBody(pkg, call); body != nil {
+		var fromRet []resolvedHandler
+		ast.Inspect(body, func(n ast.Node) bool {
+			if n == nil {
+				return false
 			}
+			if _, isLit := n.(*ast.FuncLit); isLit {
+				return false
+			}
+			ret, ok := n.(*ast.ReturnStmt)
+			if !ok {
+				return true
+			}
+			fromRet = append(fromRet, p.resolveFactoryReturn(bodyPkg, ret, depth+1, resultIdx)...)
+			return true
+		})
+		if len(fromRet) > 0 {
+			add(fromRet)
+		} else if len(out) == 0 && resultIdx < 0 {
+			name := "funcLit"
+			if decl, ok := fn.(*ast.FuncDecl); ok && decl.Name != nil {
+				name = decl.Name.Name
+			}
+			add([]resolvedHandler{{
+				pkg:  bodyPkg,
+				file: p.fileContaining(bodyPkg, body.Pos()),
+				body: body,
+				fn:   fn,
+				name: name,
+			}})
 		}
+	}
+	return out
+}
+
+func (p *Program) resolveFactoryReturn(pkg *packages.Package, ret *ast.ReturnStmt, depth int, resultIdx int) []resolvedHandler {
+	if ret == nil || len(ret.Results) == 0 {
+		return nil
+	}
+	if resultIdx >= 0 {
+		if len(ret.Results) == 1 {
+			expr := unparen(ret.Results[0])
+			if call, ok := expr.(*ast.CallExpr); ok {
+				return p.resolveCallHandlerAt(pkg, call, depth, resultIdx)
+			}
+			if resultIdx == 0 {
+				return p.resolveHandler(pkg, expr, depth)
+			}
+			return nil
+		}
+		if resultIdx < len(ret.Results) {
+			return p.resolveHandler(pkg, ret.Results[resultIdx], depth)
+		}
+		return nil
+	}
+	var out []resolvedHandler
+	for _, r := range ret.Results {
+		out = append(out, p.resolveHandler(pkg, r, depth)...)
 	}
 	return out
 }
