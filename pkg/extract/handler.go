@@ -976,7 +976,16 @@ func (in *inspector) walkIfStmt(s *ast.IfStmt) {
 	elseOpen := in.open
 	elseRet := in.returned
 	elseArgs := in.snapshotArgs()
-	in.restoreTrack(joinTrack(body, in.snapshotTrack()))
+	elseTrack := in.snapshotTrack()
+	joined := joinTrack(body, elseTrack)
+	arms := []bufferEncodeArm{{encodes: body.bufferEncodes, cont: !bodyUnreach}}
+	if s.Else != nil {
+		arms = append(arms, bufferEncodeArm{encodes: elseTrack.bufferEncodes, cont: !elseUnreach})
+	} else {
+		arms = append(arms, bufferEncodeArm{encodes: snap.bufferEncodes, cont: true})
+	}
+	joined.bufferEncodes = continuingBufferEncodes(snap.bufferEncodes, arms...)
+	in.restoreTrack(joined)
 	in.restoreMethodKnow(joinMethodKnow(bodyMethod, in.snapshotMethodKnow()))
 	if s.Else == nil {
 		if bodyUnreach {
@@ -1083,6 +1092,7 @@ func (in *inspector) walkSwitchStmt(s *ast.SwitchStmt) {
 	hasDefault := false
 	join := statusJoin{sawBefore: sawBefore, statusBefore: statusBefore, choicesBefore: choicesBefore, hasDefault: false}
 	mustAcc := true
+	var bufArms []bufferEncodeArm
 	if s.Body != nil {
 		for _, stmt := range s.Body.List {
 			cc, ok := stmt.(*ast.CaseClause)
@@ -1118,12 +1128,14 @@ func (in *inspector) walkSwitchStmt(s *ast.SwitchStmt) {
 				in.walkStmt(b)
 			}
 			join.record(in.unreachable, in.sawWrite, in.statusState())
+			caseTrack := in.snapshotTrack()
+			bufArms = append(bufArms, bufferEncodeArm{encodes: caseTrack.bufferEncodes, cont: !in.unreachable})
 			if accValid {
-				acc = joinTrack(acc, in.snapshotTrack())
+				acc = joinTrack(acc, caseTrack)
 				methodAcc = joinMethodKnow(methodAcc, in.snapshotMethodKnow())
 				argAcc = joinArgs(argAcc, in.snapshotArgs())
 			} else {
-				acc = in.snapshotTrack()
+				acc = caseTrack
 				methodAcc = in.snapshotMethodKnow()
 				argAcc = in.snapshotArgs()
 				accValid = true
@@ -1151,6 +1163,7 @@ func (in *inspector) walkSwitchStmt(s *ast.SwitchStmt) {
 			methodAcc = methodBefore
 			argAcc = argBefore
 		}
+		bufArms = append(bufArms, bufferEncodeArm{encodes: snap.bufferEncodes, cont: true})
 		if flowValid {
 			openAcc = openAcc || (openBefore && !retBefore)
 			retAcc = retAcc && retBefore
@@ -1163,6 +1176,7 @@ func (in *inspector) walkSwitchStmt(s *ast.SwitchStmt) {
 		mustAcc = mustAcc && mustBefore
 	}
 	if hasCase || hasDefault {
+		acc.bufferEncodes = continuingBufferEncodes(snap.bufferEncodes, bufArms...)
 		in.restoreTrack(acc)
 		in.restoreMethodKnow(methodAcc)
 		in.restoreArgs(argAcc)
@@ -1349,6 +1363,7 @@ func (in *inspector) walkTaglessSwitchFiltered(s *ast.SwitchStmt) {
 	hasDefault := false
 	caseUnreach := false
 	mustAcc := true
+	var bufArms []bufferEncodeArm
 	for i, cc := range cases {
 		in.restoreTrack(snap)
 		in.restoreMethodKnow(methodBefore)
@@ -1375,12 +1390,14 @@ func (in *inspector) walkTaglessSwitchFiltered(s *ast.SwitchStmt) {
 			matchedTrue = true
 		}
 		in.walkSwitchCasesFrom(cases, i)
+		caseTrack := in.snapshotTrack()
+		bufArms = append(bufArms, bufferEncodeArm{encodes: caseTrack.bufferEncodes, cont: !in.unreachable})
 		if accValid {
-			acc = joinTrack(acc, in.snapshotTrack())
+			acc = joinTrack(acc, caseTrack)
 			methodAcc = joinMethodKnow(methodAcc, in.snapshotMethodKnow())
 			argAcc = joinArgs(argAcc, in.snapshotArgs())
 		} else {
-			acc = in.snapshotTrack()
+			acc = caseTrack
 			methodAcc = in.snapshotMethodKnow()
 			argAcc = in.snapshotArgs()
 			accValid = true
@@ -1419,12 +1436,14 @@ func (in *inspector) walkTaglessSwitchFiltered(s *ast.SwitchStmt) {
 			in.open = openBefore
 			in.returned = retBefore
 			in.walkSwitchCasesFrom(cases, i)
+			caseTrack := in.snapshotTrack()
+			bufArms = append(bufArms, bufferEncodeArm{encodes: caseTrack.bufferEncodes, cont: !in.unreachable})
 			if accValid {
-				acc = joinTrack(acc, in.snapshotTrack())
+				acc = joinTrack(acc, caseTrack)
 				methodAcc = joinMethodKnow(methodAcc, in.snapshotMethodKnow())
 				argAcc = joinArgs(argAcc, in.snapshotArgs())
 			} else {
-				acc = in.snapshotTrack()
+				acc = caseTrack
 				methodAcc = in.snapshotMethodKnow()
 				argAcc = in.snapshotArgs()
 				accValid = true
@@ -1459,6 +1478,7 @@ func (in *inspector) walkTaglessSwitchFiltered(s *ast.SwitchStmt) {
 			methodAcc = methodBefore
 			argAcc = argBefore
 		}
+		bufArms = append(bufArms, bufferEncodeArm{encodes: snap.bufferEncodes, cont: true})
 		if flowValid {
 			openAcc = openAcc || (openBefore && !retBefore)
 			retAcc = retAcc && retBefore
@@ -1478,6 +1498,7 @@ func (in *inspector) walkTaglessSwitchFiltered(s *ast.SwitchStmt) {
 		hasCase = true
 	}
 	if hasCase {
+		acc.bufferEncodes = continuingBufferEncodes(snap.bufferEncodes, bufArms...)
 		in.restoreTrack(acc)
 		in.restoreMethodKnow(methodAcc)
 		in.restoreArgs(argAcc)
@@ -1574,6 +1595,7 @@ func (in *inspector) walkSelectStmt(s *ast.SelectStmt) {
 	// the pre-select status is not an implicit join arm.
 	join := statusJoin{sawBefore: sawBefore, statusBefore: statusBefore, choicesBefore: choicesBefore, hasDefault: true}
 	mustAcc := true
+	var bufArms []bufferEncodeArm
 	for _, stmt := range s.Body.List {
 		cc, ok := stmt.(*ast.CommClause)
 		if !ok {
@@ -1600,12 +1622,14 @@ func (in *inspector) walkSelectStmt(s *ast.SelectStmt) {
 			in.walkStmt(b)
 		}
 		join.record(in.unreachable, in.sawWrite, in.statusState())
+		caseTrack := in.snapshotTrack()
+		bufArms = append(bufArms, bufferEncodeArm{encodes: caseTrack.bufferEncodes, cont: !in.unreachable})
 		if accValid {
-			acc = joinTrack(acc, in.snapshotTrack())
+			acc = joinTrack(acc, caseTrack)
 			methodAcc = joinMethodKnow(methodAcc, in.snapshotMethodKnow())
 			argAcc = joinArgs(argAcc, in.snapshotArgs())
 		} else {
-			acc = in.snapshotTrack()
+			acc = caseTrack
 			methodAcc = in.snapshotMethodKnow()
 			argAcc = in.snapshotArgs()
 			accValid = true
@@ -1644,6 +1668,7 @@ func (in *inspector) walkSelectStmt(s *ast.SelectStmt) {
 		mustAcc = mustAcc && mustBefore
 	}
 	if hasCase {
+		acc.bufferEncodes = continuingBufferEncodes(snap.bufferEncodes, bufArms...)
 		in.restoreTrack(acc)
 		in.restoreMethodKnow(methodAcc)
 		in.restoreArgs(argAcc)
@@ -1710,6 +1735,7 @@ func (in *inspector) walkTypeSwitchStmt(s *ast.TypeSwitchStmt) {
 	hasCase := false
 	join := statusJoin{sawBefore: sawBefore, statusBefore: statusBefore, choicesBefore: choicesBefore}
 	mustAcc := true
+	var bufArms []bufferEncodeArm
 	for _, stmt := range s.Body.List {
 		cc, ok := stmt.(*ast.CaseClause)
 		if !ok {
@@ -1733,12 +1759,14 @@ func (in *inspector) walkTypeSwitchStmt(s *ast.TypeSwitchStmt) {
 			in.walkStmt(b)
 		}
 		join.record(in.unreachable, in.sawWrite, in.statusState())
+		caseTrack := in.snapshotTrack()
+		bufArms = append(bufArms, bufferEncodeArm{encodes: caseTrack.bufferEncodes, cont: !in.unreachable})
 		if accValid {
-			acc = joinTrack(acc, in.snapshotTrack())
+			acc = joinTrack(acc, caseTrack)
 			methodAcc = joinMethodKnow(methodAcc, in.snapshotMethodKnow())
 			argAcc = joinArgs(argAcc, in.snapshotArgs())
 		} else {
-			acc = in.snapshotTrack()
+			acc = caseTrack
 			methodAcc = in.snapshotMethodKnow()
 			argAcc = in.snapshotArgs()
 			accValid = true
@@ -1765,6 +1793,7 @@ func (in *inspector) walkTypeSwitchStmt(s *ast.TypeSwitchStmt) {
 			methodAcc = methodBefore
 			argAcc = argBefore
 		}
+		bufArms = append(bufArms, bufferEncodeArm{encodes: snap.bufferEncodes, cont: true})
 		if flowValid {
 			openAcc = openAcc || (openBefore && !retBefore)
 			retAcc = retAcc && retBefore
@@ -1777,6 +1806,7 @@ func (in *inspector) walkTypeSwitchStmt(s *ast.TypeSwitchStmt) {
 		mustAcc = mustAcc && mustBefore
 	}
 	if hasCase {
+		acc.bufferEncodes = continuingBufferEncodes(snap.bufferEncodes, bufArms...)
 		in.restoreTrack(acc)
 		in.restoreMethodKnow(methodAcc)
 		in.restoreArgs(argAcc)
@@ -1841,13 +1871,18 @@ func (in *inspector) walkRangeStmt(s *ast.RangeStmt) {
 	bodyArgs := in.snapshotArgs()
 	bodyOpen := in.open
 	bodyRet := in.returned
-	in.restoreTrack(joinTrack(body, snap))
+	bodyUnreach := in.unreachable
+	joined := joinTrack(body, snap)
+	joined.bufferEncodes = continuingBufferEncodes(snap.bufferEncodes,
+		bufferEncodeArm{encodes: body.bufferEncodes, cont: !bodyUnreach},
+		bufferEncodeArm{encodes: snap.bufferEncodes, cont: true},
+	)
+	in.restoreTrack(joined)
 	in.restoreMethodKnow(joinMethodKnow(bodyMethod, methodBefore))
 	in.unbindRangeStringList(rangeObj)
 	in.restoreArgs(joinArgs(bodyArgs, argBefore))
 	in.open = (bodyOpen && !bodyRet) || (openBefore && !retBefore)
 	in.returned = retBefore
-	bodyUnreach := in.unreachable
 	in.unreachable = unreachBefore
 	bodyState := in.statusState()
 	in.sawWrite = sawBefore || in.sawWrite
@@ -1899,7 +1934,12 @@ func (in *inspector) walkForStmt(s *ast.ForStmt) {
 	bodyOpen := in.open
 	bodyRet := in.returned
 	if s.Cond != nil {
-		in.restoreTrack(joinTrack(body, snap))
+		joined := joinTrack(body, snap)
+		joined.bufferEncodes = continuingBufferEncodes(snap.bufferEncodes,
+			bufferEncodeArm{encodes: body.bufferEncodes, cont: !bodyUnreach},
+			bufferEncodeArm{encodes: snap.bufferEncodes, cont: true},
+		)
+		in.restoreTrack(joined)
 		in.restoreMethodKnow(joinMethodKnow(bodyMethod, methodBefore))
 		in.restoreArgs(joinArgs(bodyArgs, argBefore))
 		in.open = (bodyOpen && !bodyRet) || (openBefore && !retBefore)
@@ -2098,6 +2138,10 @@ func (in *inspector) handleCall(call *ast.CallExpr) {
 	}
 	sc := in.p.resolveCall(in.pkg, call)
 	in.walkCallArgs(call)
+
+	if in.clearBufferOnCall(sc, call) {
+		return
+	}
 
 	// w.Header().Set / Add
 	if sc.Name == "Set" || sc.Name == "Add" {
@@ -2731,6 +2775,7 @@ func (in *inspector) recordAssign(stmt *ast.AssignStmt) {
 		}
 		in.updateEncoderBufVar(ident, stmt.Rhs[0])
 	}
+	in.recordBufferAssign(stmt)
 	in.recordMuxVarsAssign(stmt)
 	in.recordGinContextAssign(stmt)
 	in.recordQueryAssign(stmt)
@@ -3185,6 +3230,42 @@ func unionTrack(a, b objTrack) objTrack {
 	}
 }
 
+// bufferEncodeArm is one control-flow arm's buffer-encode metadata.
+// cont is true when that arm reaches the continuation.
+type bufferEncodeArm struct {
+	encodes map[types.Object][]*bufferEncode
+	cont    bool
+}
+
+// continuingBufferEncodes merges buffer-encode lists from arms that reach
+// the continuation. Terminated (returned) arms are omitted so a later
+// w.Write(buf.Bytes()) does not attach payloads encoded on a path that
+// already returned. fallback is the pre-construct snapshot, used when no
+// arm continues.
+func continuingBufferEncodes(fallback map[types.Object][]*bufferEncode, arms ...bufferEncodeArm) map[types.Object][]*bufferEncode {
+	var acc map[types.Object][]*bufferEncode
+	any := false
+	for _, arm := range arms {
+		if !arm.cont {
+			continue
+		}
+		if !any {
+			acc = cloneBufferEncodeMap(arm.encodes)
+			any = true
+			continue
+		}
+		acc = joinBufferEncodeMap(acc, arm.encodes)
+	}
+	if !any {
+		return cloneBufferEncodeMap(fallback)
+	}
+	return acc
+}
+
+// joinTrack merges object tracking for statements after a branch. Buffer
+// encode metadata is merged too; control-flow join sites overwrite it with
+// continuingBufferEncodes so payloads from returned arms are not attached
+// to a later write. unionTrack has no callers and keeps a full union.
 func joinTrack(a, b objTrack) objTrack {
 	joinedLists, joinedAliases := joinStringListState(a.stringList, b.stringList, a.listAlias, b.listAlias)
 	return objTrack{
@@ -3436,6 +3517,77 @@ func (in *inspector) encodeWritesToClientBuffer(_ *ast.CallExpr, sc staticCall) 
 		}
 	}
 	return false
+}
+
+func (in *inspector) clearBufferOnCall(sc staticCall, call *ast.CallExpr) bool {
+	if sc.RecvExpr == nil {
+		return false
+	}
+	if sc.Name != "Reset" && sc.Name != "Truncate" {
+		return false
+	}
+	if !in.p.isClientBufferExpr(in.pkg, sc.RecvExpr) {
+		return false
+	}
+	obj := in.bufferObject(sc.RecvExpr)
+	if obj == nil {
+		return false
+	}
+	switch sc.Name {
+	case "Reset":
+		in.clearBufferEncodes(obj)
+		return true
+	case "Truncate":
+		if call != nil && len(call.Args) > 0 {
+			if n, ok := in.intValue(call.Args[0]); ok && n == 0 {
+				in.clearBufferEncodes(obj)
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func (in *inspector) clearBufferEncodes(obj types.Object) {
+	if obj == nil || in.bufferEncodeBodies == nil {
+		return
+	}
+	delete(in.bufferEncodeBodies, obj)
+}
+
+func (in *inspector) recordBufferAssign(stmt *ast.AssignStmt) {
+	if stmt == nil {
+		return
+	}
+	for i, lhs := range stmt.Lhs {
+		if !in.p.isClientBufferExpr(in.pkg, lhs) {
+			continue
+		}
+		obj := in.bufferObject(lhs)
+		if obj == nil {
+			continue
+		}
+		var rhs ast.Expr
+		if len(stmt.Rhs) == 1 {
+			rhs = stmt.Rhs[0]
+		} else if i < len(stmt.Rhs) {
+			rhs = stmt.Rhs[i]
+		} else {
+			continue
+		}
+		src := in.bufferObject(rhs)
+		if src == obj {
+			continue
+		}
+		if src != nil {
+			if in.bufferEncodeBodies == nil {
+				in.bufferEncodeBodies = map[types.Object][]*bufferEncode{}
+			}
+			in.bufferEncodeBodies[obj] = append([]*bufferEncode(nil), in.bufferEncodeBodies[src]...)
+			continue
+		}
+		in.clearBufferEncodes(obj)
+	}
 }
 
 func (in *inspector) recordBufferEncode(sc staticCall, call *ast.CallExpr, ct string) {

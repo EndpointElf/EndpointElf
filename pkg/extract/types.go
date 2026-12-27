@@ -94,7 +94,10 @@ func isServeMux(t types.Type) bool {
 }
 
 func isHTTPServer(t types.Type) bool {
-	return isNamed(t, pkgNetHTTP, "Server")
+	if t == nil {
+		return false
+	}
+	return isNamed(types.Unalias(t), pkgNetHTTP, "Server")
 }
 
 func isGinRouter(t types.Type) bool {

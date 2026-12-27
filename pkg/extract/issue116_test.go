@@ -290,6 +290,78 @@ func TestExtract_RootHandlerHelperFuncLit(t *testing.T) {
 	assertPathPing(t, mustExtract(t, "stdlib/helperlit", extract.Options{Engine: "stdlib"}))
 }
 
+func TestExtract_ReturnedBranchBufferEncodeNotJoined(t *testing.T) {
+	assertReturnedBufferJoin(t, mustExtract(t, "stdlib/retjoin", extract.Options{Engine: "stdlib"}))
+}
+
+func TestExtract_ReturnedSwitchBranchBufferEncodeNotJoined(t *testing.T) {
+	assertReturnedBufferJoin(t, mustExtract(t, "stdlib/retjoinswitch", extract.Options{Engine: "stdlib"}))
+}
+
+func TestExtract_BufferResetDiscardsPriorEncode(t *testing.T) {
+	spec := mustExtract(t, "stdlib/bufreset", extract.Options{Engine: "stdlib"})
+	got := indexRoutes(spec)
+	for _, path := range []string{"/ping", "/ping-string"} {
+		require.Contains(t, got, "GET "+path, path)
+		assertPongBody(t, spec, got["GET "+path])
+	}
+	require.NotContains(t, spec.Schemas, "slackPayload")
+}
+
+func TestExtract_BufferTruncateZeroDiscardsPriorEncode(t *testing.T) {
+	spec := mustExtract(t, "stdlib/buftruncate", extract.Options{Engine: "stdlib"})
+	assertPongPing(t, spec)
+	require.NotContains(t, spec.Schemas, "slackPayload")
+}
+
+func TestExtract_BufferReassignDiscardsPriorEncode(t *testing.T) {
+	spec := mustExtract(t, "stdlib/bufreassign", extract.Options{Engine: "stdlib"})
+	assertPongPing(t, spec)
+	require.NotContains(t, spec.Schemas, "slackPayload")
+}
+
+func TestExtract_BufferResetInOneBranchKeepsOtherPayload(t *testing.T) {
+	spec := mustExtract(t, "stdlib/bufresetbranch", extract.Options{Engine: "stdlib"})
+	got := indexRoutes(spec)
+	require.Contains(t, got, "GET /ping")
+	ping := got["GET /ping"]
+	require.True(t, hasStatus(ping, http.StatusCreated))
+	require.True(t, hasStatus(ping, http.StatusBadRequest))
+	created := responseByStatus(ping, http.StatusCreated)
+	require.NotNil(t, created)
+	require.NotNil(t, created.Body)
+	require.NotNil(t, created.Body.Schema)
+	require.Equal(t, "pong", created.Body.Schema.Ref)
+	require.Contains(t, spec.Schemas, "pong")
+	bad := responseByStatus(ping, http.StatusBadRequest)
+	require.NotNil(t, bad)
+	require.NotNil(t, bad.Body)
+	require.NotNil(t, bad.Body.Schema)
+	require.Equal(t, "problem", bad.Body.Schema.Ref)
+	require.Contains(t, spec.Schemas, "problem")
+	require.NotContains(t, spec.Schemas, "slackPayload")
+}
+
+func TestExtract_RootHandlerVariadicExpand(t *testing.T) {
+	assertPathPing(t, mustExtract(t, "stdlib/variadicexpand", extract.Options{Engine: "stdlib"}))
+}
+
+func TestExtract_RootHandlerVariadicExpandVar(t *testing.T) {
+	assertPathPing(t, mustExtract(t, "stdlib/variadicexpandvar", extract.Options{Engine: "stdlib"}))
+}
+
+func TestExtract_HTTPServerTypeAlias(t *testing.T) {
+	assertPathPing(t, mustExtract(t, "stdlib/typealias", extract.Options{Engine: "stdlib"}))
+}
+
+func TestExtract_HTTPServerPointerTypeAlias(t *testing.T) {
+	assertPathPing(t, mustExtract(t, "stdlib/typealiasptr", extract.Options{Engine: "stdlib"}))
+}
+
+func TestExtract_HTTPServerTypeAliasLit(t *testing.T) {
+	assertPathPing(t, mustExtract(t, "stdlib/typealiaslit", extract.Options{Engine: "stdlib"}))
+}
+
 func assertPathPing(t *testing.T, spec *extract.Spec) {
 	t.Helper()
 	got := indexRoutes(spec)
@@ -314,4 +386,18 @@ func assertPongBody(t *testing.T, spec *extract.Spec, r extract.Route) {
 	require.NotNil(t, ok.Body.Schema)
 	require.Equal(t, "pong", ok.Body.Schema.Ref)
 	require.Contains(t, spec.Schemas, "pong")
+}
+
+func assertReturnedBufferJoin(t *testing.T, spec *extract.Spec) {
+	t.Helper()
+	got := indexRoutes(spec)
+	require.Contains(t, got, "GET /ping")
+	ping := got["GET /ping"]
+	assertPongBody(t, spec, ping)
+	require.True(t, hasStatus(ping, http.StatusBadRequest))
+	bad := responseByStatus(ping, http.StatusBadRequest)
+	require.NotNil(t, bad)
+	if bad.Body != nil && bad.Body.Schema != nil {
+		require.Equal(t, "problem", bad.Body.Schema.Ref)
+	}
 }
