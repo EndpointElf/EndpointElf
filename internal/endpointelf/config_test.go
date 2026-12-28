@@ -65,6 +65,25 @@ includePaths:
 	require.Equal(t, []string{"e2e/production"}, cfg.IncludePaths)
 }
 
+func TestConfigFromFile_IncludeExcludeRoutes(t *testing.T) {
+	isolateLicenseSources(t)
+	dir := t.TempDir()
+	path := filepath.Join(dir, "endpointelf.yaml")
+	require.NoError(t, os.WriteFile(path, []byte(`
+includeRoutes:
+  - /api/inventory/**
+  - GET /health
+excludeRoutes:
+  - /debug
+  - POST /internal/**
+`), 0o644))
+
+	cfg, err := ConfigFromFile(path)
+	require.NoError(t, err)
+	require.Equal(t, []string{"/api/inventory/**", "GET /health"}, cfg.IncludeRoutes)
+	require.Equal(t, []string{"/debug", "POST /internal/**"}, cfg.ExcludeRoutes)
+}
+
 func TestConfigFromFile_LegacyASTEngine(t *testing.T) {
 	isolateLicenseSources(t)
 	dir := t.TempDir()

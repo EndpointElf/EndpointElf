@@ -30,6 +30,14 @@ type Config struct {
 	// (for example e2e/, examples/, or testutil/).
 	IncludePaths []string `yaml:"includePaths"`
 
+	// IncludeRoutes keeps only extracted operations matching at least one
+	// pattern. Each pattern is PATH (any method) or "METHOD PATH". Empty
+	// means no include filter. Applied before the operation cap.
+	IncludeRoutes []string `yaml:"includeRoutes"`
+	// ExcludeRoutes drops extracted operations matching any pattern.
+	// Exclude wins over IncludeRoutes. Empty means no exclude filter.
+	ExcludeRoutes []string `yaml:"excludeRoutes"`
+
 	// Deprecated fields are accepted so older config files still parse.
 	AI     yaml.Node `yaml:"ai,omitempty"`
 	AST    AST       `yaml:"ast,omitempty"`

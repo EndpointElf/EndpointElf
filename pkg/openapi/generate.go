@@ -22,7 +22,13 @@ func FromSpec(spec *extract.Spec) *openapi3.T {
 // document, optionally emitting only the first maxOperations unique valid
 // operations after deterministic sorting and canonical path deduplication.
 // maxOperations <= 0 means unlimited and preserves FromSpec behavior.
+// Route include/exclude filters live on GenerateOptions and are applied by
+// GenerateWithOptions, not this function.
 func FromSpecWithOptions(spec *extract.Spec, maxOperations int) GenerateResult {
+	return fromSpec(spec, maxOperations, nil, nil)
+}
+
+func fromSpec(spec *extract.Spec, maxOperations int, include, exclude []routePattern) GenerateResult {
 	if spec == nil {
 		spec = &extract.Spec{}
 	}
@@ -64,25 +70,50 @@ func FromSpecWithOptions(spec *extract.Spec, maxOperations int) GenerateResult {
 		doc.Components.Schemas[name] = &openapi3.SchemaRef{Value: toOpenAPISchema(schema)}
 	}
 
-	sorted := sortRoutes(spec.Routes)
+	routes := spec.Routes
+	filteredOut := false
+	if len(include) > 0 || len(exclude) > 0 {
+		kept := filterRoutes(routes, include, exclude)
+		filteredOut = len(kept) != len(routes)
+		routes = kept
+	}
+
+	sorted := sortRoutes(routes)
 	unique := uniqueValidOperations(sorted)
+	filtering := len(include) > 0 || len(exclude) > 0
+	if filtering {
+		kept := make([]uniqueOperation, 0, len(unique))
+		for _, op := range unique {
+			if routeAllowed(op.route.Method, op.canonical, include, exclude) {
+				kept = append(kept, op)
+				continue
+			}
+			filteredOut = true
+		}
+		unique = kept
+	}
+
 	total := len(unique)
 
 	truncated := maxOperations > 0 && total > maxOperations
 	emitted := total
 	if truncated {
 		emitted = maxOperations
-		for _, op := range unique[:maxOperations] {
+	}
+	if truncated || filtering {
+		for _, op := range unique[:emitted] {
 			if doc.Paths.Value(op.canonical) == nil {
 				doc.Paths.Set(op.canonical, &openapi3.PathItem{})
 			}
 			addRoute(doc, op.route)
 		}
-		pruneUnusedSchemas(doc)
 	} else {
 		for _, route := range sorted {
 			addRoute(doc, route)
 		}
+	}
+	if truncated || filteredOut {
+		pruneUnusedSchemas(doc)
 	}
 	ensureUniqueOperationIDs(doc)
 	return GenerateResult{

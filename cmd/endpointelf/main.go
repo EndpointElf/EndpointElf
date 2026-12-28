@@ -46,6 +46,14 @@ var (
 		Usage:       "OpenAPI version to emit: 3.0.3 (default) or 3.1.1; aliases 3.0 and 3.1",
 		DefaultText: "3.0.3",
 	}
+	flagIncludeRoute = &cli.StringSliceFlag{
+		Name:  "include-route",
+		Usage: "Keep only routes matching PATH or \"METHOD PATH\" (repeatable). Overrides config includeRoutes",
+	}
+	flagExcludeRoute = &cli.StringSliceFlag{
+		Name:  "exclude-route",
+		Usage: "Drop routes matching PATH or \"METHOD PATH\" (repeatable). Overrides config excludeRoutes",
+	}
 	flagLicenseKey = &cli.StringFlag{
 		Name:  "license-key",
 		Usage: "Offline license key (overrides config license.key; ENDPOINTELF_LICENSE_KEY is also honored)",
@@ -75,10 +83,11 @@ func main() {
 
 func newApp() *cli.App {
 	return &cli.App{
-		Name:        "EndpointElf",
-		Usage:       "Generate OpenAPI documents from Go HTTP source",
-		UsageText:   "endpointelf [global options] command [command options]",
-		Description: "Walks Go source with go/packages and go/types (no AI) and writes an OpenAPI 3 spec for net/http, gorilla/mux, gin, chi, and httprouter routes.",
+		Name:                      "EndpointElf",
+		Usage:                     "Generate OpenAPI documents from Go HTTP source",
+		UsageText:                 "endpointelf [global options] command [command options]",
+		Description:               "Walks Go source with go/packages and go/types (no AI) and writes an OpenAPI 3 spec for net/http, gorilla/mux, gin, chi, and httprouter routes.",
+		DisableSliceFlagSeparator: true,
 		Authors: []*cli.Author{
 			{Name: "EndpointElf Team", Email: "support@endpointelf.com"},
 		},
@@ -101,6 +110,8 @@ func newApp() *cli.App {
 					flagConfig,
 					flagEngine,
 					flagOpenAPIVersion,
+					flagIncludeRoute,
+					flagExcludeRoute,
 					flagLicenseKey,
 				},
 				Action: runUpdate,
@@ -157,6 +168,12 @@ func runUpdate(ctx *cli.Context) error {
 	}
 	if v := ctx.String(flagOpenAPIVersion.Name); v != "" {
 		config.OpenAPIVersion = v
+	}
+	if v := ctx.StringSlice(flagIncludeRoute.Name); len(v) > 0 {
+		config.IncludeRoutes = v
+	}
+	if v := ctx.StringSlice(flagExcludeRoute.Name); len(v) > 0 {
+		config.ExcludeRoutes = v
 	}
 	if flagKey != "" {
 		lic, licErr := endpointelf.ApplyLicenseKey(config.License, flagKey)

@@ -30,6 +30,12 @@ excludePaths: []
 # (e2e, test, tests, testing, testutil, testutils, testhelper,
 # testhelpers, examples, example)
 includePaths: []
+
+# Keep only matching operations (PATH or "METHOD PATH"). Empty means no include filter.
+includeRoutes: []
+
+# Drop matching operations. Exclude wins over include. Applied before the operation cap.
+excludeRoutes: []
 ```
 
 Older `ai`, `useAI`, `useAST`, and `ast.engine` keys are ignored (or mapped:
@@ -47,6 +53,46 @@ TypeSpec is selected automatically. TypeSpec's default `outputPath` is `main.tsp
 `--openapi-version` / `openapiVersion` cannot be combined with TypeSpec output.
 The generated file uses `@typespec/http`; compile with `tsp compile main.tsp`
 after installing `@typespec/compiler` and `@typespec/http`.
+
+### Route filters
+
+`includeRoutes` and `excludeRoutes` select operations by URL path (and optional
+HTTP method) after extraction. Filtering runs before the operation limit, so
+dropped routes do not count toward the free-tier cap. TypeSpec output uses the
+same filtered document.
+
+Each pattern is `PATH` (any method) or `METHOD PATH`. Method matching is
+case-insensitive. Path matching:
+
+- Exact literal segments by default, including `{id}`-style parameter templates
+  (`/users/{id}` matches `/users/{id}` and does not match `/users/{vin}` or
+  `/users/123`). `{` and `}` are not glob syntax.
+- `*` matches zero or more characters in a single path segment (not `/`).
+  `/api/inventory/*` matches `/api/inventory/items` and
+  `/api/inventory/template.csv`, and does not match `/api/inventory` or
+  `/api/inventory/items/{id}`. `/api/webhooks*` matches `/api/webhooks` and
+  `/api/webhooks-v2`, and does not match `/api/webhooks/stripe`.
+- `**` matches zero or more characters across segments (including `/`).
+  `/api/webhooks**` matches `/api/webhooks`, `/api/webhooks/stripe`, and
+  `/api/webhooks/{id}/deliveries`.
+- Trailing `/**` also matches the prefix with zero extra segments:
+  `/api/inventory/**` matches `/api/inventory`, `/api/inventory/`,
+  `/api/inventory/items`, and `/api/inventory/items/{id}`. Middle `**` works
+  the same way: `/api/**/items` matches `/api/items` and `/api/foo/bar/items`.
+- Trailing slashes are literal unless a glob consumes them (`/guides` does not
+  match `/guides/`; `/guides/**` matches both).
+
+When `includeRoutes` is non-empty, only matching operations are kept. When
+`excludeRoutes` is non-empty, matching operations are dropped. Exclude always
+wins over include. When both lists are empty, no route filtering is applied.
+
+CLI `--include-route` / `--exclude-route` override the corresponding config
+lists when provided.
+
+When filtering routes against an existing OpenAPI base, keep the authoritative
+unfiltered base (`baseDocument`) separate from the filtered output
+(`outputPath`) so hand-edited base-only operations are not overwritten by a
+later run that reads the filtered file as the base.
 
 ### License
 
