@@ -210,11 +210,11 @@ func (p *Program) routesFromStdlibLeafPath(l stdlibLeaf, path string, mwIDs []st
 	path, pathParams := openAPIPath(path)
 
 	info := p.inspectHandler(l.pkg, l.handler, schemas)
-	applyMW := func(info handlerInfo) handlerInfo {
+	applyMW := func(info handlerInfo, method string) handlerInfo {
 		if len(mwIDs) == 0 {
 			return info
 		}
-		return p.applyChiMiddleware(mwIDs, info, schemas)
+		return p.applyChiMiddleware(mwIDs, info, schemas, method)
 	}
 
 	summary := commentBefore(l.file, l.call.Pos(), p.fset)
@@ -255,9 +255,9 @@ func (p *Program) routesFromStdlibLeafPath(l stdlibLeaf, path string, mwIDs []st
 
 	var routes []Route
 	for _, m := range methods {
-		scoped := applyMW(p.infoForMethod(l.pkg, l.handler, schemas, m, info))
+		scoped := applyMW(p.infoForMethod(l.pkg, l.handler, schemas, m, info), m)
 		params := mergeParams(append([]Param(nil), pathParams...), scoped.params)
-		routes = append(routes, Route{
+		routes = append(routes, finishRoute(Route{
 			Method:          m,
 			Path:            path,
 			Summary:         summary,
@@ -267,7 +267,7 @@ func (p *Program) routesFromStdlibLeafPath(l stdlibLeaf, path string, mwIDs []st
 			Responses:       append([]Response(nil), scoped.responses...),
 			Source:          src,
 			MethodDefaulted: defaulted,
-		})
+		}, scoped))
 	}
 	return routes
 }
@@ -892,7 +892,7 @@ func (p *Program) detectPathCheckedHandlers(schemas map[string]*Schema) []Route 
 						defaulted = true
 					}
 					for _, m := range methods {
-						routes = append(routes, Route{
+						routes = append(routes, finishRoute(Route{
 							Method:          m,
 							Path:            path,
 							Framework:       FrameworkStdlib,
@@ -901,7 +901,7 @@ func (p *Program) detectPathCheckedHandlers(schemas map[string]*Schema) []Route 
 							Responses:       append([]Response(nil), info.responses...),
 							Source:          p.position(n.Pos()),
 							MethodDefaulted: defaulted,
-						})
+						}, info))
 					}
 				}
 				return true

@@ -39,9 +39,27 @@ type handlerInfo struct {
 	// wroteAll is true when every path that returns to the caller wrote a
 	// status. mergeChild uses it to decide whether the caller has written.
 	wroteAll bool
-	// methodOut is the live r.Method / c.Request.Method after walking this
-	// function. Middleware chains seed the next function with it.
+	// methodOut is the method seen by the next middleware. For a returned
+	// request-path closure that delegates (next.ServeHTTP / next(w, r) /
+	// c.Next()), this is the method at delegation; otherwise it is the
+	// method at completion of this function or of a returned closure.
 	methodOut methodKnow
+	// methodLive is this function's own r.Method / c.Request.Method after
+	// walking its body, not including method rewrites that live only inside
+	// a constructed/returned closure. Helper-call analysis restores this
+	// into the caller.
+	methodLive methodKnow
+	auth       authObs
+	// onPathHeaders are canonical names of header params observed on the
+	// request path. Uncalled nested function literals still contribute to
+	// params (response/param over-approximation) but not to this set.
+	onPathHeaders []string
+	// onPathAuthGate is true when a 401/403 was observed on the request path.
+	onPathAuthGate bool
+	// securityGates are independent authentication gates. Each inner slice
+	// is one gate's OR alternatives (schemes accepted within one middleware
+	// or handler). Gates combine by AND (cross product) at finishRoute.
+	securityGates [][]SecurityRequirement
 }
 
 type resolvedHandler struct {
@@ -86,12 +104,16 @@ func (p *Program) inspectHandlerRawFilterIn(pkg *packages.Package, expr ast.Expr
 	info.methodOut = incoming
 	visited := newVisitSet()
 	hadMethod := false
+	var bodies []*ast.BlockStmt
 	for _, h := range p.resolveHandler(pkg, expr, 0) {
+		bodies = append(bodies, h.body)
 		got := p.inspectResolvedIn(h, schemas, visited, 0, filterMethod, incoming)
 		info.params = mergeParams(info.params, got.params)
 		info.body = mergeRequestBody(info.body, got.body)
 		info.responses = mergeResponses(info.responses, got.responses, schemas)
 		info.methods = sortMethods(append(info.methods, got.methods...))
+		info.auth.merge(got.auth)
+		info.mergeSecurityProvenance(got)
 		if got.unknownStatus {
 			info.unknownStatus = true
 		}
@@ -112,6 +134,7 @@ func (p *Program) inspectHandlerRawFilterIn(pkg *packages.Package, expr ast.Expr
 		info.alwaysWrites = false
 	}
 	p.applyGoKitEndpointResponses(pkg, expr, &info, schemas)
+	attachSecurityGate(&info, bodies...)
 	return info
 }
 
@@ -222,6 +245,7 @@ func (p *Program) inspectResolvedIn(h resolvedHandler, schemas map[string]*Schem
 func (p *Program) inspectResolvedBoundIn(h resolvedHandler, schemas map[string]*Schema, visited *visitSet, depth int, filterMethod string, bind *argBindings, incoming methodKnow) handlerInfo {
 	var info handlerInfo
 	info.methodOut = incoming
+	info.methodLive = incoming
 	if h.body == nil || depth > maxHandlerDepth {
 		return info
 	}
@@ -253,10 +277,12 @@ func (p *Program) inspectResolvedBoundIn(h resolvedHandler, schemas map[string]*
 				Status:      code,
 				Description: statusText(code),
 			}}, schemas)
+			in.noteOnPathAuthGate(code)
 		}
 	} else if h.inheritedStatus > 0 && !isInformationalStatus(h.inheritedStatus) {
 		in.sawWrite = true
 		in.activeStatus = h.inheritedStatus
+		in.noteOnPathAuthGate(h.inheritedStatus)
 	} else if h.inheritedStatus < 0 {
 		// Caller already committed WriteHeader with an unresolved code
 		// (ErrorResponseStatus(w, status, err) then encodeError). Seed
@@ -282,9 +308,13 @@ func (p *Program) inspectResolvedBoundIn(h resolvedHandler, schemas map[string]*
 		for k, v := range bind.ginCtxVars {
 			in.ginCtxVars[k] = v
 		}
+		for k, v := range bind.nextHandlers {
+			in.nextHandlers[k] = v
+		}
 	}
 	in.statusBinds = binds
 	in.seedIncomingRequest(h.fn)
+	in.seedNextHandlers(h.fn)
 	in.restoreMethodKnow(incoming)
 	in.walkBlock(h.body)
 	in.finalizeRawBody()
@@ -299,7 +329,16 @@ func (p *Program) inspectResolvedBoundIn(h resolvedHandler, schemas map[string]*
 	info.fallOpen = in.fallOpen
 	info.alwaysWrites = in.wroteDefinite && !in.fallOpen
 	info.wroteAll = in.mustWrite
-	info.methodOut = in.snapshotMethodKnow()
+	info.methodLive = in.snapshotMethodKnow()
+	info.methodOut = info.methodLive
+	if in.hadAdoptedMethod {
+		info.methodOut = in.adoptedMethod
+	} else if in.delegated {
+		info.methodOut = in.methodAtDelegation
+	}
+	info.auth = in.auth
+	info.onPathHeaders = in.onPathHeaders
+	info.onPathAuthGate = in.onPathAuthGate
 	visited.finish(key, info)
 	return info
 }
@@ -327,6 +366,7 @@ func inspectVisitKey(h resolvedHandler, bind *argBindings, incoming methodKnow, 
 	if bind == nil {
 		return key
 	}
+	key += captureFingerprint(bind)
 	objs := funcParamObjects(h.pkg, h.fn)
 	if len(objs) == 0 {
 		return key
@@ -358,6 +398,39 @@ func inspectVisitKey(h resolvedHandler, bind *argBindings, incoming methodKnow, 
 		}
 	}
 	return b.String()
+}
+
+func captureFingerprint(bind *argBindings) string {
+	if bind == nil {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("\x00c:")
+	b.WriteString(objBoolFingerprint(bind.reqVars))
+	b.WriteByte('|')
+	b.WriteString(objBoolFingerprint(bind.queryVars))
+	b.WriteByte('|')
+	b.WriteString(objBoolFingerprint(bind.urlVars))
+	b.WriteByte('|')
+	b.WriteString(objBoolFingerprint(bind.ginCtxVars))
+	b.WriteByte('|')
+	b.WriteString(objBoolFingerprint(bind.nextHandlers))
+	return b.String()
+}
+
+func objBoolFingerprint(m map[types.Object]bool) string {
+	if len(m) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(m))
+	for obj, ok := range m {
+		if !ok || obj == nil {
+			continue
+		}
+		keys = append(keys, strconv.Itoa(int(obj.Pos()))+":"+obj.Name())
+	}
+	sort.Strings(keys)
+	return strings.Join(keys, ",")
 }
 
 func (p *Program) newInspector(h resolvedHandler, schemas map[string]*Schema, visited *visitSet, depth int, filterMethod string) *inspector {
@@ -399,6 +472,7 @@ func (p *Program) newInspector(h resolvedHandler, schemas map[string]*Schema, vi
 		argBindKinds:       map[types.Object]string{},
 		argIntChoices:      map[types.Object][]int{},
 		intUnknown:         map[types.Object]bool{},
+		nextHandlers:       map[types.Object]bool{},
 		open:               true,
 		ginRelated:         cName != "",
 	}
@@ -527,6 +601,12 @@ type inspector struct {
 	methodKnown   bool
 	knownMethod   string
 	methodInvalid bool
+	// delegated is true when this function called next.ServeHTTP, next(w, r),
+	// or c.Next(). methodAtDelegation is the live method at those calls.
+	delegated          bool
+	methodAtDelegation methodKnow
+	hadAdoptedMethod   bool
+	adoptedMethod      methodKnow
 	// methodSnapshots stores the method value captured by each alias
 	// (method := r.Method) separately from the live r.Method field.
 	methodSnapshots map[types.Object]methodKnow
@@ -539,12 +619,20 @@ type inspector struct {
 	breakTargets  []breakTarget
 	pendingLabels []string
 
-	headers   []Header
-	params    []Param
-	reqBody   *Body
-	responses []Response
-	methods   []string
-	sawWrite  bool
+	headers []Header
+	params  []Param
+	reqBody *Body
+	auth    authObs
+	// onPathHeaders / onPathAuthGate are request-path security provenance
+	// copied onto handlerInfo at the end of inspection.
+	onPathHeaders  []string
+	onPathAuthGate bool
+	// nextHandlers are objects that identify the downstream middleware
+	// handler (the next parameter and aliases such as n := next.ServeHTTP).
+	nextHandlers map[types.Object]bool
+	responses    []Response
+	methods      []string
+	sawWrite     bool
 	// activeStatus is the WriteHeader code on the current control-flow path.
 	// 0 means no status has been committed (implicit 200 on the next body write).
 	activeStatus int
@@ -694,10 +782,11 @@ type argBindings struct {
 	copyLists   bool
 	// Captured request/query/URL tracking so a closure can recognise reads
 	// through variables declared in the enclosing function.
-	queryVars  map[types.Object]bool
-	urlVars    map[types.Object]bool
-	reqVars    map[types.Object]bool
-	ginCtxVars map[types.Object]bool
+	queryVars    map[types.Object]bool
+	urlVars      map[types.Object]bool
+	reqVars      map[types.Object]bool
+	ginCtxVars   map[types.Object]bool
+	nextHandlers map[types.Object]bool
 }
 
 func (in *inspector) walkBlock(block *ast.BlockStmt) {
@@ -735,6 +824,9 @@ func (in *inspector) walkStmt(stmt ast.Stmt) {
 	case *ast.ReturnStmt:
 		for _, r := range s.Results {
 			in.walkExpr(r)
+		}
+		for _, r := range s.Results {
+			in.adoptReturnedHandlerMethod(r)
 		}
 		in.recordBodyReturn(s)
 		if in.ginRelated && in.open {
@@ -2010,31 +2102,13 @@ func (in *inspector) walkExpr(expr ast.Expr) {
 	case *ast.FuncLit:
 		// Nested handler / middleware callback. Discover responses and
 		// params, but do not treat the literal as an unconditional write:
-		// the callee may skip the callback.
-		// Share the enclosing status-bind map so captured helper params
-		// invalidated inside the literal stay invalidated (PR #71).
-		litBind := &argBindings{
-			rangeLists:  in.rangeLists,
-			stringLists: in.stringLists,
-			listAliases: in.stringListStores,
-			copyLists:   true,
-			queryVars:   in.queryVars,
-			urlVars:     in.urlVars,
-			reqVars:     in.reqVars,
-			ginCtxVars:  in.ginCtxVars,
-		}
-		if in.statusBinds != nil {
-			litBind.statusBinds = in.statusBinds
-		}
-		child := in.p.inspectResolvedBoundIn(resolvedHandler{
-			pkg:   in.pkg,
-			file:  in.file,
-			body:  e.Body,
-			fn:    e,
-			name:  "funcLit",
-			subst: in.subst,
-		}, in.schemas, in.visited, in.depth+1, in.filterMethod, litBind, in.snapshotMethodKnow())
-		in.mergeChildKeep(child, false)
+		// the callee may skip the callback. Method rewrites stay in the
+		// child unless this literal is the returned request-path handler
+		// (adoptReturnedHandlerMethod). Auth and security provenance from
+		// an uncalled closure are not merged; walkCallArgs /
+		// adoptReturnedHandlerMethod / inspectCallee merge them when the
+		// literal runs on the request path.
+		in.mergeNestedFuncLit(e, false)
 	case *ast.ParenExpr:
 		in.walkExpr(e.X)
 	case *ast.UnaryExpr:
@@ -2093,11 +2167,135 @@ func (in *inspector) walkLitValue(expr ast.Expr) {
 	}
 }
 
+func (in *inspector) inspectNestedFuncLit(lit *ast.FuncLit) handlerInfo {
+	if lit == nil || lit.Body == nil {
+		k := in.snapshotMethodKnow()
+		return handlerInfo{methodOut: k, methodLive: k}
+	}
+	// Share the enclosing status-bind map so captured helper params
+	// invalidated inside the literal stay invalidated (PR #71).
+	litBind := &argBindings{
+		rangeLists:  in.rangeLists,
+		stringLists: in.stringLists,
+		listAliases: in.stringListStores,
+		copyLists:   true,
+		queryVars:   in.queryVars,
+		urlVars:     in.urlVars,
+		reqVars:     in.reqVars,
+		ginCtxVars:  in.ginCtxVars,
+	}
+	if in.statusBinds != nil {
+		litBind.statusBinds = in.statusBinds
+	}
+	litBind.nextHandlers = in.nextHandlers
+	return in.p.inspectResolvedBoundIn(resolvedHandler{
+		pkg:   in.pkg,
+		file:  in.file,
+		body:  lit.Body,
+		fn:    lit,
+		name:  "funcLit",
+		subst: in.subst,
+	}, in.schemas, in.visited, in.depth+1, in.filterMethod, litBind, in.snapshotMethodKnow())
+}
+
+// mergeNestedFuncLit inspects a nested function literal for responses and
+// params. Auth and security provenance are merged only when mergeAuth is
+// true: the literal is executed on the request path (immediately invoked,
+// passed to a callee, or returned as a request-path handler via
+// adoptReturnedHandlerMethod). Off-path nested literals keep documented
+// params/responses but do not count as on-path evidence.
+func (in *inspector) mergeNestedFuncLit(lit *ast.FuncLit, mergeAuth bool) {
+	child := in.inspectNestedFuncLit(lit)
+	if !mergeAuth {
+		child.auth = authObs{}
+		child.onPathHeaders = nil
+		child.onPathAuthGate = false
+	}
+	in.mergeChildKeep(child, false)
+}
+
+// adoptReturnedHandlerMethod records downstream method state, auth, and
+// security provenance from a closure that the current function returns as
+// the request-path handler. Live method state of this function is left
+// unchanged so callers that merely construct the closure do not inherit
+// its rewrites.
+func (in *inspector) adoptReturnedHandlerMethod(expr ast.Expr) {
+	info, ok := in.returnedHandlerInfo(expr, 0, nil)
+	if !ok {
+		return
+	}
+	in.auth.merge(info.auth)
+	in.mergeSecurityProvenance(info)
+	if in.filterMethod == "" {
+		return
+	}
+	if !in.hadAdoptedMethod {
+		in.adoptedMethod = info.methodOut
+		in.hadAdoptedMethod = true
+		return
+	}
+	in.adoptedMethod = joinMethodKnow(in.adoptedMethod, info.methodOut)
+}
+
+func (in *inspector) returnedHandlerInfo(expr ast.Expr, depth int, seen map[types.Object]bool) (handlerInfo, bool) {
+	if expr == nil || depth > maxHandlerDepth {
+		return handlerInfo{}, false
+	}
+	if seen == nil {
+		seen = map[types.Object]bool{}
+	}
+	expr = unparen(expr)
+	if lit, ok := expr.(*ast.FuncLit); ok {
+		return in.inspectNestedFuncLit(lit), true
+	}
+	if call, ok := expr.(*ast.CallExpr); ok {
+		sc := in.p.resolveCall(in.pkg, call)
+		if sc.Name == "HandlerFunc" && (sc.PkgPath == pkgNetHTTP || sc.PkgPath == "") && len(sc.Args) >= 1 {
+			return in.returnedHandlerInfo(sc.Args[0], depth+1, seen)
+		}
+		return handlerInfo{}, false
+	}
+	id, ok := expr.(*ast.Ident)
+	if !ok || id.Name == "" || id.Name == "_" {
+		return handlerInfo{}, false
+	}
+	if next, ok := in.valueVars[id.Name]; ok && next != nil && next != id {
+		return in.returnedHandlerInfo(next, depth+1, seen)
+	}
+	if in.pkg == nil || in.pkg.TypesInfo == nil {
+		return handlerInfo{}, false
+	}
+	obj := in.pkg.TypesInfo.ObjectOf(id)
+	if obj == nil || seen[obj] {
+		return handlerInfo{}, false
+	}
+	seen[obj] = true
+	var info handlerInfo
+	had := false
+	for _, init := range in.p.varInits[obj] {
+		got, ok := in.returnedHandlerInfo(init.expr, depth+1, seen)
+		if !ok {
+			continue
+		}
+		if !had {
+			info = got
+			had = true
+			continue
+		}
+		info.auth.merge(got.auth)
+		info.mergeSecurityProvenance(got)
+		info.methodOut = joinMethodKnow(info.methodOut, got.methodOut)
+	}
+	return info, had
+}
+
 func (in *inspector) mergeChild(child handlerInfo) {
 	in.mergeChildKeep(child, true)
 }
 
 func (in *inspector) mergeChildKeep(child handlerInfo, applyWrite bool) {
+	in.auth.merge(child.auth)
+	in.mergeSecurityProvenance(child)
 	in.params = mergeParams(in.params, child.params)
 	if in.ginRelated {
 		in.setGinRequestBody(child.body)
@@ -2158,6 +2356,11 @@ func (in *inspector) handleCall(call *ast.CallExpr) {
 	}
 	sc := in.p.resolveCall(in.pkg, call)
 	in.walkCallArgs(call)
+	in.observeDelegation(call, sc)
+	in.observeAuthPrefixCall(sc)
+	if sc.Name == "BasicAuth" && in.isRequestIdent(sc.RecvExpr) {
+		in.auth.basicAuth = true
+	}
 
 	if in.clearBufferOnCall(sc, call) {
 		return
@@ -2412,6 +2615,10 @@ func (in *inspector) inspectCallee(call *ast.CallExpr, sc staticCall) {
 	// direct target is skipped. inspectResolvedBound still keys visited by
 	// inspectVisitKey (bindings included) so the same helper is re-walked
 	// with different concrete argument types.
+	// Factory handler arguments are followed when the result is invoked
+	// (ServeHTTP via middlewareRecvTargets, or factory(inner)(w, r) via
+	// unwrapHandlerFactories). Discarded construction such as
+	// _ = discard(http.HandlerFunc(gate)) must not inspect gate.
 	seen := map[token.Pos]bool{}
 	var out methodKnow
 	hadMethod := false
@@ -2426,7 +2633,9 @@ func (in *inspector) inspectCallee(call *ast.CallExpr, sc staticCall) {
 		bind := in.bindingsForCallee(call, h)
 		statusBinds := in.bindStatusArgs(h, call)
 		_, directLit := unparen(call.Fun).(*ast.FuncLit)
-		shared := directLit && in.statusBinds != nil
+		localLit := in.isLocalFuncLitCall(call)
+		captures := directLit || localLit
+		shared := captures && in.statusBinds != nil
 		if shared {
 			// Share the enclosing map so captured-param invalidation is visible
 			// after the IIFE. Named helpers keep an isolated bind map.
@@ -2441,9 +2650,9 @@ func (in *inspector) inspectCallee(call *ast.CallExpr, sc staticCall) {
 			}
 			bind.statusBinds = statusBinds
 		}
-		if directLit {
-			// An immediately invoked closure sees the enclosing range and
-			// string-list bindings it captures.
+		if captures {
+			// An immediately invoked closure (or unambiguous local closure)
+			// sees the enclosing range and string-list bindings it captures.
 			if bind == nil {
 				bind = &argBindings{}
 			}
@@ -2455,6 +2664,7 @@ func (in *inspector) inspectCallee(call *ast.CallExpr, sc staticCall) {
 			bind.urlVars = in.urlVars
 			bind.reqVars = in.reqVars
 			bind.ginCtxVars = in.ginCtxVars
+			bind.nextHandlers = in.nextHandlers
 		}
 		var sharedBefore map[types.Object]int
 		if shared {
@@ -2470,10 +2680,10 @@ func (in *inspector) inspectCallee(call *ast.CallExpr, sc staticCall) {
 		in.mergeChild(child)
 		if in.filterMethod != "" {
 			if !hadMethod {
-				out = child.methodOut
+				out = child.methodLive
 				hadMethod = true
 			} else {
-				out = joinMethodKnow(out, child.methodOut)
+				out = joinMethodKnow(out, child.methodLive)
 			}
 		}
 	}
@@ -2501,10 +2711,10 @@ func (in *inspector) inspectCallee(call *ast.CallExpr, sc staticCall) {
 		in.mergeChild(child)
 		if in.filterMethod != "" {
 			if !hadMethod {
-				out = child.methodOut
+				out = child.methodLive
 				hadMethod = true
 			} else {
-				out = joinMethodKnow(out, child.methodOut)
+				out = joinMethodKnow(out, child.methodLive)
 			}
 		}
 	}
@@ -2726,13 +2936,25 @@ func (in *inspector) stringValue(expr ast.Expr) (string, bool) {
 }
 
 func (in *inspector) calleeTargets(call *ast.CallExpr, sc staticCall) []resolvedHandler {
-	// Don't follow well-known stdlib helpers we already handled.
-	if sc.PkgPath == pkgNetHTTP || sc.PkgPath == pkgNetURL || sc.PkgPath == pkgEncodingJSON || sc.PkgPath == pkgEncodingXML || sc.PkgPath == pkgFmt || sc.PkgPath == pkgIO || sc.PkgPath == pkgGin || isChiPkgPath(sc.PkgPath) {
+	// Don't follow well-known stdlib helpers we already handled, except
+	// ServeHTTP on a middleware factory result (c.x402HTTP(inner).ServeHTTP).
+	if sc.PkgPath == pkgNetHTTP {
+		if sc.Name == "ServeHTTP" {
+			return in.p.middlewareRecvTargets(in.pkg, sc.RecvExpr, in.depth+1)
+		}
+		return nil
+	}
+	if sc.PkgPath == pkgNetURL || sc.PkgPath == pkgEncodingJSON || sc.PkgPath == pkgEncodingXML || sc.PkgPath == pkgFmt || sc.PkgPath == pkgIO || sc.PkgPath == pkgGin || isChiPkgPath(sc.PkgPath) {
 		return nil
 	}
 	targets := in.p.resolveHandler(in.pkg, call.Fun, in.depth+1)
 	if len(targets) > 0 {
 		return targets
+	}
+	if sel, ok := unparen(call.Fun).(*ast.SelectorExpr); ok {
+		if hs := in.p.resolveFuncFieldInit(in.pkg, sel); len(hs) > 0 {
+			return hs
+		}
 	}
 	// Factory-style: foo() where foo returns a handler? Already resolved at registration.
 	// Try resolving the call itself if Fun is an ident/selector of a function.
@@ -2750,6 +2972,249 @@ func (in *inspector) calleeTargets(call *ast.CallExpr, sc staticCall) []resolved
 		}
 	}
 	return nil
+}
+
+func (in *inspector) stringsPkgAuthPrefixFunc(sc staticCall) bool {
+	if in.pkg == nil || in.pkg.TypesInfo == nil || sc.Call == nil {
+		return false
+	}
+	fun := unwrapGenericInstantiation(in.pkg, sc.Call.Fun)
+	var obj types.Object
+	switch f := fun.(type) {
+	case *ast.SelectorExpr:
+		if f.Sel != nil {
+			obj = in.pkg.TypesInfo.ObjectOf(f.Sel)
+		}
+	case *ast.Ident:
+		obj = in.pkg.TypesInfo.ObjectOf(f)
+	}
+	fn, ok := obj.(*types.Func)
+	if !ok || fn == nil || fn.Pkg() == nil {
+		return false
+	}
+	return fn.Pkg().Path() == pkgStrings
+}
+
+func (in *inspector) observeDelegation(call *ast.CallExpr, sc staticCall) {
+	if !in.isDelegationCall(call, sc) {
+		return
+	}
+	snap := in.snapshotMethodKnow()
+	if !in.delegated {
+		in.methodAtDelegation = snap
+		in.delegated = true
+		return
+	}
+	in.methodAtDelegation = joinMethodKnow(in.methodAtDelegation, snap)
+}
+
+func (in *inspector) isDelegationCall(call *ast.CallExpr, sc staticCall) bool {
+	if sc.Name == "Next" && in.isGinContext(sc.RecvExpr) {
+		return true
+	}
+	if sc.Name == "ServeHTTP" {
+		return in.isNextHandlerExpr(sc.RecvExpr)
+	}
+	if call == nil {
+		return false
+	}
+	return in.isNextHandlerExpr(call.Fun)
+}
+
+func (in *inspector) isLocalFuncLitCall(call *ast.CallExpr) bool {
+	if call == nil || in.pkg == nil || in.pkg.TypesInfo == nil {
+		return false
+	}
+	id, ok := unparen(call.Fun).(*ast.Ident)
+	if !ok {
+		return false
+	}
+	return in.p.uniqueLocalFuncLit(in.pkg, in.pkg.TypesInfo.ObjectOf(id)) != nil
+}
+
+func (in *inspector) isMiddlewareFactoryFun(fun ast.Expr) bool {
+	if fun == nil || in.p == nil {
+		return false
+	}
+	t := in.p.typeOf(in.pkg, fun)
+	if t == nil {
+		return false
+	}
+	sig, ok := types.Unalias(t).Underlying().(*types.Signature)
+	if !ok || sig.Results().Len() != 1 {
+		return false
+	}
+	if !isHTTPHandlerType(sig.Results().At(0).Type()) {
+		return false
+	}
+	for i := 0; i < sig.Params().Len(); i++ {
+		if isHTTPHandlerType(sig.Params().At(i).Type()) {
+			return true
+		}
+	}
+	return false
+}
+
+func (in *inspector) seedNextHandlers(fn ast.Node) {
+	if in.nextHandlers == nil {
+		in.nextHandlers = map[types.Object]bool{}
+	}
+	for _, obj := range funcParamObjects(in.pkg, fn) {
+		if obj == nil || obj.Type() == nil {
+			continue
+		}
+		if isHTTPHandlerType(obj.Type()) {
+			in.nextHandlers[obj] = true
+		}
+	}
+}
+
+func (in *inspector) isNextHandlerExpr(expr ast.Expr) bool {
+	if expr == nil || in.pkg == nil || in.pkg.TypesInfo == nil || len(in.nextHandlers) == 0 {
+		return false
+	}
+	expr = unparen(expr)
+	switch e := expr.(type) {
+	case *ast.Ident:
+		obj := in.pkg.TypesInfo.ObjectOf(e)
+		return obj != nil && in.nextHandlers[obj]
+	case *ast.SelectorExpr:
+		if e.Sel != nil && e.Sel.Name == "ServeHTTP" {
+			return in.isNextHandlerExpr(e.X)
+		}
+		obj := in.pkg.TypesInfo.ObjectOf(e.Sel)
+		return obj != nil && in.nextHandlers[obj]
+	default:
+		obj := in.p.objectOf(in.pkg, expr)
+		return obj != nil && in.nextHandlers[obj]
+	}
+}
+
+func (in *inspector) recordNextHandlerAssign(stmt *ast.AssignStmt) {
+	if stmt == nil || in.pkg == nil || in.pkg.TypesInfo == nil || in.nextHandlers == nil {
+		return
+	}
+	for i, lhs := range stmt.Lhs {
+		id, ok := unparen(lhs).(*ast.Ident)
+		if !ok || id.Name == "" || id.Name == "_" {
+			continue
+		}
+		obj := in.pkg.TypesInfo.ObjectOf(id)
+		if obj == nil {
+			continue
+		}
+		var rhs ast.Expr
+		if len(stmt.Rhs) == 1 {
+			rhs = stmt.Rhs[0]
+		} else if i < len(stmt.Rhs) {
+			rhs = stmt.Rhs[i]
+		} else {
+			continue
+		}
+		rhs = unparen(rhs)
+		if in.isNextHandlerExpr(rhs) {
+			in.nextHandlers[obj] = true
+			continue
+		}
+		if sel, ok := rhs.(*ast.SelectorExpr); ok && sel.Sel != nil && sel.Sel.Name == "ServeHTTP" && in.isNextHandlerExpr(sel.X) {
+			in.nextHandlers[obj] = true
+			continue
+		}
+		delete(in.nextHandlers, obj)
+	}
+}
+
+func (in *inspector) observeAuthPrefixCall(sc staticCall) {
+	switch sc.Name {
+	case "HasPrefix", "TrimPrefix", "Cut", "CutPrefix":
+	default:
+		return
+	}
+	if !in.stringsPkgAuthPrefixFunc(sc) {
+		return
+	}
+	if len(sc.Args) < 2 {
+		return
+	}
+	if !in.readsAuthorizationHeader(sc.Args[0]) {
+		return
+	}
+	s, ok := in.stringValue(sc.Args[1])
+	if !ok {
+		return
+	}
+	bearer, basic := isAuthPrefixLiteral(s)
+	if bearer {
+		in.auth.bearerPrefix = true
+	}
+	if basic {
+		in.auth.basicPrefix = true
+	}
+}
+
+func (in *inspector) readsAuthorizationHeader(expr ast.Expr) bool {
+	return in.readsAuthorizationHeaderSeen(expr, map[types.Object]bool{}, map[string]bool{}, 0)
+}
+
+func (in *inspector) readsAuthorizationHeaderSeen(expr ast.Expr, objs map[types.Object]bool, names map[string]bool, depth int) bool {
+	if expr == nil || depth > maxHandlerDepth {
+		return false
+	}
+	expr = unparen(expr)
+	if id, ok := expr.(*ast.Ident); ok {
+		if id.Name == "" || id.Name == "_" {
+			return false
+		}
+		if names[id.Name] {
+			return false
+		}
+		names[id.Name] = true
+		if next, ok := in.valueVars[id.Name]; ok {
+			if in.readsAuthorizationHeaderSeen(next, objs, names, depth+1) {
+				return true
+			}
+		}
+		if in.pkg != nil && in.pkg.TypesInfo != nil {
+			if obj := in.pkg.TypesInfo.ObjectOf(id); obj != nil && !objs[obj] {
+				objs[obj] = true
+				for _, init := range in.p.varInits[obj] {
+					if in.readsAuthorizationHeaderSeen(init.expr, objs, names, depth+1) {
+						return true
+					}
+				}
+			}
+		}
+		return false
+	}
+	if idx, ok := expr.(*ast.IndexExpr); ok {
+		if in.isRequestHeader(idx.X) {
+			return in.headerNameIsAuthorization(idx.Index)
+		}
+		if inner, ok := unparen(idx.X).(*ast.IndexExpr); ok && in.isRequestHeader(inner.X) {
+			return in.headerNameIsAuthorization(inner.Index)
+		}
+		return in.readsAuthorizationHeaderSeen(idx.X, objs, names, depth+1)
+	}
+	call, ok := expr.(*ast.CallExpr)
+	if !ok {
+		return false
+	}
+	sc := in.p.resolveCall(in.pkg, call)
+	if (sc.Name == "Get" || sc.Name == "Values") && in.isRequestHeader(sc.RecvExpr) && len(sc.Args) >= 1 {
+		return in.headerNameIsAuthorization(sc.Args[0])
+	}
+	if sc.Name == "GetHeader" && in.isGinContext(sc.RecvExpr) && len(sc.Args) >= 1 {
+		return in.headerNameIsAuthorization(sc.Args[0])
+	}
+	return false
+}
+
+func (in *inspector) headerNameIsAuthorization(expr ast.Expr) bool {
+	s, ok := in.stringValue(expr)
+	if !ok {
+		return false
+	}
+	return http.CanonicalHeaderKey(s) == "Authorization"
 }
 
 func (in *inspector) recordAssign(stmt *ast.AssignStmt) {
@@ -2803,6 +3268,7 @@ func (in *inspector) recordAssign(stmt *ast.AssignStmt) {
 	in.recordStringListAssign(stmt)
 	in.recordBodyAssign(stmt)
 	in.recordArgBindingAssign(stmt)
+	in.recordNextHandlerAssign(stmt)
 }
 
 func (in *inspector) recordArgBindingAssign(stmt *ast.AssignStmt) {
@@ -4569,6 +5035,7 @@ func (in *inspector) recordResponse(code int, body *Body) {
 		Body:        body,
 	}
 	in.responses = mergeResponses(in.responses, []Response{resp}, in.schemas)
+	in.noteOnPathAuthGate(code)
 }
 
 func (in *inspector) attachBody(body *Body) {
@@ -4891,11 +5358,42 @@ func (in *inspector) addQueryParam(name string) {
 	if name == "" {
 		return
 	}
-	in.params = mergeParams(in.params, []Param{{
+	in.addParams([]Param{{
 		Name:   name,
 		In:     InQuery,
 		Schema: &Schema{Type: "string"},
 	}})
+}
+
+// addParams merges params observed on the current function's request path
+// and records header names as on-path security provenance. Off-path nested
+// literals go through mergeChildKeep after their provenance is cleared.
+func (in *inspector) addParams(params []Param) {
+	if len(params) == 0 {
+		return
+	}
+	in.params = mergeParams(in.params, params)
+	in.noteOnPathHeaderParams(params)
+}
+
+func (in *inspector) noteOnPathHeaderParams(params []Param) {
+	for _, p := range params {
+		if p.In != InHeader || p.Name == "" {
+			continue
+		}
+		in.onPathHeaders = mergeHeaderNames(in.onPathHeaders, []string{http.CanonicalHeaderKey(p.Name)})
+	}
+}
+
+func (in *inspector) noteOnPathAuthGate(code int) {
+	if code == http.StatusUnauthorized || code == http.StatusForbidden {
+		in.onPathAuthGate = true
+	}
+}
+
+func (in *inspector) mergeSecurityProvenance(src handlerInfo) {
+	in.onPathHeaders = mergeHeaderNames(in.onPathHeaders, src.onPathHeaders)
+	in.onPathAuthGate = in.onPathAuthGate || src.onPathAuthGate
 }
 
 func (in *inspector) recordQueryAssign(stmt *ast.AssignStmt) {
@@ -5479,6 +5977,8 @@ func (in *inspector) followQueryHelper(call *ast.CallExpr, sc staticCall) {
 		in.seedQueryTracking(child, h, call, sc)
 		child.walkBlock(h.body)
 		in.params = mergeParams(in.params, child.params)
+		in.onPathHeaders = mergeHeaderNames(in.onPathHeaders, child.onPathHeaders)
+		in.onPathAuthGate = in.onPathAuthGate || child.onPathAuthGate
 	}
 }
 
@@ -6317,6 +6817,36 @@ func (p *Program) resolveSelectorHandler(pkg *packages.Package, sel *ast.Selecto
 			}
 		}
 	}
+	// Interface method value: resolve the concrete type flowing into sel.X.
+	// Only HTTP-related methods (ServeHTTP, ResponseWriter/*Request params,
+	// Handler results). Walking every interface method (ForwardMessage) leaks
+	// unreferenced schemas from json.Marshal of internal types.
+	seen := map[token.Pos]bool{}
+	var out []resolvedHandler
+	for _, t := range p.concreteRecvTypes(pkg, sel.X, depth) {
+		fn := lookupMethod(t, sel.Sel.Name)
+		if fn == nil || !isHTTPRelatedFunc(fn) {
+			continue
+		}
+		pkg2, decl := p.findFuncDecl(fn)
+		if decl == nil || seen[decl.Pos()] {
+			continue
+		}
+		seen[decl.Pos()] = true
+		out = append(out, resolvedHandler{
+			pkg:  pkg2,
+			file: p.fileContaining(pkg2, decl.Pos()),
+			body: decl.Body,
+			fn:   decl,
+			name: decl.Name.Name,
+		})
+	}
+	if len(out) > 0 {
+		return out
+	}
+	if hs := p.resolveFuncFieldInit(pkg, sel); len(hs) > 0 {
+		return hs
+	}
 	return nil
 }
 
@@ -6483,7 +7013,38 @@ func (p *Program) resolveObjHandler(pkg *packages.Package, obj types.Object, nam
 		if decl := findVarAssign(pkg, obj); decl != nil {
 			return p.resolveHandler(pkg, decl, depth+1)
 		}
+		if lit := p.uniqueLocalFuncLit(pkg, obj); lit != nil {
+			return p.resolveHandler(pkg, lit, depth+1)
+		}
 		return p.resolveTypeHandler(pkg, obj.Type(), depth)
+	}
+	return nil
+}
+
+// uniqueLocalFuncLit returns the function literal that uniquely initializes
+// obj when obj is a local variable assigned once. Reassigned variables are
+// skipped conservatively. Declaration-only closures are excluded because
+// they are never invoked through resolveObjHandler.
+func (p *Program) uniqueLocalFuncLit(pkg *packages.Package, obj types.Object) *ast.FuncLit {
+	if obj == nil || p.varInits == nil {
+		return nil
+	}
+	inits := p.varInits[obj]
+	if len(inits) != 1 {
+		return nil
+	}
+	expr := unparen(inits[0].expr)
+	if lit, ok := expr.(*ast.FuncLit); ok {
+		return lit
+	}
+	call, ok := expr.(*ast.CallExpr)
+	if !ok || pkg == nil {
+		return nil
+	}
+	if p.isNetHTTPHandlerFuncConversion(pkg, call) && len(call.Args) >= 1 {
+		if lit, ok := unparen(call.Args[0]).(*ast.FuncLit); ok {
+			return lit
+		}
 	}
 	return nil
 }

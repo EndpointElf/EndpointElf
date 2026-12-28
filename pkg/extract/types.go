@@ -137,8 +137,73 @@ func isHTTPHandlerType(t types.Type) bool {
 	return isNamed(t, pkgNetHTTP, "Handler") || isNamed(t, pkgNetHTTP, "HandlerFunc")
 }
 
+// isNetHTTPHandlerFuncConversion reports whether call is a typed
+// net/http.HandlerFunc conversion according to types info. Identifier
+// spelling HandlerFunc with an empty PkgPath is not enough: a function-
+// valued local named HandlerFunc must not be treated as the conversion.
+func (p *Program) isNetHTTPHandlerFuncConversion(pkg *packages.Package, call *ast.CallExpr) bool {
+	if call == nil || pkg == nil || pkg.TypesInfo == nil {
+		return false
+	}
+	fun := unwrapGenericInstantiation(pkg, call.Fun)
+	tv, ok := pkg.TypesInfo.Types[fun]
+	if !ok || !tv.IsType() {
+		return false
+	}
+	return isNamed(tv.Type, pkgNetHTTP, "HandlerFunc")
+}
+
+func isHTTPHandlerFuncType(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	if isNamed(t, pkgNetHTTP, "HandlerFunc") {
+		return true
+	}
+	sig, ok := types.Unalias(t).Underlying().(*types.Signature)
+	if !ok || sig.Recv() != nil || sig.Params().Len() != 2 || sig.Results().Len() != 0 {
+		return false
+	}
+	return isHTTPResponseWriterType(sig.Params().At(0).Type()) && isHTTPRequestType(sig.Params().At(1).Type())
+}
+
 func isHTTPRequestType(t types.Type) bool {
 	return isNamed(t, pkgNetHTTP, "Request")
+}
+
+func isHTTPResponseWriterType(t types.Type) bool {
+	return isNamed(t, pkgNetHTTP, "ResponseWriter")
+}
+
+// isHTTPRelatedFunc reports whether fn is an HTTP handler, middleware, or
+// helper that takes/returns net/http or gin types. Interface method bodies
+// that are not HTTP-related (cluster.ForwardMessage, ServeHTTP(*Msg), etc.)
+// must not be walked as handlers — they can leak unreferenced schemas from
+// json.Marshal. A net/http ServeHTTP(ResponseWriter, *Request) still
+// matches via its parameter types.
+func isHTTPRelatedFunc(fn *types.Func) bool {
+	if fn == nil {
+		return false
+	}
+	sig, ok := fn.Type().(*types.Signature)
+	if !ok {
+		return false
+	}
+	httpish := func(t types.Type) bool {
+		return isHTTPHandlerType(t) || isHTTPRequestType(t) || isHTTPResponseWriterType(t) ||
+			isGinContextType(t) || isHandlerMiddlewareType(t)
+	}
+	for i := 0; i < sig.Params().Len(); i++ {
+		if httpish(sig.Params().At(i).Type()) {
+			return true
+		}
+	}
+	for i := 0; i < sig.Results().Len(); i++ {
+		if httpish(sig.Results().At(i).Type()) {
+			return true
+		}
+	}
+	return false
 }
 
 func (p *Program) isChiPkgName(pkg *packages.Package, expr ast.Expr) bool {

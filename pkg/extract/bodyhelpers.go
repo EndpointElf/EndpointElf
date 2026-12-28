@@ -31,6 +31,7 @@ type bodyHelperResult struct {
 	bodyRawParser  bool
 	bodyDecoded    bool
 	params         []Param
+	onPathHeaders  []string
 	unknownStatus  bool
 }
 
@@ -388,6 +389,10 @@ func (in *inspector) captureBodyHelperResult(h resolvedHandler) bodyHelperResult
 	if params != nil {
 		params = append([]Param(nil), params...)
 	}
+	onPath := in.onPathHeaders
+	if onPath != nil {
+		onPath = append([]string(nil), onPath...)
+	}
 	return bodyHelperResult{
 		returnKinds:    kinds,
 		reqBody:        cloneRequestBody(in.reqBody),
@@ -397,6 +402,7 @@ func (in *inspector) captureBodyHelperResult(h resolvedHandler) bodyHelperResult
 		bodyRawParser:  in.bodyRawParser,
 		bodyDecoded:    in.bodyDecoded,
 		params:         params,
+		onPathHeaders:  onPath,
 		unknownStatus:  in.unknownStatus,
 	}
 }
@@ -414,7 +420,10 @@ func (in *inspector) applyBodyHelperResult(call *ast.CallExpr, res bodyHelperRes
 	in.bodyRawReader = in.bodyRawReader || res.bodyRawReader
 	in.bodyRawParser = in.bodyRawParser || res.bodyRawParser
 	in.bodyDecoded = in.bodyDecoded || res.bodyDecoded
+	// Documented helper params stay, but unused nested-closure headers
+	// must not be promoted to request-path provenance.
 	in.params = mergeParams(in.params, res.params)
+	in.onPathHeaders = mergeHeaderNames(in.onPathHeaders, res.onPathHeaders)
 	if res.unknownStatus {
 		in.unknownStatus = true
 	}

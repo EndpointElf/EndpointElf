@@ -25,6 +25,16 @@ type depPackage struct {
 	funcs  map[string]*ast.FuncDecl
 	consts map[string]string
 	failed bool
+	// onPathHeaders are canonical header names observed on the executed
+	// request path of the current extractFunc walk. Unused function-literal
+	// bodies still contribute documented params but not this set.
+	onPathHeaders []string
+	skipOnPath    int
+}
+
+type depFnResult struct {
+	params        []Param
+	onPathHeaders []string
 }
 
 // depTrack records which variables of a dependency helper hold request-derived
@@ -89,8 +99,11 @@ func (in *inspector) followDepParams(call *ast.CallExpr, sc staticCall) {
 	if !depKindsTracked(kinds) {
 		return
 	}
-	params := in.p.depCallParams(in.pkg, sc, kinds)
+	params, onPath := in.p.depCallParams(in.pkg, sc, kinds)
+	// Documented dependency params stay; only executed reads contribute
+	// to security-inference provenance.
 	in.params = mergeParams(in.params, params)
+	in.onPathHeaders = mergeHeaderNames(in.onPathHeaders, onPath)
 }
 
 // callPassesDepSource reports whether a call passes a request, URL, query,
@@ -163,27 +176,33 @@ func depFnCacheKey(pkgPath, recv, name string, kinds []byte) string {
 	return b.String()
 }
 
-func (p *Program) depCallParams(from *packages.Package, sc staticCall, kinds []byte) []Param {
+func (p *Program) depCallParams(from *packages.Package, sc staticCall, kinds []byte) ([]Param, []string) {
 	if p.depFnParams == nil {
-		p.depFnParams = map[string][]Param{}
+		p.depFnParams = map[string]depFnResult{}
 	}
 	key := depFnCacheKey(sc.PkgPath, sc.Recv, sc.Name, kinds)
 	if cached, ok := p.depFnParams[key]; ok {
-		return cached
+		return cached.params, cached.onPathHeaders
 	}
 	dp := p.loadDepPackage(sc.PkgPath, from)
 	if dp == nil || dp.failed {
-		p.depFnParams[key] = nil
-		return nil
+		p.depFnParams[key] = depFnResult{}
+		return nil, nil
 	}
 	fd := dp.findFunc(sc.Recv, sc.Name)
 	if fd == nil {
-		p.depFnParams[key] = nil
-		return nil
+		p.depFnParams[key] = depFnResult{}
+		return nil, nil
 	}
+	savedHeaders, savedSkip := dp.onPathHeaders, dp.skipOnPath
+	dp.onPathHeaders = nil
+	dp.skipOnPath = 0
 	params := dp.extractFunc(fd, kinds, nil, nil, 0)
-	p.depFnParams[key] = params
-	return params
+	onPath := dp.onPathHeaders
+	dp.onPathHeaders = savedHeaders
+	dp.skipOnPath = savedSkip
+	p.depFnParams[key] = depFnResult{params: params, onPathHeaders: onPath}
+	return params, onPath
 }
 
 func (p *Program) loadDepPackage(pkgPath string, from *packages.Package) *depPackage {
@@ -801,9 +820,22 @@ func (d *depPackage) walkDepExpr(expr ast.Expr, tr *depTrack, visiting map[strin
 	ast.Inspect(expr, func(n ast.Node) bool {
 		switch e := n.(type) {
 		case *ast.FuncLit:
+			// Nested literals may be unused. Collect documented params
+			// but do not treat their header reads as request-path evidence.
+			d.skipOnPath++
 			params = mergeParams(params, d.walkDepBlock(e.Body, tr, visiting, depth))
+			d.skipOnPath--
 			return false
 		case *ast.CallExpr:
+			if lit, ok := unparen(e.Fun).(*ast.FuncLit); ok {
+				// Immediately invoked: the body executes.
+				params = mergeParams(params, d.depCall(e, tr, visiting, depth))
+				params = mergeParams(params, d.walkDepBlock(lit.Body, tr, visiting, depth))
+				for _, a := range e.Args {
+					params = mergeParams(params, d.walkDepExpr(a, tr, visiting, depth))
+				}
+				return false
+			}
 			params = mergeParams(params, d.depCall(e, tr, visiting, depth))
 		case *ast.IndexExpr:
 			params = mergeParams(params, d.depIndex(e, tr))
@@ -1322,8 +1354,12 @@ func (d *depPackage) headerParams(key ast.Expr, tr *depTrack) []Param {
 	if !ok || s == "" {
 		return nil
 	}
+	name := http.CanonicalHeaderKey(s)
+	if d.skipOnPath == 0 {
+		d.onPathHeaders = mergeHeaderNames(d.onPathHeaders, []string{name})
+	}
 	return []Param{{
-		Name:   http.CanonicalHeaderKey(s),
+		Name:   name,
 		In:     InHeader,
 		Schema: &Schema{Type: "string"},
 	}}

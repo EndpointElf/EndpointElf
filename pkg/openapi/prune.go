@@ -17,22 +17,63 @@ const componentsSchemasPrefix = "#/components/schemas/"
 // Reachable #/components/schemas/... refs also get their Value bound so
 // doc.Validate can resolve them.
 func pruneUnusedSchemas(doc *openapi3.T) {
-	if doc == nil || doc.Components == nil || len(doc.Components.Schemas) == 0 {
+	if doc == nil || doc.Components == nil {
 		return
 	}
-	p := schemaPruner{
-		schemas: doc.Components.Schemas,
-		used:    make(map[string]struct{}),
-		seen:    make(map[*openapi3.Schema]struct{}),
+	if len(doc.Components.Schemas) > 0 {
+		p := schemaPruner{
+			schemas: doc.Components.Schemas,
+			used:    make(map[string]struct{}),
+			seen:    make(map[*openapi3.Schema]struct{}),
+		}
+		p.walkPaths(doc.Paths)
+		keep := make(openapi3.Schemas, len(p.used))
+		for name := range p.used {
+			if sr, ok := p.schemas[name]; ok {
+				keep[name] = sr
+			}
+		}
+		doc.Components.Schemas = keep
 	}
-	p.walkPaths(doc.Paths)
-	keep := make(openapi3.Schemas, len(p.used))
-	for name := range p.used {
-		if sr, ok := p.schemas[name]; ok {
-			keep[name] = sr
+	pruneUnusedSecuritySchemes(doc)
+}
+
+// pruneUnusedSecuritySchemes drops component security schemes that are not
+// referenced by document-level or operation security requirements.
+func pruneUnusedSecuritySchemes(doc *openapi3.T) {
+	if doc == nil || doc.Components == nil || len(doc.Components.SecuritySchemes) == 0 {
+		return
+	}
+	used := map[string]struct{}{}
+	for _, req := range doc.Security {
+		for name := range req {
+			used[name] = struct{}{}
 		}
 	}
-	doc.Components.Schemas = keep
+	if doc.Paths != nil {
+		for _, item := range doc.Paths.Map() {
+			if item == nil {
+				continue
+			}
+			for _, op := range item.Operations() {
+				if op == nil || op.Security == nil {
+					continue
+				}
+				for _, req := range *op.Security {
+					for name := range req {
+						used[name] = struct{}{}
+					}
+				}
+			}
+		}
+	}
+	keep := make(openapi3.SecuritySchemes, len(used))
+	for name := range used {
+		if s, ok := doc.Components.SecuritySchemes[name]; ok {
+			keep[name] = s
+		}
+	}
+	doc.Components.SecuritySchemes = keep
 }
 
 type schemaPruner struct {

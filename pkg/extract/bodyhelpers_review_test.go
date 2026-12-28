@@ -1,6 +1,7 @@
 package extract_test
 
 import (
+	"net/http"
 	"testing"
 
 	"github.com/EndpointElf/EndpointElf/pkg/extract"
@@ -290,4 +291,42 @@ func TestExtract_BodyHelpersReview(t *testing.T) {
 		require.Equal(t, "application/json", wc.RequestBody.ContentType, key)
 		require.Equal(t, "Item", wc.RequestBody.Schema.Ref, key)
 	}
+}
+
+func TestExtract_BodyHelperUnusedNestedHeaderNotOnPath(t *testing.T) {
+	spec := extractStdlibSrc(t, `package main
+import (
+	"encoding/json"
+	"io"
+	"net/http"
+)
+type Item struct {
+	Name string `+"`json:\"name\"`"+`
+}
+func main() {
+	http.HandleFunc("POST /helper-unused-hdr", handler)
+}
+func readBody(body io.ReadCloser, r *http.Request) []byte {
+	unused := func() {
+		_ = r.Header.Get("X-API-Key")
+	}
+	_ = unused
+	b, _ := io.ReadAll(body)
+	return b
+}
+func handler(w http.ResponseWriter, r *http.Request) {
+	bs := readBody(r.Body, r)
+	var it Item
+	_ = json.Unmarshal(bs, &it)
+	w.WriteHeader(http.StatusUnauthorized)
+}
+`)
+	got := indexRoutes(spec)
+	require.Contains(t, got, "POST /helper-unused-hdr")
+	r := got["POST /helper-unused-hdr"]
+	require.True(t, hasParam(r, extract.InHeader, "X-API-Key"), "documented helper nested-closure header stays")
+	require.True(t, hasStatus(r, http.StatusUnauthorized))
+	require.False(t, hasSecurityScheme(r, "apiKeyAuth"), "uncalled nested header in a body helper must not infer apiKeyAuth")
+	require.Empty(t, r.Security)
+	require.NotNil(t, r.RequestBody)
 }
