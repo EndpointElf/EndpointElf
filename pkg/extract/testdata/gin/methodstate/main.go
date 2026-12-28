@@ -28,6 +28,7 @@ func main() {
 
 	// Finding 3: inline middleware rewrites then the handler branches.
 	r.GET("/inline-rewrite", rewriteToPost, postTeapot)
+	r.GET("/after-next", rewriteAfterNext, postTeapot)
 	r.GET("/unknown-rewrite", rewriteUnknown, postTeapot)
 
 	// Router/global middleware after the routes above does not apply to them.
@@ -142,6 +143,11 @@ func setMethodPost(c *gin.Context) {
 func rewriteToPost(c *gin.Context) {
 	c.Request.Method = http.MethodPost
 	c.Next()
+}
+
+func rewriteAfterNext(c *gin.Context) {
+	c.Next()
+	c.Request.Method = http.MethodPost
 }
 
 func rewriteUnknown(c *gin.Context) {

@@ -285,6 +285,7 @@ func applyPathFilter(doc *openapi3.T, drop func(path, method string) bool) bool 
 	if len(affected) == 0 {
 		return false
 	}
+	removedOpIDs := removedOperationIDs(doc, drop)
 	materializeInvalidatedRefs(doc, affected, removedPaths, removedOps)
 	removed := false
 	for _, path := range doc.Paths.Keys() {
@@ -328,7 +329,41 @@ func applyPathFilter(doc *openapi3.T, drop func(path, method string) bool) bool 
 			doc.Paths.Delete(path)
 		}
 	}
+	if removed {
+		pruneDanglingLinks(doc, affected, removedPaths, removedOps, removedOpIDs)
+	}
 	return removed
+}
+
+func removedOperationIDs(doc *openapi3.T, drop func(path, method string) bool) map[string]struct{} {
+	dropped := map[string]struct{}{}
+	surviving := map[string]struct{}{}
+	if doc == nil || doc.Paths == nil {
+		return dropped
+	}
+	for path, item := range doc.Paths.Map() {
+		if item == nil {
+			continue
+		}
+		for method, op := range item.Operations() {
+			if op == nil || op.OperationID == "" {
+				continue
+			}
+			if drop(path, method) {
+				dropped[op.OperationID] = struct{}{}
+			} else {
+				surviving[op.OperationID] = struct{}{}
+			}
+		}
+	}
+	out := map[string]struct{}{}
+	for id := range dropped {
+		if _, keep := surviving[id]; keep {
+			continue
+		}
+		out[id] = struct{}{}
+	}
+	return out
 }
 
 type removedOp struct {
@@ -336,15 +371,16 @@ type removedOp struct {
 }
 
 // pointerInvalidatedByFilter reports whether a local JSON Pointer $ref into
-// #/paths/... is invalidated by the pending path filter. Tokens are decoded
-// with unescapeURIJSONPointerToken (RFC 6901 §6: percent-decode then ~1/~0).
+// #/paths/... is invalidated by the pending path filter. Tokens come from
+// decodeLocalJSONPointerFragment (RFC 6901 §6: percent-decode the whole
+// fragment, then ~1/~0 per token).
 //
 //   - Exact #/paths/<path> is invalidated when any method on that path is dropped.
 //   - A sub-pointer is invalidated when the whole path is deleted, when the
 //     first remaining segment is a dropped HTTP method, or when it names
 //     additionalOperations/<method> for a dropped method.
 func pointerInvalidatedByFilter(ref string, affected, removedPaths map[string]bool, removedOps map[removedOp]struct{}) bool {
-	path, rest, ok := pathsPointer(ref)
+	path, rest, ok := pathRefParts(ref)
 	if !ok {
 		return false
 	}
@@ -366,25 +402,17 @@ func pointerInvalidatedByFilter(ref string, affected, removedPaths map[string]bo
 	return false
 }
 
-func pathsPointer(ref string) (path string, rest []string, ok bool) {
-	const prefix = "#/paths/"
-	if !strings.HasPrefix(ref, prefix) {
+func pathRefParts(ref string) (path string, rest []string, ok bool) {
+	tokens, ok := decodeLocalJSONPointerFragment(ref)
+	if !ok || len(tokens) < 2 || tokens[0] != "paths" {
 		return "", nil, false
 	}
-	raw := ref[len(prefix):]
-	if raw == "" {
-		return "", nil, false
-	}
-	parts := strings.Split(raw, "/")
-	path = unescapeURIJSONPointerToken(parts[0])
+	path = tokens[1]
 	if path == "" {
 		return "", nil, false
 	}
-	if len(parts) > 1 {
-		rest = make([]string, len(parts)-1)
-		for i, p := range parts[1:] {
-			rest[i] = unescapeURIJSONPointerToken(p)
-		}
+	if len(tokens) > 2 {
+		rest = tokens[2:]
 	}
 	return path, rest, true
 }
@@ -475,6 +503,8 @@ type refMaterializer struct {
 	seenLinkRefs        map[*openapi3.LinkRef]struct{}
 	seenCallbackRefs    map[*openapi3.CallbackRef]struct{}
 	seenSchemaRefs      map[*openapi3.SchemaRef]struct{}
+	hoisted             map[*openapi3.Schema]string
+	hoistedNames        map[string]struct{}
 }
 
 func newRefMaterializer(doc *openapi3.T, affected, removedPaths map[string]bool, removedOps map[removedOp]struct{}) *refMaterializer {
@@ -497,6 +527,8 @@ func newRefMaterializer(doc *openapi3.T, affected, removedPaths map[string]bool,
 		seenLinkRefs:        map[*openapi3.LinkRef]struct{}{},
 		seenCallbackRefs:    map[*openapi3.CallbackRef]struct{}{},
 		seenSchemaRefs:      map[*openapi3.SchemaRef]struct{}{},
+		hoisted:             map[*openapi3.Schema]string{},
+		hoistedNames:        map[string]struct{}{},
 	}
 	if doc != nil && doc.Paths != nil {
 		for path := range affected {
@@ -753,7 +785,17 @@ func (m *refMaterializer) walkSchemaRef(ref *openapi3.SchemaRef) {
 		if ref.Value == nil {
 			ref.Value = asSchema(m.lookup(ref.Ref))
 		}
-		m.clearOrAdoptRef(&ref.Ref)
+		if stable := m.adoptStableRef(ref.Ref); stable != "" {
+			ref.Ref = stable
+		} else if ref.Value != nil && m.schemaCycleNeedsHoist(ref.Value) {
+			ref.Ref = m.hoistSchema(ref.Value)
+		} else {
+			ref.Ref = ""
+		}
+	} else if ref.Ref == "" && ref.Value != nil && !m.isHoistedComponentEntry(ref) {
+		if name, ok := m.hoisted[ref.Value]; ok {
+			ref.Ref = m.componentSchemaRef(name)
+		}
 	}
 	m.walkSchema(ref.Value)
 }
@@ -826,6 +868,157 @@ func (m *refMaterializer) walkSchema(s *openapi3.Schema) {
 	for _, ref := range s.DependentSchemas {
 		m.walkSchemaRef(ref)
 	}
+}
+
+func (m *refMaterializer) schemaCycleNeedsHoist(s *openapi3.Schema) bool {
+	return m.schemaReachesInvalidatedCycle(s, map[*openapi3.Schema]int{})
+}
+
+func (m *refMaterializer) schemaReachesInvalidatedCycle(s *openapi3.Schema, state map[*openapi3.Schema]int) bool {
+	if s == nil {
+		return false
+	}
+	switch state[s] {
+	case 1:
+		return true
+	case 2:
+		return false
+	}
+	state[s] = 1
+	cyclic := false
+	forEachNestedSchemaRef(s, func(ref *openapi3.SchemaRef) {
+		if cyclic || ref == nil {
+			return
+		}
+		if ref.Ref != "" && !m.invalidated(ref.Ref) {
+			return
+		}
+		if m.schemaReachesInvalidatedCycle(ref.Value, state) {
+			cyclic = true
+		}
+	})
+	state[s] = 2
+	return cyclic
+}
+
+func forEachNestedSchemaRef(s *openapi3.Schema, fn func(*openapi3.SchemaRef)) {
+	if s == nil {
+		return
+	}
+	fn(s.Items)
+	fn(s.Not)
+	fn(s.PropertyNames)
+	fn(s.Contains)
+	fn(s.If)
+	fn(s.Then)
+	fn(s.Else)
+	fn(s.AdditionalProperties.Schema)
+	fn(s.UnevaluatedItems.Schema)
+	fn(s.UnevaluatedProperties.Schema)
+	fn(s.ContentSchema)
+	for _, ref := range s.Defs {
+		fn(ref)
+	}
+	for _, ref := range s.AllOf {
+		fn(ref)
+	}
+	for _, ref := range s.OneOf {
+		fn(ref)
+	}
+	for _, ref := range s.AnyOf {
+		fn(ref)
+	}
+	for _, ref := range s.PrefixItems {
+		fn(ref)
+	}
+	for _, ref := range s.Properties {
+		fn(ref)
+	}
+	for _, ref := range s.PatternProperties {
+		fn(ref)
+	}
+	for _, ref := range s.DependentSchemas {
+		fn(ref)
+	}
+}
+
+func (m *refMaterializer) hoistSchema(s *openapi3.Schema) string {
+	if name, ok := m.hoisted[s]; ok {
+		return m.componentSchemaRef(name)
+	}
+	name := m.allocHoistedSchemaName(s)
+	m.hoisted[s] = name
+	m.hoistedNames[name] = struct{}{}
+	if m.doc.Components == nil {
+		m.doc.Components = &openapi3.Components{}
+	}
+	if m.doc.Components.Schemas == nil {
+		m.doc.Components.Schemas = make(openapi3.Schemas)
+	}
+	m.doc.Components.Schemas[name] = &openapi3.SchemaRef{Value: s}
+	ref := m.componentSchemaRef(name)
+	entry := m.doc.Components.Schemas[name]
+	for sr := range m.seenSchemaRefs {
+		if sr != nil && sr.Value == s && sr != entry {
+			sr.Ref = ref
+		}
+	}
+	return ref
+}
+
+func (m *refMaterializer) isHoistedComponentEntry(ref *openapi3.SchemaRef) bool {
+	if ref == nil || ref.Value == nil || m.doc == nil || m.doc.Components == nil {
+		return false
+	}
+	name, ok := m.hoisted[ref.Value]
+	if !ok {
+		return false
+	}
+	return m.doc.Components.Schemas[name] == ref
+}
+
+func (m *refMaterializer) componentSchemaRef(name string) string {
+	return componentsSchemasPrefix + escapeJSONPointerToken(name)
+}
+
+func (m *refMaterializer) allocHoistedSchemaName(s *openapi3.Schema) string {
+	if s != nil && validComponentSchemaName(s.Title) && !m.schemaNameTaken(s.Title) {
+		return s.Title
+	}
+	for i := 1; ; i++ {
+		name := fmt.Sprintf("FilteredSchema%d", i)
+		if !m.schemaNameTaken(name) {
+			return name
+		}
+	}
+}
+
+func (m *refMaterializer) schemaNameTaken(name string) bool {
+	if _, ok := m.hoistedNames[name]; ok {
+		return true
+	}
+	if m.doc != nil && m.doc.Components != nil {
+		if _, ok := m.doc.Components.Schemas[name]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func validComponentSchemaName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
+		case c == '.' || c == '_' || c == '-':
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func (m *refMaterializer) clearOrAdoptRef(ref *string) {
@@ -1282,4 +1475,168 @@ func copyPathItemContents(dst, src *openapi3.PathItem) {
 	if src.AdditionalOperations != nil {
 		dst.AdditionalOperations = maps.Clone(src.AdditionalOperations)
 	}
+}
+
+func pruneDanglingLinks(doc *openapi3.T, affected, removedPaths map[string]bool, removedOps map[removedOp]struct{}, removedOpIDs map[string]struct{}) {
+	if doc == nil {
+		return
+	}
+	droppedComponentLinks := map[string]struct{}{}
+	if doc.Components != nil && len(doc.Components.Links) > 0 {
+		changed := true
+		for changed {
+			changed = false
+			for name, ref := range doc.Components.Links {
+				if _, ok := droppedComponentLinks[name]; ok {
+					continue
+				}
+				if linkRefTargetsRemoved(ref, affected, removedPaths, removedOps, removedOpIDs, droppedComponentLinks) {
+					droppedComponentLinks[name] = struct{}{}
+					changed = true
+				}
+			}
+		}
+		for name := range droppedComponentLinks {
+			delete(doc.Components.Links, name)
+		}
+	}
+	p := danglingLinkPruner{
+		affected:              affected,
+		removedPaths:          removedPaths,
+		removedOps:            removedOps,
+		removedOpIDs:          removedOpIDs,
+		droppedComponentLinks: droppedComponentLinks,
+		seenPathItems:         map[*openapi3.PathItem]struct{}{},
+		seenCallbacks:         map[*openapi3.Callback]struct{}{},
+	}
+	p.walkPaths(doc.Paths)
+	p.walkWebhooks(doc.Webhooks)
+	if doc.Components != nil {
+		for _, resp := range doc.Components.Responses {
+			p.walkResponse(resp)
+		}
+		for _, cb := range doc.Components.Callbacks {
+			p.walkCallbackRef(cb)
+		}
+	}
+}
+
+type danglingLinkPruner struct {
+	affected              map[string]bool
+	removedPaths          map[string]bool
+	removedOps            map[removedOp]struct{}
+	removedOpIDs          map[string]struct{}
+	droppedComponentLinks map[string]struct{}
+	seenPathItems         map[*openapi3.PathItem]struct{}
+	seenCallbacks         map[*openapi3.Callback]struct{}
+}
+
+func (p *danglingLinkPruner) walkPaths(paths *openapi3.Paths) {
+	if paths == nil {
+		return
+	}
+	for _, item := range paths.Map() {
+		p.walkPathItem(item)
+	}
+}
+
+func (p *danglingLinkPruner) walkWebhooks(webhooks map[string]*openapi3.PathItem) {
+	for _, item := range webhooks {
+		p.walkPathItem(item)
+	}
+}
+
+func (p *danglingLinkPruner) walkPathItem(item *openapi3.PathItem) {
+	if item == nil {
+		return
+	}
+	if _, ok := p.seenPathItems[item]; ok {
+		return
+	}
+	p.seenPathItems[item] = struct{}{}
+	for _, op := range item.Operations() {
+		p.walkOperation(op)
+	}
+}
+
+func (p *danglingLinkPruner) walkOperation(op *openapi3.Operation) {
+	if op == nil {
+		return
+	}
+	if op.Responses != nil {
+		for _, resp := range op.Responses.Map() {
+			p.walkResponse(resp)
+		}
+	}
+	for _, cb := range op.Callbacks {
+		p.walkCallbackRef(cb)
+	}
+}
+
+func (p *danglingLinkPruner) walkCallbackRef(ref *openapi3.CallbackRef) {
+	if ref == nil || ref.Value == nil {
+		return
+	}
+	p.walkCallback(ref.Value)
+}
+
+func (p *danglingLinkPruner) walkCallback(cb *openapi3.Callback) {
+	if cb == nil {
+		return
+	}
+	if _, ok := p.seenCallbacks[cb]; ok {
+		return
+	}
+	p.seenCallbacks[cb] = struct{}{}
+	for _, item := range cb.Map() {
+		p.walkPathItem(item)
+	}
+}
+
+func (p *danglingLinkPruner) walkResponse(ref *openapi3.ResponseRef) {
+	if ref == nil || ref.Value == nil || len(ref.Value.Links) == 0 {
+		return
+	}
+	for name, link := range ref.Value.Links {
+		if linkRefTargetsRemoved(link, p.affected, p.removedPaths, p.removedOps, p.removedOpIDs, p.droppedComponentLinks) {
+			delete(ref.Value.Links, name)
+		}
+	}
+}
+
+func linkRefTargetsRemoved(ref *openapi3.LinkRef, affected, removedPaths map[string]bool, removedOps map[removedOp]struct{}, removedOpIDs, droppedComponentLinks map[string]struct{}) bool {
+	if ref == nil {
+		return false
+	}
+	if ref.Ref != "" {
+		if pointerInvalidatedByFilter(ref.Ref, affected, removedPaths, removedOps) {
+			return true
+		}
+		if name := componentLinkName(ref.Ref); name != "" {
+			if _, ok := droppedComponentLinks[name]; ok {
+				return true
+			}
+		}
+	}
+	link := ref.Value
+	if link == nil {
+		return false
+	}
+	if link.OperationRef != "" && pointerInvalidatedByFilter(link.OperationRef, affected, removedPaths, removedOps) {
+		return true
+	}
+	if link.OperationID != "" {
+		if _, ok := removedOpIDs[link.OperationID]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func componentLinkName(ref string) string {
+	tokens, ok := decodeLocalJSONPointerFragment(ref)
+	if !ok || len(tokens) < 3 || tokens[0] != "components" || tokens[1] != "links" {
+		return ""
+	}
+	return tokens[2]
 }

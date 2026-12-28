@@ -44,6 +44,16 @@ func (in *inspector) walkCallArgs(call *ast.CallExpr) {
 		return
 	}
 	for _, a := range call.Args {
+		if lit, ok := unparen(a).(*ast.FuncLit); ok {
+			// A function-literal argument need not execute (e.g.
+			// _ = http.HandlerFunc(func...)). Keep documented
+			// params/responses; merge auth only when inspectCallee
+			// follows an invoked callback (ServeHTTP, middleware
+			// factory inner, IIFE) or the literal is the registered
+			// request handler.
+			in.mergeNestedFuncLit(lit, false)
+			continue
+		}
 		in.walkExpr(a)
 	}
 }

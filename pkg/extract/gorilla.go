@@ -227,8 +227,8 @@ func (p *Program) routesFromGorillaCall(pkg *packages.Package, file *ast.File, c
 			full = "/"
 		}
 		path, pathParams := openAPIPath(full)
-		applyMW := func(info handlerInfo) handlerInfo {
-			return p.applyRouterMiddleware(ref.routerID, info, schemas)
+		applyMW := func(info handlerInfo, method string) handlerInfo {
+			return p.applyRouterMiddlewareAt(ref.routerID, info, schemas, token.NoPos, method)
 		}
 
 		if chain.isPrefix {
@@ -240,13 +240,13 @@ func (p *Program) routesFromGorillaCall(pkg *packages.Package, file *ast.File, c
 				registeredTemplate: full,
 				allowedMethods:     chain.methods,
 				applyMW:            applyMW,
+				headers:            append([]Param(nil), chain.headers...),
 			}); expanded != nil {
 				for i := range expanded {
 					expanded[i].Name = chain.name
 					if expanded[i].Name != "" && expanded[i].Summary == "" {
 						expanded[i].Summary = expanded[i].Name
 					}
-					expanded[i].Params = mergeParams(expanded[i].Params, chain.headers)
 					expanded[i].Params = mergeParams(expanded[i].Params, chain.queries)
 				}
 				routes = append(routes, expanded...)
@@ -265,11 +265,11 @@ func (p *Program) routesFromGorillaCall(pkg *packages.Package, file *ast.File, c
 		}
 
 		for _, method := range methods {
-			scoped := applyMW(p.infoForMethod(pkg, chain.handler, schemas, method, info))
+			scoped := applyMW(p.infoForMethod(pkg, chain.handler, schemas, method, info), method)
 			params := mergeParams(append([]Param(nil), pathParams...), chain.headers)
 			params = mergeParams(params, chain.queries)
 			params = mergeParams(params, scoped.params)
-			r := Route{
+			r := finishRoute(Route{
 				Method:          method,
 				Path:            path,
 				Name:            chain.name,
@@ -280,7 +280,8 @@ func (p *Program) routesFromGorillaCall(pkg *packages.Package, file *ast.File, c
 				Responses:       append([]Response(nil), scoped.responses...),
 				Source:          src,
 				MethodDefaulted: defaulted,
-			}
+				matcherHeaders:  headerParamNames(chain.headers),
+			}, scoped)
 			if r.Name != "" && r.Summary == "" {
 				r.Summary = r.Name
 			}
@@ -587,10 +588,6 @@ func (p *Program) routerIDsOf(pkg *packages.Package, expr ast.Expr) []string {
 	return ids
 }
 
-func (p *Program) applyRouterMiddleware(routerID string, info handlerInfo, schemas map[string]*Schema) handlerInfo {
-	return p.applyRouterMiddlewareAt(routerID, info, schemas, token.NoPos, "")
-}
-
 func (p *Program) applyRouterMiddlewareAt(routerID string, info handlerInfo, schemas map[string]*Schema, routePos token.Pos, filterMethod string) handlerInfo {
 	mwInfo := p.inspectRouterMiddlewareAt(routerID, schemas, routePos, filterMethod, methodKnow{})
 	return overlayHandlerInfo(mwInfo, info, schemas)
@@ -620,7 +617,7 @@ func (p *Program) inspectRouterMiddlewareAt(routerID string, schemas map[string]
 // applyChiMiddleware applies chi mux Use/With middleware. Chi builds
 // chain(mx.middlewares, routeHTTP) for the whole mux, so source order of Use
 // versus route registration does not matter. ids is parent-first.
-func (p *Program) applyChiMiddleware(ids []string, info handlerInfo, schemas map[string]*Schema) handlerInfo {
+func (p *Program) applyChiMiddleware(ids []string, info handlerInfo, schemas map[string]*Schema, filterMethod string) handlerInfo {
 	if p.routerUses == nil || len(ids) == 0 {
 		return info
 	}
@@ -633,7 +630,7 @@ func (p *Program) applyChiMiddleware(ids []string, info handlerInfo, schemas map
 		seenRouter[id] = true
 		chain = append(chain, p.routerUses[id]...)
 	}
-	return p.applyMiddlewareChain(chain, info, schemas, token.NoPos, "")
+	return p.applyMiddlewareChain(chain, info, schemas, token.NoPos, filterMethod)
 }
 
 func (p *Program) applyMiddlewareChain(chain []gorillaMW, info handlerInfo, schemas map[string]*Schema, routePos token.Pos, filterMethod string) handlerInfo {
@@ -662,6 +659,9 @@ func (p *Program) inspectMiddlewareChain(chain []gorillaMW, schemas map[string]*
 		got := p.inspectHandlerRawFilterIn(mw.pkg, mw.expr, schemas, filterMethod, method)
 		mwInfo.params = mergeParams(mwInfo.params, got.params)
 		mwInfo.responses = mergeResponses(mwInfo.responses, got.responses, schemas)
+		mwInfo.auth.merge(got.auth)
+		mwInfo.mergeSecurityProvenance(got)
+		mwInfo.appendSecurityGates(got)
 		if mwInfo.body == nil {
 			mwInfo.body = got.body
 		}
@@ -676,6 +676,9 @@ func (p *Program) inspectMiddlewareChain(chain []gorillaMW, schemas map[string]*
 func overlayHandlerInfo(mw, info handlerInfo, schemas map[string]*Schema) handlerInfo {
 	info.params = mergeParams(mw.params, info.params)
 	info.responses = mergeResponses(mw.responses, info.responses, schemas)
+	info.auth.merge(mw.auth)
+	info.mergeSecurityProvenance(mw)
+	info.securityGates = append(append([][]SecurityRequirement(nil), mw.securityGates...), info.securityGates...)
 	if info.body == nil {
 		info.body = mw.body
 	}

@@ -129,6 +129,7 @@ func (c *docCloner) operation(in *openapi3.Operation) *openapi3.Operation {
 	}
 	out := *in
 	c.seenOps[in] = &out
+	out.Extensions = maps.Clone(in.Extensions)
 	out.Parameters = c.parameters(in.Parameters)
 	out.RequestBody = c.requestBodyRef(in.RequestBody)
 	out.Responses = c.responses(in.Responses)

@@ -89,6 +89,11 @@ wins over include. When both lists are empty, no route filtering is applied.
 CLI `--include-route` / `--exclude-route` override the corresponding config
 lists when provided.
 
+When filtering routes against an existing OpenAPI base, keep the authoritative
+unfiltered base (`baseDocument`) separate from the filtered output
+(`outputPath`) so hand-edited base-only operations are not overwritten by a
+later run that reads the filtered file as the base.
+
 ### License
 
 ```yaml

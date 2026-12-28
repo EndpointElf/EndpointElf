@@ -49,8 +49,18 @@ func fromSpec(spec *extract.Spec, maxOperations int, include, exclude []routePat
 		},
 		Paths: openapi3.NewPaths(),
 		Components: &openapi3.Components{
-			Schemas: make(openapi3.Schemas),
+			Schemas:         make(openapi3.Schemas),
+			SecuritySchemes: make(openapi3.SecuritySchemes),
 		},
+	}
+
+	for _, s := range spec.SecuritySchemes {
+		if s.Name == "" {
+			continue
+		}
+		doc.Components.SecuritySchemes[s.Name] = &openapi3.SecuritySchemeRef{
+			Value: toOpenAPISecurityScheme(s),
+		}
 	}
 
 	for name, schema := range spec.Schemas {
@@ -210,6 +220,10 @@ func addRoute(doc *openapi3.T, route extract.Route) {
 	for _, resp := range route.Responses {
 		op.Responses.Set(strconv.Itoa(resp.Status), responseRef(resp))
 	}
+	if sec := toOpenAPISecurity(route.Security); sec != nil {
+		op.Security = sec
+	}
+	markGeneratedOperation(op, route)
 
 	item.SetOperation(method, op)
 	if route.Name != "" {
@@ -219,9 +233,64 @@ func addRoute(doc *openapi3.T, route extract.Route) {
 	}
 }
 
-// isOpenAPI30Method reports whether method is a PathItem field in OpenAPI 3.0.
-// CONNECT is not defined by the spec (kin-openapi stores it, but writing it
-// would produce a document that is not valid OpenAPI 3.0).
+const (
+	extInferredSecurity = "x-endpointelf-inferred-security"
+	extMatcherHeaders   = "x-endpointelf-matcher-headers"
+)
+
+func markGeneratedOperation(op *openapi3.Operation, route extract.Route) {
+	if op == nil {
+		return
+	}
+	if names := route.MatcherHeaders(); len(names) > 0 {
+		if op.Extensions == nil {
+			op.Extensions = map[string]any{}
+		}
+		op.Extensions[extMatcherHeaders] = names
+	}
+	if op.Security == nil {
+		return
+	}
+	if op.Extensions == nil {
+		op.Extensions = map[string]any{}
+	}
+	// Record the inferred security VALUE, not a permanent flag on the
+	// operation. Callers that later assign op.Security (including an empty
+	// public override) are not treated as inferred.
+	op.Extensions[extInferredSecurity] = op.Security
+}
+
+func toOpenAPISecurityScheme(s extract.SecurityScheme) *openapi3.SecurityScheme {
+	out := &openapi3.SecurityScheme{
+		Type:        s.Type,
+		Description: s.Description,
+		Name:        s.HeaderName,
+		In:          s.In,
+		Scheme:      s.Scheme,
+	}
+	return out
+}
+
+func toOpenAPISecurity(reqs []extract.SecurityRequirement) *openapi3.SecurityRequirements {
+	if len(reqs) == 0 {
+		return nil
+	}
+	out := make(openapi3.SecurityRequirements, 0, len(reqs))
+	for _, r := range reqs {
+		item := openapi3.SecurityRequirement{}
+		for k, v := range r {
+			// Empty scopes must be a non-nil slice so JSON marshals as
+			// {"bearerAuth": []} (OpenAPI 3.0). append([]string(nil), v...)
+			// is nil when v is empty and marshals as null.
+			scopes := make([]string, len(v))
+			copy(scopes, v)
+			item[k] = scopes
+		}
+		out = append(out, item)
+	}
+	return &out
+}
+
 func isOpenAPI30Method(method string) bool {
 	switch method {
 	case http.MethodGet, http.MethodPut, http.MethodPost, http.MethodDelete,

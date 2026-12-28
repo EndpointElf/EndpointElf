@@ -10,6 +10,9 @@ type Spec struct {
 	Routes []Route
 	// Schemas are named request/response types keyed by OpenAPI component name.
 	Schemas map[string]*Schema
+	// SecuritySchemes are auth schemes referenced by Route.Security, keyed
+	// for OpenAPI components.securitySchemes. Order is by Name.
+	SecuritySchemes []SecurityScheme
 	// Warnings are deterministic messages about issues such as route paths
 	// that could not be resolved. They do not fail extraction.
 	Warnings []string
@@ -26,11 +29,39 @@ type Route struct {
 	Params      []Param
 	RequestBody *Body
 	Responses   []Response
-	Source      Source
+	// Security is the OpenAPI list of alternative requirement objects
+	// ([{bearerAuth: []}, {apiKeyAuth: []}] is OR; [{apiKeyAuth: [],
+	// bearerAuth: []}] is AND). Empty means no security. An empty
+	// requirement object {} is a public OR alternative.
+	Security []SecurityRequirement
+	// matcherHeaders are gorilla Headers/HeadersRegexp names that are
+	// route-match prerequisites. Schemes derived from them are conjunctive
+	// with other schemes on the operation.
+	matcherHeaders []string
+	Source         Source
 	// MethodDefaulted is true when the source did not specify an HTTP method
 	// and the extractor assumed GET.
 	MethodDefaulted bool
 }
+
+// SecurityScheme is a framework-neutral OpenAPI security scheme.
+type SecurityScheme struct {
+	// Name is the components.securitySchemes key (bearerAuth, apiKeyAuth, …).
+	Name string
+	// Type is "http" or "apiKey".
+	Type string
+	// Scheme is "bearer" or "basic" when Type is "http".
+	Scheme string
+	// In is "header" when Type is "apiKey".
+	In string
+	// HeaderName is the header name when Type is "apiKey".
+	HeaderName  string
+	Description string
+}
+
+// SecurityRequirement is one OpenAPI security requirement object.
+// Keys are scheme names; values are scopes (empty for http/apiKey).
+type SecurityRequirement map[string][]string
 
 // Param is a path, query, or header parameter.
 type Param struct {
@@ -107,6 +138,15 @@ const (
 	FrameworkChi        = "chi"
 	FrameworkHttpRouter = "httprouter"
 )
+
+// MatcherHeaders returns gorilla Headers/HeadersRegexp names that are
+// route-match prerequisites. The slice is a copy.
+func (r Route) MatcherHeaders() []string {
+	if len(r.matcherHeaders) == 0 {
+		return nil
+	}
+	return append([]string(nil), r.matcherHeaders...)
+}
 
 // Parameter locations.
 const (

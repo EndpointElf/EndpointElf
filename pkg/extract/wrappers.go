@@ -1580,19 +1580,19 @@ func (p *Program) routesFromWrapperHit(hit wrapperHit, schemas map[string]*Schem
 			} else {
 				path, pathParams = openAPIPath(full)
 			}
-			applyMW := func(info handlerInfo) handlerInfo {
+			applyMW := func(info handlerInfo, method string) handlerInfo {
 				if framework == FrameworkGorilla {
-					return p.applyRouterMiddleware(ref.routerID, info, schemas)
+					return p.applyRouterMiddlewareAt(ref.routerID, info, schemas, token.NoPos, method)
 				}
 				if framework == FrameworkChi && len(site.mwIDs) > 0 {
-					return p.applyChiMiddleware(site.mwIDs, info, schemas)
+					return p.applyChiMiddleware(site.mwIDs, info, schemas, method)
 				}
 				return info
 			}
 			for _, method := range methods {
-				scoped := applyMW(p.infoForMethod(inspectPkg, hit.handler, schemas, method, info))
+				scoped := applyMW(p.infoForMethod(inspectPkg, hit.handler, schemas, method, info), method)
 				params := mergeParams(append([]Param(nil), pathParams...), scoped.params)
-				routes = append(routes, Route{
+				routes = append(routes, finishRoute(Route{
 					Method:          method,
 					Path:            path,
 					Summary:         summary,
@@ -1602,7 +1602,7 @@ func (p *Program) routesFromWrapperHit(hit wrapperHit, schemas map[string]*Schem
 					Responses:       append([]Response(nil), scoped.responses...),
 					Source:          src,
 					MethodDefaulted: defaulted,
-				})
+				}, scoped))
 			}
 		}
 	}

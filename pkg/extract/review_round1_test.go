@@ -116,13 +116,13 @@ func TestExtract_RouterUsesClearedBetweenCalls(t *testing.T) {
 	require.NoError(t, err)
 	firstGot := indexRoutes(first)
 	require.Contains(t, firstGot, "GET /ok")
-	require.True(t, hasParam(firstGot["GET /ok"], extract.InHeader, "Authorization"))
+	requireBearerAuth(t, firstGot["GET /ok"])
 
 	second, err := prog.Extract(extract.Options{Engine: "gorilla", ExcludePaths: []string{"mw"}})
 	require.NoError(t, err)
 	secondGot := indexRoutes(second)
 	require.Contains(t, secondGot, "GET /ok")
-	require.False(t, hasParam(secondGot["GET /ok"], extract.InHeader, "Authorization"))
+	requireNoBearerAuth(t, secondGot["GET /ok"])
 }
 
 func TestExtract_ExcludeDotKeepsExplicitRoot(t *testing.T) {

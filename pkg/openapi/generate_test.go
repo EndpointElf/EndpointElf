@@ -3,6 +3,7 @@ package openapi_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"log/slog"
 	"net/http"
 	"os"
@@ -14,6 +15,95 @@ import (
 	"github.com/getkin/kin-openapi/openapi3"
 	"github.com/stretchr/testify/require"
 )
+
+func TestFromSpec_SecuritySchemesAndOperationSecurity(t *testing.T) {
+	spec := &extract.Spec{
+		Title: "auth",
+		Routes: []extract.Route{
+			{
+				Method: http.MethodGet,
+				Path:   "/secret",
+				Security: []extract.SecurityRequirement{
+					{"apiKeyAuth": {}},
+					{"bearerAuth": {}},
+				},
+				Responses: []extract.Response{{Status: http.StatusOK}, {Status: http.StatusUnauthorized}},
+			},
+			{
+				Method:    http.MethodGet,
+				Path:      "/public",
+				Responses: []extract.Response{{Status: http.StatusOK}},
+			},
+		},
+		SecuritySchemes: []extract.SecurityScheme{
+			{Name: "apiKeyAuth", Type: "apiKey", In: "header", HeaderName: "X-Api-Key"},
+			{Name: "bearerAuth", Type: "http", Scheme: "bearer"},
+		},
+	}
+	doc := openapi.FromSpec(spec)
+	require.NotNil(t, doc.Components)
+	require.Contains(t, doc.Components.SecuritySchemes, "bearerAuth")
+	require.Contains(t, doc.Components.SecuritySchemes, "apiKeyAuth")
+	bearer := doc.Components.SecuritySchemes["bearerAuth"].Value
+	require.Equal(t, "http", bearer.Type)
+	require.Equal(t, "bearer", bearer.Scheme)
+	apiKey := doc.Components.SecuritySchemes["apiKeyAuth"].Value
+	require.Equal(t, "apiKey", apiKey.Type)
+	require.Equal(t, "header", apiKey.In)
+	require.Equal(t, "X-Api-Key", apiKey.Name)
+
+	secret := doc.Paths.Find("/secret").Get
+	require.NotNil(t, secret.Security)
+	require.Equal(t, openapi3.SecurityRequirements{
+		{"apiKeyAuth": []string{}},
+		{"bearerAuth": []string{}},
+	}, *secret.Security)
+	require.NotNil(t, (*secret.Security)[0]["apiKeyAuth"])
+	require.NotNil(t, (*secret.Security)[1]["bearerAuth"])
+
+	require.NoError(t, doc.Validate(context.Background()))
+	raw, err := json.Marshal(doc)
+	require.NoError(t, err)
+	text := string(raw)
+	require.Contains(t, text, `"apiKeyAuth":[]`)
+	require.Contains(t, text, `"bearerAuth":[]`)
+	require.NotContains(t, text, `"apiKeyAuth":null`)
+	require.NotContains(t, text, `"bearerAuth":null`)
+
+	public := doc.Paths.Find("/public").Get
+	require.Nil(t, public.Security)
+}
+
+func TestFromSpec_EmptySecurityAlternative(t *testing.T) {
+	spec := &extract.Spec{
+		Title: "auth",
+		Routes: []extract.Route{
+			{
+				Method: http.MethodGet,
+				Path:   "/items",
+				Security: []extract.SecurityRequirement{
+					{},
+					{"bearerAuth": {}},
+				},
+				Responses: []extract.Response{{Status: http.StatusOK}, {Status: http.StatusUnauthorized}},
+			},
+		},
+		SecuritySchemes: []extract.SecurityScheme{
+			{Name: "bearerAuth", Type: "http", Scheme: "bearer"},
+		},
+	}
+	doc := openapi.FromSpec(spec)
+	op := doc.Paths.Find("/items").Get
+	require.NotNil(t, op.Security)
+	require.Equal(t, openapi3.SecurityRequirements{
+		{},
+		{"bearerAuth": []string{}},
+	}, *op.Security)
+	require.NoError(t, doc.Validate(context.Background()))
+	raw, err := json.Marshal(doc)
+	require.NoError(t, err)
+	require.Contains(t, string(raw), `"security":[{},{"bearerAuth":[]}]`)
+}
 
 func TestFromSpec_DefaultOpenAPI303AndNullable(t *testing.T) {
 	spec, err := extract.Extract([]string{filepath.Join("testdata", "e2e", "stdlib", "nullable")}, extract.Options{Engine: "stdlib"})

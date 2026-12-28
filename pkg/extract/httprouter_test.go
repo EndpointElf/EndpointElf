@@ -110,7 +110,7 @@ func TestExtract_HttpRouterHelpers(t *testing.T) {
 			require.Equal(t, "application/json", ok.Body.ContentType)
 
 			nested := got["GET /nested"]
-			require.True(t, hasParam(nested, extract.InHeader, "Authorization"))
+			requireBearerAuth(t, nested)
 			require.True(t, hasStatus(nested, http.StatusUnauthorized))
 			require.True(t, hasStatus(nested, http.StatusOK))
 

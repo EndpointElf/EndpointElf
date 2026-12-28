@@ -23,9 +23,44 @@ func TestSchemaNameFromRef(t *testing.T) {
 	require.Equal(t, "Tilde~Name", schemaNameFromRef("#/components/schemas/Tilde~0Name"))
 	require.Equal(t, "My Payload", schemaNameFromRef("#/components/schemas/My%20Payload"))
 	require.Equal(t, "Tilde~Name", schemaNameFromRef("#/components/schemas/Tilde%7E0Name"))
+	require.Equal(t, "Payload", schemaNameFromRef("#/components/schemas/Payload%2Fproperties%2Fid"))
+	require.Equal(t, "Payload", schemaNameFromRef("#%2Fcomponents%2Fschemas%2FPayload"))
 	require.Equal(t, "", schemaNameFromRef("#/components/responses/X"))
 	require.Equal(t, "", schemaNameFromRef(""))
 	require.Equal(t, "", schemaNameFromRef("#/components/schemas/"))
+}
+
+func TestDecodeLocalJSONPointerFragment(t *testing.T) {
+	t.Parallel()
+	tokens, ok := decodeLocalJSONPointerFragment("#/paths/~1legacy%2Fget%2Fresponses%2F200")
+	require.True(t, ok)
+	require.Equal(t, []string{"paths", "/legacy", "get", "responses", "200"}, tokens)
+
+	tokens, ok = decodeLocalJSONPointerFragment("#%2Fpaths%2F~1legacy%2Fget")
+	require.True(t, ok)
+	require.Equal(t, []string{"paths", "/legacy", "get"}, tokens)
+
+	tokens, ok = decodeLocalJSONPointerFragment("#/components/schemas/Payload%2Fproperties%2Fid")
+	require.True(t, ok)
+	require.Equal(t, []string{"components", "schemas", "Payload", "properties", "id"}, tokens)
+
+	tokens, ok = decodeLocalJSONPointerFragment("#%2Fcomponents%2Fschemas%2FPayload")
+	require.True(t, ok)
+	require.Equal(t, []string{"components", "schemas", "Payload"}, tokens)
+
+	_, ok = decodeLocalJSONPointerFragment("https://example.com/openapi.yaml#/paths/~1legacy")
+	require.False(t, ok)
+}
+
+func TestSchemaRefParts_EncodedFragment(t *testing.T) {
+	t.Parallel()
+	owner, pointer := schemaRefParts("#/components/schemas/Payload%2Fproperties%2Fid")
+	require.Equal(t, "Payload", owner)
+	require.Equal(t, "properties/id", pointer)
+
+	owner, pointer = schemaRefParts("#%2Fcomponents%2Fschemas%2FPayload")
+	require.Equal(t, "Payload", owner)
+	require.Equal(t, "", pointer)
 }
 
 func TestResolveNestedSchema(t *testing.T) {
@@ -250,4 +285,66 @@ func pruneJSONOp(schemaName string) *openapi3.Operation {
 		},
 	})
 	return op
+}
+
+func TestPruneUnusedSecuritySchemes(t *testing.T) {
+	doc := &openapi3.T{
+		Paths: openapi3.NewPaths(),
+		Components: &openapi3.Components{
+			SecuritySchemes: openapi3.SecuritySchemes{
+				"bearerAuth": {Value: &openapi3.SecurityScheme{Type: "http", Scheme: "bearer"}},
+				"apiKeyAuth": {Value: &openapi3.SecurityScheme{Type: "apiKey", In: "header", Name: "X-Api-Key"}},
+			},
+		},
+	}
+	item := &openapi3.PathItem{}
+	sec := openapi3.SecurityRequirements{{"bearerAuth": []string{}}}
+	item.Get = &openapi3.Operation{Security: &sec, Responses: openapi3.NewResponses()}
+	doc.Paths.Set("/secret", item)
+
+	pruneUnusedSecuritySchemes(doc)
+	require.Contains(t, doc.Components.SecuritySchemes, "bearerAuth")
+	require.NotContains(t, doc.Components.SecuritySchemes, "apiKeyAuth")
+}
+
+func TestPruneUnusedSecuritySchemes_WebhooksCallbacksAndAliases(t *testing.T) {
+	t.Parallel()
+	webhookSec := openapi3.SecurityRequirements{{"hookAuth": []string{}}}
+	callbackSec := openapi3.SecurityRequirements{{"cbAuth": []string{}}}
+	compCbSec := openapi3.SecurityRequirements{{"compCbAuth": []string{}}}
+	cb := openapi3.NewCallback(openapi3.WithCallback("{$url}", &openapi3.PathItem{
+		Post: &openapi3.Operation{Security: &callbackSec, Responses: openapi3.NewResponses()},
+	}))
+	compCb := openapi3.NewCallback(openapi3.WithCallback("{$url}", &openapi3.PathItem{
+		Post: &openapi3.Operation{Security: &compCbSec, Responses: openapi3.NewResponses()},
+	}))
+	doc := &openapi3.T{
+		Paths: openapi3.NewPaths(),
+		Webhooks: map[string]*openapi3.PathItem{
+			"onFile": {Post: &openapi3.Operation{Security: &webhookSec, Responses: openapi3.NewResponses()}},
+		},
+		Components: &openapi3.Components{
+			SecuritySchemes: openapi3.SecuritySchemes{
+				"hookAuth":    {Value: &openapi3.SecurityScheme{Type: "http", Scheme: "bearer"}},
+				"cbAuth":      {Value: &openapi3.SecurityScheme{Type: "apiKey", In: "header", Name: "X-Cb"}},
+				"compCbAuth":  {Value: &openapi3.SecurityScheme{Type: "apiKey", In: "header", Name: "X-Comp"}},
+				"realBearer":  {Value: &openapi3.SecurityScheme{Type: "http", Scheme: "bearer"}},
+				"aliasBearer": {Ref: "#%2Fcomponents%2FsecuritySchemes%2FrealBearer"},
+				"unusedAuth":  {Value: &openapi3.SecurityScheme{Type: "apiKey", In: "query", Name: "k"}},
+			},
+			Callbacks: openapi3.Callbacks{"compHook": {Value: compCb}},
+		},
+	}
+	pathSec := openapi3.SecurityRequirements{{"aliasBearer": []string{}}}
+	keep := &openapi3.Operation{Security: &pathSec, Responses: openapi3.NewResponses()}
+	keep.Callbacks = openapi3.Callbacks{"onEvent": {Value: cb}}
+	doc.Paths.Set("/keep", &openapi3.PathItem{Get: keep})
+
+	pruneUnusedSchemas(doc)
+	require.Contains(t, doc.Components.SecuritySchemes, "hookAuth")
+	require.Contains(t, doc.Components.SecuritySchemes, "cbAuth")
+	require.Contains(t, doc.Components.SecuritySchemes, "compCbAuth")
+	require.Contains(t, doc.Components.SecuritySchemes, "aliasBearer")
+	require.Contains(t, doc.Components.SecuritySchemes, "realBearer")
+	require.NotContains(t, doc.Components.SecuritySchemes, "unusedAuth")
 }
