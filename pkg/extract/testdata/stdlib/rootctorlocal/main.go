@@ -38,6 +38,12 @@ func main() {
 	go http.ListenAndServe(":8109", makeGotoHandler())
 	go http.ListenAndServe(":8110", makeFallthroughAllRetHandler())
 	go http.ListenAndServe(":8111", makeIIFECallTimeHandler())
+	go http.ListenAndServe(":8112", makeBackwardGotoHandler())
+	go http.ListenAndServe(":8113", makeLabeledContinuePostHandler())
+	go http.ListenAndServe(":8114", makeLabeledContinueExitHandler())
+	go http.ListenAndServe(":8115", makePostExitHandler())
+	go http.ListenAndServe(":8116", makePostExitInfHandler())
+	go http.ListenAndServe(":8117", makeIIFELoopHandler())
 	http.ListenAndServe(":8080", log(makeHandler()))
 }
 
@@ -682,6 +688,76 @@ func iifeSnapX(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}
 }
+func backGotoA(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/back-goto-a" {
+		w.WriteHeader(http.StatusOK)
+	}
+}
+func backGotoB(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/back-goto-b" {
+		w.WriteHeader(http.StatusOK)
+	}
+}
+func lblContPostA(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/lbl-cont-post-a" {
+		w.WriteHeader(http.StatusOK)
+	}
+}
+func lblContPostB(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/lbl-cont-post-b" {
+		w.WriteHeader(http.StatusOK)
+	}
+}
+func lblContExitA(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/lbl-cont-exit-a" {
+		w.WriteHeader(http.StatusOK)
+	}
+}
+func lblContExitB(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/lbl-cont-exit-b" {
+		w.WriteHeader(http.StatusOK)
+	}
+}
+func postExitA(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/post-exit-a" {
+		w.WriteHeader(http.StatusOK)
+	}
+}
+func postExitB(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/post-exit-b" {
+		w.WriteHeader(http.StatusOK)
+	}
+}
+func postExitC(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/post-exit-c" {
+		w.WriteHeader(http.StatusOK)
+	}
+}
+func postExitInfA(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/post-exit-inf-a" {
+		w.WriteHeader(http.StatusOK)
+	}
+}
+func postExitInfB(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/post-exit-inf-b" {
+		w.WriteHeader(http.StatusOK)
+	}
+}
+func postExitInfC(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/post-exit-inf-c" {
+		w.WriteHeader(http.StatusOK)
+	}
+}
+func iifeLoopA(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/iife-loop-a" {
+		w.WriteHeader(http.StatusOK)
+	}
+}
+func iifeLoopB(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/iife-loop-b" {
+		w.WriteHeader(http.StatusOK)
+	}
+}
 
 func makeForPostHandler() http.Handler {
 	a := http.HandlerFunc(forPostA)
@@ -733,4 +809,77 @@ func makeIIFECallTimeHandler() http.Handler {
 	r2 := result
 	h = http.HandlerFunc(iifeSnapX)
 	return r2
+}
+
+func makeBackwardGotoHandler() http.Handler {
+	a := http.HandlerFunc(backGotoA)
+	b := http.HandlerFunc(backGotoB)
+	var flag bool
+	h := a
+L:
+	if flag {
+		return h
+	}
+	flag = true
+	h = b
+	goto L
+}
+
+func makeLabeledContinuePostHandler() http.Handler {
+	a := http.HandlerFunc(lblContPostA)
+	b := http.HandlerFunc(lblContPostB)
+	h := a
+Outer:
+	for i := 0; i < 2; i, h = i+1, b {
+		if i == 0 {
+			continue Outer
+		}
+		return h
+	}
+	return h
+}
+
+func makeLabeledContinueExitHandler() http.Handler {
+	a := http.HandlerFunc(lblContExitA)
+	b := http.HandlerFunc(lblContExitB)
+	h := a
+Outer:
+	for i := 0; i < 1; i++ {
+		h = b
+		continue Outer
+	}
+	return h
+}
+
+func makePostExitHandler() http.Handler {
+	a := http.HandlerFunc(postExitA)
+	b := http.HandlerFunc(postExitB)
+	c := http.HandlerFunc(postExitC)
+	h := a
+	for i := 0; i < 1; i, h = i+1, b {
+		h = c
+	}
+	return h
+}
+
+func makePostExitInfHandler() http.Handler {
+	a := http.HandlerFunc(postExitInfA)
+	b := http.HandlerFunc(postExitInfB)
+	c := http.HandlerFunc(postExitInfC)
+	h := a
+	for i := 0; ; i, h = i+1, b {
+		h = c
+		break
+	}
+	return h
+}
+
+func makeIIFELoopHandler() http.Handler {
+	h := http.HandlerFunc(iifeLoopA)
+	var result http.Handler
+	for i := 0; i < 2; i++ {
+		result = func() http.Handler { return h }()
+		h = http.HandlerFunc(iifeLoopB)
+	}
+	return result
 }

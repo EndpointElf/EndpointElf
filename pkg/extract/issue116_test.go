@@ -484,6 +484,32 @@ func TestExtract_RootHandlerConstructorLocalInit(t *testing.T) {
 	require.Contains(t, got, "GET /iife-snap-a")
 	require.True(t, hasStatus(got["GET /iife-snap-a"], http.StatusOK))
 	require.NotContains(t, got, "GET /iife-snap-x")
+
+	require.Contains(t, got, "GET /back-goto-a")
+	require.True(t, hasStatus(got["GET /back-goto-a"], http.StatusOK))
+	require.Contains(t, got, "GET /back-goto-b")
+	require.True(t, hasStatus(got["GET /back-goto-b"], http.StatusOK))
+
+	require.Contains(t, got, "GET /lbl-cont-post-b")
+	require.True(t, hasStatus(got["GET /lbl-cont-post-b"], http.StatusOK))
+
+	require.Contains(t, got, "GET /lbl-cont-exit-b")
+	require.True(t, hasStatus(got["GET /lbl-cont-exit-b"], http.StatusOK))
+
+	require.Contains(t, got, "GET /post-exit-a")
+	require.Contains(t, got, "GET /post-exit-b")
+	require.Contains(t, got, "GET /post-exit-c")
+	require.True(t, hasStatus(got["GET /post-exit-b"], http.StatusOK))
+
+	require.Contains(t, got, "GET /post-exit-inf-c")
+	require.True(t, hasStatus(got["GET /post-exit-inf-c"], http.StatusOK))
+	require.NotContains(t, got, "GET /post-exit-inf-a")
+	require.NotContains(t, got, "GET /post-exit-inf-b")
+
+	require.Contains(t, got, "GET /iife-loop-a")
+	require.True(t, hasStatus(got["GET /iife-loop-a"], http.StatusOK))
+	require.Contains(t, got, "GET /iife-loop-b")
+	require.True(t, hasStatus(got["GET /iife-loop-b"], http.StatusOK))
 }
 
 func TestExtract_ServeTLSSelectsHandlerArg(t *testing.T) {
