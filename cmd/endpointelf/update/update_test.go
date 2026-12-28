@@ -41,6 +41,108 @@ func TestRun_Stdlib(t *testing.T) {
 	require.Contains(t, text, "operationId:")
 }
 
+func TestRun_IncludeExcludeRoutes(t *testing.T) {
+	src := filepath.Join("..", "..", "..", "pkg", "extract", "testdata", "stdlib", "basic")
+
+	t.Run("include routes", func(t *testing.T) {
+		dir := t.TempDir()
+		out := filepath.Join(dir, "openapi.yaml")
+		err := Run([]string{src}, Options{
+			Config: endpointelf.Config{
+				OutputPath:    out,
+				Engine:        "stdlib",
+				IncludeRoutes: []string{"/users/{id}"},
+			},
+			Logger: syncbuf.NewTestLogger(),
+		})
+		require.NoError(t, err)
+		raw, err := os.ReadFile(out)
+		require.NoError(t, err)
+		text := string(raw)
+		require.Contains(t, text, "/users/{id}")
+		require.NotContains(t, text, "/home:")
+		require.NotContains(t, text, "/contact:")
+		require.NotContains(t, text, "ContactRequest:")
+		require.Contains(t, text, "User:")
+	})
+
+	t.Run("invalid pattern does not write", func(t *testing.T) {
+		dir := t.TempDir()
+		out := filepath.Join(dir, "openapi.yaml")
+		require.NoError(t, os.WriteFile(out, []byte("sentinel\n"), 0o644))
+		err := Run([]string{src}, Options{
+			Config: endpointelf.Config{
+				OutputPath:    out,
+				Engine:        "stdlib",
+				IncludeRoutes: []string{"noleadingslash"},
+			},
+			Logger: syncbuf.NewTestLogger(),
+		})
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "invalid route pattern")
+		raw, err := os.ReadFile(out)
+		require.NoError(t, err)
+		require.Equal(t, "sentinel\n", string(raw))
+	})
+
+	t.Run("existing output operations are filtered", func(t *testing.T) {
+		dir := t.TempDir()
+		out := filepath.Join(dir, "openapi.yaml")
+		err := Run([]string{src}, Options{
+			Config: endpointelf.Config{OutputPath: out, Engine: "stdlib"},
+			Logger: syncbuf.NewTestLogger(),
+		})
+		require.NoError(t, err)
+		raw, err := os.ReadFile(out)
+		require.NoError(t, err)
+		patched := strings.Replace(string(raw), "operationId: getUsersId", "summary: Kept summary\n      operationId: getUsersId", 1)
+		require.NotEqual(t, string(raw), patched)
+		require.NoError(t, os.WriteFile(out, []byte(patched), 0o644))
+
+		err = Run([]string{src}, Options{
+			Config: endpointelf.Config{
+				OutputPath:    out,
+				Engine:        "stdlib",
+				ExcludeRoutes: []string{"/contact", "DELETE /users/{id}"},
+			},
+			Logger: syncbuf.NewTestLogger(),
+		})
+		require.NoError(t, err)
+		raw, err = os.ReadFile(out)
+		require.NoError(t, err)
+		text := string(raw)
+		require.NotContains(t, text, "/contact:")
+		require.NotContains(t, text, "deleteUsersId")
+		require.Contains(t, text, "/users/{id}")
+		require.Contains(t, text, "Kept summary")
+		require.Contains(t, text, "/home:")
+		require.NotContains(t, text, "ContactRequest:")
+	})
+
+	t.Run("typespec uses filtered operations", func(t *testing.T) {
+		dir := t.TempDir()
+		out := filepath.Join(dir, "main.tsp")
+		err := Run([]string{src}, Options{
+			Config: endpointelf.Config{
+				OutputPath:    out,
+				OutputFormat:  "typespec",
+				Engine:        "stdlib",
+				IncludeRoutes: []string{"GET /users/{id}"},
+			},
+			Logger: syncbuf.NewTestLogger(),
+		})
+		require.NoError(t, err)
+		raw, err := os.ReadFile(out)
+		require.NoError(t, err)
+		text := string(raw)
+		require.Contains(t, text, "getUsersId")
+		require.Contains(t, text, `@route("/users")`)
+		require.NotContains(t, text, "postContact")
+		require.NotContains(t, text, "getHome")
+		require.NotContains(t, text, "deleteUsersId")
+	})
+}
+
 func TestRun_GorillaAndMerge(t *testing.T) {
 	dir := t.TempDir()
 	out := filepath.Join(dir, "api.yaml")
