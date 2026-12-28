@@ -6334,6 +6334,9 @@ func (p *Program) resolveCallHandler(pkg *packages.Package, call *ast.CallExpr, 
 }
 
 func (p *Program) resolveCallHandlerAt(pkg *packages.Package, call *ast.CallExpr, depth int, resultIdx int) []resolvedHandler {
+	if call == nil || depth > maxHandlerDepth {
+		return nil
+	}
 	sc := p.resolveCall(pkg, call)
 
 	// http.HandlerFunc(fn) conversion or call

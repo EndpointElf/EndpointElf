@@ -22,6 +22,7 @@ func main() {
 	go http.ListenAndServe(":8093", makeContinueAssignHandler())
 	go http.ListenAndServe(":8094", makeFwdSlot0Handler())
 	go http.ListenAndServe(":8095", makeFwdSlot1Handler())
+	go http.ListenAndServe(":8096", makeRecHandler())
 	http.ListenAndServe(":8080", log(makeHandler()))
 }
 
@@ -327,6 +328,24 @@ func forwardFirstSecond() (http.Handler, http.Handler) {
 
 func makeFwdSlot1Handler() http.Handler {
 	_, h := forwardFirstSecond()
+	return h
+}
+
+func recOK(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/rec-ok" {
+		w.WriteHeader(http.StatusOK)
+	}
+}
+
+func recPair(n int) (http.Handler, error) {
+	if n > 0 {
+		return recPair(n - 1)
+	}
+	return http.HandlerFunc(recOK), nil
+}
+
+func makeRecHandler() http.Handler {
+	h, _ := recPair(1)
 	return h
 }
 
