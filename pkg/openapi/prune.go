@@ -1,6 +1,7 @@
 package openapi
 
 import (
+	"net/url"
 	"strconv"
 	"strings"
 
@@ -245,6 +246,10 @@ func (p *schemaPruner) walkSchema(s *openapi3.Schema) {
 	p.walkSchemaRef(s.AdditionalProperties.Schema)
 	p.walkSchemaRef(s.UnevaluatedItems.Schema)
 	p.walkSchemaRef(s.UnevaluatedProperties.Schema)
+	p.walkSchemaRef(s.ContentSchema)
+	for _, ref := range s.Defs {
+		p.walkSchemaRef(ref)
+	}
 	for _, ref := range s.AllOf {
 		p.walkSchemaRef(ref)
 	}
@@ -301,7 +306,7 @@ func schemaRefParts(ref string) (owner, pointer string) {
 		return "", ""
 	}
 	ownerPart, extra, found := strings.Cut(rest, "/")
-	owner = unescapeJSONPointerToken(ownerPart)
+	owner = unescapeURIJSONPointerToken(ownerPart)
 	if owner == "" {
 		return "", ""
 	}
@@ -315,6 +320,17 @@ func unescapeJSONPointerToken(s string) string {
 	s = strings.ReplaceAll(s, "~1", "/")
 	s = strings.ReplaceAll(s, "~0", "~")
 	return s
+}
+
+// unescapeURIJSONPointerToken percent-decodes a JSON Pointer token (RFC 6901
+// §6) then applies ~1/~0 unescaping. Invalid percent-sequences keep the
+// raw token. Used when the token has not already been fragment-decoded.
+func unescapeURIJSONPointerToken(s string) string {
+	decoded, err := url.PathUnescape(s)
+	if err != nil {
+		decoded = s
+	}
+	return unescapeJSONPointerToken(decoded)
 }
 
 // escapeJSONPointerToken encodes a JSON Pointer token per RFC 6901:
@@ -338,14 +354,14 @@ func resolveNestedSchema(root *openapi3.Schema, pointer string) *openapi3.Schema
 		if cur == nil {
 			return nil
 		}
-		tok := unescapeJSONPointerToken(tokens[i])
+		tok := unescapeURIJSONPointerToken(tokens[i])
 		i++
 		switch tok {
 		case "properties", "patternProperties", "dependentSchemas", "$defs":
 			if i >= len(tokens) {
 				return nil
 			}
-			name := unescapeJSONPointerToken(tokens[i])
+			name := unescapeURIJSONPointerToken(tokens[i])
 			i++
 			var m openapi3.Schemas
 			switch tok {
@@ -367,7 +383,7 @@ func resolveNestedSchema(root *openapi3.Schema, pointer string) *openapi3.Schema
 			if i >= len(tokens) {
 				return nil
 			}
-			idx, err := strconv.Atoi(unescapeJSONPointerToken(tokens[i]))
+			idx, err := strconv.Atoi(unescapeURIJSONPointerToken(tokens[i]))
 			i++
 			if err != nil || idx < 0 {
 				return nil

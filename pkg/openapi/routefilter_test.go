@@ -2,6 +2,7 @@ package openapi
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -656,6 +657,268 @@ func TestFromSpec_CanonicalPathFilterBeforeCap(t *testing.T) {
 	require.True(t, unfiltered.Truncated)
 	require.Equal(t, 2, unfiltered.TotalOperations)
 	require.Equal(t, 1, unfiltered.EmittedOperations)
+}
+
+func TestGenerateWithOptions_CallbackPathRefSurvivesExcludedLegacy(t *testing.T) {
+	t.Parallel()
+	src := filepath.Join("..", "extract", "testdata", "stdlib", "basic")
+	unlimited, err := GenerateWithOptions([]string{src}, GenerateOptions{
+		Extract: extract.Options{Engine: "stdlib"},
+	})
+	require.NoError(t, err)
+	doc := unlimited.Document
+	attachLegacyCallback(t, doc)
+
+	basePath := filepath.Join(t.TempDir(), "base.yaml")
+	require.NoError(t, WriteDocument(doc, basePath))
+
+	res, err := GenerateWithOptions([]string{src}, GenerateOptions{
+		Extract:       extract.Options{Engine: "stdlib"},
+		BaseFilename:  basePath,
+		ExcludeRoutes: []string{"/legacy"},
+	})
+	require.NoError(t, err)
+	assertLegacyCallbackMaterialized(t, res.Document)
+
+	outPath := filepath.Join(t.TempDir(), "out.yaml")
+	require.NoError(t, WriteDocument(res.Document, outPath))
+	reloaded, err := OpenDocument(outPath)
+	require.NoError(t, err)
+	assertLegacyCallbackMaterialized(t, reloaded)
+
+	res2, err := GenerateWithOptions([]string{src}, GenerateOptions{
+		Extract:       extract.Options{Engine: "stdlib"},
+		BaseFilename:  outPath,
+		ExcludeRoutes: []string{"/legacy"},
+	})
+	require.NoError(t, err)
+	assertLegacyCallbackMaterialized(t, res2.Document)
+}
+
+func TestFilterDocumentPaths_CallbackPathRefSurvivesExcludedLegacy(t *testing.T) {
+	t.Parallel()
+	src := filepath.Join("..", "extract", "testdata", "stdlib", "basic")
+	unlimited, err := GenerateWithOptions([]string{src}, GenerateOptions{
+		Extract: extract.Options{Engine: "stdlib"},
+	})
+	require.NoError(t, err)
+	doc := unlimited.Document
+	attachLegacyCallback(t, doc)
+
+	basePath := filepath.Join(t.TempDir(), "base.yaml")
+	require.NoError(t, WriteDocument(doc, basePath))
+	loaded, err := OpenDocument(basePath)
+	require.NoError(t, err)
+	require.Equal(t, "#/paths/~1legacy", loaded.Paths.Find("/home").Get.Callbacks["onLegacy"].Value.Value("{$url}").Ref)
+
+	exclude, err := compileRoutePatterns([]string{"/legacy"})
+	require.NoError(t, err)
+	require.True(t, filterDocumentPaths(loaded, nil, exclude))
+	assertLegacyCallbackMaterialized(t, loaded)
+
+	outPath := filepath.Join(t.TempDir(), "out.yaml")
+	require.NoError(t, WriteDocument(loaded, outPath))
+	reloaded, err := OpenDocument(outPath)
+	require.NoError(t, err)
+	assertLegacyCallbackMaterialized(t, reloaded)
+
+	raw, err := json.Marshal(loaded)
+	require.NoError(t, err)
+	fromJSON, err := openapi3.NewLoader().LoadFromData(raw)
+	require.NoError(t, err)
+	assertLegacyCallbackMaterialized(t, fromJSON)
+}
+
+func TestGenerateWithOptions_AliasMethodFilterClearsRef(t *testing.T) {
+	t.Parallel()
+	src := filepath.Join("..", "extract", "testdata", "stdlib", "basic")
+	basePath := filepath.Join(t.TempDir(), "base.yaml")
+	require.NoError(t, os.WriteFile(basePath, []byte(`
+openapi: 3.0.3
+info:
+  title: alias-filter
+  version: 1.0.0
+paths:
+  /home:
+    get:
+      operationId: getHome
+      responses:
+        "200":
+          description: OK
+  /keep:
+    get:
+      operationId: getKeep
+      responses:
+        "200":
+          description: OK
+    delete:
+      operationId: deleteKeep
+      responses:
+        "200":
+          description: OK
+  /alias:
+    $ref: "#/paths/~1keep"
+`), 0o644))
+
+	res, err := GenerateWithOptions([]string{src}, GenerateOptions{
+		Extract:       extract.Options{Engine: "stdlib"},
+		BaseFilename:  basePath,
+		ExcludeRoutes: []string{"DELETE /alias"},
+	})
+	require.NoError(t, err)
+	assertAliasMethodFiltered(t, res.Document)
+
+	raw, err := json.Marshal(res.Document)
+	require.NoError(t, err)
+	fromJSON, err := openapi3.NewLoader().LoadFromData(raw)
+	require.NoError(t, err)
+	assertAliasMethodFiltered(t, fromJSON)
+
+	outPath := filepath.Join(t.TempDir(), "out.yaml")
+	require.NoError(t, WriteDocument(res.Document, outPath))
+	reloaded, err := OpenDocument(outPath)
+	require.NoError(t, err)
+	assertAliasMethodFiltered(t, reloaded)
+}
+
+func TestFilterDocumentPaths_AliasMethodFilterClearsRef(t *testing.T) {
+	t.Parallel()
+	basePath := filepath.Join(t.TempDir(), "base.yaml")
+	require.NoError(t, os.WriteFile(basePath, []byte(`
+openapi: 3.0.3
+info:
+  title: alias-filter
+  version: 1.0.0
+paths:
+  /keep:
+    get:
+      operationId: getKeep
+      responses:
+        "200":
+          description: OK
+    delete:
+      operationId: deleteKeep
+      responses:
+        "200":
+          description: OK
+  /alias:
+    $ref: "#/paths/~1keep"
+`), 0o644))
+	doc, err := OpenDocument(basePath)
+	require.NoError(t, err)
+	require.Equal(t, "#/paths/~1keep", doc.Paths.Value("/alias").Ref)
+
+	exclude, err := compileRoutePatterns([]string{"DELETE /alias"})
+	require.NoError(t, err)
+	require.True(t, filterDocumentPaths(doc, nil, exclude))
+	assertAliasMethodFiltered(t, doc)
+
+	raw, err := json.Marshal(doc)
+	require.NoError(t, err)
+	fromJSON, err := openapi3.NewLoader().LoadFromData(raw)
+	require.NoError(t, err)
+	assertAliasMethodFiltered(t, fromJSON)
+}
+
+func TestGenerateWithOptions_URIEscapedSchemaNamePreserved(t *testing.T) {
+	t.Parallel()
+	src := filepath.Join("..", "extract", "testdata", "stdlib", "basic")
+	unlimited, err := GenerateWithOptions([]string{src}, GenerateOptions{
+		Extract: extract.Options{Engine: "stdlib"},
+	})
+	require.NoError(t, err)
+	doc := unlimited.Document
+	home := doc.Paths.Find("/home")
+	require.NotNil(t, home)
+	require.NotNil(t, home.Get)
+	desc := "OK"
+	home.Get.Callbacks = openapi3.Callbacks{
+		"onPayload": {Value: openapi3.NewCallback(openapi3.WithCallback("{$url}", &openapi3.PathItem{
+			Post: &openapi3.Operation{
+				OperationID: "onPayload",
+				Responses:   openapi3.NewResponses(),
+			},
+		}))},
+	}
+	home.Get.Callbacks["onPayload"].Value.Value("{$url}").Post.Responses.Set("200", &openapi3.ResponseRef{
+		Value: &openapi3.Response{
+			Description: &desc,
+			Content: openapi3.Content{
+				"application/json": &openapi3.MediaType{
+					Schema: &openapi3.SchemaRef{Ref: "#/components/schemas/My%20Payload"},
+				},
+			},
+		},
+	})
+	doc.Components.Schemas["My Payload"] = &openapi3.SchemaRef{Value: openapi3.NewObjectSchema()}
+
+	basePath := filepath.Join(t.TempDir(), "base.yaml")
+	require.NoError(t, WriteDocument(doc, basePath))
+
+	res, err := GenerateWithOptions([]string{src}, GenerateOptions{
+		Extract:       extract.Options{Engine: "stdlib"},
+		BaseFilename:  basePath,
+		ExcludeRoutes: []string{"POST /contact"},
+	})
+	require.NoError(t, err)
+	require.Nil(t, res.Document.Paths.Find("/contact"))
+	require.NotNil(t, res.Document.Components.Schemas["My Payload"])
+
+	outPath := filepath.Join(t.TempDir(), "out.yaml")
+	require.NoError(t, WriteDocument(res.Document, outPath))
+	reloaded, err := OpenDocument(outPath)
+	require.NoError(t, err)
+	require.NotNil(t, reloaded.Components.Schemas["My Payload"])
+}
+
+func attachLegacyCallback(t *testing.T, doc *openapi3.T) {
+	t.Helper()
+	home := doc.Paths.Find("/home")
+	require.NotNil(t, home)
+	require.NotNil(t, home.Get)
+	desc := "OK"
+	legacy := &openapi3.PathItem{
+		Get: &openapi3.Operation{
+			OperationID: "getLegacy",
+			Responses:   openapi3.NewResponses(),
+		},
+	}
+	legacy.Get.Responses.Set("200", &openapi3.ResponseRef{
+		Value: &openapi3.Response{Description: &desc},
+	})
+	doc.Paths.Set("/legacy", legacy)
+	home.Get.Callbacks = openapi3.Callbacks{
+		"onLegacy": {Value: openapi3.NewCallback(openapi3.WithCallback("{$url}", &openapi3.PathItem{
+			Ref: "#/paths/~1legacy",
+		}))},
+	}
+}
+
+func assertLegacyCallbackMaterialized(t *testing.T, doc *openapi3.T) {
+	t.Helper()
+	require.Nil(t, doc.Paths.Value("/legacy"))
+	home := doc.Paths.Find("/home")
+	require.NotNil(t, home)
+	require.NotNil(t, home.Get)
+	require.NotNil(t, home.Get.Callbacks["onLegacy"])
+	cbItem := home.Get.Callbacks["onLegacy"].Value.Value("{$url}")
+	require.NotNil(t, cbItem)
+	require.Empty(t, cbItem.Ref)
+	require.NotNil(t, cbItem.Get)
+	require.Equal(t, "getLegacy", cbItem.Get.OperationID)
+}
+
+func assertAliasMethodFiltered(t *testing.T, doc *openapi3.T) {
+	t.Helper()
+	alias := doc.Paths.Value("/alias")
+	require.NotNil(t, alias)
+	require.Empty(t, alias.Ref)
+	require.NotNil(t, alias.Get)
+	require.Nil(t, alias.Delete)
+	keep := doc.Paths.Value("/keep")
+	require.NotNil(t, keep)
+	require.NotNil(t, keep.Get)
+	require.NotNil(t, keep.Delete)
 }
 
 func writeFilesIDSource(t *testing.T) string {

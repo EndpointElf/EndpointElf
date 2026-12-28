@@ -2,6 +2,7 @@ package openapi
 
 import (
 	"fmt"
+	"maps"
 	"regexp"
 	"strings"
 
@@ -226,23 +227,7 @@ func filterBaseOnlyOperations(base, generated *openapi3.T, include, exclude []ro
 		return base, false
 	}
 	cloned := cloneOpenAPIDoc(base)
-	for _, path := range cloned.Paths.Keys() {
-		item := cloned.Paths.Value(path)
-		if item == nil {
-			continue
-		}
-		removed := false
-		for method := range item.Operations() {
-			if !shouldDrop(path, method) {
-				continue
-			}
-			item.SetOperation(method, nil)
-			removed = true
-		}
-		if removed && len(item.Operations()) == 0 {
-			cloned.Paths.Delete(path)
-		}
-	}
+	applyPathFilter(cloned, shouldDrop)
 	return cloned, true
 }
 
@@ -253,15 +238,66 @@ func filterDocumentPaths(doc *openapi3.T, include, exclude []routePattern) bool 
 	if doc == nil || doc.Paths == nil || (len(include) == 0 && len(exclude) == 0) {
 		return false
 	}
+	return applyPathFilter(doc, func(path, method string) bool {
+		return !routeAllowed(method, path, include, exclude)
+	})
+}
+
+// applyPathFilter drops operations for which drop returns true. Before
+// deleting a path or clearing methods, retained PathItems that $ref that
+// path (callbacks, webhooks, component callbacks, other paths) are
+// materialized so marshal/reload keep their operations. PathItems that
+// themselves have a $ref and lose any method get Ref cleared so JSON/YAML
+// emit the filtered operations instead of the unfiltered target.
+func applyPathFilter(doc *openapi3.T, drop func(path, method string) bool) bool {
+	if doc == nil || doc.Paths == nil {
+		return false
+	}
+	affected := map[string]bool{}
+	for path, item := range doc.Paths.Map() {
+		if item == nil {
+			continue
+		}
+		for method := range item.Operations() {
+			if drop(path, method) {
+				affected[path] = true
+				break
+			}
+		}
+	}
+	if len(affected) == 0 {
+		return false
+	}
+	materializePathRefsForFilter(doc, affected)
 	removed := false
 	for _, path := range doc.Paths.Keys() {
 		item := doc.Paths.Value(path)
 		if item == nil {
 			continue
 		}
+		if item.Ref != "" {
+			dropping := false
+			for method := range item.Operations() {
+				if drop(path, method) {
+					dropping = true
+					break
+				}
+			}
+			if dropping {
+				var target *openapi3.PathItem
+				if key, ok := localPathFromPointer(item.Ref); ok {
+					target = doc.Paths.Value(key)
+				}
+				next := materializePathItemAgainstTarget(item, target)
+				if next != item {
+					doc.Paths.Set(path, next)
+				}
+				item = next
+			}
+		}
 		dropped := false
 		for method := range item.Operations() {
-			if routeAllowed(method, path, include, exclude) {
+			if !drop(path, method) {
 				continue
 			}
 			item.SetOperation(method, nil)
@@ -276,4 +312,152 @@ func filterDocumentPaths(doc *openapi3.T, include, exclude []routePattern) bool 
 		}
 	}
 	return removed
+}
+
+func materializePathRefsForFilter(doc *openapi3.T, affected map[string]bool) {
+	if doc == nil || len(affected) == 0 {
+		return
+	}
+	targets := map[*openapi3.PathItem]struct{}{}
+	for path := range affected {
+		if item := doc.Paths.Value(path); item != nil {
+			targets[item] = struct{}{}
+		}
+	}
+	fn := func(item *openapi3.PathItem) *openapi3.PathItem {
+		if item == nil {
+			return nil
+		}
+		if _, shared := targets[item]; shared {
+			return copyPathItemForOperationRename(item)
+		}
+		if item.Ref == "" {
+			return item
+		}
+		key, ok := localPathFromPointer(item.Ref)
+		if !ok || !affected[key] {
+			return item
+		}
+		return materializePathItemAgainstTarget(item, doc.Paths.Value(key))
+	}
+	seen := map[*openapi3.PathItem]*openapi3.PathItem{}
+	wrap := func(item *openapi3.PathItem) *openapi3.PathItem {
+		return rewritePathItemTree(item, seen, fn)
+	}
+	if doc.Paths != nil {
+		for _, path := range doc.Paths.Keys() {
+			item := doc.Paths.Value(path)
+			if affected[path] {
+				rewriteNestedCallbacks(item, seen, fn)
+				continue
+			}
+			if next := wrap(item); next != item {
+				doc.Paths.Set(path, next)
+			}
+		}
+	}
+	if len(doc.Webhooks) > 0 {
+		for name, item := range doc.Webhooks {
+			if next := wrap(item); next != item {
+				doc.Webhooks[name] = next
+			}
+		}
+	}
+	if doc.Components != nil {
+		for _, ref := range doc.Components.Callbacks {
+			if ref == nil || ref.Value == nil {
+				continue
+			}
+			cb := ref.Value
+			for _, k := range cb.Keys() {
+				if next := wrap(cb.Value(k)); next != cb.Value(k) {
+					cb.Set(k, next)
+				}
+			}
+		}
+	}
+}
+
+func rewriteNestedCallbacks(item *openapi3.PathItem, seen map[*openapi3.PathItem]*openapi3.PathItem, fn func(*openapi3.PathItem) *openapi3.PathItem) {
+	if item == nil {
+		return
+	}
+	for _, op := range item.Operations() {
+		if op == nil {
+			continue
+		}
+		for _, cbRef := range op.Callbacks {
+			if cbRef == nil || cbRef.Value == nil {
+				continue
+			}
+			cb := cbRef.Value
+			for _, k := range cb.Keys() {
+				nested := cb.Value(k)
+				if next := rewritePathItemTree(nested, seen, fn); next != nested {
+					cb.Set(k, next)
+				}
+			}
+		}
+	}
+}
+
+func rewritePathItemTree(item *openapi3.PathItem, seen map[*openapi3.PathItem]*openapi3.PathItem, fn func(*openapi3.PathItem) *openapi3.PathItem) *openapi3.PathItem {
+	if item == nil {
+		return nil
+	}
+	if next, ok := seen[item]; ok {
+		return next
+	}
+	next := fn(item)
+	if next == nil {
+		next = item
+	}
+	seen[item] = next
+	if next != item {
+		seen[next] = next
+	}
+	rewriteNestedCallbacks(next, seen, fn)
+	return next
+}
+
+func materializePathItemAgainstTarget(item, target *openapi3.PathItem) *openapi3.PathItem {
+	if item == nil {
+		return nil
+	}
+	if target == item {
+		return copyPathItemForOperationRename(item)
+	}
+	if len(item.Operations()) == 0 {
+		if target == nil || len(target.Operations()) == 0 {
+			return item
+		}
+		copyPathItemContents(item, target)
+	}
+	item.Ref = ""
+	return item
+}
+
+func copyPathItemContents(dst, src *openapi3.PathItem) {
+	if dst == nil || src == nil || dst == src {
+		return
+	}
+	dst.Summary = src.Summary
+	dst.Description = src.Description
+	dst.Servers = src.Servers
+	dst.Parameters = src.Parameters
+	dst.Extensions = src.Extensions
+	dst.Origin = src.Origin
+	dst.Connect = src.Connect
+	dst.Delete = src.Delete
+	dst.Get = src.Get
+	dst.Head = src.Head
+	dst.Options = src.Options
+	dst.Patch = src.Patch
+	dst.Post = src.Post
+	dst.Put = src.Put
+	dst.Trace = src.Trace
+	dst.Query = src.Query
+	if src.AdditionalOperations != nil {
+		dst.AdditionalOperations = maps.Clone(src.AdditionalOperations)
+	}
 }

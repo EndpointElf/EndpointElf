@@ -21,6 +21,8 @@ func TestSchemaNameFromRef(t *testing.T) {
 	require.Equal(t, "Envelope", schemaNameFromRef("#/components/schemas/Envelope/properties/item"))
 	require.Equal(t, "Foo/Bar", schemaNameFromRef("#/components/schemas/Foo~1Bar"))
 	require.Equal(t, "Tilde~Name", schemaNameFromRef("#/components/schemas/Tilde~0Name"))
+	require.Equal(t, "My Payload", schemaNameFromRef("#/components/schemas/My%20Payload"))
+	require.Equal(t, "Tilde~Name", schemaNameFromRef("#/components/schemas/Tilde%7E0Name"))
 	require.Equal(t, "", schemaNameFromRef("#/components/responses/X"))
 	require.Equal(t, "", schemaNameFromRef(""))
 	require.Equal(t, "", schemaNameFromRef("#/components/schemas/"))
@@ -40,6 +42,10 @@ func TestResolveNestedSchema(t *testing.T) {
 	require.Equal(t, item, got)
 	require.Nil(t, resolveNestedSchema(envelope, "properties/missing"))
 	require.Equal(t, envelope, resolveNestedSchema(envelope, ""))
+
+	spaced := &openapi3.Schema{Type: &openapi3.Types{"string"}}
+	envelope.Properties["My Field"] = &openapi3.SchemaRef{Value: spaced}
+	require.Equal(t, spaced, resolveNestedSchema(envelope, "properties/My%20Field"))
 }
 
 func TestPruneUnusedSchemas_PreservesSchemasReferencedByRetainedComponents(t *testing.T) {
@@ -149,6 +155,73 @@ func TestPruneUnusedSchemas_RecursiveSchemaAndCallback(t *testing.T) {
 	pruneUnusedSchemas(doc)
 
 	require.NotNil(t, doc.Components.Schemas["Node"])
+	require.Nil(t, doc.Components.Schemas["Unused"])
+}
+
+func TestPruneUnusedSchemas_FollowsContentSchemaAndDefs(t *testing.T) {
+	doc := pruneTestDoc()
+	wrapper := &openapi3.Schema{Type: &openapi3.Types{"object"}}
+	wrapper.ContentSchema = &openapi3.SchemaRef{Ref: "#/components/schemas/ContentTarget"}
+	wrapper.Defs = openapi3.Schemas{
+		"Local": {Ref: "#/components/schemas/DefsTarget"},
+	}
+	doc.Components.Schemas["Wrapper"] = &openapi3.SchemaRef{Value: wrapper}
+	doc.Components.Schemas["ContentTarget"] = &openapi3.SchemaRef{Value: openapi3.NewObjectSchema()}
+	doc.Components.Schemas["DefsTarget"] = &openapi3.SchemaRef{Value: openapi3.NewStringSchema()}
+	doc.Components.Schemas["Unused"] = &openapi3.SchemaRef{Value: openapi3.NewObjectSchema()}
+	doc.Paths.Set("/w", &openapi3.PathItem{Get: pruneJSONOp("Wrapper")})
+
+	pruneUnusedSchemas(doc)
+
+	require.NotNil(t, doc.Components.Schemas["Wrapper"])
+	require.NotNil(t, doc.Components.Schemas["ContentTarget"])
+	require.NotNil(t, doc.Components.Schemas["DefsTarget"])
+	require.Nil(t, doc.Components.Schemas["Unused"])
+}
+
+func TestPruneUnusedSchemas_ContentSchemaAndDefsCycles(t *testing.T) {
+	doc := pruneTestDoc()
+	wrapper := &openapi3.Schema{Type: &openapi3.Types{"object"}}
+	node := &openapi3.Schema{Type: &openapi3.Types{"object"}}
+	wrapper.ContentSchema = &openapi3.SchemaRef{Ref: "#/components/schemas/Node", Value: node}
+	node.ContentSchema = &openapi3.SchemaRef{Ref: "#/components/schemas/Wrapper", Value: wrapper}
+	node.Defs = openapi3.Schemas{
+		"self": {Ref: "#/components/schemas/Node", Value: node},
+		"wrap": {Ref: "#/components/schemas/Wrapper", Value: wrapper},
+	}
+	doc.Components.Schemas["Wrapper"] = &openapi3.SchemaRef{Value: wrapper}
+	doc.Components.Schemas["Node"] = &openapi3.SchemaRef{Value: node}
+	doc.Components.Schemas["Unused"] = &openapi3.SchemaRef{Value: openapi3.NewObjectSchema()}
+	doc.Paths.Set("/w", &openapi3.PathItem{Get: pruneJSONOp("Wrapper")})
+
+	pruneUnusedSchemas(doc)
+
+	require.NotNil(t, doc.Components.Schemas["Wrapper"])
+	require.NotNil(t, doc.Components.Schemas["Node"])
+	require.Nil(t, doc.Components.Schemas["Unused"])
+}
+
+func TestPruneUnusedSchemas_URIEscapedSchemaName(t *testing.T) {
+	doc := pruneTestDoc()
+	doc.Components.Schemas["My Payload"] = &openapi3.SchemaRef{Value: openapi3.NewObjectSchema()}
+	doc.Components.Schemas["Unused"] = &openapi3.SchemaRef{Value: openapi3.NewObjectSchema()}
+	op := &openapi3.Operation{Responses: openapi3.NewResponses()}
+	desc := "OK"
+	op.Responses.Set("200", &openapi3.ResponseRef{
+		Value: &openapi3.Response{
+			Description: &desc,
+			Content: openapi3.Content{
+				"application/json": &openapi3.MediaType{
+					Schema: &openapi3.SchemaRef{Ref: "#/components/schemas/My%20Payload"},
+				},
+			},
+		},
+	})
+	doc.Paths.Set("/keep", &openapi3.PathItem{Get: op})
+
+	pruneUnusedSchemas(doc)
+
+	require.NotNil(t, doc.Components.Schemas["My Payload"])
 	require.Nil(t, doc.Components.Schemas["Unused"])
 }
 
