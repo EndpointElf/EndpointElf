@@ -56,6 +56,10 @@ type handlerInfo struct {
 	onPathHeaders []string
 	// onPathAuthGate is true when a 401/403 was observed on the request path.
 	onPathAuthGate bool
+	// securityGates are independent authentication gates. Each inner slice
+	// is one gate's OR alternatives (schemes accepted within one middleware
+	// or handler). Gates combine by AND (cross product) at finishRoute.
+	securityGates [][]SecurityRequirement
 }
 
 type resolvedHandler struct {
@@ -128,6 +132,7 @@ func (p *Program) inspectHandlerRawFilterIn(pkg *packages.Package, expr ast.Expr
 		info.alwaysWrites = false
 	}
 	p.applyGoKitEndpointResponses(pkg, expr, &info, schemas)
+	attachSecurityGate(&info)
 	return info
 }
 
@@ -301,9 +306,13 @@ func (p *Program) inspectResolvedBoundIn(h resolvedHandler, schemas map[string]*
 		for k, v := range bind.ginCtxVars {
 			in.ginCtxVars[k] = v
 		}
+		for k, v := range bind.nextHandlers {
+			in.nextHandlers[k] = v
+		}
 	}
 	in.statusBinds = binds
 	in.seedIncomingRequest(h.fn)
+	in.seedNextHandlers(h.fn)
 	in.restoreMethodKnow(incoming)
 	in.walkBlock(h.body)
 	in.finalizeRawBody()
@@ -427,6 +436,7 @@ func (p *Program) newInspector(h resolvedHandler, schemas map[string]*Schema, vi
 		argBindKinds:       map[types.Object]string{},
 		argIntChoices:      map[types.Object][]int{},
 		intUnknown:         map[types.Object]bool{},
+		nextHandlers:       map[types.Object]bool{},
 		open:               true,
 		ginRelated:         cName != "",
 	}
@@ -581,9 +591,12 @@ type inspector struct {
 	// copied onto handlerInfo at the end of inspection.
 	onPathHeaders  []string
 	onPathAuthGate bool
-	responses      []Response
-	methods        []string
-	sawWrite       bool
+	// nextHandlers are objects that identify the downstream middleware
+	// handler (the next parameter and aliases such as n := next.ServeHTTP).
+	nextHandlers map[types.Object]bool
+	responses    []Response
+	methods      []string
+	sawWrite     bool
 	// activeStatus is the WriteHeader code on the current control-flow path.
 	// 0 means no status has been committed (implicit 200 on the next body write).
 	activeStatus int
@@ -722,10 +735,11 @@ type argBindings struct {
 	copyLists   bool
 	// Captured request/query/URL tracking so a closure can recognise reads
 	// through variables declared in the enclosing function.
-	queryVars  map[types.Object]bool
-	urlVars    map[types.Object]bool
-	reqVars    map[types.Object]bool
-	ginCtxVars map[types.Object]bool
+	queryVars    map[types.Object]bool
+	urlVars      map[types.Object]bool
+	reqVars      map[types.Object]bool
+	ginCtxVars   map[types.Object]bool
+	nextHandlers map[types.Object]bool
 }
 
 func (in *inspector) walkBlock(block *ast.BlockStmt) {
@@ -2117,6 +2131,7 @@ func (in *inspector) inspectNestedFuncLit(lit *ast.FuncLit) handlerInfo {
 	if in.statusBinds != nil {
 		litBind.statusBinds = in.statusBinds
 	}
+	litBind.nextHandlers = in.nextHandlers
 	return in.p.inspectResolvedBoundIn(resolvedHandler{
 		pkg:   in.pkg,
 		file:  in.file,
@@ -2540,6 +2555,11 @@ func (in *inspector) inspectCallee(call *ast.CallExpr, sc staticCall) {
 		return
 	}
 	targets := in.calleeTargets(call, sc)
+	if in.isMiddlewareFactoryFun(call.Fun) {
+		for _, a := range call.Args {
+			targets = append(targets, in.p.resolveHandler(in.pkg, a, in.depth+1)...)
+		}
+	}
 	// Dedup by body position so a factory unwrap of the same function as a
 	// direct target is skipped. inspectResolvedBound still keys visited by
 	// inspectVisitKey (bindings included) so the same helper is re-walked
@@ -2558,7 +2578,9 @@ func (in *inspector) inspectCallee(call *ast.CallExpr, sc staticCall) {
 		bind := in.bindingsForCallee(call, h)
 		statusBinds := in.bindStatusArgs(h, call)
 		_, directLit := unparen(call.Fun).(*ast.FuncLit)
-		shared := directLit && in.statusBinds != nil
+		localLit := in.isLocalFuncLitCall(call)
+		captures := directLit || localLit
+		shared := captures && in.statusBinds != nil
 		if shared {
 			// Share the enclosing map so captured-param invalidation is visible
 			// after the IIFE. Named helpers keep an isolated bind map.
@@ -2573,9 +2595,9 @@ func (in *inspector) inspectCallee(call *ast.CallExpr, sc staticCall) {
 			}
 			bind.statusBinds = statusBinds
 		}
-		if directLit {
-			// An immediately invoked closure sees the enclosing range and
-			// string-list bindings it captures.
+		if captures {
+			// An immediately invoked closure (or unambiguous local closure)
+			// sees the enclosing range and string-list bindings it captures.
 			if bind == nil {
 				bind = &argBindings{}
 			}
@@ -2587,6 +2609,7 @@ func (in *inspector) inspectCallee(call *ast.CallExpr, sc staticCall) {
 			bind.urlVars = in.urlVars
 			bind.reqVars = in.reqVars
 			bind.ginCtxVars = in.ginCtxVars
+			bind.nextHandlers = in.nextHandlers
 		}
 		var sharedBefore map[types.Object]int
 		if shared {
@@ -2935,12 +2958,115 @@ func (in *inspector) isDelegationCall(call *ast.CallExpr, sc staticCall) bool {
 		return true
 	}
 	if sc.Name == "ServeHTTP" {
-		return true
+		return in.isNextHandlerExpr(sc.RecvExpr)
 	}
 	if call == nil {
 		return false
 	}
-	return isHTTPHandlerFuncType(in.p.typeOf(in.pkg, call.Fun))
+	return in.isNextHandlerExpr(call.Fun)
+}
+
+func (in *inspector) isLocalFuncLitCall(call *ast.CallExpr) bool {
+	if call == nil || in.pkg == nil || in.pkg.TypesInfo == nil {
+		return false
+	}
+	id, ok := unparen(call.Fun).(*ast.Ident)
+	if !ok {
+		return false
+	}
+	return in.p.uniqueLocalFuncLit(in.pkg, in.pkg.TypesInfo.ObjectOf(id)) != nil
+}
+
+func (in *inspector) isMiddlewareFactoryFun(fun ast.Expr) bool {
+	if fun == nil || in.p == nil {
+		return false
+	}
+	t := in.p.typeOf(in.pkg, fun)
+	if t == nil {
+		return false
+	}
+	sig, ok := types.Unalias(t).Underlying().(*types.Signature)
+	if !ok || sig.Results().Len() != 1 {
+		return false
+	}
+	if !isHTTPHandlerType(sig.Results().At(0).Type()) {
+		return false
+	}
+	for i := 0; i < sig.Params().Len(); i++ {
+		if isHTTPHandlerType(sig.Params().At(i).Type()) {
+			return true
+		}
+	}
+	return false
+}
+
+func (in *inspector) seedNextHandlers(fn ast.Node) {
+	if in.nextHandlers == nil {
+		in.nextHandlers = map[types.Object]bool{}
+	}
+	for _, obj := range funcParamObjects(in.pkg, fn) {
+		if obj == nil || obj.Type() == nil {
+			continue
+		}
+		if isHTTPHandlerType(obj.Type()) {
+			in.nextHandlers[obj] = true
+		}
+	}
+}
+
+func (in *inspector) isNextHandlerExpr(expr ast.Expr) bool {
+	if expr == nil || in.pkg == nil || in.pkg.TypesInfo == nil || len(in.nextHandlers) == 0 {
+		return false
+	}
+	expr = unparen(expr)
+	switch e := expr.(type) {
+	case *ast.Ident:
+		obj := in.pkg.TypesInfo.ObjectOf(e)
+		return obj != nil && in.nextHandlers[obj]
+	case *ast.SelectorExpr:
+		if e.Sel != nil && e.Sel.Name == "ServeHTTP" {
+			return in.isNextHandlerExpr(e.X)
+		}
+		obj := in.pkg.TypesInfo.ObjectOf(e.Sel)
+		return obj != nil && in.nextHandlers[obj]
+	default:
+		obj := in.p.objectOf(in.pkg, expr)
+		return obj != nil && in.nextHandlers[obj]
+	}
+}
+
+func (in *inspector) recordNextHandlerAssign(stmt *ast.AssignStmt) {
+	if stmt == nil || in.pkg == nil || in.pkg.TypesInfo == nil || in.nextHandlers == nil {
+		return
+	}
+	for i, lhs := range stmt.Lhs {
+		id, ok := unparen(lhs).(*ast.Ident)
+		if !ok || id.Name == "" || id.Name == "_" {
+			continue
+		}
+		obj := in.pkg.TypesInfo.ObjectOf(id)
+		if obj == nil {
+			continue
+		}
+		var rhs ast.Expr
+		if len(stmt.Rhs) == 1 {
+			rhs = stmt.Rhs[0]
+		} else if i < len(stmt.Rhs) {
+			rhs = stmt.Rhs[i]
+		} else {
+			continue
+		}
+		rhs = unparen(rhs)
+		if in.isNextHandlerExpr(rhs) {
+			in.nextHandlers[obj] = true
+			continue
+		}
+		if sel, ok := rhs.(*ast.SelectorExpr); ok && sel.Sel != nil && sel.Sel.Name == "ServeHTTP" && in.isNextHandlerExpr(sel.X) {
+			in.nextHandlers[obj] = true
+			continue
+		}
+		delete(in.nextHandlers, obj)
+	}
 }
 
 func (in *inspector) observeAuthPrefixCall(sc staticCall) {
@@ -3087,6 +3213,7 @@ func (in *inspector) recordAssign(stmt *ast.AssignStmt) {
 	in.recordStringListAssign(stmt)
 	in.recordBodyAssign(stmt)
 	in.recordArgBindingAssign(stmt)
+	in.recordNextHandlerAssign(stmt)
 }
 
 func (in *inspector) recordArgBindingAssign(stmt *ast.AssignStmt) {
@@ -6436,7 +6563,39 @@ func (p *Program) resolveObjHandler(pkg *packages.Package, obj types.Object, nam
 		if decl := findVarAssign(pkg, obj); decl != nil {
 			return p.resolveHandler(pkg, decl, depth+1)
 		}
+		if lit := p.uniqueLocalFuncLit(pkg, obj); lit != nil {
+			return p.resolveHandler(pkg, lit, depth+1)
+		}
 		return p.resolveTypeHandler(pkg, obj.Type(), depth)
+	}
+	return nil
+}
+
+// uniqueLocalFuncLit returns the function literal that uniquely initializes
+// obj when obj is a local variable assigned once. Reassigned variables are
+// skipped conservatively. Declaration-only closures are excluded because
+// they are never invoked through resolveObjHandler.
+func (p *Program) uniqueLocalFuncLit(pkg *packages.Package, obj types.Object) *ast.FuncLit {
+	if obj == nil || p.varInits == nil {
+		return nil
+	}
+	inits := p.varInits[obj]
+	if len(inits) != 1 {
+		return nil
+	}
+	expr := unparen(inits[0].expr)
+	if lit, ok := expr.(*ast.FuncLit); ok {
+		return lit
+	}
+	call, ok := expr.(*ast.CallExpr)
+	if !ok || pkg == nil {
+		return nil
+	}
+	sc := p.resolveCall(pkg, call)
+	if sc.Name == "HandlerFunc" && (sc.PkgPath == pkgNetHTTP || sc.PkgPath == "") && len(sc.Args) >= 1 {
+		if lit, ok := unparen(sc.Args[0]).(*ast.FuncLit); ok {
+			return lit
+		}
 	}
 	return nil
 }

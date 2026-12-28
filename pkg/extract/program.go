@@ -110,7 +110,7 @@ type Program struct {
 	// non-stdlib packages when a tracked *http.Request, *url.URL, or
 	// url.Values is passed to a function defined there.
 	depPkgs     map[string]*depPackage
-	depFnParams map[string][]Param
+	depFnParams map[string]depFnResult
 
 	// Route-registration wrappers (user helpers that call mux.Handle on a
 	// path parameter). Rebuilt each Extract because package filters change.

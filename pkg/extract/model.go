@@ -139,6 +139,15 @@ const (
 	FrameworkHttpRouter = "httprouter"
 )
 
+// MatcherHeaders returns gorilla Headers/HeadersRegexp names that are
+// route-match prerequisites. The slice is a copy.
+func (r Route) MatcherHeaders() []string {
+	if len(r.matcherHeaders) == 0 {
+		return nil
+	}
+	return append([]string(nil), r.matcherHeaders...)
+}
+
 // Parameter locations.
 const (
 	InPath   = "path"

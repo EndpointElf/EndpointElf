@@ -45,10 +45,13 @@ func (in *inspector) walkCallArgs(call *ast.CallExpr) {
 	}
 	for _, a := range call.Args {
 		if lit, ok := unparen(a).(*ast.FuncLit); ok {
-			// Passed to a callee that typically invokes it (HandlerFunc,
-			// middleware, gin handlers). Merge auth and security provenance
-			// from the literal as request-path evidence.
-			in.mergeNestedFuncLit(lit, true)
+			// A function-literal argument need not execute (e.g.
+			// _ = http.HandlerFunc(func...)). Keep documented
+			// params/responses; merge auth only when inspectCallee
+			// follows an invoked callback (ServeHTTP, middleware
+			// factory inner, IIFE) or the literal is the registered
+			// request handler.
+			in.mergeNestedFuncLit(lit, false)
 			continue
 		}
 		in.walkExpr(a)

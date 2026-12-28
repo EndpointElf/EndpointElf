@@ -44,6 +44,16 @@ func gate(next http.Handler) http.Handler {
 	})
 }
 
+func audit(w http.ResponseWriter, r *http.Request) {}
+
+func rewriteAfterAudit(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		audit(w, r)
+		r.Method = http.MethodPost
+		next.ServeHTTP(w, r)
+	})
+}
+
 func ok(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 }
@@ -65,6 +75,10 @@ func main() {
 	d := r.PathPrefix("/d").Subrouter()
 	d.Use(rewriteAfterIdent, gate)
 	d.HandleFunc("/x", ok).Methods("GET")
+
+	e := r.PathPrefix("/e").Subrouter()
+	e.Use(rewriteAfterAudit, gate)
+	e.HandleFunc("/x", ok).Methods("GET")
 
 	http.ListenAndServe(":8080", r)
 }

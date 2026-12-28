@@ -86,6 +86,49 @@ func TestApplyAuthSecurity_OnPathProvenance(t *testing.T) {
 	require.Len(t, gateOnly.Params, 1)
 }
 
+func TestApplyAuthSecurity_IndependentGatesAND(t *testing.T) {
+	resps := []Response{{Status: http.StatusUnauthorized}, {Status: http.StatusOK}}
+	r := Route{Responses: resps}
+	applyAuthSecurity(&r, handlerInfo{
+		responses:      resps,
+		onPathAuthGate: true,
+		securityGates: [][]SecurityRequirement{
+			{{schemeAPIKeyAuth: {}}},
+			{{schemeBearerAuth: {}}},
+		},
+	})
+	require.Equal(t, []SecurityRequirement{
+		{schemeAPIKeyAuth: {}, schemeBearerAuth: {}},
+	}, r.Security)
+
+	single := Route{Responses: resps}
+	applyAuthSecurity(&single, handlerInfo{
+		responses:      resps,
+		onPathAuthGate: true,
+		securityGates: [][]SecurityRequirement{
+			{{schemeAPIKeyAuth: {}}, {schemeBearerAuth: {}}},
+		},
+	})
+	require.Equal(t, []SecurityRequirement{
+		{schemeAPIKeyAuth: {}},
+		{schemeBearerAuth: {}},
+	}, single.Security, "a single gate keeps OR alternatives")
+
+	orAnd := Route{Responses: resps}
+	applyAuthSecurity(&orAnd, handlerInfo{
+		responses:      resps,
+		onPathAuthGate: true,
+		securityGates: [][]SecurityRequirement{
+			{{schemeAPIKeyAuth: {}}, {schemeBearerAuth: {}}},
+			{{schemeBasicAuth: {}}},
+		},
+	})
+	require.Equal(t, []SecurityRequirement{
+		{schemeAPIKeyAuth: {}, schemeBasicAuth: {}},
+		{schemeBasicAuth: {}, schemeBearerAuth: {}},
+	}, orAnd.Security)
+}
+
 func TestMergeSecurity_PublicOrProtected(t *testing.T) {
 	protected := []SecurityRequirement{{"bearerAuth": {}}}
 	empty := []SecurityRequirement(nil)

@@ -221,6 +221,17 @@ func TestExtract_AuthPrefixRequiresAuthorizationHeader(t *testing.T) {
 	}
 }
 
+func TestExtract_GinConditionalMiddlewareKeepsBearer(t *testing.T) {
+	spec := mustExtract(t, "gin/conditionalmw", extract.Options{Engine: "gin"})
+	got := indexRoutes(spec)
+	health := got["GET /health"]
+	requireBearerAuth(t, health)
+	require.Equal(t, []extract.SecurityRequirement{{"bearerAuth": {}}}, health.Security)
+	admin := got["GET /admin/users"]
+	requireBearerAuth(t, admin)
+	require.Equal(t, []extract.SecurityRequirement{{"bearerAuth": {}}}, admin.Security)
+}
+
 func TestExtract_GinAuthPrefixAliases(t *testing.T) {
 	spec := mustExtract(t, "gin/authprefix", extract.Options{Engine: "gin"})
 	got := indexRoutes(spec)
@@ -240,6 +251,37 @@ func TestExtract_NestedCtorFuncLitDoesNotBleedReceiver(t *testing.T) {
 	require.False(t, hasStatus(pub, http.StatusUnauthorized))
 	require.Empty(t, pub.Security)
 	requireNoBearerAuth(t, pub)
+}
+
+func TestExtract_GorillaIndependentAuthGatesAND(t *testing.T) {
+	spec := mustExtract(t, "gorilla/andgates", extract.Options{Engine: "gorilla"})
+	got := indexRoutes(spec)
+	require.Contains(t, got, "GET /both")
+	both := got["GET /both"]
+	require.True(t, hasStatus(both, http.StatusUnauthorized))
+	require.True(t, hasStatus(both, http.StatusOK))
+	require.Equal(t, []extract.SecurityRequirement{
+		{"apiKeyAuth": {}, "bearerAuth": {}},
+	}, both.Security, "independent Use() gates must AND")
+	require.False(t, hasParam(both, extract.InHeader, "X-API-Key"))
+	require.False(t, hasParam(both, extract.InHeader, "Authorization"))
+}
+
+func TestExtract_GinIndependentAuthGatesAND(t *testing.T) {
+	spec := mustExtract(t, "gin/andgates", extract.Options{Engine: "gin"})
+	got := indexRoutes(spec)
+	andReq := []extract.SecurityRequirement{
+		{"apiKeyAuth": {}, "bearerAuth": {}},
+	}
+	for _, key := range []string{"GET /both", "GET /inline"} {
+		require.Contains(t, got, key)
+		r := got[key]
+		require.True(t, hasStatus(r, http.StatusUnauthorized), key)
+		require.True(t, hasStatus(r, http.StatusOK), key)
+		require.Equal(t, andReq, r.Security, "%s independent gates must AND", key)
+		require.False(t, hasParam(r, extract.InHeader, "X-API-Key"), key)
+		require.False(t, hasParam(r, extract.InHeader, "Authorization"), key)
+	}
 }
 
 func TestExtract_GorillaMethodRewriteMiddleware(t *testing.T) {
@@ -266,6 +308,11 @@ func TestExtract_GorillaMethodRewriteMiddleware(t *testing.T) {
 	afterIdent := got["GET /d/x"]
 	require.True(t, hasStatus(afterIdent, http.StatusOK))
 	require.False(t, hasStatus(afterIdent, http.StatusPaymentRequired), "method rewrite after next(w, r) must not reach later middleware")
+
+	require.Contains(t, got, "GET /e/x")
+	afterAudit := got["GET /e/x"]
+	require.True(t, hasStatus(afterAudit, http.StatusPaymentRequired), "HTTP-shaped audit helper is not delegation; rewrite still reaches later POST-only 402")
+	require.True(t, hasStatus(afterAudit, http.StatusOK))
 }
 
 func TestExtract_InstanceFieldInitDoesNotMixNeighbors(t *testing.T) {
@@ -298,6 +345,12 @@ func TestExtract_InstanceFieldInitDoesNotMixNeighbors(t *testing.T) {
 	require.False(t, hasStatus(pubAssigned, http.StatusUnauthorized), "constructor-assigned passThrough must not mix private bearer")
 	require.Empty(t, pubAssigned.Security)
 	requireNoBearerAuth(t, pubAssigned)
+
+	require.Contains(t, got, "GET /maybe")
+	maybe := got["GET /maybe"]
+	requireBearerAuth(t, maybe)
+	require.True(t, hasStatus(maybe, http.StatusUnauthorized), "composite-literal mw initializer must be kept alongside a later conditional assignment")
+	require.True(t, hasStatus(maybe, http.StatusOK))
 }
 
 func TestExtract_UnusedCallbackAuthNotMerged(t *testing.T) {
@@ -336,6 +389,34 @@ func TestExtract_UnusedCallbackAuthNotMerged(t *testing.T) {
 	requireBearerAuth(t, usedBearer)
 	require.True(t, hasStatus(usedBearer, http.StatusUnauthorized))
 	require.True(t, hasStatus(usedBearer, http.StatusOK))
+
+	require.Contains(t, got, "GET /discarded-handlerfunc")
+	discarded := got["GET /discarded-handlerfunc"]
+	require.True(t, hasStatus(discarded, http.StatusOK))
+	require.True(t, hasStatus(discarded, http.StatusUnauthorized), "documented 401 from discarded HandlerFunc conversion is kept")
+	require.False(t, hasBearerAuth(discarded), "discarded HandlerFunc conversion must not infer bearerAuth")
+	require.Empty(t, discarded.Security)
+	require.True(t, hasParam(discarded, extract.InHeader, "Authorization"), "documented discarded-conversion Authorization param is kept")
+
+	require.Contains(t, got, "GET /local-invoked")
+	invoked := got["GET /local-invoked"]
+	requireBearerAuth(t, invoked)
+	require.True(t, hasStatus(invoked, http.StatusUnauthorized))
+	require.True(t, hasStatus(invoked, http.StatusOK))
+
+	require.Contains(t, got, "GET /local-decl-only")
+	declOnly := got["GET /local-decl-only"]
+	require.True(t, hasStatus(declOnly, http.StatusOK))
+	require.True(t, hasStatus(declOnly, http.StatusUnauthorized), "documented 401 from declaration-only closure is kept")
+	require.False(t, hasBearerAuth(declOnly), "declaration-only local closure must not infer bearerAuth")
+	require.Empty(t, declOnly.Security)
+	require.True(t, hasParam(declOnly, extract.InHeader, "Authorization"))
+
+	require.Contains(t, got, "GET /local-reassigned")
+	reassigned := got["GET /local-reassigned"]
+	require.True(t, hasStatus(reassigned, http.StatusOK))
+	require.False(t, hasBearerAuth(reassigned), "reassigned local closure must not infer bearerAuth")
+	require.Empty(t, reassigned.Security)
 }
 
 func TestExtract_DiscardedRewriteClosureDoesNotChangeCallerMethod(t *testing.T) {

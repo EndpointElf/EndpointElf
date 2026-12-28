@@ -48,10 +48,63 @@ func applyAuthSecurity(r *Route, info handlerInfo) {
 	}
 	// Security schemes come only from request-path evidence. Documented
 	// params and responses still include uncalled nested literals.
-	if !info.onPathAuthGate {
+	gates := info.securityGates
+	if len(gates) == 0 {
+		if !info.onPathAuthGate {
+			return
+		}
+		if alts := gateAlternativesFromInfo(info); len(alts) > 0 {
+			gates = [][]SecurityRequirement{alts}
+		}
+	}
+	if m := matcherRequirement(*r); len(m) > 0 {
+		gates = append(append([][]SecurityRequirement(nil), gates...), []SecurityRequirement{m})
+	}
+	reqs := andSecurityGates(gates)
+	if len(reqs) == 0 {
 		return
 	}
+	r.Security = reqs
+	stripSecurityHeaders(r)
+}
 
+// gateAlternativesFromInfo builds one gate's OR alternatives from a single
+// handler or middleware's request-path auth observations. Schemes accepted
+// within one check (Bearer prefix || X-API-Key) remain alternatives.
+func gateAlternativesFromInfo(info handlerInfo) []SecurityRequirement {
+	if !info.onPathAuthGate {
+		return nil
+	}
+	schemes := schemesFromInfo(info)
+	if len(schemes) == 0 {
+		return nil
+	}
+	reqs := make([]SecurityRequirement, 0, len(schemes))
+	for _, s := range schemes {
+		reqs = append(reqs, SecurityRequirement{s.Name: {}})
+	}
+	return reqs
+}
+
+func attachSecurityGate(info *handlerInfo) {
+	if info == nil {
+		return
+	}
+	alts := gateAlternativesFromInfo(*info)
+	if len(alts) == 0 {
+		return
+	}
+	info.securityGates = [][]SecurityRequirement{alts}
+}
+
+func (info *handlerInfo) appendSecurityGates(src handlerInfo) {
+	if info == nil || len(src.securityGates) == 0 {
+		return
+	}
+	info.securityGates = append(info.securityGates, src.securityGates...)
+}
+
+func schemesFromInfo(info handlerInfo) []SecurityScheme {
 	var schemes []SecurityScheme
 	add := func(s SecurityScheme) {
 		if s.Name == "" {
@@ -66,7 +119,13 @@ func applyAuthSecurity(r *Route, info handlerInfo) {
 	}
 
 	obs := info.auth
-	hasAuthz := onPathOrMatcherHeader(*r, info, "Authorization")
+	hasAuthz := false
+	for _, n := range info.onPathHeaders {
+		if n == http.CanonicalHeaderKey("Authorization") {
+			hasAuthz = true
+			break
+		}
+	}
 	// r.BasicAuth() reads Authorization internally, so basicAuth does not
 	// require a recorded header param. Prefix checks do: an unrelated
 	// strings.HasPrefix(other, "Bearer ") on a 401/403 route must not
@@ -78,27 +137,101 @@ func applyAuthSecurity(r *Route, info handlerInfo) {
 	if (obs.bearerPrefix && hasAuthz) || (hasAuthz && !hasBasic) {
 		add(bearerAuthScheme())
 	}
-	// Header params added outside inspection (gorilla matcher Headers)
-	// still count; unused nested-literal headers do not.
-	for _, name := range mergeHeaderNames(info.onPathHeaders, r.matcherHeaders) {
+	for _, name := range info.onPathHeaders {
 		if s, ok := apiKeySchemeForHeader(name); ok {
 			add(s)
 		}
 	}
-	if len(schemes) == 0 {
+	sort.Slice(schemes, func(i, j int) bool {
+		return schemes[i].Name < schemes[j].Name
+	})
+	return schemes
+}
+
+func matcherRequirement(r Route) SecurityRequirement {
+	req := SecurityRequirement{}
+	for _, h := range r.matcherHeaders {
+		if s, ok := apiKeySchemeForHeader(h); ok {
+			req[s.Name] = []string{}
+		}
+		if http.CanonicalHeaderKey(h) == "Authorization" {
+			req[schemeBearerAuth] = []string{}
+			req[schemeBasicAuth] = []string{}
+		}
+	}
+	if len(req) == 0 {
+		return nil
+	}
+	return req
+}
+
+// andSecurityGates combines independent gates with AND: the cross product of
+// each gate's OR alternatives. A single gate keeps OR behavior. Empty gates
+// are skipped (middleware that does not authenticate).
+func andSecurityGates(gates [][]SecurityRequirement) []SecurityRequirement {
+	var acc []SecurityRequirement
+	first := true
+	for _, g := range gates {
+		if len(g) == 0 {
+			continue
+		}
+		if first {
+			acc = append([]SecurityRequirement(nil), g...)
+			first = false
+			continue
+		}
+		acc = andTwoGates(acc, g)
+	}
+	if first {
+		return nil
+	}
+	return uniqueSecurityReqs(acc)
+}
+
+func andTwoGates(a, b []SecurityRequirement) []SecurityRequirement {
+	out := make([]SecurityRequirement, 0, len(a)*len(b))
+	for _, ra := range a {
+		for _, rb := range b {
+			out = append(out, unionSecurityReq(ra, rb))
+		}
+	}
+	return out
+}
+
+func unionSecurityReq(a, b SecurityRequirement) SecurityRequirement {
+	out := SecurityRequirement{}
+	for k, v := range a {
+		out[k] = v
+	}
+	for k, v := range b {
+		out[k] = v
+	}
+	return out
+}
+
+func stripSecurityHeaders(r *Route) {
+	if r == nil {
 		return
 	}
-
 	strip := map[string]bool{}
-	for _, s := range schemes {
-		switch s.Type {
-		case "http":
-			strip[http.CanonicalHeaderKey("Authorization")] = true
-		case "apiKey":
-			if s.HeaderName != "" {
-				strip[http.CanonicalHeaderKey(s.HeaderName)] = true
+	for _, req := range r.Security {
+		for name := range req {
+			s, ok := schemeByName(name)
+			if !ok {
+				continue
+			}
+			switch s.Type {
+			case "http":
+				strip[http.CanonicalHeaderKey("Authorization")] = true
+			case "apiKey":
+				if s.HeaderName != "" {
+					strip[http.CanonicalHeaderKey(s.HeaderName)] = true
+				}
 			}
 		}
+	}
+	if len(strip) == 0 {
+		return
 	}
 	kept := r.Params[:0]
 	for _, p := range r.Params {
@@ -108,59 +241,6 @@ func applyAuthSecurity(r *Route, info handlerInfo) {
 		kept = append(kept, p)
 	}
 	r.Params = kept
-
-	sort.Slice(schemes, func(i, j int) bool {
-		return schemes[i].Name < schemes[j].Name
-	})
-
-	matcherScheme := map[string]bool{}
-	for _, h := range r.matcherHeaders {
-		if s, ok := apiKeySchemeForHeader(h); ok {
-			matcherScheme[s.Name] = true
-		}
-		if http.CanonicalHeaderKey(h) == "Authorization" {
-			matcherScheme[schemeBearerAuth] = true
-			matcherScheme[schemeBasicAuth] = true
-		}
-	}
-	var matcher, others []SecurityScheme
-	for _, s := range schemes {
-		if matcherScheme[s.Name] {
-			matcher = append(matcher, s)
-		} else {
-			others = append(others, s)
-		}
-	}
-	andMatcher := func(extra SecurityScheme) SecurityRequirement {
-		req := SecurityRequirement{}
-		for _, s := range matcher {
-			req[s.Name] = []string{}
-		}
-		if extra.Name != "" {
-			req[extra.Name] = []string{}
-		}
-		return req
-	}
-	switch {
-	case len(matcher) == 0:
-		reqs := make([]SecurityRequirement, 0, len(others))
-		for _, s := range others {
-			reqs = append(reqs, SecurityRequirement{s.Name: {}})
-		}
-		r.Security = reqs
-	case len(others) == 0:
-		if len(matcher) == 1 {
-			r.Security = []SecurityRequirement{{matcher[0].Name: {}}}
-			return
-		}
-		r.Security = []SecurityRequirement{andMatcher(SecurityScheme{})}
-	default:
-		reqs := make([]SecurityRequirement, 0, len(others))
-		for _, s := range others {
-			reqs = append(reqs, andMatcher(s))
-		}
-		r.Security = reqs
-	}
 }
 
 func headerParamNames(params []Param) []string {
@@ -208,21 +288,6 @@ func mergeHeaderNames(a, b []string) []string {
 	}
 	sort.Strings(out)
 	return out
-}
-
-func onPathOrMatcherHeader(r Route, info handlerInfo, name string) bool {
-	want := http.CanonicalHeaderKey(name)
-	for _, n := range info.onPathHeaders {
-		if n == want {
-			return true
-		}
-	}
-	for _, h := range r.matcherHeaders {
-		if http.CanonicalHeaderKey(h) == want {
-			return true
-		}
-	}
-	return false
 }
 
 func bearerAuthScheme() SecurityScheme {

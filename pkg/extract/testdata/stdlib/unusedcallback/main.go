@@ -9,6 +9,10 @@ func main() {
 	mux.HandleFunc("GET /unused-bearer", unusedBearer)
 	mux.HandleFunc("GET /used-apikey", usedAPIKey)
 	mux.HandleFunc("GET /used-bearer", usedBearer)
+	mux.HandleFunc("GET /discarded-handlerfunc", discardedHandlerFunc)
+	mux.HandleFunc("GET /local-invoked", localInvoked)
+	mux.HandleFunc("GET /local-decl-only", localDeclOnly)
+	mux.HandleFunc("GET /local-reassigned", localReassigned)
 	http.ListenAndServe(":8080", mux)
 }
 
@@ -66,4 +70,52 @@ func usedBearer(w http.ResponseWriter, r *http.Request) {
 		}
 		w.WriteHeader(http.StatusOK)
 	})(w, r)
+}
+
+func discardedHandlerFunc(w http.ResponseWriter, r *http.Request) {
+	_ = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") == "" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	w.WriteHeader(http.StatusOK)
+}
+
+func localInvoked(w http.ResponseWriter, r *http.Request) {
+	f := func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") == "" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}
+	f(w, r)
+}
+
+func localDeclOnly(w http.ResponseWriter, r *http.Request) {
+	f := func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") == "" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}
+	_ = f
+	w.WriteHeader(http.StatusOK)
+}
+
+func localReassigned(w http.ResponseWriter, r *http.Request) {
+	f := func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") == "" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}
+	f = func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}
+	f(w, r)
 }

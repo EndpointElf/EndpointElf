@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"fmt"
+	"net/http"
 	"net/url"
 	"reflect"
 	"sort"
@@ -1151,7 +1152,7 @@ func mergePathItem(base, gen *openapi3.PathItem, ctx *schemaMergeCtx, inheritDoc
 	}
 	if base == nil {
 		if inheritDocSecurity {
-			clearGeneratedOperationSecurity(gen)
+			clearInferredOperationSecurity(gen)
 		}
 		return gen
 	}
@@ -1188,9 +1189,7 @@ func mergeOperation(base, gen *openapi3.Operation, pathParams openapi3.Parameter
 	}
 	if base == nil {
 		if inheritDocSecurity {
-			out := *gen
-			out.Security = nil
-			return &out
+			return clearInferredOp(gen)
 		}
 		return gen
 	}
@@ -1226,18 +1225,104 @@ func mergeOperation(base, gen *openapi3.Operation, pathParams openapi3.Parameter
 	return &out
 }
 
-func clearGeneratedOperationSecurity(item *openapi3.PathItem) {
+func clearInferredOperationSecurity(item *openapi3.PathItem) {
 	if item == nil {
 		return
 	}
 	for method, op := range item.Operations() {
-		if op == nil || op.Security == nil {
+		cleared := clearInferredOp(op)
+		if cleared != op {
+			item.SetOperation(method, cleared)
+		}
+	}
+}
+
+func isInferredOperation(op *openapi3.Operation) bool {
+	if op == nil || op.Extensions == nil {
+		return false
+	}
+	v, ok := op.Extensions[extInferredSecurity]
+	if !ok {
+		return false
+	}
+	b, _ := v.(bool)
+	return b
+}
+
+func operationMatcherHeaders(op *openapi3.Operation) []string {
+	if op == nil || op.Extensions == nil {
+		return nil
+	}
+	v, ok := op.Extensions[extMatcherHeaders]
+	if !ok || v == nil {
+		return nil
+	}
+	switch names := v.(type) {
+	case []string:
+		return names
+	case []any:
+		out := make([]string, 0, len(names))
+		for _, n := range names {
+			s, ok := n.(string)
+			if !ok || s == "" {
+				continue
+			}
+			out = append(out, s)
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+func clearInferredOp(op *openapi3.Operation) *openapi3.Operation {
+	if op == nil || op.Security == nil || !isInferredOperation(op) {
+		return op
+	}
+	cp := *op
+	cp.Security = nil
+	restoreMatcherHeaderParams(&cp)
+	return &cp
+}
+
+func restoreMatcherHeaderParams(op *openapi3.Operation) {
+	if op == nil {
+		return
+	}
+	names := operationMatcherHeaders(op)
+	if len(names) == 0 {
+		return
+	}
+	existing := map[string]bool{}
+	for _, p := range op.Parameters {
+		if p == nil || p.Value == nil || p.Value.In != openapi3.ParameterInHeader {
 			continue
 		}
-		cp := *op
-		cp.Security = nil
-		item.SetOperation(method, &cp)
+		existing[http.CanonicalHeaderKey(p.Value.Name)] = true
 	}
+	var added openapi3.Parameters
+	for _, name := range names {
+		if name == "" {
+			continue
+		}
+		canon := http.CanonicalHeaderKey(name)
+		if existing[canon] {
+			continue
+		}
+		existing[canon] = true
+		added = append(added, &openapi3.ParameterRef{
+			Value: &openapi3.Parameter{
+				Name:     name,
+				In:       openapi3.ParameterInHeader,
+				Required: true,
+				Schema:   &openapi3.SchemaRef{Value: openapi3.NewStringSchema()},
+			},
+		})
+	}
+	if len(added) == 0 {
+		return
+	}
+	op.Parameters = append(append(openapi3.Parameters(nil), op.Parameters...), added...)
 }
 
 // mergeOperationCallbacks keeps generated callback entries and fills in base
@@ -1925,6 +2010,12 @@ func compatibleSuffixedSchemeName(name string, gs *openapi3.SecuritySchemeRef, b
 		}
 		if bok && securitySchemeDefsCompatible(br, gs) {
 			return cand
+		}
+		if bok {
+			// Base defines this candidate incompatibly; skip it so the
+			// merged document does not reuse a name whose surviving
+			// definition does not match the generated scheme.
+			continue
 		}
 		if gok && securitySchemeDefsCompatible(gr, gs) {
 			return cand

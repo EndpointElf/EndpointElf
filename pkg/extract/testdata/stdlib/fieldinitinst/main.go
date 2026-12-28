@@ -32,6 +32,16 @@ func NewPublicAssigned() *API {
 	return a
 }
 
+var skipMaybe bool
+
+func NewMaybe() *API {
+	a := &API{mw: requireBearer}
+	if skipMaybe {
+		a.mw = passThrough
+	}
+	return a
+}
+
 func main() {
 	public := &API{mw: passThrough}
 	private := &API{mw: requireBearer}
@@ -60,6 +70,12 @@ func main() {
 			w.WriteHeader(http.StatusOK)
 		})
 		NewPublicAssigned().mw(inner).ServeHTTP(w, r)
+	})
+	mux.HandleFunc("GET /maybe", func(w http.ResponseWriter, r *http.Request) {
+		inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		})
+		NewMaybe().mw(inner).ServeHTTP(w, r)
 	})
 	http.ListenAndServe(":8080", mux)
 }

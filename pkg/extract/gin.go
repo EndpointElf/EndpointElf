@@ -289,6 +289,7 @@ func (p *Program) applyGinHandlersFilter(pkg *packages.Package, handlers []ast.E
 			mwInfo.responses = mergeResponses(mwInfo.responses, got.responses, schemas)
 			mwInfo.auth.merge(got.auth)
 			mwInfo.mergeSecurityProvenance(got)
+			mwInfo.appendSecurityGates(got)
 			if mwInfo.body == nil {
 				mwInfo.body = got.body
 			}
@@ -302,6 +303,7 @@ func (p *Program) applyGinHandlersFilter(pkg *packages.Package, handlers []ast.E
 	info.responses = mergeResponses(mwInfo.responses, info.responses, schemas)
 	info.auth.merge(mwInfo.auth)
 	info.mergeSecurityProvenance(mwInfo)
+	info.securityGates = append(append([][]SecurityRequirement(nil), mwInfo.securityGates...), info.securityGates...)
 	if info.body == nil {
 		info.body = mwInfo.body
 	}

@@ -344,6 +344,213 @@ func TestMergePreserving_RewritesCallbackAndWebhookSecurityNames(t *testing.T) {
 	require.Contains(t, (*hook.Security)[0], "apiKeyAuth2")
 }
 
+func TestMergePreserving_RestoresMatcherHeadersWhenClearingInferredSecurity(t *testing.T) {
+	ok := []extract.Response{{Status: http.StatusOK}, {Status: http.StatusUnauthorized}}
+	markMatcher := func(doc *openapi3.T, path, method string) {
+		t.Helper()
+		item := doc.Paths.Find(path)
+		require.NotNil(t, item)
+		op := item.GetOperation(method)
+		require.NotNil(t, op)
+		if op.Extensions == nil {
+			op.Extensions = map[string]any{}
+		}
+		op.Extensions[extInferredSecurity] = true
+		op.Extensions[extMatcherHeaders] = []string{"X-Api-Key"}
+	}
+	requireRequiredHeader := func(t *testing.T, op *openapi3.Operation, name string) {
+		t.Helper()
+		found := false
+		for _, p := range op.Parameters {
+			if p == nil || p.Value == nil || p.Value.In != openapi3.ParameterInHeader {
+				continue
+			}
+			if http.CanonicalHeaderKey(p.Value.Name) != http.CanonicalHeaderKey(name) {
+				continue
+			}
+			found = true
+			require.True(t, p.Value.Required, "restored matcher header must be required")
+		}
+		require.True(t, found, "cleared inferred security must restore matcher header %s", name)
+	}
+
+	t.Run("new path", func(t *testing.T) {
+		base := FromSpec(&extract.Spec{
+			Title:  "api",
+			Routes: []extract.Route{{Method: http.MethodGet, Path: "/old", Responses: []extract.Response{{Status: http.StatusOK}}}},
+		})
+		base.Security = openapi3.SecurityRequirements{{"oauth2": []string{}}}
+		base.Components.SecuritySchemes["oauth2"] = &openapi3.SecuritySchemeRef{
+			Value: &openapi3.SecurityScheme{Type: "oauth2"},
+		}
+		generated := FromSpec(&extract.Spec{
+			Title: "api",
+			Routes: []extract.Route{{
+				Method: http.MethodGet, Path: "/items", Responses: ok,
+				Security: []extract.SecurityRequirement{{"apiKeyAuth": {}}},
+			}},
+			SecuritySchemes: []extract.SecurityScheme{
+				{Name: "apiKeyAuth", Type: "apiKey", In: "header", HeaderName: "X-Api-Key"},
+			},
+		})
+		markMatcher(generated, "/items", http.MethodGet)
+		require.NotNil(t, generated.Paths.Find("/items").Get.Security)
+
+		merged := MergePreserving(base, generated)
+		op := merged.Paths.Find("/items").Get
+		require.Nil(t, op.Security, "inferred new-path security inherits document policy")
+		requireRequiredHeader(t, op, "X-Api-Key")
+		require.NotNil(t, generated.Paths.Find("/items").Get.Security, "input generated must not be mutated")
+	})
+
+	t.Run("new method", func(t *testing.T) {
+		base := FromSpec(&extract.Spec{
+			Title:  "api",
+			Routes: []extract.Route{{Method: http.MethodGet, Path: "/items", Responses: []extract.Response{{Status: http.StatusOK}}}},
+		})
+		base.Security = openapi3.SecurityRequirements{{"oauth2": []string{}}}
+		base.Components.SecuritySchemes["oauth2"] = &openapi3.SecuritySchemeRef{
+			Value: &openapi3.SecurityScheme{Type: "oauth2"},
+		}
+		generated := FromSpec(&extract.Spec{
+			Title: "api",
+			Routes: []extract.Route{
+				{Method: http.MethodGet, Path: "/items", Responses: []extract.Response{{Status: http.StatusOK}}},
+				{
+					Method: http.MethodPost, Path: "/items", Responses: ok,
+					Security: []extract.SecurityRequirement{{"apiKeyAuth": {}}},
+				},
+			},
+			SecuritySchemes: []extract.SecurityScheme{
+				{Name: "apiKeyAuth", Type: "apiKey", In: "header", HeaderName: "X-Api-Key"},
+			},
+		})
+		markMatcher(generated, "/items", http.MethodPost)
+
+		merged := MergePreserving(base, generated)
+		post := merged.Paths.Find("/items").Post
+		require.Nil(t, post.Security, "inferred new-method security inherits document policy")
+		requireRequiredHeader(t, post, "X-Api-Key")
+		get := merged.Paths.Find("/items").Get
+		require.Nil(t, get.Security)
+	})
+}
+
+func TestMergePreserving_DirectCallerKeepsExplicitOperationSecurity(t *testing.T) {
+	ok := []extract.Response{{Status: http.StatusOK}}
+	base := FromSpec(&extract.Spec{
+		Title:  "api",
+		Routes: []extract.Route{{Method: http.MethodGet, Path: "/old", Responses: ok}},
+	})
+	base.Security = openapi3.SecurityRequirements{{"oauth2": []string{}}}
+	base.Components.SecuritySchemes["oauth2"] = &openapi3.SecuritySchemeRef{
+		Value: &openapi3.SecurityScheme{Type: "oauth2"},
+	}
+
+	generated := FromSpec(&extract.Spec{
+		Title: "api",
+		Routes: []extract.Route{
+			{
+				Method: http.MethodGet, Path: "/public", Responses: ok,
+				Security: []extract.SecurityRequirement{{"bearerAuth": {}}},
+			},
+			{
+				Method: http.MethodGet, Path: "/secret", Responses: ok,
+				Security: []extract.SecurityRequirement{{"bearerAuth": {}}},
+			},
+			{
+				Method: http.MethodGet, Path: "/inferred", Responses: ok,
+				Security: []extract.SecurityRequirement{{"apiKeyAuth": {}}},
+			},
+		},
+		SecuritySchemes: []extract.SecurityScheme{
+			{Name: "bearerAuth", Type: "http", Scheme: "bearer"},
+			{Name: "apiKeyAuth", Type: "apiKey", In: "header", HeaderName: "X-Api-Key"},
+		},
+	})
+	pub := generated.Paths.Find("/public").Get
+	delete(pub.Extensions, extInferredSecurity)
+	pub.Security = &openapi3.SecurityRequirements{}
+	secret := generated.Paths.Find("/secret").Get
+	delete(secret.Extensions, extInferredSecurity)
+
+	merged := MergePreserving(base, generated)
+	require.NotNil(t, merged.Paths.Find("/public").Get.Security, "explicit empty security is a public override")
+	require.Empty(t, *merged.Paths.Find("/public").Get.Security)
+	sec := merged.Paths.Find("/secret").Get
+	require.NotNil(t, sec.Security)
+	require.Contains(t, (*sec.Security)[0], "bearerAuth")
+	require.Nil(t, merged.Paths.Find("/inferred").Get.Security, "FromSpec-inferred security still inherits document policy")
+}
+
+func TestMergePreserving_SkipsIncompatibleSuffixedSchemeName(t *testing.T) {
+	ok := []extract.Response{{Status: http.StatusOK}}
+	base := FromSpec(&extract.Spec{
+		Title: "api",
+		Routes: []extract.Route{
+			{
+				Method: http.MethodGet, Path: "/base", Responses: ok,
+				Security: []extract.SecurityRequirement{{"apiKeyAuth": {}}},
+			},
+			{
+				Method: http.MethodGet, Path: "/other", Responses: ok,
+				Security: []extract.SecurityRequirement{{"apiKeyAuth2": {}}},
+			},
+		},
+		SecuritySchemes: []extract.SecurityScheme{
+			{Name: "apiKeyAuth", Type: "apiKey", In: "header", HeaderName: "X-Old"},
+			{Name: "apiKeyAuth2", Type: "apiKey", In: "header", HeaderName: "X-Other"},
+		},
+	})
+	generated := FromSpec(&extract.Spec{
+		Title: "api",
+		Routes: []extract.Route{
+			{
+				Method: http.MethodGet, Path: "/gen", Responses: ok,
+				Security: []extract.SecurityRequirement{{"apiKeyAuth": {}}},
+			},
+		},
+		SecuritySchemes: []extract.SecurityScheme{
+			{Name: "apiKeyAuth", Type: "apiKey", In: "header", HeaderName: "X-Api-Key"},
+		},
+	})
+
+	merged := MergePreserving(base, generated)
+	require.Equal(t, "X-Old", merged.Components.SecuritySchemes["apiKeyAuth"].Value.Name)
+	require.Equal(t, "X-Other", merged.Components.SecuritySchemes["apiKeyAuth2"].Value.Name)
+	require.Contains(t, merged.Components.SecuritySchemes, "apiKeyAuth3")
+	require.Equal(t, "X-Api-Key", merged.Components.SecuritySchemes["apiKeyAuth3"].Value.Name)
+	genOp := merged.Paths.Find("/gen").Get
+	require.NotNil(t, genOp.Security)
+	require.Contains(t, (*genOp.Security)[0], "apiKeyAuth3")
+	require.NotContains(t, (*genOp.Security)[0], "apiKeyAuth")
+	require.NotContains(t, (*genOp.Security)[0], "apiKeyAuth2")
+}
+
+func TestFromSpec_DoesNotSerializeInternalExtensions(t *testing.T) {
+	doc := FromSpec(&extract.Spec{
+		Title: "api",
+		Routes: []extract.Route{{
+			Method: http.MethodGet, Path: "/items",
+			Responses: []extract.Response{{Status: http.StatusOK}, {Status: http.StatusUnauthorized}},
+			Security:  []extract.SecurityRequirement{{"apiKeyAuth": {}}},
+		}},
+		SecuritySchemes: []extract.SecurityScheme{
+			{Name: "apiKeyAuth", Type: "apiKey", In: "header", HeaderName: "X-Api-Key"},
+		},
+	})
+	op := doc.Paths.Find("/items").Get
+	require.Equal(t, true, op.Extensions[extInferredSecurity])
+	op.Extensions[extMatcherHeaders] = []string{"X-Api-Key"}
+
+	data, err := MarshalYAML(doc)
+	require.NoError(t, err)
+	out := string(data)
+	require.NotContains(t, out, "x-endpointelf")
+	require.NotContains(t, out, extInferredSecurity)
+	require.NotContains(t, out, extMatcherHeaders)
+}
+
 func schemeNames(doc *openapi3.T) []string {
 	if doc == nil || doc.Components == nil {
 		return nil

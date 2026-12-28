@@ -192,12 +192,31 @@ func addRoute(doc *openapi3.T, route extract.Route) {
 	if sec := toOpenAPISecurity(route.Security); sec != nil {
 		op.Security = sec
 	}
+	markGeneratedOperation(op, route)
 
 	item.SetOperation(method, op)
 	if route.Name != "" {
 		markExplicitNamedRoute(doc, canonical, method)
 	} else {
 		unmarkExplicitNamedRoute(doc, canonical, method)
+	}
+}
+
+const (
+	extInferredSecurity = "x-endpointelf-inferred-security"
+	extMatcherHeaders   = "x-endpointelf-matcher-headers"
+)
+
+func markGeneratedOperation(op *openapi3.Operation, route extract.Route) {
+	if op == nil {
+		return
+	}
+	if op.Extensions == nil {
+		op.Extensions = map[string]any{}
+	}
+	op.Extensions[extInferredSecurity] = true
+	if names := route.MatcherHeaders(); len(names) > 0 {
+		op.Extensions[extMatcherHeaders] = names
 	}
 }
 

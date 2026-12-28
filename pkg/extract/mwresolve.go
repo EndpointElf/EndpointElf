@@ -420,9 +420,8 @@ func (p *Program) fieldInitsFromReturnExpr(pkg *packages.Package, expr ast.Expr,
 			}
 		}
 	}
-	if determined {
-		return out, true
-	}
+	// Keep the composite-literal initializer alongside instance-specific
+	// assignments (a := &API{mw: bearer}; if cond { a.mw = pass }).
 	for _, init := range p.varInits[obj] {
 		if v := fieldValueInExpr(init.expr, field); v != nil {
 			out = append(out, fieldInit{pkg: pkg, expr: v})
@@ -582,6 +581,10 @@ func (p *Program) middlewareRecvTargets(pkg *packages.Package, recv ast.Expr, de
 			return p.resolveFuncFieldInitAt(pkg, sel, depth, nil)
 		}
 		return nil
+	}
+	sc := p.resolveCall(pkg, call)
+	if sc.Name == "HandlerFunc" && (sc.PkgPath == pkgNetHTTP || sc.PkgPath == "") && len(sc.Args) >= 1 {
+		return p.resolveHandler(pkg, sc.Args[0], depth+1)
 	}
 	fun := unparen(call.Fun)
 	if sel, ok := fun.(*ast.SelectorExpr); ok {
