@@ -489,6 +489,9 @@ func (p *Program) stmtFieldOverwriteDominates(pkg *packages.Package, stmt ast.St
 		}
 		return fieldOverwriteDom{ok: true, assigned: assigned}
 	case *ast.ReturnStmt:
+		if !p.returnIncludesObject(pkg, s, obj) {
+			return fieldOverwriteDom{ok: true, assigned: assigned, unreach: true}
+		}
 		if !assigned {
 			return fieldOverwriteDom{ok: false}
 		}
@@ -601,6 +604,21 @@ func (p *Program) typeSwitchFieldOverwriteDominates(pkg *packages.Package, s *as
 		}
 	}
 	return fieldOverwriteDom{ok: true, assigned: assigned}
+}
+
+func (p *Program) returnIncludesObject(pkg *packages.Package, ret *ast.ReturnStmt, obj types.Object) bool {
+	if ret == nil || obj == nil {
+		return false
+	}
+	if len(ret.Results) == 0 {
+		return true
+	}
+	for _, r := range ret.Results {
+		if p.exprRefersToObject(pkg, r, obj) {
+			return true
+		}
+	}
+	return false
 }
 
 func (p *Program) assignStmtWritesField(pkg *packages.Package, s *ast.AssignStmt, obj types.Object, field string) bool {
@@ -793,13 +811,54 @@ func (p *Program) middlewareRecvTargets(pkg *packages.Package, recv ast.Expr, de
 	if len(out) == 0 {
 		out = p.resolveMiddlewareFactoryAt(pkg, fun, depth, nil)
 	}
-	// ServeHTTP on a factory call executes wrapped handler arguments that
-	// the callee actually invokes (or a typed conversion / known wrapper).
+	// ServeHTTP on a factory call executes the returned wrapper and any
+	// handler arguments the callee actually invokes (or a typed conversion
+	// / known wrapper).
+	out = append(out, p.constructorReturnedHandlers(pkg, call, depth+1)...)
 	for i, a := range call.Args {
 		if !p.shouldFollowHandlerArg(pkg, call, i) {
 			continue
 		}
 		out = append(out, p.resolveHandler(pkg, a, depth+1)...)
+	}
+	return out
+}
+
+func (p *Program) constructorReturnedHandlers(pkg *packages.Package, call *ast.CallExpr, depth int) []resolvedHandler {
+	bodyPkg, body, _, fn := p.constructorCallBody(pkg, call)
+	if body == nil {
+		return nil
+	}
+	var out []resolvedHandler
+	ast.Inspect(body, func(n ast.Node) bool {
+		if n == nil {
+			return false
+		}
+		if _, isLit := n.(*ast.FuncLit); isLit {
+			return false
+		}
+		ret, ok := n.(*ast.ReturnStmt)
+		if !ok {
+			return true
+		}
+		out = append(out, p.resolveFactoryReturn(bodyPkg, ret, depth, -1)...)
+		return true
+	})
+	if len(out) == 0 {
+		unwrapped := requestPathBlock(body)
+		if unwrapped != nil && unwrapped != body {
+			name := "funcLit"
+			if decl, ok := fn.(*ast.FuncDecl); ok && decl.Name != nil {
+				name = decl.Name.Name
+			}
+			out = append(out, resolvedHandler{
+				pkg:  bodyPkg,
+				file: p.fileContaining(bodyPkg, unwrapped.Pos()),
+				body: unwrapped,
+				fn:   fn,
+				name: name,
+			})
+		}
 	}
 	return out
 }

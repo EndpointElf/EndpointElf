@@ -65,6 +65,15 @@ func NewForOverwrite() *API {
 	return a
 }
 
+func NewUnrelatedReturn() *API {
+	a := &API{mw: requireBearer}
+	if skipMaybe {
+		return &API{mw: passThrough}
+	}
+	a.mw = passThrough
+	return a
+}
+
 func main() {
 	public := &API{mw: passThrough}
 	private := &API{mw: requireBearer}
@@ -117,6 +126,12 @@ func main() {
 			w.WriteHeader(http.StatusOK)
 		})
 		NewForOverwrite().mw(inner).ServeHTTP(w, r)
+	})
+	mux.HandleFunc("GET /unrelated-return", func(w http.ResponseWriter, r *http.Request) {
+		inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		})
+		NewUnrelatedReturn().mw(inner).ServeHTTP(w, r)
 	})
 	http.ListenAndServe(":8080", mux)
 }

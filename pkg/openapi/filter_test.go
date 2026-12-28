@@ -137,6 +137,48 @@ func TestFilterSecondaryPaths_ConflictingSecurityScheme(t *testing.T) {
 	require.NotNil(t, filtered.Paths.Find("/items").Get.Security)
 }
 
+func TestFilterSecondaryPaths_ConflictingAliasTarget(t *testing.T) {
+	primary := &openapi3.T{
+		OpenAPI: "3.0.3",
+		Info:    &openapi3.Info{Title: "t", Version: "1"},
+		Paths:   openapi3.NewPaths(),
+		Components: &openapi3.Components{
+			SecuritySchemes: openapi3.SecuritySchemes{
+				"bearerAuth": {Value: &openapi3.SecurityScheme{Type: "http", Scheme: "bearer"}},
+			},
+		},
+	}
+	desc := "OK"
+	primary.Paths.Set("/secret", &openapi3.PathItem{
+		Get: &openapi3.Operation{Responses: openapi3.NewResponses()},
+	})
+	primary.Paths.Find("/secret").Get.Responses.Set("200", &openapi3.ResponseRef{Value: &openapi3.Response{Description: &desc}})
+
+	secondary := &openapi3.T{
+		OpenAPI: "3.0.3",
+		Info:    &openapi3.Info{Title: "t", Version: "1"},
+		Paths:   openapi3.NewPaths(),
+		Components: &openapi3.Components{
+			SecuritySchemes: openapi3.SecuritySchemes{
+				"alias":      {Ref: "#/components/securitySchemes/bearerAuth"},
+				"bearerAuth": {Value: &openapi3.SecurityScheme{Type: "http", Scheme: "basic"}},
+			},
+		},
+	}
+	sec := openapi3.SecurityRequirements{{"alias": []string{}}}
+	secondary.Paths.Set("/secret", &openapi3.PathItem{
+		Get: &openapi3.Operation{
+			Security:  &sec,
+			Responses: openapi3.NewResponses(),
+		},
+	})
+	secondary.Paths.Find("/secret").Get.Responses.Set("200", &openapi3.ResponseRef{Value: &openapi3.Response{Description: &desc}})
+
+	_, err := FilterSecondaryPaths(primary, secondary)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "bearerAuth")
+}
+
 func TestFilterSecondaryPaths_RetainsAliasTargets(t *testing.T) {
 	primary := &openapi3.T{
 		OpenAPI: "3.0.3",

@@ -68,6 +68,10 @@ type resolvedHandler struct {
 	body *ast.BlockStmt
 	fn   ast.Node
 	name string
+	// skipAdoptReturns is true when this body is inspected as a callee of a
+	// statement or helper call. Returned handler closures are not on the
+	// request path unless the result is later invoked (ServeHTTP).
+	skipAdoptReturns bool
 	// subst is the call-site instantiation of a generic helper (T → Status).
 	subst *typeSubst
 	// inheritedStatus is the caller's active WriteHeader code, used when the
@@ -104,9 +108,9 @@ func (p *Program) inspectHandlerRawFilterIn(pkg *packages.Package, expr ast.Expr
 	info.methodOut = incoming
 	visited := newVisitSet()
 	hadMethod := false
-	var bodies []*ast.BlockStmt
+	var bodies []authBody
 	for _, h := range p.resolveHandler(pkg, expr, 0) {
-		bodies = append(bodies, h.body)
+		bodies = append(bodies, authBody{pkg: h.pkg, body: h.body})
 		got := p.inspectResolvedIn(h, schemas, visited, 0, filterMethod, incoming)
 		info.params = mergeParams(info.params, got.params)
 		info.body = mergeRequestBody(info.body, got.body)
@@ -134,7 +138,7 @@ func (p *Program) inspectHandlerRawFilterIn(pkg *packages.Package, expr ast.Expr
 		info.alwaysWrites = false
 	}
 	p.applyGoKitEndpointResponses(pkg, expr, &info, schemas)
-	attachSecurityGate(p, pkg, &info, filterMethod, bodies...)
+	attachSecurityGate(p, &info, filterMethod, bodies...)
 	return info
 }
 
@@ -475,6 +479,7 @@ func (p *Program) newInspector(h resolvedHandler, schemas map[string]*Schema, vi
 		nextHandlers:       map[types.Object]bool{},
 		open:               true,
 		ginRelated:         cName != "",
+		skipAdoptReturns:   h.skipAdoptReturns,
 	}
 }
 
@@ -607,6 +612,9 @@ type inspector struct {
 	methodAtDelegation methodKnow
 	hadAdoptedMethod   bool
 	adoptedMethod      methodKnow
+	// skipAdoptReturns is set when inspecting a callee: constructing a
+	// handler must not merge the returned closure's auth as if it ran.
+	skipAdoptReturns bool
 	// methodSnapshots stores the method value captured by each alias
 	// (method := r.Method) separately from the live r.Method field.
 	methodSnapshots map[types.Object]methodKnow
@@ -708,7 +716,8 @@ type inspector struct {
 	// open is true when the current path has not definitely written or aborted.
 	open bool
 	// returned is true when the current path has returned.
-	returned bool
+	returned             bool
+	discardedResultCalls map[*ast.CallExpr]bool
 	// fallOpen is true when some path completed without writing (Gin 200).
 	fallOpen bool
 	// wroteDefinite is true when some path executed a definite write/abort.
@@ -813,6 +822,14 @@ func (in *inspector) walkStmtList(stmts []ast.Stmt) {
 func (in *inspector) walkStmt(stmt ast.Stmt) {
 	switch s := stmt.(type) {
 	case *ast.ExprStmt:
+		// A call whose result is discarded by an expression statement only
+		// constructs any handler it returns; that handler does not run.
+		if call, ok := unparen(s.X).(*ast.CallExpr); ok {
+			if in.discardedResultCalls == nil {
+				in.discardedResultCalls = map[*ast.CallExpr]bool{}
+			}
+			in.discardedResultCalls[call] = true
+		}
 		in.walkExpr(s.X)
 	case *ast.AssignStmt:
 		for _, rhs := range s.Rhs {
@@ -825,8 +842,10 @@ func (in *inspector) walkStmt(stmt ast.Stmt) {
 		for _, r := range s.Results {
 			in.walkExpr(r)
 		}
-		for _, r := range s.Results {
-			in.adoptReturnedHandlerMethod(r)
+		if !in.skipAdoptReturns {
+			for _, r := range s.Results {
+				in.adoptReturnedHandlerMethod(r)
+			}
 		}
 		in.recordBodyReturn(s)
 		if in.ginRelated && in.open {
@@ -2673,6 +2692,7 @@ func (in *inspector) inspectCallee(call *ast.CallExpr, sc staticCall) {
 		h.subst = in.substForTarget(h, call)
 		h.inheritedStatus = in.inheritedWriteStatus()
 		h.inheritedStatuses = in.inheritedStatusChoices()
+		h.skipAdoptReturns = in.discardedResultCalls[call]
 		child := in.p.inspectResolvedBoundIn(h, in.schemas, in.visited, in.depth+1, in.filterMethod, bind, in.snapshotMethodKnow())
 		if shared {
 			in.dropArgIntsInvalidatedIn(sharedBefore)
@@ -5983,14 +6003,18 @@ func (in *inspector) followQueryHelper(call *ast.CallExpr, sc staticCall) {
 }
 
 func (in *inspector) methodExprArgOffset(call *ast.CallExpr) int {
-	if call == nil || in.pkg == nil || in.pkg.TypesInfo == nil {
+	return methodExprArgOffset(in.pkg, call)
+}
+
+func methodExprArgOffset(pkg *packages.Package, call *ast.CallExpr) int {
+	if call == nil || pkg == nil || pkg.TypesInfo == nil {
 		return 0
 	}
 	sel, ok := unparen(call.Fun).(*ast.SelectorExpr)
 	if !ok {
 		return 0
 	}
-	seln, ok := in.pkg.TypesInfo.Selections[sel]
+	seln, ok := pkg.TypesInfo.Selections[sel]
 	if !ok || seln.Kind() != types.MethodExpr {
 		return 0
 	}
@@ -7060,6 +7084,10 @@ func (p *Program) uniqueLocalFuncLit(pkg *packages.Package, obj types.Object) *a
 }
 
 func (p *Program) shouldFollowHandlerArg(pkg *packages.Package, call *ast.CallExpr, argIdx int) bool {
+	return p.shouldFollowHandlerArgSeen(pkg, call, argIdx, map[string]bool{})
+}
+
+func (p *Program) shouldFollowHandlerArgSeen(pkg *packages.Package, call *ast.CallExpr, argIdx int, seen map[string]bool) bool {
 	if call == nil || argIdx < 0 || argIdx >= len(call.Args) {
 		return false
 	}
@@ -7075,7 +7103,7 @@ func (p *Program) shouldFollowHandlerArg(pkg *packages.Package, call *ast.CallEx
 	if p.isGoKitNewServer(pkg, call) {
 		return true
 	}
-	if p.calleeUsesHandlerArg(pkg, call, argIdx) {
+	if p.calleeUsesHandlerArgSeen(pkg, call, argIdx, seen) {
 		return true
 	}
 	if p.calleeHandlerBodyKnown(pkg, call) {
@@ -7093,49 +7121,59 @@ func (p *Program) calleeUsesHandlerArg(pkg *packages.Package, call *ast.CallExpr
 // does (for example ntfy's authorizeTopicWrite, which returns
 // s.authorizeTopic(next, perm)).
 func (p *Program) calleeUsesHandlerArgSeen(pkg *packages.Package, call *ast.CallExpr, argIdx int, seen map[string]bool) bool {
+	paramIdx := argIdx - methodExprArgOffset(pkg, call)
+	if paramIdx < 0 {
+		return false
+	}
 	for _, ref := range p.calleeFuncDecls(pkg, call) {
-		if p.funcUsesParamAt(ref.pkg, ref.decl, argIdx, seen) {
+		if p.funcUsesParamAt(ref.pkg, ref.decl, paramIdx, seen) {
 			return true
 		}
 	}
 	if lit := p.calleeLocalFuncLit(pkg, call); lit != nil {
-		return p.funcUsesParamAt(pkg, lit, argIdx, seen)
+		return p.funcUsesParamAt(pkg, lit, paramIdx, seen)
 	}
 	return false
 }
 
 func (p *Program) funcUsesParamAt(pkg *packages.Package, fn ast.Node, argIdx int, seen map[string]bool) bool {
-	if p.funcInvokesParamAt(pkg, fn, argIdx) || p.funcReturnsParamAt(pkg, fn, argIdx) {
-		return true
-	}
 	objs := astParamObjects(pkg, fn)
-	if argIdx < 0 || argIdx >= len(objs) || objs[argIdx] == nil {
+	paramIdx := astVariadicParamIndex(fn, argIdx, len(objs))
+	if paramIdx < 0 || paramIdx >= len(objs) || objs[paramIdx] == nil {
 		return false
+	}
+	if p.funcInvokesParamAt(pkg, fn, paramIdx) || p.funcReturnsParamAt(pkg, fn, paramIdx) {
+		return true
 	}
 	body := funcBodyOf(fn)
 	if body == nil {
 		return false
 	}
-	key := strconv.Itoa(int(body.Pos())) + ":" + strconv.Itoa(argIdx)
+	key := strconv.Itoa(int(body.Pos())) + ":" + strconv.Itoa(paramIdx)
 	if seen[key] {
 		return false
 	}
 	seen[key] = true
-	obj := objs[argIdx]
+	obj := objs[paramIdx]
+	aliases := p.handlerParamAliases(pkg, fn, obj)
+	live := p.liveNestedFuncLits(pkg, fn)
 	found := false
 	ast.Inspect(body, func(n ast.Node) bool {
 		if found || n == nil {
 			return false
 		}
+		if lit, ok := n.(*ast.FuncLit); ok && lit != fn && !live[lit] {
+			return false
+		}
 		call, ok := n.(*ast.CallExpr)
-		if !ok || p.objectOf(pkg, unparen(call.Fun)) == obj {
+		if !ok || p.exprIsHandlerAlias(pkg, unparen(call.Fun), aliases) {
 			return true
 		}
 		for i, a := range call.Args {
-			if p.objectOf(pkg, unparen(a)) != obj {
+			if !p.exprIsHandlerAlias(pkg, unparen(a), aliases) {
 				continue
 			}
-			if p.calleeUsesHandlerArgSeen(pkg, call, i, seen) {
+			if p.shouldFollowHandlerArgSeen(pkg, call, i, seen) {
 				found = true
 				return false
 			}
@@ -7143,6 +7181,35 @@ func (p *Program) funcUsesParamAt(pkg *packages.Package, fn ast.Node, argIdx int
 		return true
 	})
 	return found
+}
+
+func astVariadicParamIndex(fn ast.Node, argIdx, nParams int) int {
+	if argIdx < 0 {
+		return -1
+	}
+	if argIdx < nParams {
+		return argIdx
+	}
+	if nParams == 0 || !astFuncIsVariadic(fn) {
+		return -1
+	}
+	return nParams - 1
+}
+
+func astFuncIsVariadic(fn ast.Node) bool {
+	var ft *ast.FuncType
+	switch n := fn.(type) {
+	case *ast.FuncDecl:
+		ft = n.Type
+	case *ast.FuncLit:
+		ft = n.Type
+	}
+	if ft == nil || ft.Params == nil || len(ft.Params.List) == 0 {
+		return false
+	}
+	last := ft.Params.List[len(ft.Params.List)-1]
+	_, ok := last.Type.(*ast.Ellipsis)
+	return ok
 }
 
 func (p *Program) calleeHandlerBodyKnown(pkg *packages.Package, call *ast.CallExpr) bool {
@@ -7189,9 +7256,14 @@ func (p *Program) funcReturnsParamAt(pkg *packages.Package, fn ast.Node, argIdx 
 	if body == nil {
 		return false
 	}
+	aliases := p.handlerParamAliases(pkg, fn, obj)
+	live := p.liveNestedFuncLits(pkg, fn)
 	found := false
 	ast.Inspect(body, func(n ast.Node) bool {
 		if found || n == nil {
+			return false
+		}
+		if lit, ok := n.(*ast.FuncLit); ok && lit != fn && !live[lit] {
 			return false
 		}
 		ret, ok := n.(*ast.ReturnStmt)
@@ -7199,7 +7271,11 @@ func (p *Program) funcReturnsParamAt(pkg *packages.Package, fn ast.Node, argIdx 
 			return true
 		}
 		for _, r := range ret.Results {
-			if p.objectOf(pkg, unparen(r)) == obj {
+			if p.exprIsHandlerAlias(pkg, unparen(r), aliases) {
+				found = true
+				return false
+			}
+			if p.returnedWrapperUsesParam(pkg, r, aliases) {
 				found = true
 				return false
 			}
@@ -7246,9 +7322,14 @@ func (p *Program) funcInvokesParamAt(pkg *packages.Package, fn ast.Node, argIdx 
 	if body == nil {
 		return false
 	}
+	aliases := p.handlerParamAliases(pkg, fn, obj)
+	live := p.liveNestedFuncLits(pkg, fn)
 	found := false
 	ast.Inspect(body, func(n ast.Node) bool {
 		if found || n == nil {
+			return false
+		}
+		if lit, ok := n.(*ast.FuncLit); ok && lit != fn && !live[lit] {
 			return false
 		}
 		call, ok := n.(*ast.CallExpr)
@@ -7256,23 +7337,354 @@ func (p *Program) funcInvokesParamAt(pkg *packages.Package, fn ast.Node, argIdx 
 			return true
 		}
 		if recv, ok := p.serveHTTPRecv(pkg, call); ok {
-			recv = unparen(recv)
-			if star, ok := recv.(*ast.StarExpr); ok {
-				recv = unparen(star.X)
-			}
-			if p.objectOf(pkg, recv) == obj {
+			if p.exprIsHandlerAlias(pkg, recv, aliases) {
 				found = true
 				return false
 			}
 			return true
 		}
-		if p.objectOf(pkg, unparen(call.Fun)) == obj {
+		if p.exprIsHandlerAlias(pkg, unparen(call.Fun), aliases) {
 			found = true
 			return false
 		}
 		return true
 	})
 	return found
+}
+
+func (p *Program) handlerParamAliases(pkg *packages.Package, fn ast.Node, param types.Object) map[types.Object]bool {
+	aliases := map[types.Object]bool{}
+	if param != nil {
+		aliases[param] = true
+	}
+	body := funcBodyOf(fn)
+	if body == nil || pkg == nil {
+		return aliases
+	}
+	live := p.liveNestedFuncLits(pkg, fn)
+	for {
+		changed := false
+		ast.Inspect(body, func(n ast.Node) bool {
+			if n == nil {
+				return false
+			}
+			if lit, ok := n.(*ast.FuncLit); ok && lit != fn && !live[lit] {
+				return false
+			}
+			switch s := n.(type) {
+			case *ast.AssignStmt:
+				for i, rhs := range s.Rhs {
+					if !p.exprIsHandlerAlias(pkg, unparen(rhs), aliases) {
+						continue
+					}
+					var lhs ast.Expr
+					if len(s.Lhs) == 1 {
+						lhs = s.Lhs[0]
+					} else if i < len(s.Lhs) {
+						lhs = s.Lhs[i]
+					} else {
+						continue
+					}
+					obj := p.objectOf(pkg, unparen(lhs))
+					if obj == nil || aliases[obj] {
+						continue
+					}
+					aliases[obj] = true
+					changed = true
+				}
+			case *ast.RangeStmt:
+				if !p.exprIsHandlerAlias(pkg, s.X, aliases) {
+					return true
+				}
+				if s.Value != nil {
+					obj := p.objectOf(pkg, unparen(s.Value))
+					if obj != nil && !aliases[obj] {
+						aliases[obj] = true
+						changed = true
+					}
+				}
+			}
+			return true
+		})
+		if !changed {
+			break
+		}
+	}
+	return aliases
+}
+
+func (p *Program) exprIsHandlerAlias(pkg *packages.Package, expr ast.Expr, aliases map[types.Object]bool) bool {
+	if expr == nil || len(aliases) == 0 {
+		return false
+	}
+	expr = unparen(expr)
+	if star, ok := expr.(*ast.StarExpr); ok {
+		expr = unparen(star.X)
+	}
+	switch e := expr.(type) {
+	case *ast.Ident:
+		return aliases[p.objectOf(pkg, e)]
+	case *ast.IndexExpr:
+		return p.exprIsHandlerAlias(pkg, e.X, aliases)
+	case *ast.IndexListExpr:
+		return p.exprIsHandlerAlias(pkg, e.X, aliases)
+	}
+	return false
+}
+
+func (p *Program) liveNestedFuncLits(pkg *packages.Package, fn ast.Node) map[*ast.FuncLit]bool {
+	live := map[*ast.FuncLit]bool{}
+	body := funcBodyOf(fn)
+	if body == nil {
+		return live
+	}
+	assigned := map[types.Object][]*ast.FuncLit{}
+	ast.Inspect(body, func(n ast.Node) bool {
+		if n == nil {
+			return false
+		}
+		if lit, ok := n.(*ast.FuncLit); ok && lit != fn {
+			return false
+		}
+		switch s := n.(type) {
+		case *ast.ReturnStmt:
+			for _, r := range s.Results {
+				p.markLiveFuncLits(pkg, r, live)
+			}
+		case *ast.ExprStmt:
+			p.markInvokedOrForwardedFuncLits(pkg, s.X, live)
+		case *ast.AssignStmt:
+			p.recordAssignedFuncLits(pkg, s, assigned, live)
+			for _, rhs := range s.Rhs {
+				p.markInvokedOrForwardedFuncLits(pkg, rhs, live)
+			}
+		case *ast.CallExpr:
+			p.markInvokedOrForwardedFuncLits(pkg, s, live)
+		}
+		return true
+	})
+	used := map[types.Object]bool{}
+	ast.Inspect(body, func(n ast.Node) bool {
+		if n == nil {
+			return false
+		}
+		if lit, ok := n.(*ast.FuncLit); ok && lit != fn {
+			return false
+		}
+		switch s := n.(type) {
+		case *ast.ReturnStmt:
+			for _, r := range s.Results {
+				p.markUsedHandlerObj(pkg, r, used)
+			}
+		case *ast.CallExpr:
+			p.markUsedHandlerObj(pkg, unparen(s.Fun), used)
+			if recv, ok := p.serveHTTPRecv(pkg, s); ok {
+				p.markUsedHandlerObj(pkg, recv, used)
+			}
+			for _, a := range s.Args {
+				p.markUsedHandlerObj(pkg, a, used)
+			}
+		}
+		return true
+	})
+	for obj, lits := range assigned {
+		if !used[obj] {
+			continue
+		}
+		for _, lit := range lits {
+			live[lit] = true
+		}
+	}
+	return live
+}
+
+func (p *Program) markLiveFuncLits(pkg *packages.Package, expr ast.Expr, live map[*ast.FuncLit]bool) {
+	for _, lit := range p.funcLitsInHandlerExpr(pkg, expr) {
+		live[lit] = true
+	}
+}
+
+func (p *Program) markInvokedOrForwardedFuncLits(pkg *packages.Package, expr ast.Expr, live map[*ast.FuncLit]bool) {
+	expr = unparen(expr)
+	call, ok := expr.(*ast.CallExpr)
+	if !ok {
+		return
+	}
+	if lit, ok := unparen(call.Fun).(*ast.FuncLit); ok {
+		live[lit] = true
+	}
+	// HandlerFunc / typed conversions construct a handler. The nested
+	// literal is live only when that value is returned, invoked, or
+	// forwarded — not when it is assigned and discarded.
+	if p.isNetHTTPHandlerFuncConversion(pkg, call) || p.isHandlerTypeConversion(pkg, call) {
+		return
+	}
+	if recv, ok := p.serveHTTPRecv(pkg, call); ok {
+		p.markLiveFuncLits(pkg, recv, live)
+	}
+	p.markLiveFuncLits(pkg, unparen(call.Fun), live)
+	for _, a := range call.Args {
+		p.markLiveFuncLits(pkg, a, live)
+	}
+}
+
+func (p *Program) recordAssignedFuncLits(pkg *packages.Package, s *ast.AssignStmt, assigned map[types.Object][]*ast.FuncLit, live map[*ast.FuncLit]bool) {
+	if s == nil {
+		return
+	}
+	for i, rhs := range s.Rhs {
+		lits := p.funcLitsInHandlerExpr(pkg, rhs)
+		if len(lits) == 0 {
+			continue
+		}
+		var lhs ast.Expr
+		if len(s.Lhs) == 1 {
+			lhs = s.Lhs[0]
+		} else if i < len(s.Lhs) {
+			lhs = s.Lhs[i]
+		} else {
+			continue
+		}
+		id, ok := unparen(lhs).(*ast.Ident)
+		if !ok || id.Name == "_" {
+			continue
+		}
+		obj := p.objectOf(pkg, id)
+		if obj == nil {
+			continue
+		}
+		assigned[obj] = append(assigned[obj], lits...)
+	}
+}
+
+func (p *Program) markUsedHandlerObj(pkg *packages.Package, expr ast.Expr, used map[types.Object]bool) {
+	obj := p.objectOf(pkg, unparen(expr))
+	if obj != nil {
+		used[obj] = true
+	}
+}
+
+func (p *Program) funcLitsInHandlerExpr(pkg *packages.Package, expr ast.Expr) []*ast.FuncLit {
+	expr = unparen(expr)
+	if expr == nil {
+		return nil
+	}
+	if lit, ok := expr.(*ast.FuncLit); ok {
+		return []*ast.FuncLit{lit}
+	}
+	if call, ok := expr.(*ast.CallExpr); ok {
+		if (p.isNetHTTPHandlerFuncConversion(pkg, call) || p.isHandlerTypeConversion(pkg, call)) && len(call.Args) > 0 {
+			return p.funcLitsInHandlerExpr(pkg, call.Args[0])
+		}
+	}
+	if lit := compositeLitOf(expr); lit != nil {
+		var out []*ast.FuncLit
+		for _, elt := range lit.Elts {
+			val := elt
+			if kv, ok := elt.(*ast.KeyValueExpr); ok {
+				val = kv.Value
+			}
+			out = append(out, p.funcLitsInHandlerExpr(pkg, val)...)
+		}
+		return out
+	}
+	return nil
+}
+
+func (p *Program) returnedWrapperUsesParam(pkg *packages.Package, expr ast.Expr, aliases map[types.Object]bool) bool {
+	lit := compositeLitOf(expr)
+	if lit == nil {
+		return false
+	}
+	fields := p.compositeHandlerFieldsBoundToParam(pkg, lit, aliases)
+	if len(fields) == 0 {
+		return false
+	}
+	return p.serveHTTPInvokesFields(pkg, p.typeOf(pkg, expr), fields)
+}
+
+func (p *Program) compositeHandlerFieldsBoundToParam(pkg *packages.Package, lit *ast.CompositeLit, aliases map[types.Object]bool) map[string]bool {
+	fields := map[string]bool{}
+	if lit == nil {
+		return fields
+	}
+	st := structOf(p.typeOf(pkg, lit))
+	for i, elt := range lit.Elts {
+		if kv, ok := elt.(*ast.KeyValueExpr); ok {
+			id, ok := kv.Key.(*ast.Ident)
+			if !ok || !p.exprIsHandlerAlias(pkg, kv.Value, aliases) {
+				continue
+			}
+			fields[id.Name] = true
+			continue
+		}
+		if !p.exprIsHandlerAlias(pkg, elt, aliases) {
+			continue
+		}
+		if st != nil && i < st.NumFields() {
+			fields[st.Field(i).Name()] = true
+		}
+	}
+	return fields
+}
+
+func (p *Program) serveHTTPInvokesFields(pkg *packages.Package, t types.Type, fields map[string]bool) bool {
+	if len(fields) == 0 {
+		return false
+	}
+	fn := lookupMethod(t, "ServeHTTP")
+	if fn == nil {
+		return false
+	}
+	pkg2, decl := p.findFuncDecl(fn)
+	if decl == nil || decl.Body == nil {
+		return false
+	}
+	if pkg2 == nil {
+		pkg2 = pkg
+	}
+	recv := methodRecvObj(pkg2, decl)
+	found := false
+	ast.Inspect(decl.Body, func(n ast.Node) bool {
+		if found || n == nil {
+			return false
+		}
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		recvExpr, ok := p.serveHTTPRecv(pkg2, call)
+		if !ok {
+			return true
+		}
+		sel, ok := unparen(recvExpr).(*ast.SelectorExpr)
+		if !ok || sel.Sel == nil || !fields[sel.Sel.Name] {
+			return true
+		}
+		if recv != nil && p.objectOf(pkg2, unparen(sel.X)) != recv {
+			id, isID := unparen(sel.X).(*ast.Ident)
+			if !isID || (recv.Name() != "" && id.Name != recv.Name()) {
+				return true
+			}
+		}
+		found = true
+		return false
+	})
+	return found
+}
+
+func methodRecvObj(pkg *packages.Package, decl *ast.FuncDecl) types.Object {
+	if decl == nil || decl.Recv == nil || len(decl.Recv.List) == 0 {
+		return nil
+	}
+	names := decl.Recv.List[0].Names
+	if len(names) == 0 {
+		return nil
+	}
+	if pkg == nil || pkg.TypesInfo == nil {
+		return nil
+	}
+	return pkg.TypesInfo.Defs[names[0]]
 }
 
 func (p *Program) resolveTypeHandler(pkg *packages.Package, t types.Type, depth int) []resolvedHandler {

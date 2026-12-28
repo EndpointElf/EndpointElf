@@ -15,10 +15,11 @@ import (
 // Security scheme definitions from primary are kept. Secondary schemes whose
 // names are absent from primary are added. If primary and secondary define the
 // same scheme name with incompatible Values, and a retained secondary
-// operation (operation-level security on a kept path) references that name,
-// FilterSecondaryPaths returns an error naming the conflicting scheme. An
-// unreferenced conflicting secondary definition is dropped with the primary
-// definition kept. Compatible (deep-equal Value) definitions share the name.
+// operation (operation-level security on a kept path) references that name
+// or a local $ref alias that resolves to it, FilterSecondaryPaths returns
+// an error naming the conflicting scheme. An unreferenced conflicting
+// secondary definition is dropped with the primary definition kept.
+// Compatible (deep-equal Value) definitions share the name.
 func FilterSecondaryPaths(primary, secondary *openapi3.T) (*openapi3.T, error) {
 	if primary == nil || secondary == nil {
 		return nil, fmt.Errorf("both primary and secondary documents must be non-nil")
@@ -74,6 +75,11 @@ func FilterSecondaryPaths(primary, secondary *openapi3.T) (*openapi3.T, error) {
 	}
 
 	if secondary.Components != nil && secondary.Components.SecuritySchemes != nil {
+		retained := retainedOperationSchemeNames(filtered)
+		followSecuritySchemeRefs(secondary.Components.SecuritySchemes, retained)
+		if filtered.Components != nil {
+			followSecuritySchemeRefs(filtered.Components.SecuritySchemes, retained)
+		}
 		var conflicts []string
 		for name, scheme := range secondary.Components.SecuritySchemes {
 			existing, exists := filtered.Components.SecuritySchemes[name]
@@ -84,7 +90,7 @@ func FilterSecondaryPaths(primary, secondary *openapi3.T) (*openapi3.T, error) {
 			if securitySchemeDefsCompatible(existing, scheme) {
 				continue
 			}
-			if retainedOperationReferencesScheme(filtered, name) {
+			if _, ok := retained[name]; ok {
 				conflicts = append(conflicts, name)
 			}
 		}
@@ -156,8 +162,21 @@ func oauthFlowCompatible(a, b *openapi3.OAuthFlow) bool {
 }
 
 func retainedOperationReferencesScheme(doc *openapi3.T, name string) bool {
-	if doc == nil || doc.Paths == nil || name == "" {
+	if name == "" {
 		return false
+	}
+	retained := retainedOperationSchemeNames(doc)
+	if doc != nil && doc.Components != nil {
+		followSecuritySchemeRefs(doc.Components.SecuritySchemes, retained)
+	}
+	_, ok := retained[name]
+	return ok
+}
+
+func retainedOperationSchemeNames(doc *openapi3.T) map[string]struct{} {
+	names := map[string]struct{}{}
+	if doc == nil || doc.Paths == nil {
+		return names
 	}
 	for _, item := range doc.Paths.Map() {
 		if item == nil {
@@ -168,11 +187,44 @@ func retainedOperationReferencesScheme(doc *openapi3.T, name string) bool {
 				continue
 			}
 			for _, req := range *op.Security {
-				if _, ok := req[name]; ok {
-					return true
+				for n := range req {
+					if n != "" {
+						names[n] = struct{}{}
+					}
 				}
 			}
 		}
 	}
-	return false
+	return names
+}
+
+func followSecuritySchemeRefs(schemes openapi3.SecuritySchemes, used map[string]struct{}) {
+	if len(schemes) == 0 || used == nil {
+		return
+	}
+	queue := make([]string, 0, len(used))
+	for name := range used {
+		queue = append(queue, name)
+	}
+	seen := map[string]struct{}{}
+	for len(queue) > 0 {
+		name := queue[0]
+		queue = queue[1:]
+		if _, ok := seen[name]; ok {
+			continue
+		}
+		seen[name] = struct{}{}
+		s, ok := schemes[name]
+		if !ok || s == nil || s.Ref == "" {
+			continue
+		}
+		target := securitySchemeRefName(s.Ref)
+		if target == "" {
+			continue
+		}
+		if _, ok := used[target]; !ok {
+			used[target] = struct{}{}
+			queue = append(queue, target)
+		}
+	}
 }

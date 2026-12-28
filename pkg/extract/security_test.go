@@ -370,6 +370,13 @@ func TestExtract_InstanceFieldInitDoesNotMixNeighbors(t *testing.T) {
 	requireBearerAuth(t, forOverwrite)
 	require.True(t, hasStatus(forOverwrite, http.StatusUnauthorized), "overwrite inside a for loop must not drop the initializer")
 	require.True(t, hasStatus(forOverwrite, http.StatusOK))
+
+	require.Contains(t, got, "GET /unrelated-return")
+	unrelated := got["GET /unrelated-return"]
+	require.True(t, hasStatus(unrelated, http.StatusOK))
+	require.False(t, hasStatus(unrelated, http.StatusUnauthorized), "return of an unrelated value must not block overwrite dominance")
+	require.Empty(t, unrelated.Security)
+	requireNoBearerAuth(t, unrelated)
 }
 
 func TestExtract_UnusedCallbackAuthNotMerged(t *testing.T) {
@@ -577,6 +584,80 @@ func TestExtract_MergePublicAndProtected(t *testing.T) {
 			{"bearerAuth": {}},
 		}, r.Security, key)
 	}
+}
+
+func TestExtract_AuthReviewRound1(t *testing.T) {
+	spec := mustExtract(t, "stdlib/authreview1", extract.Options{Engine: "stdlib"})
+	got := indexRoutes(spec)
+
+	andKeyBearer := []extract.SecurityRequirement{
+		{"apiKeyAuth": {}, "bearerAuth": {}},
+	}
+
+	require.Contains(t, got, "GET /ping", "root wrapper{next} must keep mux routes")
+
+	require.Contains(t, got, "GET /cross-pkg")
+	require.Equal(t, andKeyBearer, got["GET /cross-pkg"].Security, "cross-package AND gates must use the handler's package")
+
+	for _, key := range []string{
+		"GET /method-expr",
+		"GET /variadic",
+		"GET /variadic-range",
+		"GET /forward-conv",
+		"GET /forward-strip",
+		"GET /ntfy-forward",
+		"GET /wrap-struct",
+		"GET /alias-next",
+	} {
+		require.Contains(t, got, key)
+		requireBearerAuth(t, got[key])
+		require.Equal(t, []extract.SecurityRequirement{{"bearerAuth": {}}}, got[key].Security, key)
+	}
+
+	require.Contains(t, got, "GET /dead-closure")
+	dead := got["GET /dead-closure"]
+	require.Empty(t, dead.Security, "next.ServeHTTP in an uncalled nested closure must not follow the argument")
+	require.False(t, hasBearerAuth(dead))
+
+	require.Contains(t, got, "GET /var-key")
+	require.Equal(t, andKeyBearer, got["GET /var-key"].Security, "variable-based API-key check must AND with the later Bearer check")
+
+	require.Contains(t, got, "GET /get-public-post-key")
+	require.Contains(t, got, "POST /get-public-post-key")
+	require.Empty(t, got["GET /get-public-post-key"].Security, "GET branch that returns must stay public")
+	require.Equal(t, []extract.SecurityRequirement{{"apiKeyAuth": {}}}, got["POST /get-public-post-key"].Security)
+
+	require.Contains(t, got, "GET /rewrite-method")
+	require.Equal(t, []extract.SecurityRequirement{{"bearerAuth": {}}}, got["GET /rewrite-method"].Security, "active r.Method after assignment must skip the GET-only API-key check")
+	require.False(t, hasSecurityScheme(got["GET /rewrite-method"], "apiKeyAuth"))
+
+	require.Contains(t, got, "GET /iface-alts")
+	iface := got["GET /iface-alts"]
+	require.Equal(t, []extract.SecurityRequirement{
+		{},
+		{"apiKeyAuth": {}},
+		{"bearerAuth": {}},
+	}, iface.Security, "interface implementations are OR alternatives including public")
+
+	require.Contains(t, got, "GET /writer-header")
+	require.Equal(t, []extract.SecurityRequirement{{"bearerAuth": {}}}, got["GET /writer-header"].Security, "w.Header().Get must not count as a request header")
+	require.False(t, hasSecurityScheme(got["GET /writer-header"], "apiKeyAuth"))
+
+	require.Contains(t, got, "GET /local-header")
+	require.Equal(t, []extract.SecurityRequirement{{"bearerAuth": {}}}, got["GET /local-header"].Security, "local http.Header map must not count")
+	require.False(t, hasSecurityScheme(got["GET /local-header"], "apiKeyAuth"))
+
+	require.Contains(t, got, "GET /unrelated-ok")
+	require.Equal(t, []extract.SecurityRequirement{{"bearerAuth": {}}}, got["GET /unrelated-ok"].Security, "package-level ok must not qualify an API-key init")
+	require.False(t, hasSecurityScheme(got["GET /unrelated-ok"], "apiKeyAuth"))
+
+	require.Contains(t, got, "GET /discarded-factory-stmt")
+	discarded := got["GET /discarded-factory-stmt"]
+	require.Equal(t, []extract.SecurityRequirement{{"bearerAuth": {}}}, discarded.Security, "discarded factory construction must not AND the returned closure's API-key")
+	require.False(t, hasSecurityScheme(discarded, "apiKeyAuth"))
+
+	require.Contains(t, got, "GET /kept-factory-invoke")
+	require.Equal(t, []extract.SecurityRequirement{{"apiKeyAuth": {}}}, got["GET /kept-factory-invoke"].Security, "invoked factory result must keep the wrapper's API-key")
 }
 
 func hasEmptySecurityRequirement(r extract.Route) bool {

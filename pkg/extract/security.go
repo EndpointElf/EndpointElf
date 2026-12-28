@@ -92,12 +92,33 @@ func gateAlternativesFromInfo(info handlerInfo) []SecurityRequirement {
 	return reqs
 }
 
-func attachSecurityGate(p *Program, pkg *packages.Package, info *handlerInfo, filterMethod string, bodies ...*ast.BlockStmt) {
+// authBody is a handler or helper body together with the package that
+// type-checks it. Sequential gate analysis must use that package: a
+// registration-site package does not have TypesInfo for a foreign body.
+type authBody struct {
+	pkg  *packages.Package
+	body *ast.BlockStmt
+}
+
+func attachSecurityGate(p *Program, info *handlerInfo, filterMethod string, bodies ...authBody) {
 	if info == nil {
 		return
 	}
-	for _, body := range bodies {
-		if gates := p.sequentialAuthRejectGates(pkg, requestPathBlock(body), filterMethod); len(gates) > 0 {
+	for _, b := range bodies {
+		if b.body == nil {
+			continue
+		}
+		gates, skipped := p.sequentialAuthRejectGates(b.pkg, requestPathBlock(b.body), filterMethod)
+		if len(gates) == 0 {
+			continue
+		}
+		// A sequential scan that missed an inspector-observed scheme is
+		// incomplete. Keep the inspector's OR alternatives rather than
+		// dropping schemes or promoting conditional alternatives to AND.
+		// Schemes sequential considered on a reachable if and rejected as
+		// not a pure auth gate (unrelated `ok`, writer/local headers) are
+		// not misses.
+		if sequentialCoversInspector(gates, skipped, *info) {
 			info.securityGates = append(append([][]SecurityRequirement(nil), info.securityGates...), gates...)
 			return
 		}
@@ -109,24 +130,58 @@ func attachSecurityGate(p *Program, pkg *packages.Package, info *handlerInfo, fi
 	info.securityGates = append(info.securityGates, alts)
 }
 
+func sequentialCoversInspector(gates [][]SecurityRequirement, skipped map[string]bool, info handlerInfo) bool {
+	schemes := schemesFromInfo(info)
+	if len(schemes) == 0 {
+		return true
+	}
+	found := map[string]bool{}
+	for _, g := range gates {
+		for _, req := range g {
+			for name := range req {
+				found[name] = true
+			}
+		}
+	}
+	for _, s := range schemes {
+		if s.Name != "" && !found[s.Name] && !skipped[s.Name] {
+			return false
+		}
+	}
+	return true
+}
+
 // sequentialAuthRejectGates reports independent early-reject checks on
 // different auth headers in one body, each returning 401/403, with no OR
 // combining them. Reachable checks are AND gates. A body that OR-combines
 // schemes in one condition is left to gateAlternativesFromInfo. Only checks
 // reachable for filterMethod that apply on every successful path are
 // included, plus unconditional helper calls.
-func (p *Program) sequentialAuthRejectGates(pkg *packages.Package, body *ast.BlockStmt, filterMethod string) [][]SecurityRequirement {
+func (p *Program) sequentialAuthRejectGates(pkg *packages.Package, body *ast.BlockStmt, filterMethod string) (gates [][]SecurityRequirement, skipped map[string]bool) {
+	skipped = map[string]bool{}
 	if body == nil {
-		return nil
+		return nil, skipped
 	}
-	gates, orAbort := p.collectAuthRejectGates(pkg, body.List, filterMethod, 0, map[token.Pos]bool{})
+	gates, orAbort := p.collectAuthRejectGates(pkg, body.List, filterMethod, 0, map[token.Pos]bool{}, skipped)
 	if orAbort {
-		return nil
+		return nil, skipped
 	}
-	return gates
+	return gates, skipped
 }
 
-func (p *Program) collectAuthRejectGates(pkg *packages.Package, stmts []ast.Stmt, filterMethod string, depth int, seen map[token.Pos]bool) (gates [][]SecurityRequirement, orAbort bool) {
+func (p *Program) noteSkippedAuthSchemes(pkg *packages.Package, ifs *ast.IfStmt, skipped map[string]bool) {
+	if skipped == nil {
+		return
+	}
+	schemes, _ := p.ifAuthSchemes(pkg, ifs)
+	for _, s := range schemes {
+		if s != "" {
+			skipped[s] = true
+		}
+	}
+}
+
+func (p *Program) collectAuthRejectGates(pkg *packages.Package, stmts []ast.Stmt, filterMethod string, depth int, seen map[token.Pos]bool, skipped map[string]bool) (gates [][]SecurityRequirement, orAbort bool) {
 	if p == nil || depth > maxHandlerDepth {
 		return nil, false
 	}
@@ -137,11 +192,14 @@ func (p *Program) collectAuthRejectGates(pkg *packages.Package, stmts []ast.Stmt
 			switch reach {
 			case triFalse:
 				if s.Else != nil {
-					nested, abort := p.collectAuthRejectGates(pkg, elseStmts(s.Else), filterMethod, depth, seen)
+					nested, abort := p.collectAuthRejectGates(pkg, elseStmts(s.Else), filterMethod, depth, seen, skipped)
 					if abort {
 						return nil, true
 					}
 					gates = append(gates, nested...)
+					if stmtDefinitelyReturns(s.Else) {
+						return gates, false
+					}
 				}
 			case triTrue:
 				g, ok, abort := p.ifSequentialGate(pkg, s, filterMethod)
@@ -150,13 +208,18 @@ func (p *Program) collectAuthRejectGates(pkg *packages.Package, stmts []ast.Stmt
 				}
 				if ok {
 					gates = append(gates, g)
+				} else {
+					p.noteSkippedAuthSchemes(pkg, s, skipped)
 				}
 				if s.Body != nil {
-					nested, nAbort := p.collectAuthRejectGates(pkg, s.Body.List, filterMethod, depth, seen)
+					nested, nAbort := p.collectAuthRejectGates(pkg, s.Body.List, filterMethod, depth, seen, skipped)
 					if nAbort {
 						return nil, true
 					}
 					gates = append(gates, nested...)
+					if stmtsDefinitelyReturn(s.Body.List) {
+						return gates, false
+					}
 				}
 			case triUnknown:
 				g, ok, abort := p.ifSequentialGate(pkg, s, filterMethod)
@@ -165,30 +228,40 @@ func (p *Program) collectAuthRejectGates(pkg *packages.Package, stmts []ast.Stmt
 				}
 				if ok {
 					gates = append(gates, g)
+				} else {
+					p.noteSkippedAuthSchemes(pkg, s, skipped)
 				}
 			}
 		case *ast.BlockStmt:
-			nested, abort := p.collectAuthRejectGates(pkg, s.List, filterMethod, depth, seen)
+			nested, abort := p.collectAuthRejectGates(pkg, s.List, filterMethod, depth, seen, skipped)
 			if abort {
 				return nil, true
 			}
 			gates = append(gates, nested...)
+		case *ast.AssignStmt:
+			if m, known, isMethod := p.assignedRequestMethod(pkg, s); isMethod {
+				if known {
+					filterMethod = m
+				} else {
+					filterMethod = ""
+				}
+			}
 		case *ast.ExprStmt:
 			call, ok := unparen(s.X).(*ast.CallExpr)
 			if !ok || p.callWritesAuthReject(pkg, call) {
 				continue
 			}
-			gates = append(gates, p.helperAuthRejectGates(pkg, call, filterMethod, depth, seen)...)
+			gates = append(gates, p.helperAuthRejectGates(pkg, call, filterMethod, depth, seen, skipped)...)
 		}
 	}
 	return gates, false
 }
 
-func (p *Program) helperAuthRejectGates(pkg *packages.Package, call *ast.CallExpr, filterMethod string, depth int, seen map[token.Pos]bool) [][]SecurityRequirement {
+func (p *Program) helperAuthRejectGates(pkg *packages.Package, call *ast.CallExpr, filterMethod string, depth int, seen map[token.Pos]bool, skipped map[string]bool) [][]SecurityRequirement {
 	if call == nil || seen == nil {
 		return nil
 	}
-	var out [][]SecurityRequirement
+	var impls [][][]SecurityRequirement
 	for _, ref := range p.calleeFuncDecls(pkg, call) {
 		if ref.decl == nil || ref.decl.Body == nil {
 			continue
@@ -198,14 +271,38 @@ func (p *Program) helperAuthRejectGates(pkg *packages.Package, call *ast.CallExp
 			continue
 		}
 		seen[pos] = true
-		body := requestPathBlock(ref.decl.Body)
-		nested, abort := p.collectAuthRejectGates(ref.pkg, body.List, filterMethod, depth+1, seen)
+		// Scan the callee as invoked. Do not unwrap a returned handler
+		// closure: constructing factory(inner) as a statement must not
+		// import that closure's gates as if the result ran.
+		nested, abort := p.collectAuthRejectGates(ref.pkg, ref.decl.Body.List, filterMethod, depth+1, seen, skipped)
 		if abort {
 			continue
 		}
-		out = append(out, nested...)
+		impls = append(impls, nested)
 	}
-	return out
+	if len(impls) == 0 {
+		return nil
+	}
+	if len(impls) == 1 {
+		return impls[0]
+	}
+	// Several concrete implementations of one interface call are
+	// alternatives: AND within each body, then OR the results. An empty
+	// implementation is a public alternative.
+	var alts []SecurityRequirement
+	for _, nested := range impls {
+		combined := andSecurityGates(nested)
+		if len(combined) == 0 {
+			alts = append(alts, SecurityRequirement{})
+			continue
+		}
+		alts = append(alts, combined...)
+	}
+	alts = uniqueSecurityReqs(alts)
+	if len(alts) == 0 {
+		return nil
+	}
+	return [][]SecurityRequirement{alts}
 }
 
 func (p *Program) ifSequentialGate(pkg *packages.Package, ifs *ast.IfStmt, filterMethod string) (gate []SecurityRequirement, ok bool, orAbort bool) {
@@ -417,6 +514,9 @@ func (p *Program) condAuthSchemes(pkg *packages.Package, expr ast.Expr) (schemes
 				names = append(names, p.authSchemesFromCall(pkg, call)...)
 			}
 		}
+		if id, ok := n.(*ast.Ident); ok {
+			names = append(names, p.authSchemesFromIdent(pkg, id)...)
+		}
 		return true
 	})
 	return uniqueStrings(names), orCombined
@@ -434,7 +534,7 @@ func (p *Program) authSchemesFromCall(pkg *packages.Package, call *ast.CallExpr)
 		}
 		return []string{schemeBasicAuth}
 	case "Get", "Values":
-		if len(call.Args) < 1 || !p.isHTTPHeaderRecv(pkg, call) {
+		if len(call.Args) < 1 || !p.isRequestHeaderRecv(pkg, call) {
 			return nil
 		}
 		return p.schemeFromHeaderNameArg(call.Args[0])
@@ -472,7 +572,7 @@ func (p *Program) prefixArgIsAuthorizationHeader(pkg *packages.Package, expr ast
 	}
 	switch callName(call) {
 	case "Get", "Values":
-		if !p.isHTTPHeaderRecv(pkg, call) {
+		if !p.isRequestHeaderRecv(pkg, call) {
 			return false
 		}
 	case "GetHeader":
@@ -512,7 +612,45 @@ func recvOf(call *ast.CallExpr) ast.Expr {
 }
 
 func (p *Program) isHTTPHeaderRecv(pkg *packages.Package, call *ast.CallExpr) bool {
-	return isHTTPHeaderType(p.typeOf(pkg, recvOf(call)))
+	return p.isRequestHeaderRecv(pkg, call)
+}
+
+func (p *Program) isRequestHeaderRecv(pkg *packages.Package, call *ast.CallExpr) bool {
+	return p.isRequestHeaderExpr(pkg, recvOf(call), 0)
+}
+
+// isRequestHeaderExpr reports whether expr is the incoming request's Header
+// (r.Header, a gin context's Request.Header, or a local alias of those).
+// w.Header() and a local http.Header map do not count.
+func (p *Program) isRequestHeaderExpr(pkg *packages.Package, expr ast.Expr, depth int) bool {
+	if pkg == nil || expr == nil || depth > maxHandlerDepth {
+		return false
+	}
+	expr = unparen(expr)
+	if sel, ok := expr.(*ast.SelectorExpr); ok && sel.Sel != nil && sel.Sel.Name == "Header" {
+		if p.isHTTPRequestExpr(pkg, sel.X) {
+			return true
+		}
+		reqSel, ok := unparen(sel.X).(*ast.SelectorExpr)
+		if ok && reqSel.Sel != nil && reqSel.Sel.Name == "Request" && isGinContextType(p.typeOf(pkg, reqSel.X)) {
+			return true
+		}
+		if id, ok := unparen(sel.X).(*ast.Ident); ok {
+			if init := p.uniqueLocalInitExpr(p.objectOf(pkg, id)); init != nil {
+				return p.isHTTPRequestExpr(pkg, init)
+			}
+		}
+		return false
+	}
+	id, ok := expr.(*ast.Ident)
+	if !ok {
+		return false
+	}
+	init := p.uniqueLocalInitExpr(p.objectOf(pkg, id))
+	if init == nil || init == expr {
+		return false
+	}
+	return p.isRequestHeaderExpr(pkg, init, depth+1)
 }
 
 func isHTTPHeaderType(t types.Type) bool {
@@ -542,28 +680,63 @@ func (p *Program) ifIsPureAuthReject(pkg *packages.Package, ifs *ast.IfStmt, fil
 		return false
 	}
 	initSchemes, _ := p.stmtAuthSchemes(pkg, ifs.Init)
-	return len(initSchemes) == 1 && p.isOKAuthCheck(ifs.Cond)
+	return len(initSchemes) == 1 && p.isOKAuthCheck(pkg, ifs.Cond, ifs.Init)
 }
 
-func (p *Program) isOKAuthCheck(expr ast.Expr) bool {
+func (p *Program) isOKAuthCheck(pkg *packages.Package, expr ast.Expr, init ast.Stmt) bool {
+	id := okIdent(expr)
+	if id == nil {
+		return false
+	}
+	obj := p.objectOf(pkg, id)
+	if obj == nil {
+		return false
+	}
+	return p.stmtDefinesObj(pkg, init, obj)
+}
+
+func okIdent(expr ast.Expr) *ast.Ident {
 	expr = unparen(expr)
 	if un, ok := expr.(*ast.UnaryExpr); ok && un.Op == token.NOT {
 		id, ok := unparen(un.X).(*ast.Ident)
-		return ok && id.Name == "ok"
+		if !ok || id.Name != "ok" {
+			return nil
+		}
+		return id
 	}
 	bin, ok := expr.(*ast.BinaryExpr)
 	if !ok || (bin.Op != token.EQL && bin.Op != token.NEQ) {
 		id, isID := expr.(*ast.Ident)
-		return isID && id.Name == "ok"
+		if !isID || id.Name != "ok" {
+			return nil
+		}
+		return id
 	}
 	id, okID := unparen(bin.X).(*ast.Ident)
+	if okID && id.Name == "ok" {
+		return id
+	}
+	id, okID = unparen(bin.Y).(*ast.Ident)
 	if !okID || id.Name != "ok" {
-		id, okID = unparen(bin.Y).(*ast.Ident)
-		if !okID || id.Name != "ok" {
-			return false
+		return nil
+	}
+	return id
+}
+
+func (p *Program) stmtDefinesObj(pkg *packages.Package, stmt ast.Stmt, obj types.Object) bool {
+	if p == nil || pkg == nil || stmt == nil || obj == nil {
+		return false
+	}
+	as, ok := stmt.(*ast.AssignStmt)
+	if !ok {
+		return false
+	}
+	for _, lhs := range as.Lhs {
+		if p.objectOf(pkg, unparen(lhs)) == obj {
+			return true
 		}
 	}
-	return true
+	return false
 }
 
 func (p *Program) isPureAuthCondition(pkg *packages.Package, expr ast.Expr, filterMethod string) bool {
@@ -614,16 +787,72 @@ func (p *Program) isAuthEmptinessCompare(pkg *packages.Package, bin *ast.BinaryE
 	if bin == nil {
 		return false
 	}
-	leftCall, leftIsCall := unparen(bin.X).(*ast.CallExpr)
-	rightCall, rightIsCall := unparen(bin.Y).(*ast.CallExpr)
 	switch {
-	case leftIsCall && p.isEmptyStringLit(bin.Y):
-		return len(p.authSchemesFromCall(pkg, leftCall)) == 1
-	case rightIsCall && p.isEmptyStringLit(bin.X):
-		return len(p.authSchemesFromCall(pkg, rightCall)) == 1
+	case p.isEmptyStringLit(bin.Y):
+		return len(p.authSchemesFromValue(pkg, bin.X)) == 1
+	case p.isEmptyStringLit(bin.X):
+		return len(p.authSchemesFromValue(pkg, bin.Y)) == 1
 	default:
 		return false
 	}
+}
+
+func (p *Program) authSchemesFromValue(pkg *packages.Package, expr ast.Expr) []string {
+	expr = unparen(expr)
+	if expr == nil {
+		return nil
+	}
+	if call, ok := expr.(*ast.CallExpr); ok {
+		return p.authSchemesFromCall(pkg, call)
+	}
+	id, ok := expr.(*ast.Ident)
+	if !ok {
+		return nil
+	}
+	return p.authSchemesFromIdent(pkg, id)
+}
+
+func (p *Program) authSchemesFromIdent(pkg *packages.Package, id *ast.Ident) []string {
+	if id == nil {
+		return nil
+	}
+	init := p.uniqueLocalInitExpr(p.objectOf(pkg, id))
+	if init == nil {
+		return nil
+	}
+	call, ok := unparen(init).(*ast.CallExpr)
+	if !ok {
+		return nil
+	}
+	return p.authSchemesFromCall(pkg, call)
+}
+
+func (p *Program) assignedRequestMethod(pkg *packages.Package, s *ast.AssignStmt) (method string, known bool, isAssign bool) {
+	if s == nil {
+		return "", false, false
+	}
+	for i, lhs := range s.Lhs {
+		if !p.isRequestMethodExpr(pkg, lhs) {
+			continue
+		}
+		var rhs ast.Expr
+		if len(s.Rhs) == 1 {
+			rhs = s.Rhs[0]
+		} else if i < len(s.Rhs) {
+			rhs = s.Rhs[i]
+		} else {
+			return "", false, true
+		}
+		if s.Tok != token.ASSIGN && s.Tok != token.DEFINE {
+			return "", false, true
+		}
+		m, ok := p.assignedMethodString(pkg, rhs)
+		if !ok || m == "" || !isHTTPMethod(m) {
+			return "", false, true
+		}
+		return m, true, true
+	}
+	return "", false, false
 }
 
 func (p *Program) isEmptyStringLit(expr ast.Expr) bool {
