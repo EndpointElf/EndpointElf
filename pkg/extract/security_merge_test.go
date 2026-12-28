@@ -155,3 +155,44 @@ func TestMergeSecurity_PublicOrProtected(t *testing.T) {
 	got = mergeSecurity(protected, protected)
 	require.Equal(t, protected, got)
 }
+
+func TestAndSecurityGates_DedupsAfterEachProduct(t *testing.T) {
+	dupA := []SecurityRequirement{
+		{schemeAPIKeyAuth: {}},
+		{schemeAPIKeyAuth: {}},
+		{schemeBearerAuth: {}},
+	}
+	dupB := []SecurityRequirement{
+		{schemeBasicAuth: {}},
+		{schemeBasicAuth: {}},
+	}
+	got := andSecurityGates([][]SecurityRequirement{dupA, dupB})
+	require.Equal(t, []SecurityRequirement{
+		{schemeAPIKeyAuth: {}, schemeBasicAuth: {}},
+		{schemeBasicAuth: {}, schemeBearerAuth: {}},
+	}, got)
+}
+
+func TestMatcherGate_AuthorizationPatternSelectsBearerOnly(t *testing.T) {
+	r := Route{
+		matcherHeaders: []string{"Authorization"},
+		Params: []Param{{
+			Name:    "Authorization",
+			In:      InHeader,
+			Pattern: "^Bearer ",
+			Schema:  &Schema{Type: "string", Pattern: "^Bearer "},
+		}},
+	}
+	got := matcherGate(r)
+	require.Equal(t, []SecurityRequirement{{schemeBearerAuth: {}}}, got)
+
+	noPattern := Route{
+		matcherHeaders: []string{"Authorization"},
+		Params: []Param{{
+			Name:   "Authorization",
+			In:     InHeader,
+			Schema: &Schema{Type: "string"},
+		}},
+	}
+	require.Empty(t, matcherGate(noPattern), "Authorization matcher without scheme pattern must not add a gate")
+}

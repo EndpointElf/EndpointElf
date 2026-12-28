@@ -104,7 +104,9 @@ func (p *Program) inspectHandlerRawFilterIn(pkg *packages.Package, expr ast.Expr
 	info.methodOut = incoming
 	visited := newVisitSet()
 	hadMethod := false
+	var bodies []*ast.BlockStmt
 	for _, h := range p.resolveHandler(pkg, expr, 0) {
+		bodies = append(bodies, h.body)
 		got := p.inspectResolvedIn(h, schemas, visited, 0, filterMethod, incoming)
 		info.params = mergeParams(info.params, got.params)
 		info.body = mergeRequestBody(info.body, got.body)
@@ -132,7 +134,7 @@ func (p *Program) inspectHandlerRawFilterIn(pkg *packages.Package, expr ast.Expr
 		info.alwaysWrites = false
 	}
 	p.applyGoKitEndpointResponses(pkg, expr, &info, schemas)
-	attachSecurityGate(&info)
+	attachSecurityGate(&info, bodies...)
 	return info
 }
 
@@ -364,6 +366,7 @@ func inspectVisitKey(h resolvedHandler, bind *argBindings, incoming methodKnow, 
 	if bind == nil {
 		return key
 	}
+	key += captureFingerprint(bind)
 	objs := funcParamObjects(h.pkg, h.fn)
 	if len(objs) == 0 {
 		return key
@@ -395,6 +398,39 @@ func inspectVisitKey(h resolvedHandler, bind *argBindings, incoming methodKnow, 
 		}
 	}
 	return b.String()
+}
+
+func captureFingerprint(bind *argBindings) string {
+	if bind == nil {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("\x00c:")
+	b.WriteString(objBoolFingerprint(bind.reqVars))
+	b.WriteByte('|')
+	b.WriteString(objBoolFingerprint(bind.queryVars))
+	b.WriteByte('|')
+	b.WriteString(objBoolFingerprint(bind.urlVars))
+	b.WriteByte('|')
+	b.WriteString(objBoolFingerprint(bind.ginCtxVars))
+	b.WriteByte('|')
+	b.WriteString(objBoolFingerprint(bind.nextHandlers))
+	return b.String()
+}
+
+func objBoolFingerprint(m map[types.Object]bool) string {
+	if len(m) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(m))
+	for obj, ok := range m {
+		if !ok || obj == nil {
+			continue
+		}
+		keys = append(keys, strconv.Itoa(int(obj.Pos()))+":"+obj.Name())
+	}
+	sort.Strings(keys)
+	return strings.Join(keys, ",")
 }
 
 func (p *Program) newInspector(h resolvedHandler, schemas map[string]*Schema, visited *visitSet, depth int, filterMethod string) *inspector {
@@ -2555,15 +2591,14 @@ func (in *inspector) inspectCallee(call *ast.CallExpr, sc staticCall) {
 		return
 	}
 	targets := in.calleeTargets(call, sc)
-	if in.isMiddlewareFactoryFun(call.Fun) {
-		for _, a := range call.Args {
-			targets = append(targets, in.p.resolveHandler(in.pkg, a, in.depth+1)...)
-		}
-	}
 	// Dedup by body position so a factory unwrap of the same function as a
 	// direct target is skipped. inspectResolvedBound still keys visited by
 	// inspectVisitKey (bindings included) so the same helper is re-walked
 	// with different concrete argument types.
+	// Factory handler arguments are followed when the result is invoked
+	// (ServeHTTP via middlewareRecvTargets, or factory(inner)(w, r) via
+	// unwrapHandlerFactories). Discarded construction such as
+	// _ = discard(http.HandlerFunc(gate)) must not inspect gate.
 	seen := map[token.Pos]bool{}
 	var out methodKnow
 	hadMethod := false
@@ -6591,9 +6626,8 @@ func (p *Program) uniqueLocalFuncLit(pkg *packages.Package, obj types.Object) *a
 	if !ok || pkg == nil {
 		return nil
 	}
-	sc := p.resolveCall(pkg, call)
-	if sc.Name == "HandlerFunc" && (sc.PkgPath == pkgNetHTTP || sc.PkgPath == "") && len(sc.Args) >= 1 {
-		if lit, ok := unparen(sc.Args[0]).(*ast.FuncLit); ok {
+	if p.isNetHTTPHandlerFuncConversion(pkg, call) && len(call.Args) >= 1 {
+		if lit, ok := unparen(call.Args[0]).(*ast.FuncLit); ok {
 			return lit
 		}
 	}

@@ -421,14 +421,78 @@ func (p *Program) fieldInitsFromReturnExpr(pkg *packages.Package, expr ast.Expr,
 		}
 	}
 	// Keep the composite-literal initializer alongside instance-specific
-	// assignments (a := &API{mw: bearer}; if cond { a.mw = pass }).
-	for _, init := range p.varInits[obj] {
-		if v := fieldValueInExpr(init.expr, field); v != nil {
-			out = append(out, fieldInit{pkg: pkg, expr: v})
-			determined = true
+	// assignments (a := &API{mw: bearer}; if cond { a.mw = pass }). Drop it
+	// when an unconditional assignment overwrites the field before return
+	// (a := &API{mw: bearer}; a.mw = pass; return a).
+	if !p.fieldAssignedUnconditionally(pkg, obj, field) {
+		for _, init := range p.varInits[obj] {
+			if v := fieldValueInExpr(init.expr, field); v != nil {
+				out = append(out, fieldInit{pkg: pkg, expr: v})
+				determined = true
+			}
 		}
 	}
 	return out, determined
+}
+
+func (p *Program) fieldAssignedUnconditionally(pkg *packages.Package, obj types.Object, field string) bool {
+	if pkg == nil || obj == nil || field == "" {
+		return false
+	}
+	fn := enclosingFunc(pkg, obj.Pos())
+	var body *ast.BlockStmt
+	switch n := fn.(type) {
+	case *ast.FuncDecl:
+		body = n.Body
+	case *ast.FuncLit:
+		body = n.Body
+	default:
+		return false
+	}
+	if body == nil {
+		return false
+	}
+	return p.stmtsAssignFieldUnconditionally(pkg, body.List, obj, field)
+}
+
+func (p *Program) stmtsAssignFieldUnconditionally(pkg *packages.Package, stmts []ast.Stmt, obj types.Object, field string) bool {
+	for _, stmt := range stmts {
+		switch s := stmt.(type) {
+		case *ast.AssignStmt:
+			if p.assignStmtWritesField(pkg, s, obj, field) {
+				return true
+			}
+		case *ast.BlockStmt:
+			if p.stmtsAssignFieldUnconditionally(pkg, s.List, obj, field) {
+				return true
+			}
+		case *ast.LabeledStmt:
+			if s.Stmt != nil && p.stmtsAssignFieldUnconditionally(pkg, []ast.Stmt{s.Stmt}, obj, field) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (p *Program) assignStmtWritesField(pkg *packages.Package, s *ast.AssignStmt, obj types.Object, field string) bool {
+	if s == nil || obj == nil || field == "" {
+		return false
+	}
+	for _, lhs := range s.Lhs {
+		sel, ok := unparen(lhs).(*ast.SelectorExpr)
+		if !ok || sel.Sel == nil || sel.Sel.Name != field {
+			continue
+		}
+		id, ok := unparen(sel.X).(*ast.Ident)
+		if !ok {
+			continue
+		}
+		if p.objectOf(pkg, id) == obj {
+			return true
+		}
+	}
+	return false
 }
 
 func (p *Program) fieldInitsOf(t types.Type, field string) []fieldInit {
@@ -583,14 +647,20 @@ func (p *Program) middlewareRecvTargets(pkg *packages.Package, recv ast.Expr, de
 		return nil
 	}
 	sc := p.resolveCall(pkg, call)
-	if sc.Name == "HandlerFunc" && (sc.PkgPath == pkgNetHTTP || sc.PkgPath == "") && len(sc.Args) >= 1 {
+	if p.isNetHTTPHandlerFuncConversion(pkg, call) && len(sc.Args) >= 1 {
 		return p.resolveHandler(pkg, sc.Args[0], depth+1)
 	}
 	fun := unparen(call.Fun)
+	var out []resolvedHandler
 	if sel, ok := fun.(*ast.SelectorExpr); ok {
-		if hs := p.resolveFuncFieldInitAt(pkg, sel, depth, nil); len(hs) > 0 {
-			return hs
-		}
+		out = p.resolveFuncFieldInitAt(pkg, sel, depth, nil)
 	}
-	return p.resolveMiddlewareFactoryAt(pkg, fun, depth, nil)
+	if len(out) == 0 {
+		out = p.resolveMiddlewareFactoryAt(pkg, fun, depth, nil)
+	}
+	// ServeHTTP on a factory call executes the wrapped handler argument.
+	for _, a := range call.Args {
+		out = append(out, p.resolveHandler(pkg, a, depth+1)...)
+	}
+	return out
 }

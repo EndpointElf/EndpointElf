@@ -211,13 +211,22 @@ func markGeneratedOperation(op *openapi3.Operation, route extract.Route) {
 	if op == nil {
 		return
 	}
+	if names := route.MatcherHeaders(); len(names) > 0 {
+		if op.Extensions == nil {
+			op.Extensions = map[string]any{}
+		}
+		op.Extensions[extMatcherHeaders] = names
+	}
+	if op.Security == nil {
+		return
+	}
 	if op.Extensions == nil {
 		op.Extensions = map[string]any{}
 	}
-	op.Extensions[extInferredSecurity] = true
-	if names := route.MatcherHeaders(); len(names) > 0 {
-		op.Extensions[extMatcherHeaders] = names
-	}
+	// Record the inferred security VALUE, not a permanent flag on the
+	// operation. Callers that later assign op.Security (including an empty
+	// public override) are not treated as inferred.
+	op.Extensions[extInferredSecurity] = op.Security
 }
 
 func toOpenAPISecurityScheme(s extract.SecurityScheme) *openapi3.SecurityScheme {

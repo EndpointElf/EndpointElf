@@ -137,6 +137,22 @@ func isHTTPHandlerType(t types.Type) bool {
 	return isNamed(t, pkgNetHTTP, "Handler") || isNamed(t, pkgNetHTTP, "HandlerFunc")
 }
 
+// isNetHTTPHandlerFuncConversion reports whether call is a typed
+// net/http.HandlerFunc conversion according to types info. Identifier
+// spelling HandlerFunc with an empty PkgPath is not enough: a function-
+// valued local named HandlerFunc must not be treated as the conversion.
+func (p *Program) isNetHTTPHandlerFuncConversion(pkg *packages.Package, call *ast.CallExpr) bool {
+	if call == nil || pkg == nil || pkg.TypesInfo == nil {
+		return false
+	}
+	fun := unwrapGenericInstantiation(pkg, call.Fun)
+	tv, ok := pkg.TypesInfo.Types[fun]
+	if !ok || !tv.IsType() {
+		return false
+	}
+	return isNamed(tv.Type, pkgNetHTTP, "HandlerFunc")
+}
+
 func isHTTPHandlerFuncType(t types.Type) bool {
 	if t == nil {
 		return false

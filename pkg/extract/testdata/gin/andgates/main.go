@@ -28,8 +28,8 @@ func ok(c *gin.Context) {
 
 func main() {
 	r := gin.New()
+	r.GET("/inline", keyGate, bearerGate, ok)
 	r.Use(keyGate, bearerGate)
 	r.GET("/both", ok)
-	r.GET("/inline", keyGate, bearerGate, ok)
 	http.ListenAndServe(":8080", r)
 }

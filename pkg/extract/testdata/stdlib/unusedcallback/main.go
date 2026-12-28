@@ -13,6 +13,8 @@ func main() {
 	mux.HandleFunc("GET /local-invoked", localInvoked)
 	mux.HandleFunc("GET /local-decl-only", localDeclOnly)
 	mux.HandleFunc("GET /local-reassigned", localReassigned)
+	mux.HandleFunc("GET /discarded-factory", discardedFactory)
+	mux.HandleFunc("GET /kept-factory", keptFactory)
 	http.ListenAndServe(":8080", mux)
 }
 
@@ -118,4 +120,33 @@ func localReassigned(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}
 	f(w, r)
+}
+
+func discard(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+}
+
+func keep(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		next.ServeHTTP(w, r)
+	})
+}
+
+func gate(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("Authorization") == "" {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
+func discardedFactory(w http.ResponseWriter, r *http.Request) {
+	_ = discard(http.HandlerFunc(gate))
+	w.WriteHeader(http.StatusOK)
+}
+
+func keptFactory(w http.ResponseWriter, r *http.Request) {
+	keep(http.HandlerFunc(gate)).ServeHTTP(w, r)
 }

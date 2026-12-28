@@ -42,6 +42,12 @@ func NewMaybe() *API {
 	return a
 }
 
+func NewOverwritten() *API {
+	a := &API{mw: requireBearer}
+	a.mw = passThrough
+	return a
+}
+
 func main() {
 	public := &API{mw: passThrough}
 	private := &API{mw: requireBearer}
@@ -76,6 +82,12 @@ func main() {
 			w.WriteHeader(http.StatusOK)
 		})
 		NewMaybe().mw(inner).ServeHTTP(w, r)
+	})
+	mux.HandleFunc("GET /overwritten", func(w http.ResponseWriter, r *http.Request) {
+		inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		})
+		NewOverwritten().mw(inner).ServeHTTP(w, r)
 	})
 	http.ListenAndServe(":8080", mux)
 }

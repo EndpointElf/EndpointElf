@@ -351,6 +351,13 @@ func TestExtract_InstanceFieldInitDoesNotMixNeighbors(t *testing.T) {
 	requireBearerAuth(t, maybe)
 	require.True(t, hasStatus(maybe, http.StatusUnauthorized), "composite-literal mw initializer must be kept alongside a later conditional assignment")
 	require.True(t, hasStatus(maybe, http.StatusOK))
+
+	require.Contains(t, got, "GET /overwritten")
+	overwritten := got["GET /overwritten"]
+	require.True(t, hasStatus(overwritten, http.StatusOK))
+	require.False(t, hasStatus(overwritten, http.StatusUnauthorized), "unconditional field overwrite must drop the composite-literal initializer")
+	require.Empty(t, overwritten.Security)
+	requireNoBearerAuth(t, overwritten)
 }
 
 func TestExtract_UnusedCallbackAuthNotMerged(t *testing.T) {
@@ -417,6 +424,83 @@ func TestExtract_UnusedCallbackAuthNotMerged(t *testing.T) {
 	require.True(t, hasStatus(reassigned, http.StatusOK))
 	require.False(t, hasBearerAuth(reassigned), "reassigned local closure must not infer bearerAuth")
 	require.Empty(t, reassigned.Security)
+
+	require.Contains(t, got, "GET /discarded-factory")
+	discardedFactory := got["GET /discarded-factory"]
+	require.True(t, hasStatus(discardedFactory, http.StatusOK))
+	require.False(t, hasBearerAuth(discardedFactory), "discarded factory argument must not infer bearerAuth")
+	require.Empty(t, discardedFactory.Security)
+
+	require.Contains(t, got, "GET /kept-factory")
+	keptFactory := got["GET /kept-factory"]
+	requireBearerAuth(t, keptFactory)
+	require.True(t, hasStatus(keptFactory, http.StatusUnauthorized))
+	require.True(t, hasStatus(keptFactory, http.StatusOK))
+}
+
+func TestExtract_CaptureRebindDoesNotReuseDeclAuth(t *testing.T) {
+	spec := mustExtract(t, "stdlib/capturerebind", extract.Options{Engine: "stdlib"})
+	got := indexRoutes(spec)
+	require.Contains(t, got, "GET /rebind")
+	rebind := got["GET /rebind"]
+	require.True(t, hasStatus(rebind, http.StatusOK))
+	require.False(t, hasBearerAuth(rebind), "closure invoked after request rebind must not reuse declaration-time auth")
+	require.Empty(t, rebind.Security)
+}
+
+func TestExtract_LocalHandlerFuncNameIsNotConversion(t *testing.T) {
+	spec := mustExtract(t, "stdlib/localhandlerfunc", extract.Options{Engine: "stdlib"})
+	got := indexRoutes(spec)
+
+	require.Contains(t, got, "GET /shadow")
+	shadow := got["GET /shadow"]
+	require.True(t, hasStatus(shadow, http.StatusOK))
+	require.False(t, hasBearerAuth(shadow), "function-valued local named HandlerFunc must not unwrap the argument")
+	require.Empty(t, shadow.Security)
+
+	require.Contains(t, got, "GET /converted")
+	converted := got["GET /converted"]
+	requireBearerAuth(t, converted)
+	require.True(t, hasStatus(converted, http.StatusUnauthorized))
+	require.True(t, hasStatus(converted, http.StatusOK))
+}
+
+func TestExtract_GorillaAuthorizationMatcherScheme(t *testing.T) {
+	spec := mustExtract(t, "gorilla/authzmatcher", extract.Options{Engine: "gorilla"})
+	got := indexRoutes(spec)
+
+	require.Contains(t, got, "GET /bearer")
+	bearer := got["GET /bearer"]
+	requireBearerAuth(t, bearer)
+	require.False(t, hasSecurityScheme(bearer, "basicAuth"), "Bearer matcher must not AND basicAuth")
+	require.Equal(t, []extract.SecurityRequirement{{"bearerAuth": {}}}, bearer.Security)
+
+	require.Contains(t, got, "GET /either")
+	either := got["GET /either"]
+	requireBearerAuth(t, either)
+	require.True(t, hasSecurityScheme(either, "basicAuth"))
+	require.Equal(t, []extract.SecurityRequirement{
+		{"basicAuth": {}},
+		{"bearerAuth": {}},
+	}, either.Security)
+}
+
+func TestExtract_BodyIndependentAuthGatesAND(t *testing.T) {
+	spec := mustExtract(t, "stdlib/bodyand", extract.Options{Engine: "stdlib"})
+	got := indexRoutes(spec)
+
+	require.Contains(t, got, "GET /both")
+	both := got["GET /both"]
+	require.Equal(t, []extract.SecurityRequirement{
+		{"apiKeyAuth": {}, "bearerAuth": {}},
+	}, both.Security, "independent early-reject checks in one body must AND")
+
+	require.Contains(t, got, "GET /either")
+	either := got["GET /either"]
+	require.Equal(t, []extract.SecurityRequirement{
+		{"apiKeyAuth": {}},
+		{"bearerAuth": {}},
+	}, either.Security, "Authorization==\"\" && X-API-Key==\"\" must stay OR")
 }
 
 func TestExtract_DiscardedRewriteClosureDoesNotChangeCallerMethod(t *testing.T) {

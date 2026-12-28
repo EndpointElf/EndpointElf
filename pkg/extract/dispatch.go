@@ -544,7 +544,7 @@ func (p *Program) inspectStmts(h resolvedHandler, stmts []ast.Stmt, schemas map[
 	info.auth = in.auth
 	info.onPathHeaders = in.onPathHeaders
 	info.onPathAuthGate = in.onPathAuthGate
-	attachSecurityGate(&info)
+	attachSecurityGate(&info, h.body)
 	return info
 }
 

@@ -1203,14 +1203,17 @@ func mergeOperation(base, gen *openapi3.Operation, pathParams openapi3.Parameter
 		out.OperationID = base.OperationID
 	}
 	out.Deprecated = base.Deprecated
+	clearedInferred := false
 	if base.Security != nil {
 		out.Security = base.Security
-	} else if inheritDocSecurity {
+	} else if inheritDocSecurity && isInferredOperation(&out) {
 		// Base operation has no operation-level security and inherits a
 		// non-empty document-level policy. Leave security unset so the
 		// merged operation keeps inheriting; generated inferred schemes
-		// must not override that policy.
+		// must not override that policy. Explicit generated security,
+		// including security: [], is preserved.
 		out.Security = nil
+		clearedInferred = true
 	}
 	if base.Servers != nil && len(*base.Servers) > 0 {
 		out.Servers = base.Servers
@@ -1219,6 +1222,9 @@ func mergeOperation(base, gen *openapi3.Operation, pathParams openapi3.Parameter
 		out.ExternalDocs = base.ExternalDocs
 	}
 	out.Parameters = mergeOperationParameters(base.Parameters, gen.Parameters, pathParams)
+	if clearedInferred {
+		restoreMatcherHeaderParams(&out)
+	}
 	out.RequestBody = mergeRequestBodyRef(base.RequestBody, gen.RequestBody, ctx)
 	out.Responses = mergeResponsesPreserve(base.Responses, gen.Responses, ctx)
 	out.Callbacks = mergeOperationCallbacks(base.Callbacks, gen.Callbacks)
@@ -1242,11 +1248,24 @@ func isInferredOperation(op *openapi3.Operation) bool {
 		return false
 	}
 	v, ok := op.Extensions[extInferredSecurity]
+	if !ok || v == nil {
+		return false
+	}
+	recorded, ok := v.(*openapi3.SecurityRequirements)
 	if !ok {
 		return false
 	}
-	b, _ := v.(bool)
-	return b
+	return securityReqsStillInferred(op.Security, recorded)
+}
+
+func securityReqsStillInferred(cur, recorded *openapi3.SecurityRequirements) bool {
+	if cur == recorded {
+		return true
+	}
+	if cur == nil || recorded == nil {
+		return false
+	}
+	return reflect.DeepEqual(*cur, *recorded)
 }
 
 func operationMatcherHeaders(op *openapi3.Operation) []string {
@@ -2160,9 +2179,35 @@ func rewriteSecurityReqsValue(sec openapi3.SecurityRequirements, mapping map[str
 			if next, ok := mapping[k]; ok {
 				k = next
 			}
-			nreq[k] = v
+			nreq[k] = unionSecurityScopes(nreq[k], v)
 		}
 		out[i] = nreq
+	}
+	return out
+}
+
+func unionSecurityScopes(a, b []string) []string {
+	if len(a) == 0 {
+		return append([]string(nil), b...)
+	}
+	if len(b) == 0 {
+		return append([]string(nil), a...)
+	}
+	seen := make(map[string]struct{}, len(a)+len(b))
+	out := make([]string, 0, len(a)+len(b))
+	for _, s := range a {
+		if _, ok := seen[s]; ok {
+			continue
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	for _, s := range b {
+		if _, ok := seen[s]; ok {
+			continue
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
 	}
 	return out
 }

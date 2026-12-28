@@ -1,8 +1,11 @@
 package extract
 
 import (
+	"go/ast"
+	"go/token"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -57,8 +60,8 @@ func applyAuthSecurity(r *Route, info handlerInfo) {
 			gates = [][]SecurityRequirement{alts}
 		}
 	}
-	if m := matcherRequirement(*r); len(m) > 0 {
-		gates = append(append([][]SecurityRequirement(nil), gates...), []SecurityRequirement{m})
+	if m := matcherGate(*r); len(m) > 0 {
+		gates = append(append([][]SecurityRequirement(nil), gates...), m)
 	}
 	reqs := andSecurityGates(gates)
 	if len(reqs) == 0 {
@@ -86,15 +89,247 @@ func gateAlternativesFromInfo(info handlerInfo) []SecurityRequirement {
 	return reqs
 }
 
-func attachSecurityGate(info *handlerInfo) {
+func attachSecurityGate(info *handlerInfo, bodies ...*ast.BlockStmt) {
 	if info == nil {
 		return
+	}
+	for _, body := range bodies {
+		if gates := sequentialAuthRejectGates(requestPathBlock(body)); len(gates) >= 2 {
+			info.securityGates = gates
+			return
+		}
 	}
 	alts := gateAlternativesFromInfo(*info)
 	if len(alts) == 0 {
 		return
 	}
 	info.securityGates = [][]SecurityRequirement{alts}
+}
+
+// sequentialAuthRejectGates reports independent early-reject checks on
+// different auth headers in one body, each returning 401/403, with no OR
+// combining them. Two or more such checks are AND gates. A body that OR-
+// combines schemes in one condition is left to gateAlternativesFromInfo.
+func sequentialAuthRejectGates(body *ast.BlockStmt) [][]SecurityRequirement {
+	if body == nil {
+		return nil
+	}
+	var gates [][]SecurityRequirement
+	for _, stmt := range body.List {
+		ifs, ok := stmt.(*ast.IfStmt)
+		if !ok {
+			continue
+		}
+		schemes, orCombined := condAuthSchemes(ifs.Cond)
+		if orCombined && len(schemes) > 1 {
+			return nil
+		}
+		if !blockWritesAuthReject(ifs.Body) {
+			continue
+		}
+		if len(schemes) != 1 {
+			continue
+		}
+		gates = append(gates, []SecurityRequirement{{schemes[0]: {}}})
+	}
+	if len(gates) < 2 {
+		return nil
+	}
+	return gates
+}
+
+func requestPathBlock(body *ast.BlockStmt) *ast.BlockStmt {
+	if body == nil || len(body.List) != 1 {
+		return body
+	}
+	ret, ok := body.List[0].(*ast.ReturnStmt)
+	if !ok || len(ret.Results) != 1 {
+		return body
+	}
+	if lit := handlerFuncLit(ret.Results[0]); lit != nil && lit.Body != nil {
+		return lit.Body
+	}
+	return body
+}
+
+func handlerFuncLit(expr ast.Expr) *ast.FuncLit {
+	expr = unparen(expr)
+	if lit, ok := expr.(*ast.FuncLit); ok {
+		return lit
+	}
+	call, ok := expr.(*ast.CallExpr)
+	if !ok || len(call.Args) < 1 {
+		return nil
+	}
+	lit, _ := unparen(call.Args[0]).(*ast.FuncLit)
+	return lit
+}
+
+func blockWritesAuthReject(body *ast.BlockStmt) bool {
+	if body == nil {
+		return false
+	}
+	sawReject := false
+	sawReturn := false
+	for _, stmt := range body.List {
+		if exprStmt, ok := stmt.(*ast.ExprStmt); ok && exprWritesAuthReject(exprStmt.X) {
+			sawReject = true
+		}
+		if _, ok := stmt.(*ast.ReturnStmt); ok {
+			sawReturn = true
+		}
+	}
+	return sawReject && sawReturn
+}
+
+func exprWritesAuthReject(expr ast.Expr) bool {
+	call, ok := unparen(expr).(*ast.CallExpr)
+	if !ok {
+		return false
+	}
+	name := callName(call)
+	switch name {
+	case "WriteHeader", "AbortWithStatus", "AbortWithStatusJSON", "AbortWithError":
+	default:
+		return false
+	}
+	if len(call.Args) < 1 {
+		return false
+	}
+	return isAuthRejectStatusExpr(call.Args[0])
+}
+
+func callName(call *ast.CallExpr) string {
+	if call == nil {
+		return ""
+	}
+	fun := unparen(call.Fun)
+	if id, ok := fun.(*ast.Ident); ok {
+		return id.Name
+	}
+	if sel, ok := fun.(*ast.SelectorExpr); ok && sel.Sel != nil {
+		return sel.Sel.Name
+	}
+	return ""
+}
+
+func isAuthRejectStatusExpr(expr ast.Expr) bool {
+	expr = unparen(expr)
+	switch x := expr.(type) {
+	case *ast.Ident:
+		return x.Name == "StatusUnauthorized" || x.Name == "StatusForbidden"
+	case *ast.SelectorExpr:
+		return x.Sel != nil && (x.Sel.Name == "StatusUnauthorized" || x.Sel.Name == "StatusForbidden")
+	case *ast.BasicLit:
+		if x.Kind != token.INT {
+			return false
+		}
+		n, err := strconv.Atoi(x.Value)
+		return err == nil && (n == http.StatusUnauthorized || n == http.StatusForbidden)
+	default:
+		return false
+	}
+}
+
+func condAuthSchemes(expr ast.Expr) (schemes []string, orCombined bool) {
+	if expr == nil {
+		return nil, false
+	}
+	var names []string
+	ast.Inspect(expr, func(n ast.Node) bool {
+		if n == nil {
+			return false
+		}
+		if bin, ok := n.(*ast.BinaryExpr); ok && bin.Op == token.LOR {
+			orCombined = true
+		}
+		if call, ok := n.(*ast.CallExpr); ok {
+			names = append(names, authSchemesFromCall(call)...)
+		}
+		return true
+	})
+	return uniqueStrings(names), orCombined
+}
+
+func authSchemesFromCall(call *ast.CallExpr) []string {
+	if call == nil {
+		return nil
+	}
+	name := callName(call)
+	switch name {
+	case "BasicAuth":
+		return []string{schemeBasicAuth}
+	case "Get", "Values", "GetHeader":
+		if len(call.Args) < 1 {
+			return nil
+		}
+		hdr := headerNameLit(call.Args[0])
+		if hdr == "" {
+			return nil
+		}
+		if http.CanonicalHeaderKey(hdr) == "Authorization" {
+			return []string{schemeBearerAuth}
+		}
+		if s, ok := apiKeySchemeForHeader(hdr); ok {
+			return []string{s.Name}
+		}
+	case "HasPrefix", "TrimPrefix", "Cut", "CutPrefix":
+		if len(call.Args) < 2 {
+			return nil
+		}
+		s, ok := stringLit(call.Args[1])
+		if !ok {
+			return nil
+		}
+		bearer, basic := isAuthPrefixLiteral(s)
+		var out []string
+		if basic {
+			out = append(out, schemeBasicAuth)
+		}
+		if bearer {
+			out = append(out, schemeBearerAuth)
+		}
+		return out
+	}
+	return nil
+}
+
+func headerNameLit(expr ast.Expr) string {
+	s, ok := stringLit(expr)
+	if !ok {
+		return ""
+	}
+	return s
+}
+
+func stringLit(expr ast.Expr) (string, bool) {
+	expr = unparen(expr)
+	lit, ok := expr.(*ast.BasicLit)
+	if !ok || lit.Kind != token.STRING {
+		return "", false
+	}
+	s, err := strconv.Unquote(lit.Value)
+	if err != nil {
+		return "", false
+	}
+	return s, true
+}
+
+func uniqueStrings(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	seen := map[string]bool{}
+	var out []string
+	for _, s := range in {
+		if s == "" || seen[s] {
+			continue
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	sort.Strings(out)
+	return out
 }
 
 func (info *handlerInfo) appendSecurityGates(src handlerInfo) {
@@ -148,21 +383,78 @@ func schemesFromInfo(info handlerInfo) []SecurityScheme {
 	return schemes
 }
 
-func matcherRequirement(r Route) SecurityRequirement {
-	req := SecurityRequirement{}
+// matcherGate builds one gate's OR alternatives from gorilla Headers/HeadersRegexp
+// matchers. API-key matcher headers are required together. An Authorization
+// matcher uses the scheme selected by the regexp (Bearer / Basic). When the
+// pattern does not name a scheme, the matcher adds no Authorization gate;
+// handler/middleware evidence already selected the scheme.
+func matcherGate(r Route) []SecurityRequirement {
+	apiKeys := SecurityRequirement{}
+	hasAuthz := false
 	for _, h := range r.matcherHeaders {
 		if s, ok := apiKeySchemeForHeader(h); ok {
-			req[s.Name] = []string{}
+			apiKeys[s.Name] = []string{}
 		}
 		if http.CanonicalHeaderKey(h) == "Authorization" {
-			req[schemeBearerAuth] = []string{}
-			req[schemeBasicAuth] = []string{}
+			hasAuthz = true
 		}
 	}
-	if len(req) == 0 {
+	var authzAlts []SecurityRequirement
+	if hasAuthz {
+		authzAlts = authorizationMatcherAlts(r)
+	}
+	if len(apiKeys) == 0 && len(authzAlts) == 0 {
 		return nil
 	}
-	return req
+	if len(authzAlts) == 0 {
+		return []SecurityRequirement{apiKeys}
+	}
+	if len(apiKeys) == 0 {
+		return authzAlts
+	}
+	return uniqueSecurityReqs(andTwoGates([]SecurityRequirement{apiKeys}, authzAlts))
+}
+
+func authorizationMatcherAlts(r Route) []SecurityRequirement {
+	pat := authorizationMatcherPattern(r)
+	if bearer, basic := patternSelectsAuthScheme(pat); bearer || basic {
+		var alts []SecurityRequirement
+		if basic {
+			alts = append(alts, SecurityRequirement{schemeBasicAuth: {}})
+		}
+		if bearer {
+			alts = append(alts, SecurityRequirement{schemeBearerAuth: {}})
+		}
+		return alts
+	}
+	// Pattern does not name a scheme: omit the matcher gate so handler
+	// evidence (including OR alternatives) is used unchanged.
+	return nil
+}
+
+func authorizationMatcherPattern(r Route) string {
+	for _, p := range r.Params {
+		if p.In != InHeader || http.CanonicalHeaderKey(p.Name) != "Authorization" {
+			continue
+		}
+		if p.Pattern != "" {
+			return p.Pattern
+		}
+		if p.Schema != nil && p.Schema.Pattern != "" {
+			return p.Schema.Pattern
+		}
+	}
+	return ""
+}
+
+func patternSelectsAuthScheme(pattern string) (bearer, basic bool) {
+	if pattern == "" {
+		return false, false
+	}
+	s := strings.TrimSpace(pattern)
+	s = strings.TrimPrefix(s, "^")
+	s = strings.TrimSuffix(s, "$")
+	return isAuthPrefixLiteral(s)
 }
 
 // andSecurityGates combines independent gates with AND: the cross product of
@@ -176,16 +468,16 @@ func andSecurityGates(gates [][]SecurityRequirement) []SecurityRequirement {
 			continue
 		}
 		if first {
-			acc = append([]SecurityRequirement(nil), g...)
+			acc = uniqueSecurityReqs(append([]SecurityRequirement(nil), g...))
 			first = false
 			continue
 		}
-		acc = andTwoGates(acc, g)
+		acc = uniqueSecurityReqs(andTwoGates(acc, g))
 	}
 	if first {
 		return nil
 	}
-	return uniqueSecurityReqs(acc)
+	return acc
 }
 
 func andTwoGates(a, b []SecurityRequirement) []SecurityRequirement {
