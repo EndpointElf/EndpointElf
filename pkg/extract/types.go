@@ -137,6 +137,10 @@ func isHTTPHandlerType(t types.Type) bool {
 	return isNamed(t, pkgNetHTTP, "Handler") || isNamed(t, pkgNetHTTP, "HandlerFunc")
 }
 
+func isLiveWriterType(t types.Type) bool {
+	return implementsHTTPResponseWriter(t) || isGinContextType(t)
+}
+
 // isNetHTTPHandlerFuncConversion reports whether call is a typed
 // net/http.HandlerFunc conversion according to types info. Identifier
 // spelling HandlerFunc with an empty PkgPath is not enough: a function-

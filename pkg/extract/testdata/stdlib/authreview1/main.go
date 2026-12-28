@@ -2,6 +2,7 @@ package main
 
 import (
 	"net/http"
+	"net/http/httptest"
 
 	"github.com/EndpointElf/EndpointElf/pkg/extract/testdata/stdlib/authreview1/handlers"
 )
@@ -28,6 +29,10 @@ func main() {
 	mux.HandleFunc("GET /unrelated-ok", unrelatedOK)
 	mux.HandleFunc("GET /discarded-factory-stmt", discardedFactoryStmt)
 	mux.HandleFunc("GET /kept-factory-invoke", keptFactoryInvoke)
+	mux.HandleFunc("GET /method-value", methodValueRoute)
+	mux.HandleFunc("GET /iife-next", iifeNextRoute)
+	mux.HandleFunc("GET /choose", chooseRoute)
+	mux.HandleFunc("GET /recorder-helper", recorderHelper)
 	mux.HandleFunc("GET /ping", ping)
 	http.ListenAndServe(":8080", wrapRoot(mux))
 }
@@ -83,7 +88,7 @@ func wrapRange(hs ...http.Handler) http.Handler {
 }
 
 func variadicRange(w http.ResponseWriter, r *http.Request) {
-	wrapRange(http.HandlerFunc(okHandler), http.HandlerFunc(gate)).ServeHTTP(w, r)
+	wrapRange(http.HandlerFunc(gate), http.HandlerFunc(okHandler)).ServeHTTP(w, r)
 }
 
 func authorizeTopicWrite(next http.Handler) http.Handler {
@@ -101,7 +106,7 @@ func ntfyForward(w http.ResponseWriter, r *http.Request) {
 	authorizeTopicWrite(http.HandlerFunc(gate)).ServeHTTP(w, r)
 }
 
-func forwardConv(next http.Handler) http.Handler {
+func forwardConv(next func(http.ResponseWriter, *http.Request)) http.Handler {
 	return http.HandlerFunc(next)
 }
 
@@ -305,4 +310,52 @@ func discardedFactoryStmt(w http.ResponseWriter, r *http.Request) {
 
 func keptFactoryInvoke(w http.ResponseWriter, r *http.Request) {
 	makeAPIKeyHandler(http.HandlerFunc(okHandler)).ServeHTTP(w, r)
+}
+
+func wrapMethodValue(next http.Handler) http.Handler {
+	return http.HandlerFunc(next.ServeHTTP)
+}
+
+func methodValueRoute(w http.ResponseWriter, r *http.Request) {
+	wrapMethodValue(http.HandlerFunc(gate)).ServeHTTP(w, r)
+}
+
+func wrapIIFE(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		func() { next.ServeHTTP(w, r) }()
+	})
+}
+
+func iifeNextRoute(w http.ResponseWriter, r *http.Request) {
+	wrapIIFE(http.HandlerFunc(gate)).ServeHTTP(w, r)
+}
+
+var pickChoose int
+
+func choose() http.Handler {
+	if pickChoose == 0 {
+		return http.HandlerFunc(gate)
+	}
+	return http.HandlerFunc(okHandler)
+}
+
+func chooseRoute(w http.ResponseWriter, r *http.Request) {
+	choose().ServeHTTP(w, r)
+}
+
+func checkAPIKey(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("X-API-Key") == "" {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+}
+
+func recorderHelper(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("Authorization") == "" {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	rec := httptest.NewRecorder()
+	checkAPIKey(rec, r)
+	w.WriteHeader(http.StatusOK)
 }

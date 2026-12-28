@@ -77,17 +77,18 @@ func FilterSecondaryPaths(primary, secondary *openapi3.T) (*openapi3.T, error) {
 	if secondary.Components != nil && secondary.Components.SecuritySchemes != nil {
 		retained := retainedOperationSchemeNames(filtered)
 		followSecuritySchemeRefs(secondary.Components.SecuritySchemes, retained)
-		if filtered.Components != nil {
-			followSecuritySchemeRefs(filtered.Components.SecuritySchemes, retained)
-		}
 		var conflicts []string
+		primarySchemes := openapi3.SecuritySchemes{}
+		if filtered.Components != nil {
+			primarySchemes = filtered.Components.SecuritySchemes
+		}
 		for name, scheme := range secondary.Components.SecuritySchemes {
 			existing, exists := filtered.Components.SecuritySchemes[name]
 			if !exists {
 				filtered.Components.SecuritySchemes[name] = scheme
 				continue
 			}
-			if securitySchemeDefsCompatible(existing, scheme) {
+			if securitySchemeRefsCompatible(existing, scheme, primarySchemes, secondary.Components.SecuritySchemes) {
 				continue
 			}
 			if _, ok := retained[name]; ok {
@@ -118,6 +119,45 @@ func securitySchemeDefsCompatible(a, b *openapi3.SecuritySchemeRef) bool {
 		return securitySchemeValuesCompatible(a.Value, b.Value)
 	}
 	return a.Ref == b.Ref && securitySchemeValuesCompatible(a.Value, b.Value)
+}
+
+func securitySchemeRefsCompatible(a, b *openapi3.SecuritySchemeRef, aSchemes, bSchemes openapi3.SecuritySchemes) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	av := resolvedSecuritySchemeValue(aSchemes, a)
+	bv := resolvedSecuritySchemeValue(bSchemes, b)
+	if av != nil && bv != nil {
+		return securitySchemeValuesCompatible(av, bv)
+	}
+	return securitySchemeDefsCompatible(a, b)
+}
+
+func resolvedSecuritySchemeValue(schemes openapi3.SecuritySchemes, ref *openapi3.SecuritySchemeRef) *openapi3.SecurityScheme {
+	if ref == nil {
+		return nil
+	}
+	seen := map[string]struct{}{}
+	cur := ref
+	for cur != nil {
+		if cur.Ref == "" {
+			return cur.Value
+		}
+		name := securitySchemeRefName(cur.Ref)
+		if name == "" {
+			return cur.Value
+		}
+		if _, ok := seen[name]; ok {
+			return cur.Value
+		}
+		seen[name] = struct{}{}
+		next, ok := schemes[name]
+		if !ok || next == nil {
+			return cur.Value
+		}
+		cur = next
+	}
+	return nil
 }
 
 func securitySchemeValuesCompatible(a, b *openapi3.SecurityScheme) bool {

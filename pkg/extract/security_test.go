@@ -219,6 +219,11 @@ func TestExtract_AuthPrefixRequiresAuthorizationHeader(t *testing.T) {
 		require.True(t, hasStatus(r, http.StatusUnauthorized), key)
 		require.True(t, hasStatus(r, http.StatusOK), key)
 	}
+
+	require.Contains(t, got, "GET /local-hasprefix-cond")
+	localCond := got["GET /local-hasprefix-cond"]
+	require.False(t, hasSecurityScheme(localCond, "basicAuth"), "local HasPrefix must not get strings Basic prefix semantics")
+	requireBearerAuth(t, localCond)
 }
 
 func TestExtract_GinConditionalMiddlewareKeepsBearer(t *testing.T) {
@@ -377,6 +382,30 @@ func TestExtract_InstanceFieldInitDoesNotMixNeighbors(t *testing.T) {
 	require.False(t, hasStatus(unrelated, http.StatusUnauthorized), "return of an unrelated value must not block overwrite dominance")
 	require.Empty(t, unrelated.Security)
 	requireNoBearerAuth(t, unrelated)
+
+	require.Contains(t, got, "GET /replaced")
+	replaced := got["GET /replaced"]
+	requireBearerAuth(t, replaced)
+	require.True(t, hasStatus(replaced, http.StatusUnauthorized), "replacing the tracked instance must keep the replacement's bearer initializer")
+	require.True(t, hasStatus(replaced, http.StatusOK))
+
+	require.Contains(t, got, "GET /select-return")
+	selectRet := got["GET /select-return"]
+	requireBearerAuth(t, selectRet)
+	require.True(t, hasStatus(selectRet, http.StatusUnauthorized), "select return of the instance must not prove overwrite dominance")
+	require.True(t, hasStatus(selectRet, http.StatusOK))
+
+	require.Contains(t, got, "GET /goto-bypass")
+	gotoBypass := got["GET /goto-bypass"]
+	requireBearerAuth(t, gotoBypass)
+	require.True(t, hasStatus(gotoBypass, http.StatusUnauthorized), "goto past an overwrite must not prove overwrite dominance")
+	require.True(t, hasStatus(gotoBypass, http.StatusOK))
+
+	require.Contains(t, got, "GET /alias-return")
+	aliasRet := got["GET /alias-return"]
+	requireBearerAuth(t, aliasRet)
+	require.True(t, hasStatus(aliasRet, http.StatusUnauthorized), "return of a local alias of the instance must not prove overwrite dominance")
+	require.True(t, hasStatus(aliasRet, http.StatusOK))
 }
 
 func TestExtract_UnusedCallbackAuthNotMerged(t *testing.T) {
@@ -608,6 +637,8 @@ func TestExtract_AuthReviewRound1(t *testing.T) {
 		"GET /ntfy-forward",
 		"GET /wrap-struct",
 		"GET /alias-next",
+		"GET /method-value",
+		"GET /iife-next",
 	} {
 		require.Contains(t, got, key)
 		requireBearerAuth(t, got[key])
@@ -658,6 +689,17 @@ func TestExtract_AuthReviewRound1(t *testing.T) {
 
 	require.Contains(t, got, "GET /kept-factory-invoke")
 	require.Equal(t, []extract.SecurityRequirement{{"apiKeyAuth": {}}}, got["GET /kept-factory-invoke"].Security, "invoked factory result must keep the wrapper's API-key")
+
+	require.Contains(t, got, "GET /choose")
+	require.Equal(t, []extract.SecurityRequirement{
+		{},
+		{"bearerAuth": {}},
+	}, got["GET /choose"].Security, "factory returning gate and public must OR including empty")
+
+	require.Contains(t, got, "GET /recorder-helper")
+	rec := got["GET /recorder-helper"]
+	require.Equal(t, []extract.SecurityRequirement{{"bearerAuth": {}}}, rec.Security, "API-key check against a private recorder must not become a route gate")
+	require.False(t, hasSecurityScheme(rec, "apiKeyAuth"))
 }
 
 func hasEmptySecurityRequirement(r extract.Route) bool {

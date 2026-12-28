@@ -2697,6 +2697,12 @@ func (in *inspector) inspectCallee(call *ast.CallExpr, sc staticCall) {
 		if shared {
 			in.dropArgIntsInvalidatedIn(sharedBefore)
 		}
+		if in.helperRejectNotOnLiveWriter(call, h) {
+			child.auth = authObs{}
+			child.onPathHeaders = nil
+			child.onPathAuthGate = false
+			child.securityGates = nil
+		}
 		in.mergeChild(child)
 		if in.filterMethod != "" {
 			if !hadMethod {
@@ -5192,6 +5198,58 @@ func (in *inspector) isWriterRecv(expr ast.Expr) bool {
 	return identName(expr) == in.wName
 }
 
+// helperRejectNotOnLiveWriter reports whether h takes a ResponseWriter or
+// gin.Context parameter that this call does not bind to the live writer.
+// Capturing helpers with no writer parameter are left alone.
+func (in *inspector) helperRejectNotOnLiveWriter(call *ast.CallExpr, h resolvedHandler) bool {
+	if call == nil || h.fn == nil {
+		return false
+	}
+	params := astParamObjects(h.pkg, h.fn)
+	args := call.Args
+	offset := in.methodExprArgOffset(call)
+	if offset > 0 && offset <= len(args) {
+		args = args[offset:]
+	}
+	hasWriterParam := false
+	writerLive := false
+	for i, obj := range params {
+		if obj == nil || !isLiveWriterType(obj.Type()) {
+			continue
+		}
+		hasWriterParam = true
+		if i < len(args) && in.isLiveWriterExpr(args[i]) {
+			writerLive = true
+		}
+	}
+	if sel, ok := unparen(call.Fun).(*ast.SelectorExpr); ok && in.isLiveWriterExpr(sel.X) {
+		writerLive = true
+	}
+	if !hasWriterParam {
+		return false
+	}
+	return !writerLive
+}
+
+func (in *inspector) isLiveWriterExpr(expr ast.Expr) bool {
+	if expr == nil {
+		return false
+	}
+	expr = unparen(expr)
+	if in.isWriterRecv(expr) || in.isGinContext(expr) {
+		return true
+	}
+	obj := in.p.objectOf(in.pkg, expr)
+	if obj == nil {
+		return false
+	}
+	init := in.p.uniqueLocalInitExpr(obj)
+	if init == nil || init == expr {
+		return false
+	}
+	return in.isLiveWriterExpr(init)
+}
+
 func (in *inspector) isRequestIdent(expr ast.Expr) bool {
 	if in.isTrackedRequest(expr) {
 		return true
@@ -7428,8 +7486,26 @@ func (p *Program) exprIsHandlerAlias(pkg *packages.Package, expr ast.Expr, alias
 		return p.exprIsHandlerAlias(pkg, e.X, aliases)
 	case *ast.IndexListExpr:
 		return p.exprIsHandlerAlias(pkg, e.X, aliases)
+	case *ast.SelectorExpr:
+		return p.selectorIsHandlerServeHTTP(pkg, e, aliases)
 	}
 	return false
+}
+
+// selectorIsHandlerServeHTTP reports whether expr is a method value
+// next.ServeHTTP whose receiver is an alias of a tracked handler param.
+func (p *Program) selectorIsHandlerServeHTTP(pkg *packages.Package, sel *ast.SelectorExpr, aliases map[types.Object]bool) bool {
+	if sel == nil || sel.Sel == nil || pkg == nil || pkg.TypesInfo == nil {
+		return false
+	}
+	seln, ok := pkg.TypesInfo.Selections[sel]
+	if !ok || seln == nil || seln.Kind() != types.MethodVal {
+		return false
+	}
+	if seln.Obj() == nil || seln.Obj().Name() != "ServeHTTP" {
+		return false
+	}
+	return p.exprIsHandlerAlias(pkg, sel.X, aliases)
 }
 
 func (p *Program) liveNestedFuncLits(pkg *packages.Package, fn ast.Node) map[*ast.FuncLit]bool {
@@ -7437,6 +7513,39 @@ func (p *Program) liveNestedFuncLits(pkg *packages.Package, fn ast.Node) map[*as
 	body := funcBodyOf(fn)
 	if body == nil {
 		return live
+	}
+	p.collectLiveFuncLits(pkg, fn, body, live)
+	// Continue liveness discovery inside live literals so an immediately
+	// invoked nested literal is found. Uncalled nested literals stay excluded.
+	pending := make([]*ast.FuncLit, 0, len(live))
+	seen := map[*ast.FuncLit]bool{}
+	for lit := range live {
+		pending = append(pending, lit)
+	}
+	for len(pending) > 0 {
+		lit := pending[0]
+		pending = pending[1:]
+		if lit == nil || lit.Body == nil || seen[lit] {
+			continue
+		}
+		seen[lit] = true
+		before := len(live)
+		p.collectLiveFuncLits(pkg, lit, lit.Body, live)
+		if len(live) == before {
+			continue
+		}
+		for nested := range live {
+			if !seen[nested] {
+				pending = append(pending, nested)
+			}
+		}
+	}
+	return live
+}
+
+func (p *Program) collectLiveFuncLits(pkg *packages.Package, fn ast.Node, body *ast.BlockStmt, live map[*ast.FuncLit]bool) {
+	if body == nil {
+		return
 	}
 	assigned := map[types.Object][]*ast.FuncLit{}
 	ast.Inspect(body, func(n ast.Node) bool {
@@ -7495,7 +7604,6 @@ func (p *Program) liveNestedFuncLits(pkg *packages.Package, fn ast.Node) map[*as
 			live[lit] = true
 		}
 	}
-	return live
 }
 
 func (p *Program) markLiveFuncLits(pkg *packages.Package, expr ast.Expr, live map[*ast.FuncLit]bool) {

@@ -74,6 +74,50 @@ func NewUnrelatedReturn() *API {
 	return a
 }
 
+func NewReplaced() *API {
+	a := &API{mw: requireBearer}
+	if skipMaybe {
+		a.mw = passThrough
+	} else {
+		a.mw = passThrough
+	}
+	a = &API{mw: requireBearer}
+	return a
+}
+
+var selectCh = make(chan struct{})
+
+func NewSelectReturn() *API {
+	a := &API{mw: requireBearer}
+	select {
+	case <-selectCh:
+		return a
+	default:
+	}
+	a.mw = passThrough
+	return a
+}
+
+func NewGotoBypass() *API {
+	a := &API{mw: requireBearer}
+	if skipMaybe {
+		goto done
+	}
+	a.mw = passThrough
+done:
+	return a
+}
+
+func NewAliasReturn() *API {
+	a := &API{mw: requireBearer}
+	b := a
+	if skipMaybe {
+		return b
+	}
+	a.mw = passThrough
+	return a
+}
+
 func main() {
 	public := &API{mw: passThrough}
 	private := &API{mw: requireBearer}
@@ -132,6 +176,30 @@ func main() {
 			w.WriteHeader(http.StatusOK)
 		})
 		NewUnrelatedReturn().mw(inner).ServeHTTP(w, r)
+	})
+	mux.HandleFunc("GET /replaced", func(w http.ResponseWriter, r *http.Request) {
+		inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		})
+		NewReplaced().mw(inner).ServeHTTP(w, r)
+	})
+	mux.HandleFunc("GET /select-return", func(w http.ResponseWriter, r *http.Request) {
+		inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		})
+		NewSelectReturn().mw(inner).ServeHTTP(w, r)
+	})
+	mux.HandleFunc("GET /goto-bypass", func(w http.ResponseWriter, r *http.Request) {
+		inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		})
+		NewGotoBypass().mw(inner).ServeHTTP(w, r)
+	})
+	mux.HandleFunc("GET /alias-return", func(w http.ResponseWriter, r *http.Request) {
+		inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		})
+		NewAliasReturn().mw(inner).ServeHTTP(w, r)
 	})
 	http.ListenAndServe(":8080", mux)
 }

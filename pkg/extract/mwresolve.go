@@ -484,6 +484,9 @@ func (p *Program) stmtFieldOverwriteDominates(pkg *packages.Package, stmt ast.St
 	}
 	switch s := stmt.(type) {
 	case *ast.AssignStmt:
+		if p.assignStmtReplacesObject(pkg, s, obj) {
+			assigned = false
+		}
 		if p.assignStmtWritesField(pkg, s, obj, field) {
 			assigned = true
 		}
@@ -547,9 +550,33 @@ func (p *Program) stmtFieldOverwriteDominates(pkg *packages.Package, stmt ast.St
 			return bodyDom
 		}
 		return fieldOverwriteDom{ok: true, assigned: assigned}
+	case *ast.SelectStmt:
+		return p.selectFieldOverwriteDominates(pkg, s, obj, field, assigned)
+	case *ast.BranchStmt:
+		if s.Tok == token.GOTO {
+			return fieldOverwriteDom{ok: false}
+		}
+		return fieldOverwriteDom{ok: true, assigned: assigned}
 	default:
 		return fieldOverwriteDom{ok: true, assigned: assigned}
 	}
+}
+
+func (p *Program) selectFieldOverwriteDominates(pkg *packages.Package, s *ast.SelectStmt, obj types.Object, field string, assigned bool) fieldOverwriteDom {
+	if s == nil || s.Body == nil {
+		return fieldOverwriteDom{ok: true, assigned: assigned}
+	}
+	for _, stmt := range s.Body.List {
+		cc, ok := stmt.(*ast.CommClause)
+		if !ok {
+			continue
+		}
+		got := p.stmtsFieldOverwriteDominates(pkg, cc.Body, obj, field, assigned)
+		if !got.ok {
+			return got
+		}
+	}
+	return fieldOverwriteDom{ok: true, assigned: assigned}
 }
 
 func (p *Program) switchFieldOverwriteDominates(pkg *packages.Package, s *ast.SwitchStmt, obj types.Object, field string, assigned bool) fieldOverwriteDom {
@@ -613,8 +640,95 @@ func (p *Program) returnIncludesObject(pkg *packages.Package, ret *ast.ReturnStm
 	if len(ret.Results) == 0 {
 		return true
 	}
+	aliases := p.localInstanceAliases(pkg, obj)
 	for _, r := range ret.Results {
 		if p.exprRefersToObject(pkg, r, obj) {
+			return true
+		}
+		for alias := range aliases {
+			if alias == obj {
+				continue
+			}
+			if p.exprIsObjectIdent(pkg, r, alias) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (p *Program) exprIsObjectIdent(pkg *packages.Package, expr ast.Expr, obj types.Object) bool {
+	if expr == nil || obj == nil {
+		return false
+	}
+	id, ok := unparen(expr).(*ast.Ident)
+	if !ok {
+		return false
+	}
+	return p.objectOf(pkg, id) == obj
+}
+
+// localInstanceAliases returns obj plus locals uniquely initialized from it
+// (b := a). Reassigned variables are excluded so unrelated returns stay
+// unrelated.
+func (p *Program) localInstanceAliases(pkg *packages.Package, obj types.Object) map[types.Object]bool {
+	aliases := map[types.Object]bool{}
+	if obj != nil {
+		aliases[obj] = true
+	}
+	if pkg == nil || obj == nil {
+		return aliases
+	}
+	fn := enclosingFunc(pkg, obj.Pos())
+	body := funcBodyOf(fn)
+	if body == nil {
+		return aliases
+	}
+	ast.Inspect(body, func(n ast.Node) bool {
+		as, ok := n.(*ast.AssignStmt)
+		if !ok {
+			return true
+		}
+		for i, lhs := range as.Lhs {
+			id, ok := unparen(lhs).(*ast.Ident)
+			if !ok || id.Name == "_" {
+				continue
+			}
+			lhsObj := p.objectOf(pkg, id)
+			if lhsObj == nil || lhsObj == obj || aliases[lhsObj] {
+				continue
+			}
+			var rhs ast.Expr
+			if len(as.Rhs) == 1 {
+				rhs = as.Rhs[0]
+			} else if i < len(as.Rhs) {
+				rhs = as.Rhs[i]
+			} else {
+				continue
+			}
+			if !p.exprIsObjectIdent(pkg, rhs, obj) {
+				continue
+			}
+			if p.uniqueLocalInitExpr(lhsObj) == nil {
+				continue
+			}
+			aliases[lhsObj] = true
+		}
+		return true
+	})
+	return aliases
+}
+
+func (p *Program) assignStmtReplacesObject(pkg *packages.Package, s *ast.AssignStmt, obj types.Object) bool {
+	if s == nil || obj == nil {
+		return false
+	}
+	for _, lhs := range s.Lhs {
+		id, ok := unparen(lhs).(*ast.Ident)
+		if !ok {
+			continue
+		}
+		if p.objectOf(pkg, id) == obj {
 			return true
 		}
 	}

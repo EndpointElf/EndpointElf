@@ -179,6 +179,62 @@ func TestFilterSecondaryPaths_ConflictingAliasTarget(t *testing.T) {
 	require.Contains(t, err.Error(), "bearerAuth")
 }
 
+func TestFilterSecondaryPaths_EquivalentAliasDifferentTargets(t *testing.T) {
+	primary := &openapi3.T{
+		OpenAPI: "3.0.3",
+		Info:    &openapi3.Info{Title: "t", Version: "1"},
+		Paths:   openapi3.NewPaths(),
+		Components: &openapi3.Components{
+			SecuritySchemes: openapi3.SecuritySchemes{
+				"alias":      {Ref: "#/components/securitySchemes/bearerAuth"},
+				"bearerAuth": {Value: &openapi3.SecurityScheme{Type: "http", Scheme: "bearer"}},
+			},
+		},
+	}
+	desc := "OK"
+	primary.Paths.Set("/secret", &openapi3.PathItem{
+		Get: &openapi3.Operation{Responses: openapi3.NewResponses()},
+	})
+	primary.Paths.Find("/secret").Get.Responses.Set("200", &openapi3.ResponseRef{Value: &openapi3.Response{Description: &desc}})
+
+	sec := openapi3.SecurityRequirements{{"alias": []string{}}}
+	secondary := &openapi3.T{
+		OpenAPI: "3.0.3",
+		Info:    &openapi3.Info{Title: "t", Version: "1"},
+		Paths:   openapi3.NewPaths(),
+		Components: &openapi3.Components{
+			SecuritySchemes: openapi3.SecuritySchemes{
+				"alias":      {Ref: "#/components/securitySchemes/tokenAuth"},
+				"tokenAuth":  {Value: &openapi3.SecurityScheme{Type: "http", Scheme: "bearer"}},
+				"bearerAuth": {Value: &openapi3.SecurityScheme{Type: "apiKey", In: "header", Name: "X-Other"}},
+			},
+		},
+	}
+	secondary.Paths.Set("/secret", &openapi3.PathItem{
+		Get: &openapi3.Operation{
+			Security:  &sec,
+			Responses: openapi3.NewResponses(),
+		},
+	})
+	secondary.Paths.Find("/secret").Get.Responses.Set("200", &openapi3.ResponseRef{Value: &openapi3.Response{Description: &desc}})
+	removedSec := openapi3.SecurityRequirements{{"bearerAuth": []string{}}}
+	secondary.Paths.Set("/removed", &openapi3.PathItem{
+		Get: &openapi3.Operation{
+			Security:  &removedSec,
+			Responses: openapi3.NewResponses(),
+		},
+	})
+	secondary.Paths.Find("/removed").Get.Responses.Set("200", &openapi3.ResponseRef{Value: &openapi3.Response{Description: &desc}})
+
+	filtered, err := FilterSecondaryPaths(primary, secondary)
+	require.NoError(t, err)
+	require.NotNil(t, filtered)
+	require.Contains(t, filtered.Components.SecuritySchemes, "alias")
+	require.NotContains(t, filtered.Paths.Map(), "/removed")
+	alias := filtered.Components.SecuritySchemes["alias"]
+	require.NotNil(t, alias)
+}
+
 func TestFilterSecondaryPaths_RetainsAliasTargets(t *testing.T) {
 	primary := &openapi3.T{
 		OpenAPI: "3.0.3",
