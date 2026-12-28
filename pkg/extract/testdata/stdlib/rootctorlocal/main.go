@@ -33,6 +33,11 @@ func main() {
 	go http.ListenAndServe(":8104", makeFallthroughHandler())
 	go http.ListenAndServe(":8105", makeInfLoopBreakHandler())
 	go http.ListenAndServe(":8106", makeInfLoopContinueHandler())
+	go http.ListenAndServe(":8107", makeForPostHandler())
+	go http.ListenAndServe(":8108", makeLabeledSwitchExitHandler())
+	go http.ListenAndServe(":8109", makeGotoHandler())
+	go http.ListenAndServe(":8110", makeFallthroughAllRetHandler())
+	go http.ListenAndServe(":8111", makeIIFECallTimeHandler())
 	http.ListenAndServe(":8080", log(makeHandler()))
 }
 
@@ -625,4 +630,107 @@ func makeInfLoopContinueHandler() http.Handler {
 		break
 	}
 	return h
+}
+
+func forPostA(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/for-post-a" {
+		w.WriteHeader(http.StatusOK)
+	}
+}
+func forPostB(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/for-post-b" {
+		w.WriteHeader(http.StatusOK)
+	}
+}
+func lblExitA(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/lbl-exit-a" {
+		w.WriteHeader(http.StatusOK)
+	}
+}
+func lblExitX(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/lbl-exit-x" {
+		w.WriteHeader(http.StatusOK)
+	}
+}
+func gotoA(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/goto-a" {
+		w.WriteHeader(http.StatusOK)
+	}
+}
+func gotoB(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/goto-b" {
+		w.WriteHeader(http.StatusOK)
+	}
+}
+func ftRetH(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/ft-ret-h" {
+		w.WriteHeader(http.StatusOK)
+	}
+}
+func ftRetOther(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/ft-ret-other" {
+		w.WriteHeader(http.StatusOK)
+	}
+}
+func iifeSnapA(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/iife-snap-a" {
+		w.WriteHeader(http.StatusOK)
+	}
+}
+func iifeSnapX(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/iife-snap-x" {
+		w.WriteHeader(http.StatusOK)
+	}
+}
+
+func makeForPostHandler() http.Handler {
+	a := http.HandlerFunc(forPostA)
+	b := http.HandlerFunc(forPostB)
+	h := a
+	for i := 0; i < 2; i, h = i+1, b {
+		if i == 1 {
+			return h
+		}
+	}
+	return h
+}
+
+func makeLabeledSwitchExitHandler() http.Handler {
+	h := http.HandlerFunc(lblExitA)
+Exit:
+	switch {
+	default:
+		h = http.HandlerFunc(lblExitX)
+		break Exit
+	}
+	return h
+}
+
+func makeGotoHandler() http.Handler {
+	h := http.HandlerFunc(gotoA)
+	goto L
+	h = http.HandlerFunc(gotoB)
+L:
+	return h
+}
+
+func makeFallthroughAllRetHandler() http.Handler {
+	h := http.HandlerFunc(ftRetH)
+	other := http.HandlerFunc(ftRetOther)
+	c := true
+	switch {
+	case c:
+		fallthrough
+	default:
+		return h
+	}
+	return other
+}
+
+func makeIIFECallTimeHandler() http.Handler {
+	h := http.HandlerFunc(iifeSnapA)
+	result := func() http.Handler { return h }()
+	r2 := result
+	h = http.HandlerFunc(iifeSnapX)
+	return r2
 }
