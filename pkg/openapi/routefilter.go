@@ -5,6 +5,7 @@ import (
 	"maps"
 	"net/http"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -448,7 +449,8 @@ func materializeInvalidatedRefs(doc *openapi3.T, affected, removedPaths map[stri
 			}
 		}
 	}
-	for name, item := range doc.Webhooks {
+	for _, name := range sortedKeys(doc.Webhooks) {
+		item := doc.Webhooks[name]
 		if next := m.walkPathItem(item, true); next != item {
 			doc.Webhooks[name] = next
 		}
@@ -457,29 +459,29 @@ func materializeInvalidatedRefs(doc *openapi3.T, affected, removedPaths map[stri
 		return
 	}
 	c := doc.Components
-	for _, ref := range c.Parameters {
-		m.walkParameterRef(ref)
+	for _, name := range sortedKeys(c.Parameters) {
+		m.walkParameterRef(c.Parameters[name])
 	}
-	for _, ref := range c.RequestBodies {
-		m.walkRequestBodyRef(ref)
+	for _, name := range sortedKeys(c.RequestBodies) {
+		m.walkRequestBodyRef(c.RequestBodies[name])
 	}
-	for _, ref := range c.Responses {
-		m.walkResponseRef(ref)
+	for _, name := range sortedKeys(c.Responses) {
+		m.walkResponseRef(c.Responses[name])
 	}
-	for _, ref := range c.Headers {
-		m.walkHeaderRef(ref)
+	for _, name := range sortedKeys(c.Headers) {
+		m.walkHeaderRef(c.Headers[name])
 	}
-	for _, ref := range c.Examples {
-		m.walkExampleRef(ref)
+	for _, name := range sortedKeys(c.Examples) {
+		m.walkExampleRef(c.Examples[name])
 	}
-	for _, ref := range c.Links {
-		m.walkLinkRef(ref)
+	for _, name := range sortedKeys(c.Links) {
+		m.walkLinkRef(c.Links[name])
 	}
-	for _, ref := range c.Callbacks {
-		m.walkCallbackRef(ref)
+	for _, name := range sortedKeys(c.Callbacks) {
+		m.walkCallbackRef(c.Callbacks[name])
 	}
-	for _, ref := range c.Schemas {
-		m.walkSchemaRef(ref)
+	for _, name := range sortedKeys(c.Schemas) {
+		m.walkSchemaRef(c.Schemas[name])
 	}
 }
 
@@ -491,44 +493,48 @@ type refMaterializer struct {
 	targets      map[*openapi3.PathItem]struct{}
 	rewritten    map[*openapi3.PathItem]*openapi3.PathItem
 
-	seenPathItems       map[*openapi3.PathItem]struct{}
-	seenOps             map[*openapi3.Operation]struct{}
-	seenCallbacks       map[*openapi3.Callback]struct{}
-	seenSchemas         map[*openapi3.Schema]struct{}
-	seenResponseRefs    map[*openapi3.ResponseRef]struct{}
-	seenParameterRefs   map[*openapi3.ParameterRef]struct{}
-	seenRequestBodyRefs map[*openapi3.RequestBodyRef]struct{}
-	seenHeaderRefs      map[*openapi3.HeaderRef]struct{}
-	seenExampleRefs     map[*openapi3.ExampleRef]struct{}
-	seenLinkRefs        map[*openapi3.LinkRef]struct{}
-	seenCallbackRefs    map[*openapi3.CallbackRef]struct{}
-	seenSchemaRefs      map[*openapi3.SchemaRef]struct{}
-	hoisted             map[*openapi3.Schema]string
-	hoistedNames        map[string]struct{}
+	seenPathItems        map[*openapi3.PathItem]struct{}
+	seenOps              map[*openapi3.Operation]struct{}
+	seenCallbacks        map[*openapi3.Callback]struct{}
+	seenSchemas          map[*openapi3.Schema]struct{}
+	seenResponseRefs     map[*openapi3.ResponseRef]struct{}
+	seenParameterRefs    map[*openapi3.ParameterRef]struct{}
+	seenRequestBodyRefs  map[*openapi3.RequestBodyRef]struct{}
+	seenHeaderRefs       map[*openapi3.HeaderRef]struct{}
+	seenExampleRefs      map[*openapi3.ExampleRef]struct{}
+	seenLinkRefs         map[*openapi3.LinkRef]struct{}
+	seenCallbackRefs     map[*openapi3.CallbackRef]struct{}
+	seenSchemaRefs       map[*openapi3.SchemaRef]struct{}
+	hoisted              map[*openapi3.Schema]string
+	hoistedNames         map[string]struct{}
+	hoistedCallbacks     map[*openapi3.Callback]string
+	hoistedCallbackNames map[string]struct{}
 }
 
 func newRefMaterializer(doc *openapi3.T, affected, removedPaths map[string]bool, removedOps map[removedOp]struct{}) *refMaterializer {
 	m := &refMaterializer{
-		doc:                 doc,
-		affected:            affected,
-		removedPaths:        removedPaths,
-		removedOps:          removedOps,
-		targets:             map[*openapi3.PathItem]struct{}{},
-		rewritten:           map[*openapi3.PathItem]*openapi3.PathItem{},
-		seenPathItems:       map[*openapi3.PathItem]struct{}{},
-		seenOps:             map[*openapi3.Operation]struct{}{},
-		seenCallbacks:       map[*openapi3.Callback]struct{}{},
-		seenSchemas:         map[*openapi3.Schema]struct{}{},
-		seenResponseRefs:    map[*openapi3.ResponseRef]struct{}{},
-		seenParameterRefs:   map[*openapi3.ParameterRef]struct{}{},
-		seenRequestBodyRefs: map[*openapi3.RequestBodyRef]struct{}{},
-		seenHeaderRefs:      map[*openapi3.HeaderRef]struct{}{},
-		seenExampleRefs:     map[*openapi3.ExampleRef]struct{}{},
-		seenLinkRefs:        map[*openapi3.LinkRef]struct{}{},
-		seenCallbackRefs:    map[*openapi3.CallbackRef]struct{}{},
-		seenSchemaRefs:      map[*openapi3.SchemaRef]struct{}{},
-		hoisted:             map[*openapi3.Schema]string{},
-		hoistedNames:        map[string]struct{}{},
+		doc:                  doc,
+		affected:             affected,
+		removedPaths:         removedPaths,
+		removedOps:           removedOps,
+		targets:              map[*openapi3.PathItem]struct{}{},
+		rewritten:            map[*openapi3.PathItem]*openapi3.PathItem{},
+		seenPathItems:        map[*openapi3.PathItem]struct{}{},
+		seenOps:              map[*openapi3.Operation]struct{}{},
+		seenCallbacks:        map[*openapi3.Callback]struct{}{},
+		seenSchemas:          map[*openapi3.Schema]struct{}{},
+		seenResponseRefs:     map[*openapi3.ResponseRef]struct{}{},
+		seenParameterRefs:    map[*openapi3.ParameterRef]struct{}{},
+		seenRequestBodyRefs:  map[*openapi3.RequestBodyRef]struct{}{},
+		seenHeaderRefs:       map[*openapi3.HeaderRef]struct{}{},
+		seenExampleRefs:      map[*openapi3.ExampleRef]struct{}{},
+		seenLinkRefs:         map[*openapi3.LinkRef]struct{}{},
+		seenCallbackRefs:     map[*openapi3.CallbackRef]struct{}{},
+		seenSchemaRefs:       map[*openapi3.SchemaRef]struct{}{},
+		hoisted:              map[*openapi3.Schema]string{},
+		hoistedNames:         map[string]struct{}{},
+		hoistedCallbacks:     map[*openapi3.Callback]string{},
+		hoistedCallbackNames: map[string]struct{}{},
 	}
 	if doc != nil && doc.Paths != nil {
 		for path := range affected {
@@ -569,8 +575,9 @@ func (m *refMaterializer) walkPathItem(item *openapi3.PathItem, detach bool) *op
 	for _, p := range item.Parameters {
 		m.walkParameterRef(p)
 	}
-	for _, op := range item.Operations() {
-		m.walkOperation(op)
+	ops := item.Operations()
+	for _, method := range sortedKeys(ops) {
+		m.walkOperation(ops[method])
 	}
 	return item
 }
@@ -605,12 +612,12 @@ func (m *refMaterializer) walkOperation(op *openapi3.Operation) {
 	}
 	m.walkRequestBodyRef(op.RequestBody)
 	if op.Responses != nil {
-		for _, resp := range op.Responses.Map() {
-			m.walkResponseRef(resp)
+		for _, code := range op.Responses.Keys() {
+			m.walkResponseRef(op.Responses.Value(code))
 		}
 	}
-	for _, cb := range op.Callbacks {
-		m.walkCallbackRef(cb)
+	for _, name := range sortedKeys(op.Callbacks) {
+		m.walkCallbackRef(op.Callbacks[name])
 	}
 }
 
@@ -627,6 +634,13 @@ func (m *refMaterializer) walkCallbackRef(ref *openapi3.CallbackRef) {
 			ref.Value = asCallback(m.lookup(ref.Ref))
 		}
 		m.clearOrAdoptRef(&ref.Ref)
+	}
+	if ref.Value != nil && !m.isHoistedCallbackEntry(ref) {
+		if m.callbackCycleNeedsHoist(ref.Value) {
+			ref.Ref = m.hoistCallback(ref.Value)
+		} else if name, ok := m.hoistedCallbacks[ref.Value]; ok {
+			ref.Ref = m.componentCallbackRef(name)
+		}
 	}
 	m.walkCallback(ref.Value)
 }
@@ -665,11 +679,11 @@ func (m *refMaterializer) walkResponseRef(ref *openapi3.ResponseRef) {
 		return
 	}
 	m.walkContent(ref.Value.Content)
-	for _, h := range ref.Value.Headers {
-		m.walkHeaderRef(h)
+	for _, name := range sortedKeys(ref.Value.Headers) {
+		m.walkHeaderRef(ref.Value.Headers[name])
 	}
-	for _, l := range ref.Value.Links {
-		m.walkLinkRef(l)
+	for _, name := range sortedKeys(ref.Value.Links) {
+		m.walkLinkRef(ref.Value.Links[name])
 	}
 }
 
@@ -692,8 +706,8 @@ func (m *refMaterializer) walkParameterRef(ref *openapi3.ParameterRef) {
 	}
 	m.walkSchemaRef(ref.Value.Schema)
 	m.walkContent(ref.Value.Content)
-	for _, ex := range ref.Value.Examples {
-		m.walkExampleRef(ex)
+	for _, name := range sortedKeys(ref.Value.Examples) {
+		m.walkExampleRef(ref.Value.Examples[name])
 	}
 }
 
@@ -736,8 +750,8 @@ func (m *refMaterializer) walkHeaderRef(ref *openapi3.HeaderRef) {
 	}
 	m.walkSchemaRef(ref.Value.Schema)
 	m.walkContent(ref.Value.Content)
-	for _, ex := range ref.Value.Examples {
-		m.walkExampleRef(ex)
+	for _, name := range sortedKeys(ref.Value.Examples) {
+		m.walkExampleRef(ref.Value.Examples[name])
 	}
 }
 
@@ -801,8 +815,8 @@ func (m *refMaterializer) walkSchemaRef(ref *openapi3.SchemaRef) {
 }
 
 func (m *refMaterializer) walkContent(content openapi3.Content) {
-	for _, mt := range content {
-		m.walkMediaType(mt)
+	for _, name := range sortedKeys(content) {
+		m.walkMediaType(content[name])
 	}
 }
 
@@ -812,15 +826,16 @@ func (m *refMaterializer) walkMediaType(mt *openapi3.MediaType) {
 	}
 	m.walkSchemaRef(mt.Schema)
 	m.walkSchemaRef(mt.ItemSchema)
-	for _, ex := range mt.Examples {
-		m.walkExampleRef(ex)
+	for _, name := range sortedKeys(mt.Examples) {
+		m.walkExampleRef(mt.Examples[name])
 	}
-	for _, enc := range mt.Encoding {
+	for _, name := range sortedKeys(mt.Encoding) {
+		enc := mt.Encoding[name]
 		if enc == nil {
 			continue
 		}
-		for _, h := range enc.Headers {
-			m.walkHeaderRef(h)
+		for _, hName := range sortedKeys(enc.Headers) {
+			m.walkHeaderRef(enc.Headers[hName])
 		}
 	}
 }
@@ -844,8 +859,8 @@ func (m *refMaterializer) walkSchema(s *openapi3.Schema) {
 	m.walkSchemaRef(s.UnevaluatedItems.Schema)
 	m.walkSchemaRef(s.UnevaluatedProperties.Schema)
 	m.walkSchemaRef(s.ContentSchema)
-	for _, ref := range s.Defs {
-		m.walkSchemaRef(ref)
+	for _, name := range sortedKeys(s.Defs) {
+		m.walkSchemaRef(s.Defs[name])
 	}
 	for _, ref := range s.AllOf {
 		m.walkSchemaRef(ref)
@@ -859,14 +874,14 @@ func (m *refMaterializer) walkSchema(s *openapi3.Schema) {
 	for _, ref := range s.PrefixItems {
 		m.walkSchemaRef(ref)
 	}
-	for _, ref := range s.Properties {
-		m.walkSchemaRef(ref)
+	for _, name := range sortedKeys(s.Properties) {
+		m.walkSchemaRef(s.Properties[name])
 	}
-	for _, ref := range s.PatternProperties {
-		m.walkSchemaRef(ref)
+	for _, name := range sortedKeys(s.PatternProperties) {
+		m.walkSchemaRef(s.PatternProperties[name])
 	}
-	for _, ref := range s.DependentSchemas {
-		m.walkSchemaRef(ref)
+	for _, name := range sortedKeys(s.DependentSchemas) {
+		m.walkSchemaRef(s.DependentSchemas[name])
 	}
 }
 
@@ -1019,6 +1034,124 @@ func validComponentSchemaName(name string) bool {
 		}
 	}
 	return true
+}
+
+func (m *refMaterializer) callbackCycleNeedsHoist(cb *openapi3.Callback) bool {
+	if cb == nil {
+		return false
+	}
+	for _, k := range cb.Keys() {
+		if m.pathItemClosesCallbackCycle(cb.Value(k), cb) {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *refMaterializer) pathItemClosesCallbackCycle(item *openapi3.PathItem, cb *openapi3.Callback) bool {
+	if item == nil {
+		return false
+	}
+	if item.Ref != "" && m.invalidated(item.Ref) {
+		if key, ok := localPathFromPointer(item.Ref); ok {
+			if pathItemHasCallback(m.doc.Paths.Value(key), cb) {
+				return true
+			}
+		}
+	}
+	if item.Ref == "" && pathItemHasCallback(item, cb) {
+		return true
+	}
+	return false
+}
+
+func pathItemHasCallback(item *openapi3.PathItem, cb *openapi3.Callback) bool {
+	if item == nil || cb == nil {
+		return false
+	}
+	for _, op := range item.Operations() {
+		if op == nil {
+			continue
+		}
+		for _, cr := range op.Callbacks {
+			if cr != nil && cr.Value == cb {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (m *refMaterializer) hoistCallback(cb *openapi3.Callback) string {
+	if name, ok := m.hoistedCallbacks[cb]; ok {
+		return m.componentCallbackRef(name)
+	}
+	name := m.allocHoistedCallbackName()
+	m.hoistedCallbacks[cb] = name
+	m.hoistedCallbackNames[name] = struct{}{}
+	if m.doc.Components == nil {
+		m.doc.Components = &openapi3.Components{}
+	}
+	if m.doc.Components.Callbacks == nil {
+		m.doc.Components.Callbacks = make(openapi3.Callbacks)
+	}
+	m.doc.Components.Callbacks[name] = &openapi3.CallbackRef{Value: cb}
+	ref := m.componentCallbackRef(name)
+	entry := m.doc.Components.Callbacks[name]
+	for cr := range m.seenCallbackRefs {
+		if cr != nil && cr.Value == cb && cr != entry {
+			cr.Ref = ref
+		}
+	}
+	return ref
+}
+
+func (m *refMaterializer) isHoistedCallbackEntry(ref *openapi3.CallbackRef) bool {
+	if ref == nil || ref.Value == nil || m.doc == nil || m.doc.Components == nil {
+		return false
+	}
+	name, ok := m.hoistedCallbacks[ref.Value]
+	if !ok {
+		return false
+	}
+	return m.doc.Components.Callbacks[name] == ref
+}
+
+func (m *refMaterializer) componentCallbackRef(name string) string {
+	return "#/components/callbacks/" + escapeJSONPointerToken(name)
+}
+
+func (m *refMaterializer) allocHoistedCallbackName() string {
+	for i := 1; ; i++ {
+		name := fmt.Sprintf("FilteredCallback%d", i)
+		if !m.callbackNameTaken(name) {
+			return name
+		}
+	}
+}
+
+func (m *refMaterializer) callbackNameTaken(name string) bool {
+	if _, ok := m.hoistedCallbackNames[name]; ok {
+		return true
+	}
+	if m.doc != nil && m.doc.Components != nil {
+		if _, ok := m.doc.Components.Callbacks[name]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func sortedKeys[V any](m map[string]V) []string {
+	if len(m) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
 }
 
 func (m *refMaterializer) clearOrAdoptRef(ref *string) {
@@ -1490,7 +1623,7 @@ func pruneDanglingLinks(doc *openapi3.T, affected, removedPaths map[string]bool,
 				if _, ok := droppedComponentLinks[name]; ok {
 					continue
 				}
-				if linkRefTargetsRemoved(ref, affected, removedPaths, removedOps, removedOpIDs, droppedComponentLinks) {
+				if linkRefTargetsRemoved(doc, ref, affected, removedPaths, removedOps, removedOpIDs, droppedComponentLinks) {
 					droppedComponentLinks[name] = struct{}{}
 					changed = true
 				}
@@ -1501,6 +1634,7 @@ func pruneDanglingLinks(doc *openapi3.T, affected, removedPaths map[string]bool,
 		}
 	}
 	p := danglingLinkPruner{
+		doc:                   doc,
 		affected:              affected,
 		removedPaths:          removedPaths,
 		removedOps:            removedOps,
@@ -1522,6 +1656,7 @@ func pruneDanglingLinks(doc *openapi3.T, affected, removedPaths map[string]bool,
 }
 
 type danglingLinkPruner struct {
+	doc                   *openapi3.T
 	affected              map[string]bool
 	removedPaths          map[string]bool
 	removedOps            map[removedOp]struct{}
@@ -1598,13 +1733,13 @@ func (p *danglingLinkPruner) walkResponse(ref *openapi3.ResponseRef) {
 		return
 	}
 	for name, link := range ref.Value.Links {
-		if linkRefTargetsRemoved(link, p.affected, p.removedPaths, p.removedOps, p.removedOpIDs, p.droppedComponentLinks) {
+		if linkRefTargetsRemoved(p.doc, link, p.affected, p.removedPaths, p.removedOps, p.removedOpIDs, p.droppedComponentLinks) {
 			delete(ref.Value.Links, name)
 		}
 	}
 }
 
-func linkRefTargetsRemoved(ref *openapi3.LinkRef, affected, removedPaths map[string]bool, removedOps map[removedOp]struct{}, removedOpIDs, droppedComponentLinks map[string]struct{}) bool {
+func linkRefTargetsRemoved(doc *openapi3.T, ref *openapi3.LinkRef, affected, removedPaths map[string]bool, removedOps map[removedOp]struct{}, removedOpIDs, droppedComponentLinks map[string]struct{}) bool {
 	if ref == nil {
 		return false
 	}
@@ -1616,6 +1751,9 @@ func linkRefTargetsRemoved(ref *openapi3.LinkRef, affected, removedPaths map[str
 			if _, ok := droppedComponentLinks[name]; ok {
 				return true
 			}
+		}
+		if externallyOwnedComponentRef(doc, ref.Ref, "links", nil) {
+			return false
 		}
 	}
 	link := ref.Value

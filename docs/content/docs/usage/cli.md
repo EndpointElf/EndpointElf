@@ -81,10 +81,12 @@ endpointelf update --base docs/api.yaml --output docs/api.yaml .
 endpointelf update --openapi-version 3.1.1 ./cmd/api
 endpointelf update --format typespec ./cmd/api
 endpointelf update -o api.tsp ./cmd/api
-endpointelf update --include-route '/api/inventory/**' --exclude-route 'POST /debug' ./cmd/api
+endpointelf update --base openapi.yaml -o public-api.yaml --include-route '/api/inventory/**' --exclude-route 'POST /debug' ./cmd/api
 endpointelf update --base docs/api.yaml -o docs/api.public.yaml --exclude-route '/internal/**' ./cmd/api
 ```
 
-When using route filters with `--base`, keep the unfiltered base file separate
-from `-o` / `--output` so a later run does not load the filtered document as
-the base and drop hand-edited base-only operations.
+When using route filters, keep the unfiltered base file separate from the
+filtered output. Pass `--base` with a distinct `-o` path. If `openapi.yaml`
+or `-o` already exists and `--base` is omitted, `update` loads that file as
+the implicit base and overwrites it, permanently dropping hand-edited
+base-only operations outside the filter.

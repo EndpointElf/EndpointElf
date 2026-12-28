@@ -26,11 +26,13 @@ func pruneUnusedSchemas(doc *openapi3.T) {
 	}
 	if len(doc.Components.Schemas) > 0 {
 		p := schemaPruner{
-			schemas:       doc.Components.Schemas,
-			used:          make(map[string]struct{}),
-			seen:          make(map[*openapi3.Schema]struct{}),
-			seenPathItems: make(map[*openapi3.PathItem]struct{}),
-			seenCallbacks: make(map[*openapi3.Callback]struct{}),
+			schemas:        doc.Components.Schemas,
+			used:           make(map[string]struct{}),
+			seen:           make(map[*openapi3.Schema]struct{}),
+			seenPathItems:  make(map[*openapi3.PathItem]struct{}),
+			seenCallbacks:  make(map[*openapi3.Callback]struct{}),
+			seenHeaders:    make(map[*openapi3.Header]struct{}),
+			seenMediaTypes: make(map[*openapi3.MediaType]struct{}),
 		}
 		p.walkPaths(doc.Paths)
 		p.walkWebhooks(doc.Webhooks)
@@ -193,11 +195,13 @@ func securitySchemeRefName(ref string) string {
 }
 
 type schemaPruner struct {
-	schemas       openapi3.Schemas
-	used          map[string]struct{}
-	seen          map[*openapi3.Schema]struct{}
-	seenPathItems map[*openapi3.PathItem]struct{}
-	seenCallbacks map[*openapi3.Callback]struct{}
+	schemas        openapi3.Schemas
+	used           map[string]struct{}
+	seen           map[*openapi3.Schema]struct{}
+	seenPathItems  map[*openapi3.PathItem]struct{}
+	seenCallbacks  map[*openapi3.Callback]struct{}
+	seenHeaders    map[*openapi3.Header]struct{}
+	seenMediaTypes map[*openapi3.MediaType]struct{}
 }
 
 func (p *schemaPruner) walkPaths(paths *openapi3.Paths) {
@@ -336,6 +340,10 @@ func (p *schemaPruner) walkHeader(ref *openapi3.HeaderRef) {
 	if ref.Value == nil {
 		return
 	}
+	if _, ok := p.seenHeaders[ref.Value]; ok {
+		return
+	}
+	p.seenHeaders[ref.Value] = struct{}{}
 	p.walkSchemaRef(ref.Value.Schema)
 	p.walkContent(ref.Value.Content)
 }
@@ -345,6 +353,10 @@ func (p *schemaPruner) walkContent(content openapi3.Content) {
 		if mt == nil {
 			continue
 		}
+		if _, ok := p.seenMediaTypes[mt]; ok {
+			continue
+		}
+		p.seenMediaTypes[mt] = struct{}{}
 		p.walkSchemaRef(mt.Schema)
 		p.walkSchemaRef(mt.ItemSchema)
 		for _, enc := range mt.Encoding {
@@ -364,14 +376,10 @@ func (p *schemaPruner) walkSchemaRef(ref *openapi3.SchemaRef) {
 	}
 	p.markRef(ref.Ref)
 	if ref.Value == nil {
-		owner, pointer := schemaRefParts(ref.Ref)
+		owner, extra := schemaRefParts(ref.Ref)
 		if owner != "" {
 			if sr, ok := p.schemas[owner]; ok && sr != nil {
-				if pointer == "" {
-					ref.Value = sr.Value
-				} else {
-					ref.Value = resolveNestedSchema(sr.Value, pointer)
-				}
+				ref.Value = resolveNestedSchema(sr.Value, extra)
 			}
 		}
 	}
@@ -447,23 +455,19 @@ func schemaNameFromRef(ref string) string {
 	return owner
 }
 
-func schemaRefParts(ref string) (owner, pointer string) {
+func schemaRefParts(ref string) (owner string, extra []string) {
 	tokens, ok := decodeLocalJSONPointerFragment(ref)
 	if !ok || len(tokens) < 3 || tokens[0] != "components" || tokens[1] != "schemas" {
-		return "", ""
+		return "", nil
 	}
 	owner = tokens[2]
 	if owner == "" {
-		return "", ""
+		return "", nil
 	}
 	if len(tokens) > 3 {
-		parts := make([]string, len(tokens)-3)
-		for i, t := range tokens[3:] {
-			parts[i] = escapeJSONPointerToken(t)
-		}
-		pointer = strings.Join(parts, "/")
+		extra = tokens[3:]
 	}
-	return owner, pointer
+	return owner, extra
 }
 
 func unescapeJSONPointerToken(s string) string {
@@ -505,17 +509,7 @@ func escapeJSONPointerToken(s string) string {
 	return s
 }
 
-func resolveNestedSchema(root *openapi3.Schema, pointer string) *openapi3.Schema {
-	if root == nil {
-		return nil
-	}
-	if pointer == "" {
-		return root
-	}
-	tokens, ok := decodeLocalJSONPointerFragment("#/" + pointer)
-	if !ok {
-		return nil
-	}
+func resolveNestedSchema(root *openapi3.Schema, tokens []string) *openapi3.Schema {
 	return resolveNestedSchemaTokens(root, tokens)
 }
 

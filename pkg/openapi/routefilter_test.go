@@ -1350,6 +1350,208 @@ paths:
 	assertRecursiveSchemaHoisted(t, res.Document)
 }
 
+func TestFilterDocumentPaths_CallbackCycleHoistedFromRemovedPath(t *testing.T) {
+	t.Parallel()
+	t.Run("direct", func(t *testing.T) {
+		t.Parallel()
+		assertCallbackCycleHoisted(t, `
+openapi: 3.0.3
+info:
+  title: callback-cycle-filter
+  version: 1.0.0
+paths:
+  /legacy:
+    get:
+      operationId: getLegacy
+      callbacks:
+        onSelf:
+          '{$url}':
+            $ref: "#/paths/~1legacy"
+      responses:
+        "200":
+          description: legacy
+  /keep:
+    get:
+      operationId: getKeep
+      callbacks:
+        onLegacy:
+          '{$url}':
+            $ref: "#/paths/~1legacy"
+      responses:
+        "200":
+          description: keep
+`)
+	})
+	t.Run("component", func(t *testing.T) {
+		t.Parallel()
+		assertCallbackCycleHoisted(t, `
+openapi: 3.0.3
+info:
+  title: callback-cycle-component-filter
+  version: 1.0.0
+paths:
+  /legacy:
+    get:
+      operationId: getLegacy
+      callbacks:
+        onSelf:
+          $ref: "#/components/callbacks/OnLegacy"
+      responses:
+        "200":
+          description: legacy
+  /keep:
+    get:
+      operationId: getKeep
+      callbacks:
+        onLegacy:
+          $ref: "#/components/callbacks/OnLegacy"
+      responses:
+        "200":
+          description: keep
+components:
+  callbacks:
+    OnLegacy:
+      '{$url}':
+        $ref: "#/paths/~1legacy"
+`)
+	})
+}
+
+func TestFilterDocumentPaths_HoistedSchemaNamesAreDeterministic(t *testing.T) {
+	t.Parallel()
+	basePath := filepath.Join(t.TempDir(), "base.yaml")
+	require.NoError(t, os.WriteFile(basePath, []byte(`
+openapi: 3.0.3
+info:
+  title: deterministic-hoist
+  version: 1.0.0
+paths:
+  /legacy:
+    get:
+      operationId: getLegacy
+      responses:
+        "200":
+          description: first
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  child:
+                    $ref: "#/paths/~1legacy/get/responses/200/content/application~1json/schema"
+        "201":
+          description: second
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  child:
+                    $ref: "#/paths/~1legacy/get/responses/201/content/application~1json/schema"
+  /keep:
+    get:
+      operationId: getKeep
+      responses:
+        "200":
+          $ref: "#/paths/~1legacy/get/responses/200"
+        "201":
+          $ref: "#/paths/~1legacy/get/responses/201"
+`), 0o644))
+
+	exclude, err := compileRoutePatterns([]string{"/legacy"})
+	require.NoError(t, err)
+	var prev [2]string
+	for i := 0; i < 15; i++ {
+		doc, err := OpenDocument(basePath)
+		require.NoError(t, err)
+		require.True(t, filterDocumentPaths(doc, nil, exclude))
+		keep := doc.Paths.Value("/keep")
+		require.NotNil(t, keep)
+		ref200 := keep.Get.Responses.Value("200").Value.Content["application/json"].Schema.Ref
+		ref201 := keep.Get.Responses.Value("201").Value.Content["application/json"].Schema.Ref
+		if i == 0 {
+			require.Equal(t, "#/components/schemas/FilteredSchema1", ref200)
+			require.Equal(t, "#/components/schemas/FilteredSchema2", ref201)
+			prev = [2]string{ref200, ref201}
+			continue
+		}
+		require.Equal(t, prev[0], ref200)
+		require.Equal(t, prev[1], ref201)
+	}
+}
+
+func TestFilterDocumentPaths_KeepsExternallyOwnedLinkToRemovedOp(t *testing.T) {
+	t.Parallel()
+	basePath := filepath.Join(t.TempDir(), "base.yaml")
+	require.NoError(t, os.WriteFile(basePath, []byte(`
+openapi: 3.0.3
+info:
+  title: external-link-filter
+  version: 1.0.0
+paths:
+  /legacy:
+    get:
+      operationId: getLegacy
+      responses:
+        "200":
+          description: legacy
+  /keep:
+    get:
+      operationId: getKeep
+      responses:
+        "200":
+          description: keep
+          links:
+            local:
+              operationRef: "#/paths/~1legacy/get"
+`), 0o644))
+	doc, err := OpenDocument(basePath)
+	require.NoError(t, err)
+
+	if doc.Components == nil {
+		doc.Components = &openapi3.Components{}
+	}
+	if doc.Components.Links == nil {
+		doc.Components.Links = make(openapi3.Links)
+	}
+	external := &openapi3.LinkRef{
+		Ref:   "https://example.com/openapi.yaml#/components/links/ToLegacy",
+		Value: &openapi3.Link{OperationRef: "#/paths/~1legacy/get"},
+	}
+	doc.Components.Links["External"] = external
+	doc.Components.Links["Alias"] = &openapi3.LinkRef{
+		Ref:   "#/components/links/External",
+		Value: &openapi3.Link{OperationRef: "#/paths/~1legacy/get"},
+	}
+	keepLinks := doc.Paths.Value("/keep").Get.Responses.Value("200").Value.Links
+	if keepLinks == nil {
+		keepLinks = make(openapi3.Links)
+		doc.Paths.Value("/keep").Get.Responses.Value("200").Value.Links = keepLinks
+	}
+	keepLinks["external"] = &openapi3.LinkRef{
+		Ref:   "https://example.com/openapi.yaml#/components/links/ToLegacy",
+		Value: &openapi3.Link{OperationRef: "#/paths/~1legacy/get"},
+	}
+	keepLinks["alias"] = &openapi3.LinkRef{
+		Ref:   "#/components/links/Alias",
+		Value: &openapi3.Link{OperationRef: "#/paths/~1legacy/get"},
+	}
+
+	exclude, err := compileRoutePatterns([]string{"/legacy"})
+	require.NoError(t, err)
+	require.True(t, filterDocumentPaths(doc, nil, exclude))
+
+	require.Nil(t, doc.Paths.Value("/legacy"))
+	links := doc.Paths.Value("/keep").Get.Responses.Value("200").Value.Links
+	require.NotContains(t, links, "local")
+	require.Contains(t, links, "external")
+	require.Equal(t, "https://example.com/openapi.yaml#/components/links/ToLegacy", links["external"].Ref)
+	require.Equal(t, "#/paths/~1legacy/get", links["external"].Value.OperationRef)
+	require.Contains(t, links, "alias")
+	require.Contains(t, doc.Components.Links, "External")
+	require.Contains(t, doc.Components.Links, "Alias")
+}
+
 func TestFilterDocumentPaths_DanglingLinksRemoved(t *testing.T) {
 	t.Parallel()
 	basePath := filepath.Join(t.TempDir(), "base.yaml")
@@ -1467,6 +1669,55 @@ components:
 	require.Contains(t, doc.Components.SecuritySchemes, "keepAuth")
 	require.NotContains(t, doc.Components.SecuritySchemes, "legacyAuth")
 	require.NotContains(t, doc.Components.SecuritySchemes, "unusedAuth")
+}
+
+func assertCallbackCycleHoisted(t *testing.T, spec string) {
+	t.Helper()
+	basePath := filepath.Join(t.TempDir(), "base.yaml")
+	require.NoError(t, os.WriteFile(basePath, []byte(spec), 0o644))
+	doc, err := OpenDocument(basePath)
+	require.NoError(t, err)
+
+	exclude, err := compileRoutePatterns([]string{"/legacy"})
+	require.NoError(t, err)
+	require.True(t, filterDocumentPaths(doc, nil, exclude))
+	assertCallbackCycleBroken(t, doc)
+
+	outPath := filepath.Join(t.TempDir(), "out.yaml")
+	require.NoError(t, WriteDocument(doc, outPath))
+	reloaded, err := OpenDocument(outPath)
+	require.NoError(t, err)
+	assertCallbackCycleBroken(t, reloaded)
+}
+
+func assertCallbackCycleBroken(t *testing.T, doc *openapi3.T) {
+	t.Helper()
+	require.Nil(t, doc.Paths.Value("/legacy"))
+	keep := doc.Paths.Value("/keep")
+	require.NotNil(t, keep)
+	require.NotNil(t, keep.Get)
+	onLegacy := keep.Get.Callbacks["onLegacy"]
+	require.NotNil(t, onLegacy)
+	require.NotNil(t, onLegacy.Value)
+
+	var closing *openapi3.CallbackRef
+	item := onLegacy.Value.Value("{$url}")
+	if item != nil && item.Get != nil {
+		closing = item.Get.Callbacks["onSelf"]
+	}
+	if closing == nil {
+		closing = onLegacy
+	}
+	require.NotNil(t, closing)
+	require.True(t, strings.HasPrefix(closing.Ref, "#/components/callbacks/"))
+	name := strings.TrimPrefix(closing.Ref, "#/components/callbacks/")
+	require.NotEmpty(t, name)
+	require.NotNil(t, doc.Components)
+	hoisted := doc.Components.Callbacks[name]
+	require.NotNil(t, hoisted)
+	require.Empty(t, hoisted.Ref)
+	require.NotNil(t, hoisted.Value)
+	require.NotNil(t, hoisted.Value.Value("{$url}"))
 }
 
 func assertRecursiveSchemaHoisted(t *testing.T, doc *openapi3.T) {

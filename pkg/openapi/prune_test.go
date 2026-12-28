@@ -54,13 +54,17 @@ func TestDecodeLocalJSONPointerFragment(t *testing.T) {
 
 func TestSchemaRefParts_EncodedFragment(t *testing.T) {
 	t.Parallel()
-	owner, pointer := schemaRefParts("#/components/schemas/Payload%2Fproperties%2Fid")
+	owner, extra := schemaRefParts("#/components/schemas/Payload%2Fproperties%2Fid")
 	require.Equal(t, "Payload", owner)
-	require.Equal(t, "properties/id", pointer)
+	require.Equal(t, []string{"properties", "id"}, extra)
 
-	owner, pointer = schemaRefParts("#%2Fcomponents%2Fschemas%2FPayload")
+	owner, extra = schemaRefParts("#%2Fcomponents%2Fschemas%2FPayload")
 	require.Equal(t, "Payload", owner)
-	require.Equal(t, "", pointer)
+	require.Empty(t, extra)
+
+	owner, extra = schemaRefParts("#/components/schemas/Payload/properties/a%2520b")
+	require.Equal(t, "Payload", owner)
+	require.Equal(t, []string{"properties", "a%20b"}, extra)
 }
 
 func TestResolveNestedSchema(t *testing.T) {
@@ -73,14 +77,18 @@ func TestResolveNestedSchema(t *testing.T) {
 		"item": {Value: item},
 	}
 
-	got := resolveNestedSchema(envelope, "properties/item")
+	got := resolveNestedSchema(envelope, []string{"properties", "item"})
 	require.Equal(t, item, got)
-	require.Nil(t, resolveNestedSchema(envelope, "properties/missing"))
-	require.Equal(t, envelope, resolveNestedSchema(envelope, ""))
+	require.Nil(t, resolveNestedSchema(envelope, []string{"properties", "missing"}))
+	require.Equal(t, envelope, resolveNestedSchema(envelope, nil))
 
 	spaced := &openapi3.Schema{Type: &openapi3.Types{"string"}}
 	envelope.Properties["My Field"] = &openapi3.SchemaRef{Value: spaced}
-	require.Equal(t, spaced, resolveNestedSchema(envelope, "properties/My%20Field"))
+	require.Equal(t, spaced, resolveNestedSchema(envelope, []string{"properties", "My Field"}))
+
+	encoded := &openapi3.Schema{Type: &openapi3.Types{"string"}}
+	envelope.Properties["a%20b"] = &openapi3.SchemaRef{Value: encoded}
+	require.Equal(t, encoded, resolveNestedSchema(envelope, []string{"properties", "a%20b"}))
 }
 
 func TestPruneUnusedSchemas_PreservesSchemasReferencedByRetainedComponents(t *testing.T) {
@@ -233,6 +241,97 @@ func TestPruneUnusedSchemas_ContentSchemaAndDefsCycles(t *testing.T) {
 
 	require.NotNil(t, doc.Components.Schemas["Wrapper"])
 	require.NotNil(t, doc.Components.Schemas["Node"])
+	require.Nil(t, doc.Components.Schemas["Unused"])
+}
+
+func TestPruneUnusedSchemas_NestedPropertyPercentEncodedOnce(t *testing.T) {
+	t.Parallel()
+	doc := pruneTestDoc()
+	inner := openapi3.NewObjectSchema()
+	payload := &openapi3.Schema{Type: &openapi3.Types{"object"}}
+	payload.Properties = openapi3.Schemas{
+		"a%20b": {
+			Value: &openapi3.Schema{
+				AllOf: openapi3.SchemaRefs{
+					{Ref: "#/components/schemas/Inner"},
+				},
+			},
+		},
+	}
+	doc.Components.Schemas["Payload"] = &openapi3.SchemaRef{Value: payload}
+	doc.Components.Schemas["Inner"] = &openapi3.SchemaRef{Value: inner}
+	doc.Components.Schemas["Unused"] = &openapi3.SchemaRef{Value: openapi3.NewObjectSchema()}
+
+	op := &openapi3.Operation{Responses: openapi3.NewResponses()}
+	desc := "OK"
+	nested := &openapi3.SchemaRef{Ref: "#/components/schemas/Payload/properties/a%2520b"}
+	op.Responses.Set("200", &openapi3.ResponseRef{
+		Value: &openapi3.Response{
+			Description: &desc,
+			Content: openapi3.Content{
+				"application/json": &openapi3.MediaType{Schema: nested},
+			},
+		},
+	})
+	doc.Paths.Set("/keep", &openapi3.PathItem{Get: op})
+
+	pruneUnusedSchemas(doc)
+
+	require.NotNil(t, nested.Value)
+	require.Equal(t, payload.Properties["a%20b"].Value, nested.Value)
+	require.NotNil(t, doc.Components.Schemas["Payload"])
+	require.NotNil(t, doc.Components.Schemas["Inner"])
+	require.Nil(t, doc.Components.Schemas["Unused"])
+}
+
+func TestPruneUnusedSchemas_CyclicHeaderViaEncoding(t *testing.T) {
+	t.Parallel()
+	doc := pruneTestDoc()
+	headerSchema := openapi3.NewStringSchema()
+	mediaSchema := openapi3.NewObjectSchema()
+	doc.Components.Schemas["HeaderSchema"] = &openapi3.SchemaRef{Value: headerSchema}
+	doc.Components.Schemas["MediaSchema"] = &openapi3.SchemaRef{Value: mediaSchema}
+	doc.Components.Schemas["Unused"] = &openapi3.SchemaRef{Value: openapi3.NewObjectSchema()}
+
+	header := &openapi3.Header{}
+	mt := &openapi3.MediaType{
+		Schema: &openapi3.SchemaRef{Ref: "#/components/schemas/MediaSchema"},
+		Encoding: openapi3.Encodings{
+			"file": {
+				Headers: openapi3.Headers{
+					"X-Self": {Value: header},
+				},
+			},
+		},
+	}
+	header.Parameter = openapi3.Parameter{
+		Schema: &openapi3.SchemaRef{Ref: "#/components/schemas/HeaderSchema"},
+		Content: openapi3.Content{
+			"application/json": mt,
+		},
+	}
+
+	desc := "OK"
+	keep := &openapi3.Operation{Responses: openapi3.NewResponses()}
+	keep.Responses.Set("200", &openapi3.ResponseRef{
+		Value: &openapi3.Response{
+			Description: &desc,
+			Headers: openapi3.Headers{
+				"X-Self": {Value: header},
+			},
+		},
+	})
+	doc.Paths.Set("/keep", &openapi3.PathItem{Get: keep})
+	doc.Paths.Set("/legacy", &openapi3.PathItem{Get: pruneJSONOp("Unused")})
+
+	exclude, err := compileRoutePatterns([]string{"/legacy"})
+	require.NoError(t, err)
+	require.True(t, filterDocumentPaths(doc, nil, exclude))
+	pruneUnusedSchemas(doc)
+
+	require.Nil(t, doc.Paths.Value("/legacy"))
+	require.NotNil(t, doc.Components.Schemas["HeaderSchema"])
+	require.NotNil(t, doc.Components.Schemas["MediaSchema"])
 	require.Nil(t, doc.Components.Schemas["Unused"])
 }
 
