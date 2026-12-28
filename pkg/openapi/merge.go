@@ -351,21 +351,7 @@ func sameDocumentRef(ref string) bool {
 // jsonPointerTokens returns RFC 6901 tokens for a same-document JSON Pointer
 // ($ref starting with '#'). The URI fragment is percent-decoded first.
 func jsonPointerTokens(ref string) ([]string, bool) {
-	if !strings.HasPrefix(ref, "#") {
-		return nil, false
-	}
-	decoded, err := url.PathUnescape(ref[1:])
-	if err != nil || decoded == "" || decoded[0] != '/' {
-		return nil, false
-	}
-	if decoded == "/" {
-		return []string{""}, true
-	}
-	parts := strings.Split(decoded[1:], "/")
-	for i, p := range parts {
-		parts[i] = unescapeJSONPointerToken(p)
-	}
-	return parts, true
+	return decodeLocalJSONPointerFragment(ref)
 }
 
 // encodeURIFragmentPath percent-encodes each slash-separated fragment segment
