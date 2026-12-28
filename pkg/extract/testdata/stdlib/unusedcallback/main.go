@@ -15,6 +15,10 @@ func main() {
 	mux.HandleFunc("GET /local-reassigned", localReassigned)
 	mux.HandleFunc("GET /discarded-factory", discardedFactory)
 	mux.HandleFunc("GET /kept-factory", keptFactory)
+	mux.HandleFunc("GET /assigned-keep", assignedKeep)
+	mux.HandleFunc("GET /assigned-discard", assignedDiscard)
+	mux.HandleFunc("GET /discarded-ignored", discardedIgnored)
+	mux.HandleFunc("GET /discarded-name", discardedName)
 	http.ListenAndServe(":8080", mux)
 }
 
@@ -149,4 +153,33 @@ func discardedFactory(w http.ResponseWriter, r *http.Request) {
 
 func keptFactory(w http.ResponseWriter, r *http.Request) {
 	keep(http.HandlerFunc(gate)).ServeHTTP(w, r)
+}
+
+func assignedKeep(w http.ResponseWriter, r *http.Request) {
+	h := keep(http.HandlerFunc(gate))
+	h.ServeHTTP(w, r)
+}
+
+func assignedDiscard(w http.ResponseWriter, r *http.Request) {
+	h := discard(http.HandlerFunc(gate))
+	h.ServeHTTP(w, r)
+}
+
+func ignore(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+}
+
+func discardedIgnored(w http.ResponseWriter, r *http.Request) {
+	ignore(http.HandlerFunc(gate)).ServeHTTP(w, r)
+}
+
+func discardedName(w http.ResponseWriter, r *http.Request) {
+	HandlerFunc := func(h http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		})
+	}
+	HandlerFunc(http.HandlerFunc(gate)).ServeHTTP(w, r)
 }

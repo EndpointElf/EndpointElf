@@ -1,6 +1,7 @@
 package openapi
 
 import (
+	"encoding/json"
 	"net/http"
 	"sort"
 	"testing"
@@ -568,7 +569,10 @@ func TestFromSpec_DoesNotSerializeInternalExtensions(t *testing.T) {
 		},
 	})
 	op := doc.Paths.Find("/items").Get
-	require.Equal(t, op.Security, op.Extensions[extInferredSecurity])
+	m, ok := op.Extensions[extInferredSecurity].(*inferredSecurityMarker)
+	require.True(t, ok)
+	require.Equal(t, op.Security, m.ptr)
+	require.True(t, securityReqsDeepEqual(op.Security, &m.val))
 	op.Extensions[extMatcherHeaders] = []string{"X-Api-Key"}
 
 	data, err := MarshalYAML(doc)
@@ -618,6 +622,260 @@ func TestMergePreserving_CopiedBaseSecurityIsNotTreatedAsInferred(t *testing.T) 
 	againOp := again.Paths.Find("/items").Get
 	require.NotNil(t, againOp.Security, "copied base security must not be cleared as inferred on re-merge")
 	require.Contains(t, (*againOp.Security)[0], "oauth2")
+}
+
+func TestMergePreserving_CopiedBearerAuthSurvivesEqualPolicyRemerge(t *testing.T) {
+	ok := []extract.Response{{Status: http.StatusOK}}
+	spec := &extract.Spec{
+		Title: "api",
+		Routes: []extract.Route{{
+			Method: http.MethodGet, Path: "/items", Responses: ok,
+			Security: []extract.SecurityRequirement{{"bearerAuth": {}}},
+		}},
+		SecuritySchemes: []extract.SecurityScheme{
+			{Name: "bearerAuth", Type: "http", Scheme: "bearer"},
+		},
+	}
+	base := FromSpec(spec)
+	generated := FromSpec(spec)
+	merged := MergePreserving(base, generated)
+	op := merged.Paths.Find("/items").Get
+	require.NotNil(t, op.Security)
+	require.Contains(t, (*op.Security)[0], "bearerAuth")
+
+	nextBase := FromSpec(&extract.Spec{
+		Title:  "api",
+		Routes: []extract.Route{{Method: http.MethodGet, Path: "/items", Responses: ok}},
+	})
+	nextBase.Security = openapi3.SecurityRequirements{{"docAuth": []string{}}}
+	nextBase.Components.SecuritySchemes["docAuth"] = &openapi3.SecuritySchemeRef{
+		Value: &openapi3.SecurityScheme{Type: "apiKey", In: "header", Name: "X-Doc"},
+	}
+	again := MergePreserving(nextBase, merged)
+	againOp := again.Paths.Find("/items").Get
+	require.NotNil(t, againOp.Security, "copied bearerAuth must survive equal-policy re-merge")
+	require.Contains(t, (*againOp.Security)[0], "bearerAuth")
+}
+
+func TestMergePreserving_SchemeRenameUpdatesInferredProvenance(t *testing.T) {
+	ok := []extract.Response{{Status: http.StatusOK}}
+	base := FromSpec(&extract.Spec{
+		Title:  "api",
+		Routes: []extract.Route{{Method: http.MethodGet, Path: "/base", Responses: ok, Security: []extract.SecurityRequirement{{"apiKeyAuth": {}}}}},
+		SecuritySchemes: []extract.SecurityScheme{
+			{Name: "apiKeyAuth", Type: "apiKey", In: "header", HeaderName: "X-Old"},
+			{Name: "bearerAuth", Type: "http", Scheme: "bearer"},
+		},
+	})
+	base.Security = openapi3.SecurityRequirements{{"bearerAuth": []string{}}}
+	base.Paths.Find("/base").Get.Security = nil
+	delete(base.Paths.Find("/base").Get.Extensions, extInferredSecurity)
+
+	generated := FromSpec(&extract.Spec{
+		Title: "api",
+		Routes: []extract.Route{{
+			Method: http.MethodGet, Path: "/gen", Responses: ok,
+			Security: []extract.SecurityRequirement{{"apiKeyAuth": {}}},
+		}},
+		SecuritySchemes: []extract.SecurityScheme{
+			{Name: "apiKeyAuth", Type: "apiKey", In: "header", HeaderName: "X-Api-Key"},
+		},
+	})
+	require.True(t, isInferredOperation(generated.Paths.Find("/gen").Get))
+
+	merged := MergePreserving(base, generated)
+	require.Contains(t, merged.Components.SecuritySchemes, "apiKeyAuth2")
+	genOp := merged.Paths.Find("/gen").Get
+	require.Nil(t, genOp.Security, "renamed inferred security must still inherit document policy")
+
+	explicit := FromSpec(&extract.Spec{
+		Title: "api",
+		Routes: []extract.Route{{
+			Method: http.MethodGet, Path: "/gen", Responses: ok,
+			Security: []extract.SecurityRequirement{{"apiKeyAuth": {}}},
+		}},
+		SecuritySchemes: []extract.SecurityScheme{
+			{Name: "apiKeyAuth", Type: "apiKey", In: "header", HeaderName: "X-Api-Key"},
+		},
+	})
+	op := explicit.Paths.Find("/gen").Get
+	op.Security = cloneSecurityReqs(op.Security)
+	require.False(t, isInferredOperation(op), "same-value replacement must not stay inferred")
+	mergedExplicit := MergePreserving(base, explicit)
+	explicitOp := mergedExplicit.Paths.Find("/gen").Get
+	require.NotNil(t, explicitOp.Security, "explicit replacement stays authoritative after rename")
+	require.Contains(t, (*explicitOp.Security)[0], "apiKeyAuth2")
+}
+
+func TestInferredSecurityMarker_InPlaceEditIsNotInferred(t *testing.T) {
+	ok := []extract.Response{{Status: http.StatusOK}}
+	generated := FromSpec(&extract.Spec{
+		Title: "api",
+		Routes: []extract.Route{{
+			Method: http.MethodGet, Path: "/items", Responses: ok,
+			Security: []extract.SecurityRequirement{{"bearerAuth": {}}},
+		}},
+		SecuritySchemes: []extract.SecurityScheme{
+			{Name: "bearerAuth", Type: "http", Scheme: "bearer"},
+			{Name: "oauth2", Type: "oauth2"},
+		},
+	})
+	op := generated.Paths.Find("/items").Get
+	require.True(t, isInferredOperation(op))
+	(*op.Security)[0] = openapi3.SecurityRequirement{"oauth2": {}}
+	require.False(t, isInferredOperation(op), "in-place edit of recorded value must not stay inferred")
+
+	base := FromSpec(&extract.Spec{
+		Title:  "api",
+		Routes: []extract.Route{{Method: http.MethodGet, Path: "/items", Responses: ok}},
+	})
+	base.Security = openapi3.SecurityRequirements{{"docAuth": []string{}}}
+	base.Components.SecuritySchemes["docAuth"] = &openapi3.SecuritySchemeRef{
+		Value: &openapi3.SecurityScheme{Type: "apiKey", In: "header", Name: "X-Doc"},
+	}
+	merged := MergePreserving(base, generated)
+	got := merged.Paths.Find("/items").Get
+	require.NotNil(t, got.Security)
+	require.Contains(t, (*got.Security)[0], "oauth2")
+}
+
+func TestInferredSecurityMarker_SameValueReplacementIsNotInferred(t *testing.T) {
+	ok := []extract.Response{{Status: http.StatusOK}}
+	generated := FromSpec(&extract.Spec{
+		Title: "api",
+		Routes: []extract.Route{{
+			Method: http.MethodGet, Path: "/items", Responses: ok,
+			Security: []extract.SecurityRequirement{{"bearerAuth": {}}},
+		}},
+		SecuritySchemes: []extract.SecurityScheme{
+			{Name: "bearerAuth", Type: "http", Scheme: "bearer"},
+		},
+	})
+	op := generated.Paths.Find("/items").Get
+	op.Security = cloneSecurityReqs(op.Security)
+	require.False(t, isInferredOperation(op), "new pointer with equal contents must not stay inferred")
+
+	base := FromSpec(&extract.Spec{
+		Title:  "api",
+		Routes: []extract.Route{{Method: http.MethodGet, Path: "/items", Responses: ok}},
+	})
+	base.Security = openapi3.SecurityRequirements{{"docAuth": []string{}}}
+	base.Components.SecuritySchemes["docAuth"] = &openapi3.SecuritySchemeRef{
+		Value: &openapi3.SecurityScheme{Type: "apiKey", In: "header", Name: "X-Doc"},
+	}
+	merged := MergePreserving(base, generated)
+	got := merged.Paths.Find("/items").Get
+	require.NotNil(t, got.Security, "same-value replacement is explicit")
+	require.Contains(t, (*got.Security)[0], "bearerAuth")
+}
+
+func TestInferredSecurityMarker_ClonePreservesInferred(t *testing.T) {
+	ok := []extract.Response{{Status: http.StatusOK}}
+	generated := FromSpec(&extract.Spec{
+		Title: "api",
+		Routes: []extract.Route{{
+			Method: http.MethodGet, Path: "/items", Responses: ok,
+			Security: []extract.SecurityRequirement{{"bearerAuth": {}}},
+		}},
+		SecuritySchemes: []extract.SecurityScheme{
+			{Name: "bearerAuth", Type: "http", Scheme: "bearer"},
+		},
+	})
+	cloned := cloneOpenAPIDoc(generated)
+	require.True(t, isInferredOperation(cloned.Paths.Find("/items").Get), "internal clone must keep inferred provenance")
+	require.NotSame(t, generated.Paths.Find("/items").Get.Security, cloned.Paths.Find("/items").Get.Security)
+
+	base := FromSpec(&extract.Spec{
+		Title:  "api",
+		Routes: []extract.Route{{Method: http.MethodGet, Path: "/items", Responses: ok}},
+	})
+	base.Security = openapi3.SecurityRequirements{{"docAuth": []string{}}}
+	base.Components.SecuritySchemes["docAuth"] = &openapi3.SecuritySchemeRef{
+		Value: &openapi3.SecurityScheme{Type: "apiKey", In: "header", Name: "X-Doc"},
+	}
+	merged := MergePreserving(base, generated)
+	require.Nil(t, merged.Paths.Find("/items").Get.Security, "unmodified inferred security still inherits document policy")
+}
+
+func TestMergePreserving_DoesNotCreateCyclicSecuritySchemeAlias(t *testing.T) {
+	ok := []extract.Response{{Status: http.StatusOK}}
+	base := FromSpec(&extract.Spec{
+		Title: "api",
+		Routes: []extract.Route{{
+			Method: http.MethodGet, Path: "/base", Responses: ok,
+			Security: []extract.SecurityRequirement{{"apiKeyAuth": {}}},
+		}},
+		SecuritySchemes: []extract.SecurityScheme{
+			{Name: "apiKeyAuth", Type: "apiKey", In: "header", HeaderName: "X-Old"},
+		},
+	})
+	base.Components.SecuritySchemes["apiKeyAuth2"] = &openapi3.SecuritySchemeRef{
+		Value: &openapi3.SecurityScheme{Type: "apiKey", In: "header", Name: "X-Api-Key"},
+	}
+	generated := FromSpec(&extract.Spec{
+		Title: "api",
+		Routes: []extract.Route{{
+			Method: http.MethodGet, Path: "/gen", Responses: ok,
+			Security: []extract.SecurityRequirement{{"apiKeyAuth": {}}},
+		}},
+		SecuritySchemes: []extract.SecurityScheme{
+			{Name: "apiKeyAuth", Type: "apiKey", In: "header", HeaderName: "X-Api-Key"},
+		},
+	})
+	generated.Components.SecuritySchemes["apiKeyAuth2"] = &openapi3.SecuritySchemeRef{
+		Ref: "#/components/securitySchemes/apiKeyAuth",
+	}
+
+	merged := MergePreserving(base, generated)
+	require.False(t, securitySchemeRefHasCycle(merged.Components.SecuritySchemes), "merge must not retarget an incoming alias onto a reused suffix")
+	require.Equal(t, "X-Old", merged.Components.SecuritySchemes["apiKeyAuth"].Value.Name)
+	require.Equal(t, "X-Api-Key", merged.Components.SecuritySchemes["apiKeyAuth2"].Value.Name)
+	require.Contains(t, merged.Components.SecuritySchemes, "apiKeyAuth3")
+	require.Equal(t, "X-Api-Key", merged.Components.SecuritySchemes["apiKeyAuth3"].Value.Name)
+	genOp := merged.Paths.Find("/gen").Get
+	require.NotNil(t, genOp.Security)
+	require.Contains(t, (*genOp.Security)[0], "apiKeyAuth3")
+	require.NotContains(t, (*genOp.Security)[0], "apiKeyAuth")
+	require.NotContains(t, (*genOp.Security)[0], "apiKeyAuth2")
+}
+
+func TestUnionSecurityScopes_DeterministicNonNilEmpty(t *testing.T) {
+	got := unionSecurityScopes([]string{"b", "a"}, []string{"c", "a"})
+	require.Equal(t, []string{"a", "b", "c"}, got)
+
+	empty := unionSecurityScopes(nil, nil)
+	require.NotNil(t, empty)
+	require.Empty(t, empty)
+	raw, err := json.Marshal(empty)
+	require.NoError(t, err)
+	require.Equal(t, "[]", string(raw), "empty scopes must serialize as [] not null")
+
+	sec := rewriteSecurityReqsValue(openapi3.SecurityRequirements{
+		{"oldA": nil, "oldB": {}},
+	}, map[string]string{"oldA": "new", "oldB": "new"})
+	require.NotNil(t, sec[0]["new"])
+	raw, err = json.Marshal(sec[0]["new"])
+	require.NoError(t, err)
+	require.Equal(t, "[]", string(raw))
+}
+
+func securitySchemeRefHasCycle(schemes openapi3.SecuritySchemes) bool {
+	for name := range schemes {
+		seen := map[string]struct{}{}
+		cur := name
+		for cur != "" {
+			if _, ok := seen[cur]; ok {
+				return true
+			}
+			seen[cur] = struct{}{}
+			ref, ok := schemes[cur]
+			if !ok || ref == nil {
+				break
+			}
+			cur = securitySchemeNameFromLocalRef(ref.Ref)
+		}
+	}
+	return false
 }
 
 func TestRewriteSecurityReqs_UnionsScopesOnRenameCollision(t *testing.T) {

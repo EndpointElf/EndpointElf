@@ -134,7 +134,7 @@ func (p *Program) inspectHandlerRawFilterIn(pkg *packages.Package, expr ast.Expr
 		info.alwaysWrites = false
 	}
 	p.applyGoKitEndpointResponses(pkg, expr, &info, schemas)
-	attachSecurityGate(&info, bodies...)
+	attachSecurityGate(p, pkg, &info, filterMethod, bodies...)
 	return info
 }
 
@@ -2250,7 +2250,7 @@ func (in *inspector) returnedHandlerInfo(expr ast.Expr, depth int, seen map[type
 	}
 	if call, ok := expr.(*ast.CallExpr); ok {
 		sc := in.p.resolveCall(in.pkg, call)
-		if sc.Name == "HandlerFunc" && (sc.PkgPath == pkgNetHTTP || sc.PkgPath == "") && len(sc.Args) >= 1 {
+		if in.p.isNetHTTPHandlerFuncConversion(in.pkg, call) && len(sc.Args) >= 1 {
 			return in.returnedHandlerInfo(sc.Args[0], depth+1, seen)
 		}
 		return handlerInfo{}, false
@@ -6870,7 +6870,7 @@ func (p *Program) resolveCallHandlerAt(pkg *packages.Package, call *ast.CallExpr
 	sc := p.resolveCall(pkg, call)
 
 	// http.HandlerFunc(fn) conversion or call
-	if sc.Name == "HandlerFunc" && (sc.PkgPath == pkgNetHTTP || sc.PkgPath == "") && len(sc.Args) >= 1 {
+	if p.isNetHTTPHandlerFuncConversion(pkg, call) && len(sc.Args) >= 1 {
 		return p.resolveHandler(pkg, sc.Args[0], depth+1)
 	}
 	if sc.Name == "NewServeMux" {
@@ -6914,8 +6914,11 @@ func (p *Program) resolveCallHandlerAt(pkg *packages.Package, call *ast.CallExpr
 	}
 
 	// Unwrap middleware / stdlib wrappers (TimeoutHandler, StripPrefix, …)
-	// by resolving any argument that is itself a handler.
-	for _, a := range sc.Args {
+	// by resolving arguments the callee actually invokes.
+	for i, a := range sc.Args {
+		if !p.shouldFollowHandlerArg(pkg, call, i) {
+			continue
+		}
 		add(p.resolveHandler(pkg, a, depth+1))
 	}
 
@@ -7025,7 +7028,7 @@ func (p *Program) resolveObjHandler(pkg *packages.Package, obj types.Object, nam
 // obj when obj is a local variable assigned once. Reassigned variables are
 // skipped conservatively. Declaration-only closures are excluded because
 // they are never invoked through resolveObjHandler.
-func (p *Program) uniqueLocalFuncLit(pkg *packages.Package, obj types.Object) *ast.FuncLit {
+func (p *Program) uniqueLocalInitExpr(obj types.Object) ast.Expr {
 	if obj == nil || p.varInits == nil {
 		return nil
 	}
@@ -7033,7 +7036,14 @@ func (p *Program) uniqueLocalFuncLit(pkg *packages.Package, obj types.Object) *a
 	if len(inits) != 1 {
 		return nil
 	}
-	expr := unparen(inits[0].expr)
+	return unparen(inits[0].expr)
+}
+
+func (p *Program) uniqueLocalFuncLit(pkg *packages.Package, obj types.Object) *ast.FuncLit {
+	expr := p.uniqueLocalInitExpr(obj)
+	if expr == nil {
+		return nil
+	}
 	if lit, ok := expr.(*ast.FuncLit); ok {
 		return lit
 	}
@@ -7047,6 +7057,222 @@ func (p *Program) uniqueLocalFuncLit(pkg *packages.Package, obj types.Object) *a
 		}
 	}
 	return nil
+}
+
+func (p *Program) shouldFollowHandlerArg(pkg *packages.Package, call *ast.CallExpr, argIdx int) bool {
+	if call == nil || argIdx < 0 || argIdx >= len(call.Args) {
+		return false
+	}
+	if p.isNetHTTPHandlerFuncConversion(pkg, call) {
+		return argIdx == 0
+	}
+	if idx, ok := p.knownNetHTTPHandlerWrapperArg(pkg, call); ok {
+		return argIdx == idx
+	}
+	if p.isHandlerTypeConversion(pkg, call) {
+		return argIdx == 0 && len(call.Args) == 1
+	}
+	if p.isGoKitNewServer(pkg, call) {
+		return true
+	}
+	if p.calleeUsesHandlerArg(pkg, call, argIdx) {
+		return true
+	}
+	if p.calleeHandlerBodyKnown(pkg, call) {
+		return false
+	}
+	return p.exprIsHTTPHandlerValue(pkg, call.Args[argIdx])
+}
+
+func (p *Program) calleeUsesHandlerArg(pkg *packages.Package, call *ast.CallExpr, argIdx int) bool {
+	return p.calleeUsesHandlerArgSeen(pkg, call, argIdx, map[string]bool{})
+}
+
+// calleeUsesHandlerArgSeen reports whether the callee invokes or returns the
+// argument at argIdx, directly or by forwarding it to another function that
+// does (for example ntfy's authorizeTopicWrite, which returns
+// s.authorizeTopic(next, perm)).
+func (p *Program) calleeUsesHandlerArgSeen(pkg *packages.Package, call *ast.CallExpr, argIdx int, seen map[string]bool) bool {
+	for _, ref := range p.calleeFuncDecls(pkg, call) {
+		if p.funcUsesParamAt(ref.pkg, ref.decl, argIdx, seen) {
+			return true
+		}
+	}
+	if lit := p.calleeLocalFuncLit(pkg, call); lit != nil {
+		return p.funcUsesParamAt(pkg, lit, argIdx, seen)
+	}
+	return false
+}
+
+func (p *Program) funcUsesParamAt(pkg *packages.Package, fn ast.Node, argIdx int, seen map[string]bool) bool {
+	if p.funcInvokesParamAt(pkg, fn, argIdx) || p.funcReturnsParamAt(pkg, fn, argIdx) {
+		return true
+	}
+	objs := astParamObjects(pkg, fn)
+	if argIdx < 0 || argIdx >= len(objs) || objs[argIdx] == nil {
+		return false
+	}
+	body := funcBodyOf(fn)
+	if body == nil {
+		return false
+	}
+	key := strconv.Itoa(int(body.Pos())) + ":" + strconv.Itoa(argIdx)
+	if seen[key] {
+		return false
+	}
+	seen[key] = true
+	obj := objs[argIdx]
+	found := false
+	ast.Inspect(body, func(n ast.Node) bool {
+		if found || n == nil {
+			return false
+		}
+		call, ok := n.(*ast.CallExpr)
+		if !ok || p.objectOf(pkg, unparen(call.Fun)) == obj {
+			return true
+		}
+		for i, a := range call.Args {
+			if p.objectOf(pkg, unparen(a)) != obj {
+				continue
+			}
+			if p.calleeUsesHandlerArgSeen(pkg, call, i, seen) {
+				found = true
+				return false
+			}
+		}
+		return true
+	})
+	return found
+}
+
+func (p *Program) calleeHandlerBodyKnown(pkg *packages.Package, call *ast.CallExpr) bool {
+	if len(p.calleeFuncDecls(pkg, call)) > 0 {
+		return true
+	}
+	return p.calleeLocalFuncLit(pkg, call) != nil
+}
+
+func (p *Program) calleeLocalFuncLit(pkg *packages.Package, call *ast.CallExpr) *ast.FuncLit {
+	if call == nil {
+		return nil
+	}
+	fun := unparen(call.Fun)
+	if lit, ok := fun.(*ast.FuncLit); ok {
+		return lit
+	}
+	id, ok := fun.(*ast.Ident)
+	if !ok {
+		return nil
+	}
+	return p.uniqueLocalFuncLit(pkg, p.objectOf(pkg, id))
+}
+
+func (p *Program) exprIsHTTPHandlerValue(pkg *packages.Package, expr ast.Expr) bool {
+	t := p.typeOf(pkg, expr)
+	if t == nil {
+		return false
+	}
+	t = types.Unalias(t)
+	if isHTTPHandlerType(t) || isHTTPHandlerFuncType(t) {
+		return true
+	}
+	return lookupMethod(t, "ServeHTTP") != nil
+}
+
+func (p *Program) funcReturnsParamAt(pkg *packages.Package, fn ast.Node, argIdx int) bool {
+	objs := astParamObjects(pkg, fn)
+	if argIdx < 0 || argIdx >= len(objs) || objs[argIdx] == nil {
+		return false
+	}
+	obj := objs[argIdx]
+	body := funcBodyOf(fn)
+	if body == nil {
+		return false
+	}
+	found := false
+	ast.Inspect(body, func(n ast.Node) bool {
+		if found || n == nil {
+			return false
+		}
+		ret, ok := n.(*ast.ReturnStmt)
+		if !ok {
+			return true
+		}
+		for _, r := range ret.Results {
+			if p.objectOf(pkg, unparen(r)) == obj {
+				found = true
+				return false
+			}
+		}
+		return true
+	})
+	return found
+}
+
+func (p *Program) knownNetHTTPHandlerWrapperArg(pkg *packages.Package, call *ast.CallExpr) (int, bool) {
+	sc := p.resolveCall(pkg, call)
+	if sc.PkgPath != pkgNetHTTP {
+		return 0, false
+	}
+	switch sc.Name {
+	case "TimeoutHandler", "MaxBytesHandler", "AllowQuerySemicolons":
+		return 0, len(sc.Args) > 0
+	case "StripPrefix":
+		return 1, len(sc.Args) > 1
+	default:
+		return 0, false
+	}
+}
+
+func (p *Program) isHandlerTypeConversion(pkg *packages.Package, call *ast.CallExpr) bool {
+	if call == nil || pkg == nil || pkg.TypesInfo == nil || len(call.Args) != 1 {
+		return false
+	}
+	fun := unwrapGenericInstantiation(pkg, call.Fun)
+	tv, ok := pkg.TypesInfo.Types[fun]
+	if !ok || !tv.IsType() {
+		return false
+	}
+	return isHTTPHandlerType(tv.Type) || isHTTPHandlerFuncType(tv.Type)
+}
+
+func (p *Program) funcInvokesParamAt(pkg *packages.Package, fn ast.Node, argIdx int) bool {
+	objs := astParamObjects(pkg, fn)
+	if argIdx < 0 || argIdx >= len(objs) || objs[argIdx] == nil {
+		return false
+	}
+	obj := objs[argIdx]
+	body := funcBodyOf(fn)
+	if body == nil {
+		return false
+	}
+	found := false
+	ast.Inspect(body, func(n ast.Node) bool {
+		if found || n == nil {
+			return false
+		}
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		if recv, ok := p.serveHTTPRecv(pkg, call); ok {
+			recv = unparen(recv)
+			if star, ok := recv.(*ast.StarExpr); ok {
+				recv = unparen(star.X)
+			}
+			if p.objectOf(pkg, recv) == obj {
+				found = true
+				return false
+			}
+			return true
+		}
+		if p.objectOf(pkg, unparen(call.Fun)) == obj {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
 }
 
 func (p *Program) resolveTypeHandler(pkg *packages.Package, t types.Type, depth int) []resolvedHandler {

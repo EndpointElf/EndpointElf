@@ -358,6 +358,18 @@ func TestExtract_InstanceFieldInitDoesNotMixNeighbors(t *testing.T) {
 	require.False(t, hasStatus(overwritten, http.StatusUnauthorized), "unconditional field overwrite must drop the composite-literal initializer")
 	require.Empty(t, overwritten.Security)
 	requireNoBearerAuth(t, overwritten)
+
+	require.Contains(t, got, "GET /early-return")
+	early := got["GET /early-return"]
+	requireBearerAuth(t, early)
+	require.True(t, hasStatus(early, http.StatusUnauthorized), "overwrite after an early return must keep the composite-literal initializer")
+	require.True(t, hasStatus(early, http.StatusOK))
+
+	require.Contains(t, got, "GET /for-overwrite")
+	forOverwrite := got["GET /for-overwrite"]
+	requireBearerAuth(t, forOverwrite)
+	require.True(t, hasStatus(forOverwrite, http.StatusUnauthorized), "overwrite inside a for loop must not drop the initializer")
+	require.True(t, hasStatus(forOverwrite, http.StatusOK))
 }
 
 func TestExtract_UnusedCallbackAuthNotMerged(t *testing.T) {
@@ -436,6 +448,30 @@ func TestExtract_UnusedCallbackAuthNotMerged(t *testing.T) {
 	requireBearerAuth(t, keptFactory)
 	require.True(t, hasStatus(keptFactory, http.StatusUnauthorized))
 	require.True(t, hasStatus(keptFactory, http.StatusOK))
+
+	require.Contains(t, got, "GET /assigned-keep")
+	assignedKeep := got["GET /assigned-keep"]
+	requireBearerAuth(t, assignedKeep)
+	require.True(t, hasStatus(assignedKeep, http.StatusUnauthorized), "h := keep(inner); h.ServeHTTP must follow inner")
+	require.True(t, hasStatus(assignedKeep, http.StatusOK))
+
+	require.Contains(t, got, "GET /assigned-discard")
+	assignedDiscard := got["GET /assigned-discard"]
+	require.True(t, hasStatus(assignedDiscard, http.StatusOK))
+	require.False(t, hasBearerAuth(assignedDiscard), "h := discard(inner); h.ServeHTTP must not follow inner")
+	require.Empty(t, assignedDiscard.Security)
+
+	require.Contains(t, got, "GET /discarded-ignored")
+	discardedIgnored := got["GET /discarded-ignored"]
+	require.True(t, hasStatus(discardedIgnored, http.StatusOK))
+	require.False(t, hasBearerAuth(discardedIgnored), "callee that ignores its handler argument must not follow the argument")
+	require.Empty(t, discardedIgnored.Security)
+
+	require.Contains(t, got, "GET /discarded-name")
+	discardedName := got["GET /discarded-name"]
+	require.True(t, hasStatus(discardedName, http.StatusOK))
+	require.False(t, hasBearerAuth(discardedName), "local HandlerFunc name must not unwrap a discarded argument")
+	require.Empty(t, discardedName.Security)
 }
 
 func TestExtract_CaptureRebindDoesNotReuseDeclAuth(t *testing.T) {
@@ -550,4 +586,79 @@ func hasEmptySecurityRequirement(r extract.Route) bool {
 		}
 	}
 	return false
+}
+
+func TestExtract_AuthFollowupRound5(t *testing.T) {
+	spec := mustExtract(t, "stdlib/authfollowup", extract.Options{Engine: "stdlib"})
+	got := indexRoutes(spec)
+
+	andKeyBearer := []extract.SecurityRequirement{
+		{"apiKeyAuth": {}, "bearerAuth": {}},
+	}
+
+	require.Contains(t, got, "GET /method-filter")
+	require.Contains(t, got, "POST /method-filter")
+	getMF := got["GET /method-filter"]
+	require.Equal(t, []extract.SecurityRequirement{{"bearerAuth": {}}}, getMF.Security, "GET must not inherit POST-only API-key")
+	require.False(t, hasSecurityScheme(getMF, "apiKeyAuth"))
+	postMF := got["POST /method-filter"]
+	require.Equal(t, andKeyBearer, postMF.Security, "POST must AND API-key with the later Bearer check")
+
+	require.Contains(t, got, "GET /public")
+	pub := got["GET /public"]
+	require.True(t, hasStatus(pub, http.StatusOK))
+	require.Empty(t, pub.Security, "public dispatch arm must not inherit later private AND gates")
+	require.False(t, hasSecurityScheme(pub, "apiKeyAuth"))
+	require.False(t, hasBearerAuth(pub))
+
+	require.Contains(t, got, "GET /private")
+	priv := got["GET /private"]
+	require.Equal(t, andKeyBearer, priv.Security, "private dispatch arm keeps the combined AND requirement")
+
+	require.Contains(t, got, "GET /helper-and")
+	helper := got["GET /helper-and"]
+	require.Equal(t, []extract.SecurityRequirement{
+		{"apiKeyAuth": {}, "bearerAuth": {}, "xAuthToken": {}},
+	}, helper.Security, "inline gates plus helper must AND all three")
+
+	require.Contains(t, got, "GET /basic-init")
+	basicInit := got["GET /basic-init"]
+	require.Equal(t, []extract.SecurityRequirement{
+		{"apiKeyAuth": {}, "basicAuth": {}},
+	}, basicInit.Security, "BasicAuth Init plus API-key must AND")
+
+	require.Contains(t, got, "GET /http-error")
+	httpErr := got["GET /http-error"]
+	require.Equal(t, []extract.SecurityRequirement{{"bearerAuth": {}}}, httpErr.Security, "typed net/http.Error must count as a 401 reject")
+
+	require.Contains(t, got, "GET /prefix-basic")
+	prefix := got["GET /prefix-basic"]
+	require.Equal(t, []extract.SecurityRequirement{{"basicAuth": {}}}, prefix.Security, "HasPrefix Basic must not add nested Get Bearer")
+	require.False(t, hasBearerAuth(prefix))
+
+	require.Contains(t, got, "GET /logger-writeheader")
+	logger := got["GET /logger-writeheader"]
+	require.NotEqual(t, andKeyBearer, logger.Security, "logger.WriteHeader must not AND API-key with Bearer")
+	require.False(t, hasSecurityScheme(logger, "apiKeyAuth"))
+	requireBearerAuth(t, logger)
+
+	require.Contains(t, got, "GET /local-status")
+	localStatus := got["GET /local-status"]
+	require.NotEqual(t, andKeyBearer, localStatus.Security, "local StatusUnauthorized=200 must not count as 401")
+	require.False(t, hasSecurityScheme(localStatus, "apiKeyAuth"))
+	requireBearerAuth(t, localStatus)
+
+	require.Contains(t, got, "GET /query-apikey")
+	queryKey := got["GET /query-apikey"]
+	require.NotEqual(t, andKeyBearer, queryKey.Security, "Query().Get is not a header read")
+	require.False(t, hasSecurityScheme(queryKey, "apiKeyAuth"))
+	requireBearerAuth(t, queryKey)
+
+	require.Contains(t, got, "GET /exclusive-mode")
+	excl := got["GET /exclusive-mode"]
+	require.NotEqual(t, andKeyBearer, excl.Security, "mutually exclusive selector checks must not AND")
+	require.Equal(t, []extract.SecurityRequirement{
+		{"apiKeyAuth": {}},
+		{"bearerAuth": {}},
+	}, excl.Security, "exclusive mode checks stay OR")
 }

@@ -458,7 +458,7 @@ func (p *Program) mountedServeMuxDepth(pkg *packages.Package, expr ast.Expr, dep
 		return "", ""
 	}
 	sc := p.resolveCall(pkg, call)
-	if sc.Name == "HandlerFunc" && (sc.PkgPath == pkgNetHTTP || sc.PkgPath == "") {
+	if p.isNetHTTPHandlerFuncConversion(pkg, call) {
 		return "", ""
 	}
 	if sc.Name == "NewServeMux" && (sc.PkgPath == pkgNetHTTP || sc.PkgPath == "") {
@@ -1052,7 +1052,13 @@ func (p *Program) markRootHandlerExprAt(pkg *packages.Package, expr ast.Expr, ou
 			if initPkg == nil {
 				initPkg = pkg
 			}
-			p.markRootHandlerExprAt(initPkg, init, out, seen, depth+1, elemIdx)
+			nextDepth := depth + 1
+			if _, fromID := expr.(*ast.Ident); fromID {
+				if _, toID := unparen(init).(*ast.Ident); toID {
+					nextDepth = depth
+				}
+			}
+			p.markRootHandlerExprAt(initPkg, init, out, seen, nextDepth, elemIdx)
 		}
 	}
 	if ident, ok := expr.(*ast.Ident); ok {
@@ -1066,10 +1072,13 @@ func (p *Program) markRootHandlerExprAt(pkg *packages.Package, expr ast.Expr, ou
 		return
 	}
 	sc := p.resolveCall(pkg, call)
-	if sc.Name == "HandlerFunc" && (sc.PkgPath == pkgNetHTTP || sc.PkgPath == "") && len(sc.Args) > 0 {
+	if p.isNetHTTPHandlerFuncConversion(pkg, call) && len(sc.Args) > 0 {
 		p.markRootHandlerExpr(pkg, sc.Args[0], out, seen, depth+1)
 	}
-	for _, a := range sc.Args {
+	for i, a := range sc.Args {
+		if !p.shouldFollowHandlerArg(pkg, call, i) {
+			continue
+		}
 		p.markRootHandlerExpr(pkg, a, out, seen, depth+1)
 	}
 	p.markRootHandlerConstructorReturns(pkg, call, out, seen, depth, elemIdx)

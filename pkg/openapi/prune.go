@@ -47,7 +47,7 @@ func pruneUnusedSecuritySchemes(doc *openapi3.T) {
 	used := map[string]struct{}{}
 	for _, req := range doc.Security {
 		for name := range req {
-			used[name] = struct{}{}
+			markSecuritySchemeUsed(doc.Components.SecuritySchemes, used, name)
 		}
 	}
 	if doc.Paths != nil {
@@ -61,7 +61,7 @@ func pruneUnusedSecuritySchemes(doc *openapi3.T) {
 				}
 				for _, req := range *op.Security {
 					for name := range req {
-						used[name] = struct{}{}
+						markSecuritySchemeUsed(doc.Components.SecuritySchemes, used, name)
 					}
 				}
 			}
@@ -74,6 +74,25 @@ func pruneUnusedSecuritySchemes(doc *openapi3.T) {
 		}
 	}
 	doc.Components.SecuritySchemes = keep
+}
+
+func markSecuritySchemeUsed(schemes openapi3.SecuritySchemes, used map[string]struct{}, name string) {
+	if name == "" {
+		return
+	}
+	if _, ok := used[name]; ok {
+		return
+	}
+	used[name] = struct{}{}
+	ref, ok := schemes[name]
+	if !ok || ref == nil {
+		return
+	}
+	target := securitySchemeNameFromLocalRef(ref.Ref)
+	if target == "" {
+		return
+	}
+	markSecuritySchemeUsed(schemes, used, target)
 }
 
 type schemaPruner struct {

@@ -1251,19 +1251,29 @@ func isInferredOperation(op *openapi3.Operation) bool {
 	if !ok || v == nil {
 		return false
 	}
-	recorded, ok := v.(*openapi3.SecurityRequirements)
-	if !ok {
+	switch rec := v.(type) {
+	case *inferredSecurityMarker:
+		if rec == nil || op.Security != rec.ptr {
+			return false
+		}
+		return securityReqsDeepEqual(op.Security, &rec.val)
+	case *openapi3.SecurityRequirements:
+		return securityReqsStillInferred(op.Security, rec)
+	default:
 		return false
 	}
-	return securityReqsStillInferred(op.Security, recorded)
 }
 
 func securityReqsStillInferred(cur, recorded *openapi3.SecurityRequirements) bool {
 	if cur == recorded {
 		return true
 	}
+	return securityReqsDeepEqual(cur, recorded)
+}
+
+func securityReqsDeepEqual(cur, recorded *openapi3.SecurityRequirements) bool {
 	if cur == nil || recorded == nil {
-		return false
+		return cur == recorded
 	}
 	return reflect.DeepEqual(*cur, *recorded)
 }
@@ -2028,6 +2038,13 @@ func compatibleSuffixedSchemeName(name string, gs *openapi3.SecuritySchemeRef, b
 			return ""
 		}
 		if bok && securitySchemeDefsCompatible(br, gs) {
+			if gok {
+				// Generated already occupies this suffix. Reusing it can
+				// retarget a generated alias onto itself after rewrite
+				// (apiKeyAuth → apiKeyAuth2 while gen.apiKeyAuth2 refs
+				// apiKeyAuth). Isolate under a later suffix instead.
+				continue
+			}
 			return cand
 		}
 		if bok {
@@ -2133,7 +2150,14 @@ func (w *securityNameRewriter) walkOperation(op *openapi3.Operation) {
 	}
 	w.seenOps[op] = struct{}{}
 	if op.Security != nil {
+		wasInferred := isInferredOperation(op)
 		op.Security = rewriteSecurityReqs(op.Security, w.mapping)
+		if wasInferred {
+			if op.Extensions == nil {
+				op.Extensions = map[string]any{}
+			}
+			op.Extensions[extInferredSecurity] = newInferredSecurityMarker(op.Security)
+		}
 	}
 	for _, ref := range op.Callbacks {
 		w.walkCallbackRef(ref)
@@ -2187,12 +2211,6 @@ func rewriteSecurityReqsValue(sec openapi3.SecurityRequirements, mapping map[str
 }
 
 func unionSecurityScopes(a, b []string) []string {
-	if len(a) == 0 {
-		return append([]string(nil), b...)
-	}
-	if len(b) == 0 {
-		return append([]string(nil), a...)
-	}
 	seen := make(map[string]struct{}, len(a)+len(b))
 	out := make([]string, 0, len(a)+len(b))
 	for _, s := range a {
@@ -2208,6 +2226,10 @@ func unionSecurityScopes(a, b []string) []string {
 		}
 		seen[s] = struct{}{}
 		out = append(out, s)
+	}
+	sort.Strings(out)
+	if out == nil {
+		return []string{}
 	}
 	return out
 }

@@ -223,10 +223,49 @@ func markGeneratedOperation(op *openapi3.Operation, route extract.Route) {
 	if op.Extensions == nil {
 		op.Extensions = map[string]any{}
 	}
-	// Record the inferred security VALUE, not a permanent flag on the
-	// operation. Callers that later assign op.Security (including an empty
-	// public override) are not treated as inferred.
-	op.Extensions[extInferredSecurity] = op.Security
+	// Record inferred security as a marker that stores both the
+	// operation's current Security pointer and a cloned value. In-place
+	// edits fail the value comparison; replacing Security with a new
+	// pointer (even of equal contents) fails pointer identity. Internal
+	// clones must re-bind the pointer (see cloneOpenAPIDoc).
+	op.Extensions[extInferredSecurity] = newInferredSecurityMarker(op.Security)
+}
+
+type inferredSecurityMarker struct {
+	ptr *openapi3.SecurityRequirements
+	val openapi3.SecurityRequirements
+}
+
+func newInferredSecurityMarker(sec *openapi3.SecurityRequirements) *inferredSecurityMarker {
+	if sec == nil {
+		return nil
+	}
+	return &inferredSecurityMarker{
+		ptr: sec,
+		val: cloneSecurityReqsValue(*sec),
+	}
+}
+
+func cloneSecurityReqs(sec *openapi3.SecurityRequirements) *openapi3.SecurityRequirements {
+	if sec == nil {
+		return nil
+	}
+	out := cloneSecurityReqsValue(*sec)
+	return &out
+}
+
+func cloneSecurityReqsValue(sec openapi3.SecurityRequirements) openapi3.SecurityRequirements {
+	out := make(openapi3.SecurityRequirements, len(sec))
+	for i, req := range sec {
+		nreq := make(openapi3.SecurityRequirement, len(req))
+		for k, v := range req {
+			scopes := make([]string, len(v))
+			copy(scopes, v)
+			nreq[k] = scopes
+		}
+		out[i] = nreq
+	}
+	return out
 }
 
 func toOpenAPISecurityScheme(s extract.SecurityScheme) *openapi3.SecurityScheme {

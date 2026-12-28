@@ -61,3 +61,25 @@ func TestPruneUnusedSecuritySchemes(t *testing.T) {
 	require.Contains(t, doc.Components.SecuritySchemes, "bearerAuth")
 	require.NotContains(t, doc.Components.SecuritySchemes, "apiKeyAuth")
 }
+
+func TestPruneUnusedSecuritySchemes_RetainsAliasTargets(t *testing.T) {
+	doc := &openapi3.T{
+		Paths: openapi3.NewPaths(),
+		Components: &openapi3.Components{
+			SecuritySchemes: openapi3.SecuritySchemes{
+				"alias":      {Ref: "#/components/securitySchemes/bearerAuth"},
+				"bearerAuth": {Value: &openapi3.SecurityScheme{Type: "http", Scheme: "bearer"}},
+				"apiKeyAuth": {Value: &openapi3.SecurityScheme{Type: "apiKey", In: "header", Name: "X-Api-Key"}},
+			},
+		},
+	}
+	item := &openapi3.PathItem{}
+	sec := openapi3.SecurityRequirements{{"alias": []string{}}}
+	item.Get = &openapi3.Operation{Security: &sec, Responses: openapi3.NewResponses()}
+	doc.Paths.Set("/secret", item)
+
+	pruneUnusedSecuritySchemes(doc)
+	require.Contains(t, doc.Components.SecuritySchemes, "alias")
+	require.Contains(t, doc.Components.SecuritySchemes, "bearerAuth", "target used only through an alias must be kept")
+	require.NotContains(t, doc.Components.SecuritySchemes, "apiKeyAuth")
+}
