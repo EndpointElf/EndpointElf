@@ -871,6 +871,414 @@ func TestGenerateWithOptions_URIEscapedSchemaNamePreserved(t *testing.T) {
 	require.NotNil(t, reloaded.Components.Schemas["My Payload"])
 }
 
+func TestPointerInvalidatedByFilter(t *testing.T) {
+	t.Parallel()
+	affected := map[string]bool{"/legacy": true, "/keep": false}
+	removedPaths := map[string]bool{"/legacy": true}
+	removedOps := map[removedOp]struct{}{
+		{path: "/legacy", method: "GET"}:  {},
+		{path: "/legacy", method: "POST"}: {},
+	}
+	cases := []struct {
+		ref  string
+		want bool
+	}{
+		{ref: "#/paths/~1legacy", want: true},
+		{ref: "#/paths/~1keep", want: false},
+		{ref: "#/paths/~1legacy/get/responses/200", want: true},
+		{ref: "#/paths/~1legacy/parameters/0", want: true},
+		{ref: "#/paths/~1legacy/GET/requestBody", want: true},
+		{ref: "#/paths/~1missing/get/responses/200", want: false},
+		{ref: "#/components/schemas/Payload", want: false},
+		{ref: "#/paths/~1legacy/additionalOperations/purge", want: true},
+		{ref: "", want: false},
+		{ref: "https://example.com/openapi.yaml#/paths/~1legacy", want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.ref, func(t *testing.T) {
+			got := pointerInvalidatedByFilter(tc.ref, affected, removedPaths, removedOps)
+			require.Equal(t, tc.want, got)
+		})
+	}
+
+	methodOnlyRemoved := map[string]bool{"/legacy": false}
+	methodOnlyOps := map[removedOp]struct{}{
+		{path: "/legacy", method: "GET"}: {},
+	}
+	methodAffected := map[string]bool{"/legacy": true}
+	require.True(t, pointerInvalidatedByFilter("#/paths/~1legacy", methodAffected, methodOnlyRemoved, methodOnlyOps))
+	require.True(t, pointerInvalidatedByFilter("#/paths/~1legacy/get/responses/200", methodAffected, methodOnlyRemoved, methodOnlyOps))
+	require.False(t, pointerInvalidatedByFilter("#/paths/~1legacy/post/responses/200", methodAffected, methodOnlyRemoved, methodOnlyOps))
+	require.False(t, pointerInvalidatedByFilter("#/paths/~1legacy/parameters/0", methodAffected, methodOnlyRemoved, methodOnlyOps))
+	require.True(t, pointerInvalidatedByFilter("#/paths/~1legacy/additionalOperations/get", methodAffected, methodOnlyRemoved, methodOnlyOps))
+	require.False(t, pointerInvalidatedByFilter("#/paths/~1legacy/additionalOperations/purge", methodAffected, methodOnlyRemoved, methodOnlyOps))
+}
+
+func TestFilterDocumentPaths_ResponseRefIntoExcludedPath(t *testing.T) {
+	t.Parallel()
+	basePath := filepath.Join(t.TempDir(), "base.yaml")
+	require.NoError(t, os.WriteFile(basePath, []byte(`
+openapi: 3.0.3
+info:
+  title: response-ref-filter
+  version: 1.0.0
+paths:
+  /legacy:
+    get:
+      operationId: getLegacy
+      responses:
+        "200":
+          description: legacy ok
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  id:
+                    type: string
+  /keep:
+    get:
+      operationId: getKeep
+      responses:
+        "200":
+          $ref: "#/paths/~1legacy/get/responses/200"
+`), 0o644))
+	doc, err := OpenDocument(basePath)
+	require.NoError(t, err)
+	require.Equal(t, "#/paths/~1legacy/get/responses/200", doc.Paths.Value("/keep").Get.Responses.Value("200").Ref)
+
+	exclude, err := compileRoutePatterns([]string{"/legacy"})
+	require.NoError(t, err)
+	require.True(t, filterDocumentPaths(doc, nil, exclude))
+	assertResponseRefMaterialized(t, doc)
+
+	outPath := filepath.Join(t.TempDir(), "out.yaml")
+	require.NoError(t, WriteDocument(doc, outPath))
+	reloaded, err := OpenDocument(outPath)
+	require.NoError(t, err)
+	assertResponseRefMaterialized(t, reloaded)
+
+	src := filepath.Join("..", "extract", "testdata", "stdlib", "basic")
+	res, err := GenerateWithOptions([]string{src}, GenerateOptions{
+		Extract:       extract.Options{Engine: "stdlib"},
+		BaseFilename:  outPath,
+		ExcludeRoutes: []string{"/legacy"},
+	})
+	require.NoError(t, err)
+	assertResponseRefMaterialized(t, res.Document)
+}
+
+func TestGenerateWithOptions_ResponseRefIntoExcludedPath(t *testing.T) {
+	t.Parallel()
+	src := filepath.Join("..", "extract", "testdata", "stdlib", "basic")
+	basePath := filepath.Join(t.TempDir(), "base.yaml")
+	require.NoError(t, os.WriteFile(basePath, []byte(`
+openapi: 3.0.3
+info:
+  title: response-ref-filter
+  version: 1.0.0
+paths:
+  /home:
+    get:
+      operationId: getHome
+      responses:
+        "200":
+          description: OK
+  /legacy:
+    get:
+      operationId: getLegacy
+      responses:
+        "200":
+          description: legacy ok
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  id:
+                    type: string
+  /keep:
+    get:
+      operationId: getKeep
+      responses:
+        "200":
+          $ref: "#/paths/~1legacy/get/responses/200"
+`), 0o644))
+
+	res, err := GenerateWithOptions([]string{src}, GenerateOptions{
+		Extract:       extract.Options{Engine: "stdlib"},
+		BaseFilename:  basePath,
+		ExcludeRoutes: []string{"/legacy"},
+	})
+	require.NoError(t, err)
+	assertResponseRefMaterialized(t, res.Document)
+
+	outPath := filepath.Join(t.TempDir(), "out.yaml")
+	require.NoError(t, WriteDocument(res.Document, outPath))
+	reloaded, err := OpenDocument(outPath)
+	require.NoError(t, err)
+	assertResponseRefMaterialized(t, reloaded)
+
+	res2, err := GenerateWithOptions([]string{src}, GenerateOptions{
+		Extract:       extract.Options{Engine: "stdlib"},
+		BaseFilename:  outPath,
+		ExcludeRoutes: []string{"/legacy"},
+	})
+	require.NoError(t, err)
+	assertResponseRefMaterialized(t, res2.Document)
+}
+
+func TestFilterDocumentPaths_MethodOnlyResponseRef(t *testing.T) {
+	t.Parallel()
+	basePath := filepath.Join(t.TempDir(), "base.yaml")
+	require.NoError(t, os.WriteFile(basePath, []byte(`
+openapi: 3.0.3
+info:
+  title: method-only-ref-filter
+  version: 1.0.0
+paths:
+  /legacy:
+    get:
+      operationId: getLegacy
+      responses:
+        "200":
+          description: legacy get
+    post:
+      operationId: postLegacy
+      responses:
+        "200":
+          description: legacy post
+  /keepGet:
+    get:
+      operationId: getKeepGet
+      responses:
+        "200":
+          $ref: "#/paths/~1legacy/get/responses/200"
+  /keepPost:
+    get:
+      operationId: getKeepPost
+      responses:
+        "200":
+          $ref: "#/paths/~1legacy/post/responses/200"
+`), 0o644))
+	doc, err := OpenDocument(basePath)
+	require.NoError(t, err)
+
+	exclude, err := compileRoutePatterns([]string{"GET /legacy"})
+	require.NoError(t, err)
+	require.True(t, filterDocumentPaths(doc, nil, exclude))
+
+	legacy := doc.Paths.Value("/legacy")
+	require.NotNil(t, legacy)
+	require.Nil(t, legacy.Get)
+	require.NotNil(t, legacy.Post)
+
+	keepGet := doc.Paths.Value("/keepGet").Get.Responses.Value("200")
+	require.NotNil(t, keepGet)
+	require.Empty(t, keepGet.Ref)
+	require.NotNil(t, keepGet.Value)
+	require.NotNil(t, keepGet.Value.Description)
+	require.Equal(t, "legacy get", *keepGet.Value.Description)
+
+	keepPost := doc.Paths.Value("/keepPost").Get.Responses.Value("200")
+	require.NotNil(t, keepPost)
+	require.Equal(t, "#/paths/~1legacy/post/responses/200", keepPost.Ref)
+
+	outPath := filepath.Join(t.TempDir(), "out.yaml")
+	require.NoError(t, WriteDocument(doc, outPath))
+	reloaded, err := OpenDocument(outPath)
+	require.NoError(t, err)
+	require.Nil(t, reloaded.Paths.Value("/legacy").Get)
+	require.NotNil(t, reloaded.Paths.Value("/legacy").Post)
+	require.Empty(t, reloaded.Paths.Value("/keepGet").Get.Responses.Value("200").Ref)
+	require.Equal(t, "#/paths/~1legacy/post/responses/200", reloaded.Paths.Value("/keepPost").Get.Responses.Value("200").Ref)
+}
+
+func TestFilterDocumentPaths_ChainedPathRefsPreserveComponentSchema(t *testing.T) {
+	t.Parallel()
+	basePath := filepath.Join(t.TempDir(), "base.yaml")
+	require.NoError(t, os.WriteFile(basePath, []byte(`
+openapi: 3.0.3
+info:
+  title: chained-ref-filter
+  version: 1.0.0
+paths:
+  /legacy:
+    get:
+      operationId: getLegacy
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/Payload"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: "#/paths/~1legacy/get/requestBody/content/application~1json/schema"
+  /keep:
+    get:
+      operationId: getKeep
+      responses:
+        "200":
+          $ref: "#/paths/~1legacy/get/responses/200"
+components:
+  schemas:
+    Payload:
+      type: object
+      properties:
+        id:
+          type: string
+`), 0o644))
+	doc, err := OpenDocument(basePath)
+	require.NoError(t, err)
+
+	exclude, err := compileRoutePatterns([]string{"/legacy"})
+	require.NoError(t, err)
+	require.True(t, filterDocumentPaths(doc, nil, exclude))
+	pruneUnusedSchemas(doc)
+	assertChainedPathRefsMaterialized(t, doc)
+
+	outPath := filepath.Join(t.TempDir(), "out.yaml")
+	require.NoError(t, WriteDocument(doc, outPath))
+	reloaded, err := OpenDocument(outPath)
+	require.NoError(t, err)
+	assertChainedPathRefsMaterialized(t, reloaded)
+
+	src := filepath.Join("..", "extract", "testdata", "stdlib", "basic")
+	res, err := GenerateWithOptions([]string{src}, GenerateOptions{
+		Extract:       extract.Options{Engine: "stdlib"},
+		BaseFilename:  outPath,
+		ExcludeRoutes: []string{"/legacy"},
+	})
+	require.NoError(t, err)
+	assertChainedPathRefsMaterialized(t, res.Document)
+}
+
+func TestFilterDocumentPaths_ComponentRefsIntoExcludedPathAndCyclicSchema(t *testing.T) {
+	t.Parallel()
+	basePath := filepath.Join(t.TempDir(), "base.yaml")
+	require.NoError(t, os.WriteFile(basePath, []byte(`
+openapi: 3.0.3
+info:
+  title: component-path-ref-filter
+  version: 1.0.0
+paths:
+  /legacy:
+    parameters:
+      - name: x-legacy
+        in: header
+        schema:
+          type: string
+    get:
+      operationId: getLegacy
+      responses:
+        "200":
+          description: cyclic
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Node"
+  /keep:
+    get:
+      operationId: getKeep
+      parameters:
+        - $ref: "#/components/parameters/LegacyHeader"
+      responses:
+        "200":
+          $ref: "#/components/responses/LegacyOk"
+components:
+  parameters:
+    LegacyHeader:
+      $ref: "#/paths/~1legacy/parameters/0"
+  responses:
+    LegacyOk:
+      $ref: "#/paths/~1legacy/get/responses/200"
+  schemas:
+    Node:
+      type: object
+      properties:
+        child:
+          $ref: "#/components/schemas/Node"
+`), 0o644))
+	doc, err := OpenDocument(basePath)
+	require.NoError(t, err)
+
+	exclude, err := compileRoutePatterns([]string{"/legacy"})
+	require.NoError(t, err)
+	require.True(t, filterDocumentPaths(doc, nil, exclude))
+	pruneUnusedSchemas(doc)
+	assertComponentPathRefsMaterialized(t, doc)
+
+	outPath := filepath.Join(t.TempDir(), "out.yaml")
+	require.NoError(t, WriteDocument(doc, outPath))
+	reloaded, err := OpenDocument(outPath)
+	require.NoError(t, err)
+	assertComponentPathRefsMaterialized(t, reloaded)
+}
+
+func assertResponseRefMaterialized(t *testing.T, doc *openapi3.T) {
+	t.Helper()
+	require.Nil(t, doc.Paths.Value("/legacy"))
+	keep := doc.Paths.Value("/keep")
+	require.NotNil(t, keep)
+	require.NotNil(t, keep.Get)
+	resp := keep.Get.Responses.Value("200")
+	require.NotNil(t, resp)
+	require.Empty(t, resp.Ref)
+	require.NotNil(t, resp.Value)
+	require.NotNil(t, resp.Value.Description)
+	require.Equal(t, "legacy ok", *resp.Value.Description)
+	require.NotNil(t, resp.Value.Content["application/json"])
+	require.NotNil(t, resp.Value.Content["application/json"].Schema)
+}
+
+func assertChainedPathRefsMaterialized(t *testing.T, doc *openapi3.T) {
+	t.Helper()
+	require.Nil(t, doc.Paths.Value("/legacy"))
+	keep := doc.Paths.Value("/keep")
+	require.NotNil(t, keep)
+	require.NotNil(t, keep.Get)
+	resp := keep.Get.Responses.Value("200")
+	require.NotNil(t, resp)
+	require.Empty(t, resp.Ref)
+	require.NotNil(t, resp.Value)
+	require.NotNil(t, resp.Value.Content["application/json"])
+	schema := resp.Value.Content["application/json"].Schema
+	require.NotNil(t, schema)
+	require.Equal(t, "#/components/schemas/Payload", schema.Ref)
+	require.NotNil(t, doc.Components)
+	require.NotNil(t, doc.Components.Schemas["Payload"])
+}
+
+func assertComponentPathRefsMaterialized(t *testing.T, doc *openapi3.T) {
+	t.Helper()
+	require.Nil(t, doc.Paths.Value("/legacy"))
+	require.NotNil(t, doc.Components)
+	param := doc.Components.Parameters["LegacyHeader"]
+	require.NotNil(t, param)
+	require.Empty(t, param.Ref)
+	require.NotNil(t, param.Value)
+	require.Equal(t, "x-legacy", param.Value.Name)
+	resp := doc.Components.Responses["LegacyOk"]
+	require.NotNil(t, resp)
+	require.Empty(t, resp.Ref)
+	require.NotNil(t, resp.Value)
+	require.NotNil(t, resp.Value.Content["application/json"])
+	schema := resp.Value.Content["application/json"].Schema
+	require.NotNil(t, schema)
+	require.Equal(t, "#/components/schemas/Node", schema.Ref)
+	require.NotNil(t, doc.Components.Schemas["Node"])
+	keep := doc.Paths.Value("/keep")
+	require.NotNil(t, keep)
+	require.NotNil(t, keep.Get)
+	require.Equal(t, "#/components/parameters/LegacyHeader", keep.Get.Parameters[0].Ref)
+	require.Equal(t, "#/components/responses/LegacyOk", keep.Get.Responses.Value("200").Ref)
+}
+
 func attachLegacyCallback(t *testing.T, doc *openapi3.T) {
 	t.Helper()
 	home := doc.Paths.Find("/home")

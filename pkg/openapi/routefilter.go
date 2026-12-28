@@ -3,7 +3,9 @@ package openapi
 import (
 	"fmt"
 	"maps"
+	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/EndpointElf/EndpointElf/pkg/extract"
@@ -244,31 +246,46 @@ func filterDocumentPaths(doc *openapi3.T, include, exclude []routePattern) bool 
 }
 
 // applyPathFilter drops operations for which drop returns true. Before
-// deleting a path or clearing methods, retained PathItems that $ref that
-// path (callbacks, webhooks, component callbacks, other paths) are
-// materialized so marshal/reload keep their operations. PathItems that
-// themselves have a $ref and lose any method get Ref cleared so JSON/YAML
-// emit the filtered operations instead of the unfiltered target.
+// deleting a path or clearing methods, retained $ref wrappers that point
+// into a removed path or operation (PathItem, ResponseRef, ParameterRef,
+// RequestBodyRef, HeaderRef, ExampleRef, LinkRef, CallbackRef, SchemaRef)
+// are materialized so WriteDocument does not emit dangling #/paths/...
+// pointers. PathItems that themselves have a $ref and lose any method get
+// Ref cleared so JSON/YAML emit the filtered operations instead of the
+// unfiltered target.
 func applyPathFilter(doc *openapi3.T, drop func(path, method string) bool) bool {
 	if doc == nil || doc.Paths == nil {
 		return false
 	}
 	affected := map[string]bool{}
+	removedPaths := map[string]bool{}
+	removedOps := map[removedOp]struct{}{}
 	for path, item := range doc.Paths.Map() {
 		if item == nil {
 			continue
 		}
-		for method := range item.Operations() {
+		ops := item.Operations()
+		allDropped := len(ops) > 0
+		anyDropped := false
+		for method := range ops {
 			if drop(path, method) {
-				affected[path] = true
-				break
+				anyDropped = true
+				removedOps[removedOp{path: path, method: strings.ToUpper(method)}] = struct{}{}
+			} else {
+				allDropped = false
 			}
+		}
+		if anyDropped {
+			affected[path] = true
+		}
+		if allDropped {
+			removedPaths[path] = true
 		}
 	}
 	if len(affected) == 0 {
 		return false
 	}
-	materializePathRefsForFilter(doc, affected)
+	materializeInvalidatedRefs(doc, affected, removedPaths, removedOps)
 	removed := false
 	for _, path := range doc.Paths.Keys() {
 		item := doc.Paths.Value(path)
@@ -314,110 +331,915 @@ func applyPathFilter(doc *openapi3.T, drop func(path, method string) bool) bool 
 	return removed
 }
 
-func materializePathRefsForFilter(doc *openapi3.T, affected map[string]bool) {
+type removedOp struct {
+	path, method string
+}
+
+// pointerInvalidatedByFilter reports whether a local JSON Pointer $ref into
+// #/paths/... is invalidated by the pending path filter. Tokens are decoded
+// with unescapeURIJSONPointerToken (RFC 6901 §6: percent-decode then ~1/~0).
+//
+//   - Exact #/paths/<path> is invalidated when any method on that path is dropped.
+//   - A sub-pointer is invalidated when the whole path is deleted, when the
+//     first remaining segment is a dropped HTTP method, or when it names
+//     additionalOperations/<method> for a dropped method.
+func pointerInvalidatedByFilter(ref string, affected, removedPaths map[string]bool, removedOps map[removedOp]struct{}) bool {
+	path, rest, ok := pathsPointer(ref)
+	if !ok {
+		return false
+	}
+	if len(rest) == 0 {
+		return affected[path]
+	}
+	if removedPaths[path] {
+		return true
+	}
+	seg := rest[0]
+	if isFilterHTTPMethod(seg) {
+		_, hit := removedOps[removedOp{path: path, method: strings.ToUpper(seg)}]
+		return hit
+	}
+	if strings.EqualFold(seg, "additionalOperations") && len(rest) >= 2 {
+		_, hit := removedOps[removedOp{path: path, method: strings.ToUpper(rest[1])}]
+		return hit
+	}
+	return false
+}
+
+func pathsPointer(ref string) (path string, rest []string, ok bool) {
+	const prefix = "#/paths/"
+	if !strings.HasPrefix(ref, prefix) {
+		return "", nil, false
+	}
+	raw := ref[len(prefix):]
+	if raw == "" {
+		return "", nil, false
+	}
+	parts := strings.Split(raw, "/")
+	path = unescapeURIJSONPointerToken(parts[0])
+	if path == "" {
+		return "", nil, false
+	}
+	if len(parts) > 1 {
+		rest = make([]string, len(parts)-1)
+		for i, p := range parts[1:] {
+			rest[i] = unescapeURIJSONPointerToken(p)
+		}
+	}
+	return path, rest, true
+}
+
+func isFilterHTTPMethod(seg string) bool {
+	switch strings.ToUpper(seg) {
+	case http.MethodGet, http.MethodPost, http.MethodPut, http.MethodDelete,
+		http.MethodPatch, http.MethodHead, http.MethodOptions, http.MethodTrace,
+		http.MethodConnect, openapi3.MethodQuery:
+		return true
+	default:
+		return false
+	}
+}
+
+func materializeInvalidatedRefs(doc *openapi3.T, affected, removedPaths map[string]bool, removedOps map[removedOp]struct{}) {
 	if doc == nil || len(affected) == 0 {
 		return
 	}
-	targets := map[*openapi3.PathItem]struct{}{}
-	for path := range affected {
-		if item := doc.Paths.Value(path); item != nil {
-			targets[item] = struct{}{}
-		}
-	}
-	fn := func(item *openapi3.PathItem) *openapi3.PathItem {
-		if item == nil {
-			return nil
-		}
-		if _, shared := targets[item]; shared {
-			return copyPathItemForOperationRename(item)
-		}
-		if item.Ref == "" {
-			return item
-		}
-		key, ok := localPathFromPointer(item.Ref)
-		if !ok || !affected[key] {
-			return item
-		}
-		return materializePathItemAgainstTarget(item, doc.Paths.Value(key))
-	}
-	seen := map[*openapi3.PathItem]*openapi3.PathItem{}
-	wrap := func(item *openapi3.PathItem) *openapi3.PathItem {
-		return rewritePathItemTree(item, seen, fn)
-	}
+	m := newRefMaterializer(doc, affected, removedPaths, removedOps)
 	if doc.Paths != nil {
 		for _, path := range doc.Paths.Keys() {
 			item := doc.Paths.Value(path)
 			if affected[path] {
-				rewriteNestedCallbacks(item, seen, fn)
+				// Mutate this PathItem in place (methods will be cleared next).
+				// Nested callback PathItems that share identity with an affected
+				// target are still detached while walking operations.
+				m.walkPathItem(item, false)
 				continue
 			}
-			if next := wrap(item); next != item {
+			if next := m.walkPathItem(item, true); next != item {
 				doc.Paths.Set(path, next)
 			}
 		}
 	}
-	if len(doc.Webhooks) > 0 {
-		for name, item := range doc.Webhooks {
-			if next := wrap(item); next != item {
-				doc.Webhooks[name] = next
-			}
+	for name, item := range doc.Webhooks {
+		if next := m.walkPathItem(item, true); next != item {
+			doc.Webhooks[name] = next
 		}
 	}
-	if doc.Components != nil {
-		for _, ref := range doc.Components.Callbacks {
-			if ref == nil || ref.Value == nil {
-				continue
-			}
-			cb := ref.Value
-			for _, k := range cb.Keys() {
-				if next := wrap(cb.Value(k)); next != cb.Value(k) {
-					cb.Set(k, next)
-				}
-			}
-		}
-	}
-}
-
-func rewriteNestedCallbacks(item *openapi3.PathItem, seen map[*openapi3.PathItem]*openapi3.PathItem, fn func(*openapi3.PathItem) *openapi3.PathItem) {
-	if item == nil {
+	if doc.Components == nil {
 		return
 	}
-	for _, op := range item.Operations() {
-		if op == nil {
-			continue
-		}
-		for _, cbRef := range op.Callbacks {
-			if cbRef == nil || cbRef.Value == nil {
-				continue
-			}
-			cb := cbRef.Value
-			for _, k := range cb.Keys() {
-				nested := cb.Value(k)
-				if next := rewritePathItemTree(nested, seen, fn); next != nested {
-					cb.Set(k, next)
-				}
-			}
-		}
+	c := doc.Components
+	for _, ref := range c.Parameters {
+		m.walkParameterRef(ref)
+	}
+	for _, ref := range c.RequestBodies {
+		m.walkRequestBodyRef(ref)
+	}
+	for _, ref := range c.Responses {
+		m.walkResponseRef(ref)
+	}
+	for _, ref := range c.Headers {
+		m.walkHeaderRef(ref)
+	}
+	for _, ref := range c.Examples {
+		m.walkExampleRef(ref)
+	}
+	for _, ref := range c.Links {
+		m.walkLinkRef(ref)
+	}
+	for _, ref := range c.Callbacks {
+		m.walkCallbackRef(ref)
+	}
+	for _, ref := range c.Schemas {
+		m.walkSchemaRef(ref)
 	}
 }
 
-func rewritePathItemTree(item *openapi3.PathItem, seen map[*openapi3.PathItem]*openapi3.PathItem, fn func(*openapi3.PathItem) *openapi3.PathItem) *openapi3.PathItem {
+type refMaterializer struct {
+	doc          *openapi3.T
+	affected     map[string]bool
+	removedPaths map[string]bool
+	removedOps   map[removedOp]struct{}
+	targets      map[*openapi3.PathItem]struct{}
+	rewritten    map[*openapi3.PathItem]*openapi3.PathItem
+
+	seenPathItems       map[*openapi3.PathItem]struct{}
+	seenOps             map[*openapi3.Operation]struct{}
+	seenCallbacks       map[*openapi3.Callback]struct{}
+	seenSchemas         map[*openapi3.Schema]struct{}
+	seenResponseRefs    map[*openapi3.ResponseRef]struct{}
+	seenParameterRefs   map[*openapi3.ParameterRef]struct{}
+	seenRequestBodyRefs map[*openapi3.RequestBodyRef]struct{}
+	seenHeaderRefs      map[*openapi3.HeaderRef]struct{}
+	seenExampleRefs     map[*openapi3.ExampleRef]struct{}
+	seenLinkRefs        map[*openapi3.LinkRef]struct{}
+	seenCallbackRefs    map[*openapi3.CallbackRef]struct{}
+	seenSchemaRefs      map[*openapi3.SchemaRef]struct{}
+}
+
+func newRefMaterializer(doc *openapi3.T, affected, removedPaths map[string]bool, removedOps map[removedOp]struct{}) *refMaterializer {
+	m := &refMaterializer{
+		doc:                 doc,
+		affected:            affected,
+		removedPaths:        removedPaths,
+		removedOps:          removedOps,
+		targets:             map[*openapi3.PathItem]struct{}{},
+		rewritten:           map[*openapi3.PathItem]*openapi3.PathItem{},
+		seenPathItems:       map[*openapi3.PathItem]struct{}{},
+		seenOps:             map[*openapi3.Operation]struct{}{},
+		seenCallbacks:       map[*openapi3.Callback]struct{}{},
+		seenSchemas:         map[*openapi3.Schema]struct{}{},
+		seenResponseRefs:    map[*openapi3.ResponseRef]struct{}{},
+		seenParameterRefs:   map[*openapi3.ParameterRef]struct{}{},
+		seenRequestBodyRefs: map[*openapi3.RequestBodyRef]struct{}{},
+		seenHeaderRefs:      map[*openapi3.HeaderRef]struct{}{},
+		seenExampleRefs:     map[*openapi3.ExampleRef]struct{}{},
+		seenLinkRefs:        map[*openapi3.LinkRef]struct{}{},
+		seenCallbackRefs:    map[*openapi3.CallbackRef]struct{}{},
+		seenSchemaRefs:      map[*openapi3.SchemaRef]struct{}{},
+	}
+	if doc != nil && doc.Paths != nil {
+		for path := range affected {
+			if item := doc.Paths.Value(path); item != nil {
+				m.targets[item] = struct{}{}
+			}
+		}
+	}
+	return m
+}
+
+func (m *refMaterializer) invalidated(ref string) bool {
+	return pointerInvalidatedByFilter(ref, m.affected, m.removedPaths, m.removedOps)
+}
+
+func (m *refMaterializer) walkPathItem(item *openapi3.PathItem, detach bool) *openapi3.PathItem {
 	if item == nil {
 		return nil
 	}
-	if next, ok := seen[item]; ok {
-		return next
+	if detach {
+		if next, ok := m.rewritten[item]; ok {
+			return next
+		}
+		next := m.rewritePathItemIdentity(item)
+		if next == nil {
+			next = item
+		}
+		m.rewritten[item] = next
+		if next != item {
+			m.rewritten[next] = next
+		}
+		item = next
 	}
-	next := fn(item)
-	if next == nil {
-		next = item
+	if _, ok := m.seenPathItems[item]; ok {
+		return item
 	}
-	seen[item] = next
-	if next != item {
-		seen[next] = next
+	m.seenPathItems[item] = struct{}{}
+	for _, p := range item.Parameters {
+		m.walkParameterRef(p)
 	}
-	rewriteNestedCallbacks(next, seen, fn)
-	return next
+	for _, op := range item.Operations() {
+		m.walkOperation(op)
+	}
+	return item
+}
+
+func (m *refMaterializer) rewritePathItemIdentity(item *openapi3.PathItem) *openapi3.PathItem {
+	if item == nil {
+		return nil
+	}
+	if _, shared := m.targets[item]; shared {
+		return copyPathItemForOperationRename(item)
+	}
+	if item.Ref != "" && m.invalidated(item.Ref) {
+		var target *openapi3.PathItem
+		if key, ok := localPathFromPointer(item.Ref); ok {
+			target = m.doc.Paths.Value(key)
+		}
+		return materializePathItemAgainstTarget(item, target)
+	}
+	return item
+}
+
+func (m *refMaterializer) walkOperation(op *openapi3.Operation) {
+	if op == nil {
+		return
+	}
+	if _, ok := m.seenOps[op]; ok {
+		return
+	}
+	m.seenOps[op] = struct{}{}
+	for _, p := range op.Parameters {
+		m.walkParameterRef(p)
+	}
+	m.walkRequestBodyRef(op.RequestBody)
+	if op.Responses != nil {
+		for _, resp := range op.Responses.Map() {
+			m.walkResponseRef(resp)
+		}
+	}
+	for _, cb := range op.Callbacks {
+		m.walkCallbackRef(cb)
+	}
+}
+
+func (m *refMaterializer) walkCallbackRef(ref *openapi3.CallbackRef) {
+	if ref == nil {
+		return
+	}
+	if _, ok := m.seenCallbackRefs[ref]; ok {
+		return
+	}
+	m.seenCallbackRefs[ref] = struct{}{}
+	if m.invalidated(ref.Ref) {
+		if ref.Value == nil {
+			ref.Value = asCallback(m.lookup(ref.Ref))
+		}
+		m.clearOrAdoptRef(&ref.Ref)
+	}
+	m.walkCallback(ref.Value)
+}
+
+func (m *refMaterializer) walkCallback(cb *openapi3.Callback) {
+	if cb == nil {
+		return
+	}
+	if _, ok := m.seenCallbacks[cb]; ok {
+		return
+	}
+	m.seenCallbacks[cb] = struct{}{}
+	for _, k := range cb.Keys() {
+		nested := cb.Value(k)
+		if next := m.walkPathItem(nested, true); next != nested {
+			cb.Set(k, next)
+		}
+	}
+}
+
+func (m *refMaterializer) walkResponseRef(ref *openapi3.ResponseRef) {
+	if ref == nil {
+		return
+	}
+	if _, ok := m.seenResponseRefs[ref]; ok {
+		return
+	}
+	m.seenResponseRefs[ref] = struct{}{}
+	if m.invalidated(ref.Ref) {
+		if ref.Value == nil {
+			ref.Value = asResponse(m.lookup(ref.Ref))
+		}
+		m.clearOrAdoptRef(&ref.Ref)
+	}
+	if ref.Value == nil {
+		return
+	}
+	m.walkContent(ref.Value.Content)
+	for _, h := range ref.Value.Headers {
+		m.walkHeaderRef(h)
+	}
+	for _, l := range ref.Value.Links {
+		m.walkLinkRef(l)
+	}
+}
+
+func (m *refMaterializer) walkParameterRef(ref *openapi3.ParameterRef) {
+	if ref == nil {
+		return
+	}
+	if _, ok := m.seenParameterRefs[ref]; ok {
+		return
+	}
+	m.seenParameterRefs[ref] = struct{}{}
+	if m.invalidated(ref.Ref) {
+		if ref.Value == nil {
+			ref.Value = asParameter(m.lookup(ref.Ref))
+		}
+		m.clearOrAdoptRef(&ref.Ref)
+	}
+	if ref.Value == nil {
+		return
+	}
+	m.walkSchemaRef(ref.Value.Schema)
+	m.walkContent(ref.Value.Content)
+	for _, ex := range ref.Value.Examples {
+		m.walkExampleRef(ex)
+	}
+}
+
+func (m *refMaterializer) walkRequestBodyRef(ref *openapi3.RequestBodyRef) {
+	if ref == nil {
+		return
+	}
+	if _, ok := m.seenRequestBodyRefs[ref]; ok {
+		return
+	}
+	m.seenRequestBodyRefs[ref] = struct{}{}
+	if m.invalidated(ref.Ref) {
+		if ref.Value == nil {
+			ref.Value = asRequestBody(m.lookup(ref.Ref))
+		}
+		m.clearOrAdoptRef(&ref.Ref)
+	}
+	if ref.Value == nil {
+		return
+	}
+	m.walkContent(ref.Value.Content)
+}
+
+func (m *refMaterializer) walkHeaderRef(ref *openapi3.HeaderRef) {
+	if ref == nil {
+		return
+	}
+	if _, ok := m.seenHeaderRefs[ref]; ok {
+		return
+	}
+	m.seenHeaderRefs[ref] = struct{}{}
+	if m.invalidated(ref.Ref) {
+		if ref.Value == nil {
+			ref.Value = asHeader(m.lookup(ref.Ref))
+		}
+		m.clearOrAdoptRef(&ref.Ref)
+	}
+	if ref.Value == nil {
+		return
+	}
+	m.walkSchemaRef(ref.Value.Schema)
+	m.walkContent(ref.Value.Content)
+	for _, ex := range ref.Value.Examples {
+		m.walkExampleRef(ex)
+	}
+}
+
+func (m *refMaterializer) walkExampleRef(ref *openapi3.ExampleRef) {
+	if ref == nil {
+		return
+	}
+	if _, ok := m.seenExampleRefs[ref]; ok {
+		return
+	}
+	m.seenExampleRefs[ref] = struct{}{}
+	if m.invalidated(ref.Ref) {
+		if ref.Value == nil {
+			ref.Value = asExample(m.lookup(ref.Ref))
+		}
+		m.clearOrAdoptRef(&ref.Ref)
+	}
+}
+
+func (m *refMaterializer) walkLinkRef(ref *openapi3.LinkRef) {
+	if ref == nil {
+		return
+	}
+	if _, ok := m.seenLinkRefs[ref]; ok {
+		return
+	}
+	m.seenLinkRefs[ref] = struct{}{}
+	if m.invalidated(ref.Ref) {
+		if ref.Value == nil {
+			ref.Value = asLink(m.lookup(ref.Ref))
+		}
+		m.clearOrAdoptRef(&ref.Ref)
+	}
+}
+
+func (m *refMaterializer) walkSchemaRef(ref *openapi3.SchemaRef) {
+	if ref == nil {
+		return
+	}
+	if _, ok := m.seenSchemaRefs[ref]; ok {
+		return
+	}
+	m.seenSchemaRefs[ref] = struct{}{}
+	if m.invalidated(ref.Ref) {
+		if ref.Value == nil {
+			ref.Value = asSchema(m.lookup(ref.Ref))
+		}
+		m.clearOrAdoptRef(&ref.Ref)
+	}
+	m.walkSchema(ref.Value)
+}
+
+func (m *refMaterializer) walkContent(content openapi3.Content) {
+	for _, mt := range content {
+		m.walkMediaType(mt)
+	}
+}
+
+func (m *refMaterializer) walkMediaType(mt *openapi3.MediaType) {
+	if mt == nil {
+		return
+	}
+	m.walkSchemaRef(mt.Schema)
+	m.walkSchemaRef(mt.ItemSchema)
+	for _, ex := range mt.Examples {
+		m.walkExampleRef(ex)
+	}
+	for _, enc := range mt.Encoding {
+		if enc == nil {
+			continue
+		}
+		for _, h := range enc.Headers {
+			m.walkHeaderRef(h)
+		}
+	}
+}
+
+func (m *refMaterializer) walkSchema(s *openapi3.Schema) {
+	if s == nil {
+		return
+	}
+	if _, ok := m.seenSchemas[s]; ok {
+		return
+	}
+	m.seenSchemas[s] = struct{}{}
+	m.walkSchemaRef(s.Items)
+	m.walkSchemaRef(s.Not)
+	m.walkSchemaRef(s.PropertyNames)
+	m.walkSchemaRef(s.Contains)
+	m.walkSchemaRef(s.If)
+	m.walkSchemaRef(s.Then)
+	m.walkSchemaRef(s.Else)
+	m.walkSchemaRef(s.AdditionalProperties.Schema)
+	m.walkSchemaRef(s.UnevaluatedItems.Schema)
+	m.walkSchemaRef(s.UnevaluatedProperties.Schema)
+	m.walkSchemaRef(s.ContentSchema)
+	for _, ref := range s.Defs {
+		m.walkSchemaRef(ref)
+	}
+	for _, ref := range s.AllOf {
+		m.walkSchemaRef(ref)
+	}
+	for _, ref := range s.OneOf {
+		m.walkSchemaRef(ref)
+	}
+	for _, ref := range s.AnyOf {
+		m.walkSchemaRef(ref)
+	}
+	for _, ref := range s.PrefixItems {
+		m.walkSchemaRef(ref)
+	}
+	for _, ref := range s.Properties {
+		m.walkSchemaRef(ref)
+	}
+	for _, ref := range s.PatternProperties {
+		m.walkSchemaRef(ref)
+	}
+	for _, ref := range s.DependentSchemas {
+		m.walkSchemaRef(ref)
+	}
+}
+
+func (m *refMaterializer) clearOrAdoptRef(ref *string) {
+	if ref == nil || *ref == "" {
+		return
+	}
+	if stable := m.adoptStableRef(*ref); stable != "" {
+		*ref = stable
+		return
+	}
+	*ref = ""
+}
+
+func (m *refMaterializer) adoptStableRef(ref string) string {
+	seen := map[string]struct{}{}
+	cur := ref
+	for cur != "" {
+		if _, loop := seen[cur]; loop {
+			return ""
+		}
+		seen[cur] = struct{}{}
+		if !m.invalidated(cur) {
+			return cur
+		}
+		next := wrapperRef(m.lookup(cur))
+		if next == "" || next == cur {
+			return ""
+		}
+		cur = next
+	}
+	return ""
+}
+
+func wrapperRef(v any) string {
+	switch t := v.(type) {
+	case *openapi3.SchemaRef:
+		if t != nil {
+			return t.Ref
+		}
+	case *openapi3.ResponseRef:
+		if t != nil {
+			return t.Ref
+		}
+	case *openapi3.ParameterRef:
+		if t != nil {
+			return t.Ref
+		}
+	case *openapi3.RequestBodyRef:
+		if t != nil {
+			return t.Ref
+		}
+	case *openapi3.HeaderRef:
+		if t != nil {
+			return t.Ref
+		}
+	case *openapi3.ExampleRef:
+		if t != nil {
+			return t.Ref
+		}
+	case *openapi3.LinkRef:
+		if t != nil {
+			return t.Ref
+		}
+	case *openapi3.CallbackRef:
+		if t != nil {
+			return t.Ref
+		}
+	case *openapi3.PathItem:
+		if t != nil {
+			return t.Ref
+		}
+	}
+	return ""
+}
+
+func asResponse(v any) *openapi3.Response {
+	switch t := v.(type) {
+	case *openapi3.ResponseRef:
+		if t != nil {
+			return t.Value
+		}
+	case *openapi3.Response:
+		return t
+	}
+	return nil
+}
+
+func asParameter(v any) *openapi3.Parameter {
+	switch t := v.(type) {
+	case *openapi3.ParameterRef:
+		if t != nil {
+			return t.Value
+		}
+	case *openapi3.Parameter:
+		return t
+	}
+	return nil
+}
+
+func asRequestBody(v any) *openapi3.RequestBody {
+	switch t := v.(type) {
+	case *openapi3.RequestBodyRef:
+		if t != nil {
+			return t.Value
+		}
+	case *openapi3.RequestBody:
+		return t
+	}
+	return nil
+}
+
+func asHeader(v any) *openapi3.Header {
+	switch t := v.(type) {
+	case *openapi3.HeaderRef:
+		if t != nil {
+			return t.Value
+		}
+	case *openapi3.Header:
+		return t
+	}
+	return nil
+}
+
+func asExample(v any) *openapi3.Example {
+	switch t := v.(type) {
+	case *openapi3.ExampleRef:
+		if t != nil {
+			return t.Value
+		}
+	case *openapi3.Example:
+		return t
+	}
+	return nil
+}
+
+func asLink(v any) *openapi3.Link {
+	switch t := v.(type) {
+	case *openapi3.LinkRef:
+		if t != nil {
+			return t.Value
+		}
+	case *openapi3.Link:
+		return t
+	}
+	return nil
+}
+
+func asCallback(v any) *openapi3.Callback {
+	switch t := v.(type) {
+	case *openapi3.CallbackRef:
+		if t != nil {
+			return t.Value
+		}
+	case *openapi3.Callback:
+		return t
+	}
+	return nil
+}
+
+func asSchema(v any) *openapi3.Schema {
+	switch t := v.(type) {
+	case *openapi3.SchemaRef:
+		if t != nil {
+			return t.Value
+		}
+	case *openapi3.Schema:
+		return t
+	}
+	return nil
+}
+
+func (m *refMaterializer) lookup(ref string) any {
+	tokens, ok := jsonPointerTokens(ref)
+	if !ok || m.doc == nil {
+		return nil
+	}
+	var cur any = m.doc
+	for _, tok := range tokens {
+		cur = stepPointer(cur, tok)
+		if cur == nil {
+			return nil
+		}
+	}
+	return cur
+}
+
+func stepPointer(cur any, tok string) any {
+	switch v := cur.(type) {
+	case *openapi3.T:
+		switch tok {
+		case "paths":
+			return v.Paths
+		case "webhooks":
+			return v.Webhooks
+		case "components":
+			return v.Components
+		}
+	case *openapi3.Paths:
+		return v.Value(tok)
+	case map[string]*openapi3.PathItem:
+		return v[tok]
+	case *openapi3.PathItem:
+		switch tok {
+		case "parameters":
+			return v.Parameters
+		case "additionalOperations":
+			return v.AdditionalOperations
+		}
+		if op := v.GetOperation(strings.ToUpper(tok)); op != nil {
+			return op
+		}
+		return v.GetOperation(tok)
+	case map[string]*openapi3.Operation:
+		if op, ok := v[tok]; ok {
+			return op
+		}
+		return v[strings.ToUpper(tok)]
+	case *openapi3.Operation:
+		switch tok {
+		case "parameters":
+			return v.Parameters
+		case "requestBody":
+			return v.RequestBody
+		case "responses":
+			return v.Responses
+		case "callbacks":
+			return v.Callbacks
+		}
+	case openapi3.Parameters:
+		i, err := strconv.Atoi(tok)
+		if err != nil || i < 0 || i >= len(v) {
+			return nil
+		}
+		return v[i]
+	case *openapi3.ParameterRef:
+		if v == nil || v.Value == nil {
+			return nil
+		}
+		return stepPointer(v.Value, tok)
+	case *openapi3.Parameter:
+		switch tok {
+		case "schema":
+			return v.Schema
+		case "content":
+			return v.Content
+		case "examples":
+			return v.Examples
+		}
+	case *openapi3.RequestBodyRef:
+		if v == nil || v.Value == nil {
+			return nil
+		}
+		return stepPointer(v.Value, tok)
+	case *openapi3.RequestBody:
+		if tok == "content" {
+			return v.Content
+		}
+	case *openapi3.Responses:
+		return v.Value(tok)
+	case *openapi3.ResponseRef:
+		if v == nil || v.Value == nil {
+			return nil
+		}
+		return stepPointer(v.Value, tok)
+	case *openapi3.Response:
+		switch tok {
+		case "content":
+			return v.Content
+		case "headers":
+			return v.Headers
+		case "links":
+			return v.Links
+		}
+	case openapi3.Content:
+		if mt, ok := v[tok]; ok {
+			return mt
+		}
+		return nil
+	case *openapi3.MediaType:
+		switch tok {
+		case "schema":
+			return v.Schema
+		case "itemSchema":
+			return v.ItemSchema
+		case "examples":
+			return v.Examples
+		case "encoding":
+			return v.Encoding
+		}
+	case openapi3.Encodings:
+		return v[tok]
+	case *openapi3.Encoding:
+		if tok == "headers" {
+			return v.Headers
+		}
+	case *openapi3.HeaderRef:
+		if v == nil || v.Value == nil {
+			return nil
+		}
+		return stepPointer(&v.Value.Parameter, tok)
+	case *openapi3.Header:
+		return stepPointer(&v.Parameter, tok)
+	case openapi3.Headers:
+		return v[tok]
+	case openapi3.Examples:
+		return v[tok]
+	case *openapi3.ExampleRef:
+		if v != nil {
+			return v.Value
+		}
+	case openapi3.Links:
+		return v[tok]
+	case *openapi3.LinkRef:
+		if v != nil {
+			return v.Value
+		}
+	case openapi3.Callbacks:
+		return v[tok]
+	case *openapi3.CallbackRef:
+		if v == nil || v.Value == nil {
+			return nil
+		}
+		return stepPointer(v.Value, tok)
+	case *openapi3.Callback:
+		return v.Value(tok)
+	case *openapi3.Components:
+		switch tok {
+		case "schemas":
+			return v.Schemas
+		case "parameters":
+			return v.Parameters
+		case "requestBodies":
+			return v.RequestBodies
+		case "responses":
+			return v.Responses
+		case "headers":
+			return v.Headers
+		case "examples":
+			return v.Examples
+		case "links":
+			return v.Links
+		case "callbacks":
+			return v.Callbacks
+		}
+	case openapi3.Schemas:
+		return v[tok]
+	case openapi3.SchemaRefs:
+		i, err := strconv.Atoi(tok)
+		if err != nil || i < 0 || i >= len(v) {
+			return nil
+		}
+		return v[i]
+	case openapi3.ParametersMap:
+		return v[tok]
+	case openapi3.RequestBodies:
+		return v[tok]
+	case openapi3.ResponseBodies:
+		return v[tok]
+	case *openapi3.SchemaRef:
+		if v == nil || v.Value == nil {
+			return nil
+		}
+		return stepPointer(v.Value, tok)
+	case *openapi3.Schema:
+		return stepSchema(v, tok)
+	}
+	return nil
+}
+
+func stepSchema(s *openapi3.Schema, tok string) any {
+	if s == nil {
+		return nil
+	}
+	switch tok {
+	case "items":
+		return s.Items
+	case "not":
+		return s.Not
+	case "propertyNames":
+		return s.PropertyNames
+	case "contains":
+		return s.Contains
+	case "if":
+		return s.If
+	case "then":
+		return s.Then
+	case "else":
+		return s.Else
+	case "additionalProperties":
+		return s.AdditionalProperties.Schema
+	case "unevaluatedItems":
+		return s.UnevaluatedItems.Schema
+	case "unevaluatedProperties":
+		return s.UnevaluatedProperties.Schema
+	case "contentSchema":
+		return s.ContentSchema
+	case "$defs", "defs":
+		return s.Defs
+	case "allOf":
+		return s.AllOf
+	case "oneOf":
+		return s.OneOf
+	case "anyOf":
+		return s.AnyOf
+	case "prefixItems":
+		return s.PrefixItems
+	case "properties":
+		return s.Properties
+	case "patternProperties":
+		return s.PatternProperties
+	case "dependentSchemas":
+		return s.DependentSchemas
+	}
+	return nil
 }
 
 func materializePathItemAgainstTarget(item, target *openapi3.PathItem) *openapi3.PathItem {
