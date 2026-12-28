@@ -23,6 +23,16 @@ func main() {
 	go http.ListenAndServe(":8094", makeFwdSlot0Handler())
 	go http.ListenAndServe(":8095", makeFwdSlot1Handler())
 	go http.ListenAndServe(":8096", makeRecHandler())
+	go http.ListenAndServe(":8097", makeCapturedIIFEHandler())
+	go http.ListenAndServe(":8098", makeCapturedIIFEAssignHandler())
+	go http.ListenAndServe(":8099", makeNestedCapturedIIFEHandler())
+	go http.ListenAndServe(":8100", makeLabeledBreakHandler())
+	go http.ListenAndServe(":8101", makeLabeledBreakInnerLoopHandler())
+	go http.ListenAndServe(":8102", makeLabeledBreakInnerSwitchHandler())
+	go http.ListenAndServe(":8103", makeLabeledContinueHandler())
+	go http.ListenAndServe(":8104", makeFallthroughHandler())
+	go http.ListenAndServe(":8105", makeInfLoopBreakHandler())
+	go http.ListenAndServe(":8106", makeInfLoopContinueHandler())
 	http.ListenAndServe(":8080", log(makeHandler()))
 }
 
@@ -356,4 +366,263 @@ func log(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+func iifeUnused(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/iife-unused" {
+		w.WriteHeader(http.StatusOK)
+	}
+}
+func iifeActual(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/iife-actual" {
+		w.WriteHeader(http.StatusOK)
+	}
+}
+func iifeAsgUnused(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/iife-asg-unused" {
+		w.WriteHeader(http.StatusOK)
+	}
+}
+func iifeAsgActual(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/iife-asg-actual" {
+		w.WriteHeader(http.StatusOK)
+	}
+}
+func iifeNestUnused(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/iife-nest-unused" {
+		w.WriteHeader(http.StatusOK)
+	}
+}
+func iifeNestActual(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/iife-nest-actual" {
+		w.WriteHeader(http.StatusOK)
+	}
+}
+func lblBrkA(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/lbl-brk-a" {
+		w.WriteHeader(http.StatusOK)
+	}
+}
+func lblBrkX(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/lbl-brk-x" {
+		w.WriteHeader(http.StatusOK)
+	}
+}
+func lblBrkOther(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/lbl-brk-other" {
+		w.WriteHeader(http.StatusOK)
+	}
+}
+func lblBrkLoopA(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/lbl-brk-loop-a" {
+		w.WriteHeader(http.StatusOK)
+	}
+}
+func lblBrkLoopX(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/lbl-brk-loop-x" {
+		w.WriteHeader(http.StatusOK)
+	}
+}
+func lblBrkLoopOther(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/lbl-brk-loop-other" {
+		w.WriteHeader(http.StatusOK)
+	}
+}
+func lblBrkSwA(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/lbl-brk-sw-a" {
+		w.WriteHeader(http.StatusOK)
+	}
+}
+func lblBrkSwX(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/lbl-brk-sw-x" {
+		w.WriteHeader(http.StatusOK)
+	}
+}
+func lblBrkSwOther(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/lbl-brk-sw-other" {
+		w.WriteHeader(http.StatusOK)
+	}
+}
+func lblContA(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/lbl-cont-a" {
+		w.WriteHeader(http.StatusOK)
+	}
+}
+func lblContX(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/lbl-cont-x" {
+		w.WriteHeader(http.StatusOK)
+	}
+}
+func lblContOther(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/lbl-cont-other" {
+		w.WriteHeader(http.StatusOK)
+	}
+}
+func ftA(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/ft-a" {
+		w.WriteHeader(http.StatusOK)
+	}
+}
+func ftX(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/ft-x" {
+		w.WriteHeader(http.StatusOK)
+	}
+}
+func ftOther(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/ft-other" {
+		w.WriteHeader(http.StatusOK)
+	}
+}
+func infA(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/inf-a" {
+		w.WriteHeader(http.StatusOK)
+	}
+}
+func infX(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/inf-x" {
+		w.WriteHeader(http.StatusOK)
+	}
+}
+func infContA(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/inf-cont-a" {
+		w.WriteHeader(http.StatusOK)
+	}
+}
+func infContX(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/inf-cont-x" {
+		w.WriteHeader(http.StatusOK)
+	}
+}
+
+func makeCapturedIIFEHandler() http.Handler {
+	h := http.HandlerFunc(iifeUnused)
+	h = http.HandlerFunc(iifeActual)
+	return func() http.Handler { return h }()
+}
+
+func makeCapturedIIFEAssignHandler() http.Handler {
+	h := http.HandlerFunc(iifeAsgUnused)
+	h = http.HandlerFunc(iifeAsgActual)
+	x := func() http.Handler { return h }()
+	return x
+}
+
+func makeNestedCapturedIIFEHandler() http.Handler {
+	h := http.HandlerFunc(iifeNestUnused)
+	h = http.HandlerFunc(iifeNestActual)
+	return func() http.Handler {
+		return func() http.Handler { return h }()
+	}()
+}
+
+func makeLabeledBreakHandler() http.Handler {
+	a := http.HandlerFunc(lblBrkA)
+	x := http.HandlerFunc(lblBrkX)
+	other := http.HandlerFunc(lblBrkOther)
+	h := a
+Outer:
+	for _, stop := range []bool{true} {
+		h = x
+		if stop {
+			break Outer
+		}
+		return other
+	}
+	return h
+}
+
+func makeLabeledBreakInnerLoopHandler() http.Handler {
+	a := http.HandlerFunc(lblBrkLoopA)
+	x := http.HandlerFunc(lblBrkLoopX)
+	other := http.HandlerFunc(lblBrkLoopOther)
+	h := a
+Outer:
+	for _, stop := range []bool{true} {
+		h = x
+		for {
+			if stop {
+				break Outer
+			}
+		}
+		return other
+	}
+	return h
+}
+
+func makeLabeledBreakInnerSwitchHandler() http.Handler {
+	a := http.HandlerFunc(lblBrkSwA)
+	x := http.HandlerFunc(lblBrkSwX)
+	other := http.HandlerFunc(lblBrkSwOther)
+	h := a
+Outer:
+	for _, stop := range []bool{true} {
+		h = x
+		switch {
+		case true:
+			if stop {
+				break Outer
+			}
+		}
+		return other
+	}
+	return h
+}
+
+func makeLabeledContinueHandler() http.Handler {
+	a := http.HandlerFunc(lblContA)
+	x := http.HandlerFunc(lblContX)
+	other := http.HandlerFunc(lblContOther)
+	h := a
+Outer:
+	for _, stop := range []bool{true} {
+		h = x
+		if stop {
+			continue Outer
+		}
+		return other
+	}
+	return h
+}
+
+func makeFallthroughHandler() http.Handler {
+	a := http.HandlerFunc(ftA)
+	x := http.HandlerFunc(ftX)
+	other := http.HandlerFunc(ftOther)
+	n := 1
+	h := a
+	switch n {
+	case 1:
+		h = x
+		fallthrough
+	case 2:
+		return h
+	}
+	return other
+}
+
+func makeInfLoopBreakHandler() http.Handler {
+	a := http.HandlerFunc(infA)
+	x := http.HandlerFunc(infX)
+	h := a
+	for {
+		h = x
+		break
+	}
+	return h
+}
+
+func makeInfLoopContinueHandler() http.Handler {
+	a := http.HandlerFunc(infContA)
+	x := http.HandlerFunc(infContX)
+	h := a
+	first := true
+	for {
+		if first {
+			first = false
+			h = x
+			continue
+		}
+		break
+	}
+	return h
 }

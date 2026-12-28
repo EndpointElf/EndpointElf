@@ -434,6 +434,36 @@ func TestExtract_RootHandlerConstructorLocalInit(t *testing.T) {
 
 	require.Contains(t, got, "GET /rec-ok")
 	require.True(t, hasStatus(got["GET /rec-ok"], http.StatusOK))
+
+	require.Contains(t, got, "GET /iife-actual")
+	require.True(t, hasStatus(got["GET /iife-actual"], http.StatusOK))
+	require.NotContains(t, got, "GET /iife-unused")
+	require.Contains(t, got, "GET /iife-asg-actual")
+	require.True(t, hasStatus(got["GET /iife-asg-actual"], http.StatusOK))
+	require.NotContains(t, got, "GET /iife-asg-unused")
+	require.Contains(t, got, "GET /iife-nest-actual")
+	require.True(t, hasStatus(got["GET /iife-nest-actual"], http.StatusOK))
+	require.NotContains(t, got, "GET /iife-nest-unused")
+
+	require.Contains(t, got, "GET /lbl-brk-x")
+	require.True(t, hasStatus(got["GET /lbl-brk-x"], http.StatusOK))
+	require.Contains(t, got, "GET /lbl-brk-loop-x")
+	require.True(t, hasStatus(got["GET /lbl-brk-loop-x"], http.StatusOK))
+	require.Contains(t, got, "GET /lbl-brk-sw-x")
+	require.True(t, hasStatus(got["GET /lbl-brk-sw-x"], http.StatusOK))
+	require.Contains(t, got, "GET /lbl-cont-x")
+	require.True(t, hasStatus(got["GET /lbl-cont-x"], http.StatusOK))
+
+	require.Contains(t, got, "GET /ft-a")
+	require.Contains(t, got, "GET /ft-x")
+	require.True(t, hasStatus(got["GET /ft-a"], http.StatusOK))
+	require.True(t, hasStatus(got["GET /ft-x"], http.StatusOK))
+
+	require.Contains(t, got, "GET /inf-x")
+	require.True(t, hasStatus(got["GET /inf-x"], http.StatusOK))
+	require.NotContains(t, got, "GET /inf-a")
+	require.Contains(t, got, "GET /inf-cont-x")
+	require.True(t, hasStatus(got["GET /inf-cont-x"], http.StatusOK))
 }
 
 func TestExtract_ServeTLSSelectsHandlerArg(t *testing.T) {
