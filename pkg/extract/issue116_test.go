@@ -510,6 +510,14 @@ func TestExtract_RootHandlerConstructorLocalInit(t *testing.T) {
 	require.True(t, hasStatus(got["GET /iife-loop-a"], http.StatusOK))
 	require.Contains(t, got, "GET /iife-loop-b")
 	require.True(t, hasStatus(got["GET /iife-loop-b"], http.StatusOK))
+
+	require.Contains(t, got, "GET /back-goto-iife-a")
+	require.True(t, hasStatus(got["GET /back-goto-iife-a"], http.StatusOK))
+	require.Contains(t, got, "GET /back-goto-iife-b")
+	require.True(t, hasStatus(got["GET /back-goto-iife-b"], http.StatusOK))
+
+	require.Contains(t, got, "GET /starved-repass-b")
+	require.True(t, hasStatus(got["GET /starved-repass-b"], http.StatusOK))
 }
 
 func TestExtract_ServeTLSSelectsHandlerArg(t *testing.T) {

@@ -44,6 +44,8 @@ func main() {
 	go http.ListenAndServe(":8115", makePostExitHandler())
 	go http.ListenAndServe(":8116", makePostExitInfHandler())
 	go http.ListenAndServe(":8117", makeIIFELoopHandler())
+	go http.ListenAndServe(":8118", makeBackwardGotoIIFEHandler())
+	go http.ListenAndServe(":8119", makeStarvedRepassHandler())
 	http.ListenAndServe(":8080", log(makeHandler()))
 }
 
@@ -758,6 +760,31 @@ func iifeLoopB(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}
 }
+func backGotoIifeA(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/back-goto-iife-a" {
+		w.WriteHeader(http.StatusOK)
+	}
+}
+func backGotoIifeB(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/back-goto-iife-b" {
+		w.WriteHeader(http.StatusOK)
+	}
+}
+func starvedRepassA(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/starved-repass-a" {
+		w.WriteHeader(http.StatusOK)
+	}
+}
+func starvedRepassB(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/starved-repass-b" {
+		w.WriteHeader(http.StatusOK)
+	}
+}
+func starvedRepassC(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/starved-repass-c" {
+		w.WriteHeader(http.StatusOK)
+	}
+}
 
 func makeForPostHandler() http.Handler {
 	a := http.HandlerFunc(forPostA)
@@ -882,4 +909,63 @@ func makeIIFELoopHandler() http.Handler {
 		h = http.HandlerFunc(iifeLoopB)
 	}
 	return result
+}
+
+func makeBackwardGotoIIFEHandler() http.Handler {
+	a := http.HandlerFunc(backGotoIifeA)
+	b := http.HandlerFunc(backGotoIifeB)
+	var flag bool
+	h := a
+L:
+	if flag {
+		return func() http.Handler { return h }()
+	}
+	flag = true
+	h = b
+	goto L
+}
+
+func makeStarvedRepassHandler() http.Handler {
+	for i := 0; i < 2; i = i + 1 {
+	}
+	for i := 0; i < 2; i = i + 1 {
+	}
+	for i := 0; i < 2; i = i + 1 {
+	}
+	for i := 0; i < 2; i = i + 1 {
+	}
+	for i := 0; i < 2; i = i + 1 {
+	}
+	for i := 0; i < 2; i = i + 1 {
+	}
+	for i := 0; i < 2; i = i + 1 {
+	}
+	for i := 0; i < 2; i = i + 1 {
+	}
+	for i := 0; i < 2; i = i + 1 {
+	}
+	for i := 0; i < 2; i = i + 1 {
+	}
+	for i := 0; i < 2; i = i + 1 {
+	}
+	for i := 0; i < 2; i = i + 1 {
+	}
+	for i := 0; i < 2; i = i + 1 {
+	}
+	for i := 0; i < 2; i = i + 1 {
+	}
+	for i := 0; i < 2; i = i + 1 {
+	}
+	for i := 0; i < 2; i = i + 1 {
+	}
+	a := http.HandlerFunc(starvedRepassA)
+	b := http.HandlerFunc(starvedRepassB)
+	c := http.HandlerFunc(starvedRepassC)
+	h := a
+	for i := 0; i < 2; i, h = i+1, b {
+		if i == 1 {
+			return h
+		}
+	}
+	return c
 }
