@@ -1,6 +1,7 @@
 package extract_test
 
 import (
+	"net/http"
 	"testing"
 
 	"github.com/EndpointElf/EndpointElf/pkg/extract"
@@ -35,6 +36,15 @@ func TestExtract_Issue45ReviewFixes(t *testing.T) {
 
 	// depparams: r.Header passed to a dependency helper.
 	require.True(t, hasParam(got["GET /dep-header-arg"], extract.InHeader, "X-Dep-Header-Arg"))
+
+	// Unused function-literal bodies in dependency helpers stay documented
+	// but do not prove request-path reads for security inference.
+	unusedLit := got["GET /dep-unused-lit"]
+	require.True(t, hasParam(unusedLit, extract.InHeader, "X-Used-Dep"))
+	require.True(t, hasParam(unusedLit, extract.InHeader, "X-API-Key"), "documented unused-literal header stays")
+	require.True(t, hasStatus(unusedLit, http.StatusUnauthorized))
+	require.False(t, hasSecurityScheme(unusedLit, "apiKeyAuth"), "unused dependency FuncLit must not infer apiKeyAuth")
+	require.Empty(t, unusedLit.Security)
 
 	// stringlist: parallel swap resolves both RHS values first.
 	swap := got["GET /list-parallel-swap"]

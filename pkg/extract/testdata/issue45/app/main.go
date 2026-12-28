@@ -65,6 +65,7 @@ func main() {
 	mux.HandleFunc("GET /dep-parallel-rhs", depParallelRHS)
 	mux.HandleFunc("GET /dep-shadow-func", depShadowFunc)
 	mux.HandleFunc("GET /dep-header-arg", depHeaderArg)
+	mux.HandleFunc("GET /dep-unused-lit", depUnusedLit)
 	mux.HandleFunc("GET /dep-shadow-scalar", depShadowScalar)
 	mux.HandleFunc("GET /list-parallel-swap", listParallelSwap)
 	mux.HandleFunc("GET /list-alias-mutate", listAliasMutate)
@@ -307,6 +308,11 @@ func depShadowFunc(w http.ResponseWriter, r *http.Request) {
 func depHeaderArg(w http.ResponseWriter, r *http.Request) {
 	_ = moovhttp.ReadHeaderArg(r.Header)
 	w.WriteHeader(http.StatusOK)
+}
+
+func depUnusedLit(w http.ResponseWriter, r *http.Request) {
+	_ = moovhttp.GetWithUnusedAPIKey(r)
+	w.WriteHeader(http.StatusUnauthorized)
 }
 
 func depShadowScalar(w http.ResponseWriter, r *http.Request) {

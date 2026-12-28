@@ -21,6 +21,14 @@ func GetLineEnding(r *http.Request) string {
 	return r.Header.Get(lineEndingHeader)
 }
 
+func GetWithUnusedAPIKey(r *http.Request) string {
+	unused := func() {
+		_ = r.Header.Get("X-API-Key")
+	}
+	_ = unused
+	return r.Header.Get("X-Used-Dep")
+}
+
 func GetCanonical(r *http.Request) string {
 	return r.Header.Get(http.CanonicalHeaderKey("x-canonical"))
 }

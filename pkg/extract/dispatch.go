@@ -40,7 +40,8 @@ type expandOpts struct {
 	registeredTemplate string
 	allowedMethods     []string
 	stripPrefix        string
-	applyMW            func(handlerInfo) handlerInfo
+	applyMW            func(handlerInfo, string) handlerInfo
+	headers            []Param
 }
 
 func methodList(method string) []string {
@@ -415,7 +416,7 @@ func (p *Program) routesFromDispatchArm(h resolvedHandler, arm dispatchArm, sche
 
 	apply := opts.applyMW
 	if apply == nil {
-		apply = func(info handlerInfo) handlerInfo { return info }
+		apply = func(info handlerInfo, _ string) handlerInfo { return info }
 	}
 
 	needSplit := len(info.methods) > 0
@@ -429,18 +430,21 @@ func (p *Program) routesFromDispatchArm(h resolvedHandler, arm dispatchArm, sche
 			raw = p.inspectStmts(h, arm.stmts, schemas, m)
 			raw = finalizeHandlerInfo(raw)
 		}
-		scoped := apply(raw)
-		routes = append(routes, Route{
+		scoped := apply(raw, m)
+		params := mergeParams(append([]Param(nil), pathParams...), opts.headers)
+		params = mergeParams(params, scoped.params)
+		routes = append(routes, finishRoute(Route{
 			Method:          m,
 			Path:            path,
 			Summary:         opts.summary,
 			Framework:       opts.framework,
-			Params:          mergeParams(append([]Param(nil), pathParams...), scoped.params),
+			Params:          params,
 			RequestBody:     scoped.body,
 			Responses:       append([]Response(nil), scoped.responses...),
 			Source:          src,
 			MethodDefaulted: defaulted,
-		})
+			matcherHeaders:  headerParamNames(opts.headers),
+		}, scoped))
 	}
 	return routes
 }
@@ -472,7 +476,7 @@ func (p *Program) fallbackDispatchRoutes(h resolvedHandler, stmts []ast.Stmt, sc
 	path, pathParams := openAPIPath(opts.registeredPath)
 	apply := opts.applyMW
 	if apply == nil {
-		apply = func(info handlerInfo) handlerInfo { return info }
+		apply = func(info handlerInfo, _ string) handlerInfo { return info }
 	}
 	needSplit := len(info.methods) > 0 && len(opts.allowedMethods) != 1
 	var routes []Route
@@ -488,18 +492,21 @@ func (p *Program) fallbackDispatchRoutes(h resolvedHandler, stmts []ast.Stmt, sc
 		if needSplit || len(opts.allowedMethods) == 1 {
 			scoped = finalizeHandlerInfo(raw)
 		}
-		scoped = apply(scoped)
-		routes = append(routes, Route{
+		scoped = apply(scoped, m)
+		params := mergeParams(append([]Param(nil), pathParams...), opts.headers)
+		params = mergeParams(params, scoped.params)
+		routes = append(routes, finishRoute(Route{
 			Method:          m,
 			Path:            path,
 			Summary:         opts.summary,
 			Framework:       opts.framework,
-			Params:          mergeParams(append([]Param(nil), pathParams...), scoped.params),
+			Params:          params,
 			RequestBody:     scoped.body,
 			Responses:       append([]Response(nil), scoped.responses...),
 			Source:          opts.regSrc,
 			MethodDefaulted: defaulted,
-		})
+			matcherHeaders:  headerParamNames(opts.headers),
+		}, scoped))
 	}
 	return routes
 }
@@ -534,6 +541,10 @@ func (p *Program) inspectStmts(h resolvedHandler, stmts []ast.Stmt, schemas map[
 	info.responses = in.responses
 	info.methods = sortMethods(in.methods)
 	info.unknownStatus = in.unknownStatus
+	info.auth = in.auth
+	info.onPathHeaders = in.onPathHeaders
+	info.onPathAuthGate = in.onPathAuthGate
+	attachSecurityGate(&info, h.body)
 	return info
 }
 

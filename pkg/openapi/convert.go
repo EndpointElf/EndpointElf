@@ -233,7 +233,25 @@ func (c *converter) components(comp *openapi3.Components) *openapi3.Components {
 			out.Links[k] = c.link(v)
 		}
 	}
+	if comp.SecuritySchemes != nil {
+		out.SecuritySchemes = make(openapi3.SecuritySchemes, len(comp.SecuritySchemes))
+		for k, v := range comp.SecuritySchemes {
+			out.SecuritySchemes[k] = c.securityScheme(v)
+		}
+	}
 	out.Callbacks = c.callbacks(comp.Callbacks)
+	return &out
+}
+
+func (c *converter) securityScheme(ref *openapi3.SecuritySchemeRef) *openapi3.SecuritySchemeRef {
+	if ref == nil {
+		return nil
+	}
+	out := *ref
+	if ref.Value != nil {
+		val := *ref.Value
+		out.Value = &val
+	}
 	return &out
 }
 

@@ -30,7 +30,9 @@ func TestLoadDepPackageUnavailable(t *testing.T) {
 	dp := p.loadDepPackage("example.com/missing/pkg", nil)
 	require.NotNil(t, dp)
 	require.True(t, dp.failed)
-	require.Nil(t, p.depCallParams(nil, staticCall{PkgPath: "example.com/missing/pkg", Name: "Foo"}, []byte{'R'}))
+	params, onPath := p.depCallParams(nil, staticCall{PkgPath: "example.com/missing/pkg", Name: "Foo"}, []byte{'R'})
+	require.Nil(t, params)
+	require.Nil(t, onPath)
 }
 
 func TestIsStdlibPkgPath(t *testing.T) {

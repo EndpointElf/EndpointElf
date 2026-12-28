@@ -424,7 +424,7 @@ func (in *inspector) emitParamKeys(expr ast.Expr, loc string, canonicalize, requ
 			in.addQueryParam(key)
 			return
 		}
-		in.params = mergeParams(in.params, []Param{
+		in.addParams([]Param{
 			{Name: key, In: loc, Required: required, Schema: &Schema{Type: "string"}},
 		})
 	}
