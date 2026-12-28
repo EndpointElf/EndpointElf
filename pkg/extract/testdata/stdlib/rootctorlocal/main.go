@@ -46,6 +46,9 @@ func main() {
 	go http.ListenAndServe(":8117", makeIIFELoopHandler())
 	go http.ListenAndServe(":8118", makeBackwardGotoIIFEHandler())
 	go http.ListenAndServe(":8119", makeStarvedRepassHandler())
+	go http.ListenAndServe(":8120", makePkgEmptySnapHandler())
+	go http.ListenAndServe(":8121", makeManyBackwardGotoHandler())
+	go http.ListenAndServe(":8122", makeSuppressedInnerLoopHandler())
 	http.ListenAndServe(":8080", log(makeHandler()))
 }
 
@@ -968,4 +971,206 @@ func makeStarvedRepassHandler() http.Handler {
 		}
 	}
 	return c
+}
+
+func pkgEmptySnapA(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/pkg-snap-a" {
+		w.WriteHeader(http.StatusOK)
+	}
+}
+func pkgEmptySnapB(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/pkg-snap-b" {
+		w.WriteHeader(http.StatusOK)
+	}
+}
+
+var pkgEmptySnapH http.Handler = http.HandlerFunc(pkgEmptySnapA)
+
+func makePkgEmptySnapHandler() http.Handler {
+	result := func() http.Handler { return pkgEmptySnapH }()
+	pkgEmptySnapH = http.HandlerFunc(pkgEmptySnapB)
+	return result
+}
+
+func manyGotoA(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/many-goto-a" {
+		w.WriteHeader(http.StatusOK)
+	}
+}
+func manyGotoB(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/many-goto-b" {
+		w.WriteHeader(http.StatusOK)
+	}
+}
+
+func makeManyBackwardGotoHandler() http.Handler {
+	{
+		f1 := false
+	L1:
+		if !f1 {
+			f1 = true
+			goto L1
+		}
+	}
+	{
+		f2 := false
+	L2:
+		if !f2 {
+			f2 = true
+			goto L2
+		}
+	}
+	{
+		f3 := false
+	L3:
+		if !f3 {
+			f3 = true
+			goto L3
+		}
+	}
+	{
+		f4 := false
+	L4:
+		if !f4 {
+			f4 = true
+			goto L4
+		}
+	}
+	{
+		f5 := false
+	L5:
+		if !f5 {
+			f5 = true
+			goto L5
+		}
+	}
+	{
+		f6 := false
+	L6:
+		if !f6 {
+			f6 = true
+			goto L6
+		}
+	}
+	{
+		f7 := false
+	L7:
+		if !f7 {
+			f7 = true
+			goto L7
+		}
+	}
+	{
+		f8 := false
+	L8:
+		if !f8 {
+			f8 = true
+			goto L8
+		}
+	}
+	{
+		f9 := false
+	L9:
+		if !f9 {
+			f9 = true
+			goto L9
+		}
+	}
+	{
+		f10 := false
+	L10:
+		if !f10 {
+			f10 = true
+			goto L10
+		}
+	}
+	{
+		f11 := false
+	L11:
+		if !f11 {
+			f11 = true
+			goto L11
+		}
+	}
+	{
+		f12 := false
+	L12:
+		if !f12 {
+			f12 = true
+			goto L12
+		}
+	}
+	{
+		f13 := false
+	L13:
+		if !f13 {
+			f13 = true
+			goto L13
+		}
+	}
+	{
+		f14 := false
+	L14:
+		if !f14 {
+			f14 = true
+			goto L14
+		}
+	}
+	{
+		f15 := false
+	L15:
+		if !f15 {
+			f15 = true
+			goto L15
+		}
+	}
+	{
+		f16 := false
+	L16:
+		if !f16 {
+			f16 = true
+			goto L16
+		}
+	}
+	a := http.HandlerFunc(manyGotoA)
+	b := http.HandlerFunc(manyGotoB)
+	flag := false
+	h := a
+L17:
+	if !flag {
+		flag = true
+		h = b
+		goto L17
+	}
+	return h
+}
+
+func nestedRepassA(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/nested-repass-a" {
+		w.WriteHeader(http.StatusOK)
+	}
+}
+func nestedRepassB(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/nested-repass-b" {
+		w.WriteHeader(http.StatusOK)
+	}
+}
+func nestedRepassC(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/nested-repass-c" {
+		w.WriteHeader(http.StatusOK)
+	}
+}
+
+func makeSuppressedInnerLoopHandler() http.Handler {
+	h := http.HandlerFunc(nestedRepassA)
+	x := h
+	for i := 0; i < 2; i, h = i+1, http.HandlerFunc(nestedRepassB) {
+		for j := 0; j < 2; j++ {
+			if i == 1 && j == 1 {
+				return x
+			}
+			x = h
+		}
+	}
+	return http.HandlerFunc(nestedRepassC)
 }

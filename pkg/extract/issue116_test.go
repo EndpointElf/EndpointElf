@@ -518,6 +518,19 @@ func TestExtract_RootHandlerConstructorLocalInit(t *testing.T) {
 
 	require.Contains(t, got, "GET /starved-repass-b")
 	require.True(t, hasStatus(got["GET /starved-repass-b"], http.StatusOK))
+
+	require.Contains(t, got, "GET /pkg-snap-a")
+	require.True(t, hasStatus(got["GET /pkg-snap-a"], http.StatusOK))
+	require.NotContains(t, got, "GET /pkg-snap-b")
+
+	require.Contains(t, got, "GET /many-goto-a")
+	require.Contains(t, got, "GET /many-goto-b")
+	require.True(t, hasStatus(got["GET /many-goto-b"], http.StatusOK))
+
+	require.Contains(t, got, "GET /nested-repass-a")
+	require.Contains(t, got, "GET /nested-repass-b")
+	require.Contains(t, got, "GET /nested-repass-c")
+	require.True(t, hasStatus(got["GET /nested-repass-b"], http.StatusOK))
 }
 
 func TestExtract_ServeTLSSelectsHandlerArg(t *testing.T) {
