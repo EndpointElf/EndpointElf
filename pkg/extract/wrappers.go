@@ -853,7 +853,7 @@ func (p *Program) substHandlerArg(pkg *packages.Package, arg ast.Expr, parent wr
 	}
 	if call, ok := arg.(*ast.CallExpr); ok {
 		sc := p.resolveCall(pkg, call)
-		if sc.Name == "HandlerFunc" && (sc.PkgPath == pkgNetHTTP || sc.PkgPath == "") && len(sc.Args) >= 1 {
+		if p.isNetHTTPHandlerFuncConversion(pkg, call) && len(sc.Args) >= 1 {
 			inner := p.substHandlerArg(pkg, sc.Args[0], parent)
 			if inner != sc.Args[0] {
 				return inner

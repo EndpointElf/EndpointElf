@@ -422,8 +422,10 @@ func (p *Program) fieldInitsFromReturnExpr(pkg *packages.Package, expr ast.Expr,
 	}
 	// Keep the composite-literal initializer alongside instance-specific
 	// assignments (a := &API{mw: bearer}; if cond { a.mw = pass }). Drop it
-	// when an unconditional assignment overwrites the field before return
-	// (a := &API{mw: bearer}; a.mw = pass; return a).
+	// when an assignment overwrites the field on every path that returns
+	// (a := &API{mw: bearer}; a.mw = pass; return a). An early return can
+	// skip a later assignment, so that overwrite must not drop the
+	// initializer.
 	if !p.fieldAssignedUnconditionally(pkg, obj, field) {
 		for _, init := range p.varInits[obj] {
 			if v := fieldValueInExpr(init.expr, field); v != nil {
@@ -452,24 +454,282 @@ func (p *Program) fieldAssignedUnconditionally(pkg *packages.Package, obj types.
 	if body == nil {
 		return false
 	}
-	return p.stmtsAssignFieldUnconditionally(pkg, body.List, obj, field)
+	got := p.stmtsFieldOverwriteDominates(pkg, body.List, obj, field, false)
+	return got.ok && got.assigned
 }
 
-func (p *Program) stmtsAssignFieldUnconditionally(pkg *packages.Package, stmts []ast.Stmt, obj types.Object, field string) bool {
+type fieldOverwriteDom struct {
+	ok       bool
+	assigned bool
+	unreach  bool
+}
+
+func (p *Program) stmtsFieldOverwriteDominates(pkg *packages.Package, stmts []ast.Stmt, obj types.Object, field string, assigned bool) fieldOverwriteDom {
 	for _, stmt := range stmts {
-		switch s := stmt.(type) {
-		case *ast.AssignStmt:
-			if p.assignStmtWritesField(pkg, s, obj, field) {
+		got := p.stmtFieldOverwriteDominates(pkg, stmt, obj, field, assigned)
+		if !got.ok {
+			return got
+		}
+		assigned = got.assigned
+		if got.unreach {
+			return fieldOverwriteDom{ok: true, assigned: true, unreach: true}
+		}
+	}
+	return fieldOverwriteDom{ok: true, assigned: assigned}
+}
+
+func (p *Program) stmtFieldOverwriteDominates(pkg *packages.Package, stmt ast.Stmt, obj types.Object, field string, assigned bool) fieldOverwriteDom {
+	if stmt == nil {
+		return fieldOverwriteDom{ok: true, assigned: assigned}
+	}
+	switch s := stmt.(type) {
+	case *ast.AssignStmt:
+		if p.assignStmtReplacesObject(pkg, s, obj) {
+			assigned = false
+		}
+		if p.assignStmtWritesField(pkg, s, obj, field) {
+			assigned = true
+		}
+		return fieldOverwriteDom{ok: true, assigned: assigned}
+	case *ast.ReturnStmt:
+		if !p.returnIncludesObject(pkg, s, obj) {
+			return fieldOverwriteDom{ok: true, assigned: assigned, unreach: true}
+		}
+		if !assigned {
+			return fieldOverwriteDom{ok: false}
+		}
+		return fieldOverwriteDom{ok: true, assigned: true, unreach: true}
+	case *ast.BlockStmt:
+		return p.stmtsFieldOverwriteDominates(pkg, s.List, obj, field, assigned)
+	case *ast.LabeledStmt:
+		return p.stmtFieldOverwriteDominates(pkg, s.Stmt, obj, field, assigned)
+	case *ast.IfStmt:
+		thenDom := p.stmtsFieldOverwriteDominates(pkg, s.Body.List, obj, field, assigned)
+		if !thenDom.ok {
+			return thenDom
+		}
+		elseDom := fieldOverwriteDom{ok: true, assigned: assigned}
+		if s.Else != nil {
+			elseDom = p.stmtFieldOverwriteDominates(pkg, s.Else, obj, field, assigned)
+			if !elseDom.ok {
+				return elseDom
+			}
+		}
+		if thenDom.unreach && elseDom.unreach {
+			return fieldOverwriteDom{ok: true, assigned: true, unreach: true}
+		}
+		switch {
+		case thenDom.unreach:
+			assigned = elseDom.assigned
+		case elseDom.unreach:
+			assigned = thenDom.assigned
+		default:
+			assigned = thenDom.assigned && elseDom.assigned
+		}
+		return fieldOverwriteDom{ok: true, assigned: assigned}
+	case *ast.SwitchStmt:
+		return p.switchFieldOverwriteDominates(pkg, s, obj, field, assigned)
+	case *ast.TypeSwitchStmt:
+		return p.typeSwitchFieldOverwriteDominates(pkg, s, obj, field, assigned)
+	case *ast.ForStmt:
+		if s.Init != nil {
+			initDom := p.stmtFieldOverwriteDominates(pkg, s.Init, obj, field, assigned)
+			if !initDom.ok {
+				return initDom
+			}
+			assigned = initDom.assigned
+		}
+		bodyDom := p.stmtsFieldOverwriteDominates(pkg, s.Body.List, obj, field, assigned)
+		if !bodyDom.ok {
+			return bodyDom
+		}
+		return fieldOverwriteDom{ok: true, assigned: assigned}
+	case *ast.RangeStmt:
+		bodyDom := p.stmtsFieldOverwriteDominates(pkg, s.Body.List, obj, field, assigned)
+		if !bodyDom.ok {
+			return bodyDom
+		}
+		return fieldOverwriteDom{ok: true, assigned: assigned}
+	case *ast.SelectStmt:
+		return p.selectFieldOverwriteDominates(pkg, s, obj, field, assigned)
+	case *ast.BranchStmt:
+		if s.Tok == token.GOTO {
+			return fieldOverwriteDom{ok: false}
+		}
+		return fieldOverwriteDom{ok: true, assigned: assigned}
+	default:
+		return fieldOverwriteDom{ok: true, assigned: assigned}
+	}
+}
+
+func (p *Program) selectFieldOverwriteDominates(pkg *packages.Package, s *ast.SelectStmt, obj types.Object, field string, assigned bool) fieldOverwriteDom {
+	if s == nil || s.Body == nil {
+		return fieldOverwriteDom{ok: true, assigned: assigned}
+	}
+	for _, stmt := range s.Body.List {
+		cc, ok := stmt.(*ast.CommClause)
+		if !ok {
+			continue
+		}
+		got := p.stmtsFieldOverwriteDominates(pkg, cc.Body, obj, field, assigned)
+		if !got.ok {
+			return got
+		}
+	}
+	return fieldOverwriteDom{ok: true, assigned: assigned}
+}
+
+func (p *Program) switchFieldOverwriteDominates(pkg *packages.Package, s *ast.SwitchStmt, obj types.Object, field string, assigned bool) fieldOverwriteDom {
+	if s == nil {
+		return fieldOverwriteDom{ok: true, assigned: assigned}
+	}
+	if s.Init != nil {
+		initDom := p.stmtFieldOverwriteDominates(pkg, s.Init, obj, field, assigned)
+		if !initDom.ok {
+			return initDom
+		}
+		assigned = initDom.assigned
+	}
+	if s.Body == nil {
+		return fieldOverwriteDom{ok: true, assigned: assigned}
+	}
+	for _, stmt := range s.Body.List {
+		cc, ok := stmt.(*ast.CaseClause)
+		if !ok {
+			continue
+		}
+		got := p.stmtsFieldOverwriteDominates(pkg, cc.Body, obj, field, assigned)
+		if !got.ok {
+			return got
+		}
+	}
+	return fieldOverwriteDom{ok: true, assigned: assigned}
+}
+
+func (p *Program) typeSwitchFieldOverwriteDominates(pkg *packages.Package, s *ast.TypeSwitchStmt, obj types.Object, field string, assigned bool) fieldOverwriteDom {
+	if s == nil {
+		return fieldOverwriteDom{ok: true, assigned: assigned}
+	}
+	if s.Init != nil {
+		initDom := p.stmtFieldOverwriteDominates(pkg, s.Init, obj, field, assigned)
+		if !initDom.ok {
+			return initDom
+		}
+		assigned = initDom.assigned
+	}
+	if s.Body == nil {
+		return fieldOverwriteDom{ok: true, assigned: assigned}
+	}
+	for _, stmt := range s.Body.List {
+		cc, ok := stmt.(*ast.CaseClause)
+		if !ok {
+			continue
+		}
+		got := p.stmtsFieldOverwriteDominates(pkg, cc.Body, obj, field, assigned)
+		if !got.ok {
+			return got
+		}
+	}
+	return fieldOverwriteDom{ok: true, assigned: assigned}
+}
+
+func (p *Program) returnIncludesObject(pkg *packages.Package, ret *ast.ReturnStmt, obj types.Object) bool {
+	if ret == nil || obj == nil {
+		return false
+	}
+	if len(ret.Results) == 0 {
+		return true
+	}
+	aliases := p.localInstanceAliases(pkg, obj)
+	for _, r := range ret.Results {
+		if p.exprRefersToObject(pkg, r, obj) {
+			return true
+		}
+		for alias := range aliases {
+			if alias == obj {
+				continue
+			}
+			if p.exprIsObjectIdent(pkg, r, alias) {
 				return true
 			}
-		case *ast.BlockStmt:
-			if p.stmtsAssignFieldUnconditionally(pkg, s.List, obj, field) {
-				return true
+		}
+	}
+	return false
+}
+
+func (p *Program) exprIsObjectIdent(pkg *packages.Package, expr ast.Expr, obj types.Object) bool {
+	if expr == nil || obj == nil {
+		return false
+	}
+	id, ok := unparen(expr).(*ast.Ident)
+	if !ok {
+		return false
+	}
+	return p.objectOf(pkg, id) == obj
+}
+
+// localInstanceAliases returns obj plus locals uniquely initialized from it
+// (b := a). Reassigned variables are excluded so unrelated returns stay
+// unrelated.
+func (p *Program) localInstanceAliases(pkg *packages.Package, obj types.Object) map[types.Object]bool {
+	aliases := map[types.Object]bool{}
+	if obj != nil {
+		aliases[obj] = true
+	}
+	if pkg == nil || obj == nil {
+		return aliases
+	}
+	fn := enclosingFunc(pkg, obj.Pos())
+	body := funcBodyOf(fn)
+	if body == nil {
+		return aliases
+	}
+	ast.Inspect(body, func(n ast.Node) bool {
+		as, ok := n.(*ast.AssignStmt)
+		if !ok {
+			return true
+		}
+		for i, lhs := range as.Lhs {
+			id, ok := unparen(lhs).(*ast.Ident)
+			if !ok || id.Name == "_" {
+				continue
 			}
-		case *ast.LabeledStmt:
-			if s.Stmt != nil && p.stmtsAssignFieldUnconditionally(pkg, []ast.Stmt{s.Stmt}, obj, field) {
-				return true
+			lhsObj := p.objectOf(pkg, id)
+			if lhsObj == nil || lhsObj == obj || aliases[lhsObj] {
+				continue
 			}
+			var rhs ast.Expr
+			if len(as.Rhs) == 1 {
+				rhs = as.Rhs[0]
+			} else if i < len(as.Rhs) {
+				rhs = as.Rhs[i]
+			} else {
+				continue
+			}
+			if !p.exprIsObjectIdent(pkg, rhs, obj) {
+				continue
+			}
+			if p.uniqueLocalInitExpr(lhsObj) == nil {
+				continue
+			}
+			aliases[lhsObj] = true
+		}
+		return true
+	})
+	return aliases
+}
+
+func (p *Program) assignStmtReplacesObject(pkg *packages.Package, s *ast.AssignStmt, obj types.Object) bool {
+	if s == nil || obj == nil {
+		return false
+	}
+	for _, lhs := range s.Lhs {
+		id, ok := unparen(lhs).(*ast.Ident)
+		if !ok {
+			continue
+		}
+		if p.objectOf(pkg, id) == obj {
+			return true
 		}
 	}
 	return false
@@ -639,6 +899,13 @@ func (p *Program) middlewareRecvTargets(pkg *packages.Package, recv ast.Expr, de
 		return nil
 	}
 	recv = unparen(recv)
+	if id, ok := recv.(*ast.Ident); ok {
+		obj := p.objectOf(pkg, id)
+		if init := p.uniqueLocalInitExpr(obj); init != nil && init != recv {
+			return p.middlewareRecvTargets(pkg, init, depth+1)
+		}
+		return nil
+	}
 	call, ok := recv.(*ast.CallExpr)
 	if !ok {
 		if sel, ok := recv.(*ast.SelectorExpr); ok {
@@ -658,9 +925,54 @@ func (p *Program) middlewareRecvTargets(pkg *packages.Package, recv ast.Expr, de
 	if len(out) == 0 {
 		out = p.resolveMiddlewareFactoryAt(pkg, fun, depth, nil)
 	}
-	// ServeHTTP on a factory call executes the wrapped handler argument.
-	for _, a := range call.Args {
+	// ServeHTTP on a factory call executes the returned wrapper and any
+	// handler arguments the callee actually invokes (or a typed conversion
+	// / known wrapper).
+	out = append(out, p.constructorReturnedHandlers(pkg, call, depth+1)...)
+	for i, a := range call.Args {
+		if !p.shouldFollowHandlerArg(pkg, call, i) {
+			continue
+		}
 		out = append(out, p.resolveHandler(pkg, a, depth+1)...)
+	}
+	return out
+}
+
+func (p *Program) constructorReturnedHandlers(pkg *packages.Package, call *ast.CallExpr, depth int) []resolvedHandler {
+	bodyPkg, body, _, fn := p.constructorCallBody(pkg, call)
+	if body == nil {
+		return nil
+	}
+	var out []resolvedHandler
+	ast.Inspect(body, func(n ast.Node) bool {
+		if n == nil {
+			return false
+		}
+		if _, isLit := n.(*ast.FuncLit); isLit {
+			return false
+		}
+		ret, ok := n.(*ast.ReturnStmt)
+		if !ok {
+			return true
+		}
+		out = append(out, p.resolveFactoryReturn(bodyPkg, ret, depth, -1)...)
+		return true
+	})
+	if len(out) == 0 {
+		unwrapped := requestPathBlock(body)
+		if unwrapped != nil && unwrapped != body {
+			name := "funcLit"
+			if decl, ok := fn.(*ast.FuncDecl); ok && decl.Name != nil {
+				name = decl.Name.Name
+			}
+			out = append(out, resolvedHandler{
+				pkg:  bodyPkg,
+				file: p.fileContaining(bodyPkg, unwrapped.Pos()),
+				body: unwrapped,
+				fn:   fn,
+				name: name,
+			})
+		}
 	}
 	return out
 }

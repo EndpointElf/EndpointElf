@@ -17,6 +17,7 @@ func main() {
 	mux.HandleFunc("GET /case", caseHeader)
 	mux.HandleFunc("GET /local-hasprefix", localHasPrefix)
 	mux.HandleFunc("GET /local-alias", localAliasHasPrefix)
+	mux.HandleFunc("GET /local-hasprefix-cond", localHasPrefixCond)
 	http.ListenAndServe(":8080", mux)
 }
 
@@ -35,6 +36,14 @@ func localAliasHasPrefix(w http.ResponseWriter, r *http.Request) {
 	auth := r.Header.Get("Authorization")
 	_ = HasPrefix(auth, "Bearer ")
 	if _, _, ok := r.BasicAuth(); !ok {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
+func localHasPrefixCond(w http.ResponseWriter, r *http.Request) {
+	if !HasPrefix(r.Header.Get("Authorization"), "Basic ") {
 		w.WriteHeader(http.StatusUnauthorized)
 		return
 	}

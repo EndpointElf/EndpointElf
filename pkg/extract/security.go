@@ -3,10 +3,13 @@ package extract
 import (
 	"go/ast"
 	"go/token"
+	"go/types"
 	"net/http"
 	"sort"
 	"strconv"
 	"strings"
+
+	"golang.org/x/tools/go/packages"
 )
 
 const (
@@ -89,13 +92,34 @@ func gateAlternativesFromInfo(info handlerInfo) []SecurityRequirement {
 	return reqs
 }
 
-func attachSecurityGate(info *handlerInfo, bodies ...*ast.BlockStmt) {
+// authBody is a handler or helper body together with the package that
+// type-checks it. Sequential gate analysis must use that package: a
+// registration-site package does not have TypesInfo for a foreign body.
+type authBody struct {
+	pkg  *packages.Package
+	body *ast.BlockStmt
+}
+
+func attachSecurityGate(p *Program, info *handlerInfo, filterMethod string, bodies ...authBody) {
 	if info == nil {
 		return
 	}
-	for _, body := range bodies {
-		if gates := sequentialAuthRejectGates(requestPathBlock(body)); len(gates) >= 2 {
-			info.securityGates = gates
+	for _, b := range bodies {
+		if b.body == nil {
+			continue
+		}
+		gates, skipped := p.sequentialAuthRejectGates(b.pkg, requestPathBlock(b.body), filterMethod)
+		if len(gates) == 0 {
+			continue
+		}
+		// A sequential scan that missed an inspector-observed scheme is
+		// incomplete. Keep the inspector's OR alternatives rather than
+		// dropping schemes or promoting conditional alternatives to AND.
+		// Schemes sequential considered on a reachable if and rejected as
+		// not a pure auth gate (unrelated `ok`, writer/local headers) are
+		// not misses.
+		if sequentialCoversInspector(gates, skipped, *info) {
+			info.securityGates = append(append([][]SecurityRequirement(nil), info.securityGates...), gates...)
 			return
 		}
 	}
@@ -103,39 +127,265 @@ func attachSecurityGate(info *handlerInfo, bodies ...*ast.BlockStmt) {
 	if len(alts) == 0 {
 		return
 	}
-	info.securityGates = [][]SecurityRequirement{alts}
+	info.securityGates = append(info.securityGates, alts)
+}
+
+func sequentialCoversInspector(gates [][]SecurityRequirement, skipped map[string]bool, info handlerInfo) bool {
+	schemes := schemesFromInfo(info)
+	if len(schemes) == 0 {
+		return true
+	}
+	found := map[string]bool{}
+	for _, g := range gates {
+		for _, req := range g {
+			for name := range req {
+				found[name] = true
+			}
+		}
+	}
+	for _, s := range schemes {
+		if s.Name != "" && !found[s.Name] && !skipped[s.Name] {
+			return false
+		}
+	}
+	return true
 }
 
 // sequentialAuthRejectGates reports independent early-reject checks on
 // different auth headers in one body, each returning 401/403, with no OR
-// combining them. Two or more such checks are AND gates. A body that OR-
-// combines schemes in one condition is left to gateAlternativesFromInfo.
-func sequentialAuthRejectGates(body *ast.BlockStmt) [][]SecurityRequirement {
+// combining them. Reachable checks are AND gates. A body that OR-combines
+// schemes in one condition is left to gateAlternativesFromInfo. Only checks
+// reachable for filterMethod that apply on every successful path are
+// included, plus unconditional helper calls.
+func (p *Program) sequentialAuthRejectGates(pkg *packages.Package, body *ast.BlockStmt, filterMethod string) (gates [][]SecurityRequirement, skipped map[string]bool) {
+	skipped = map[string]bool{}
 	if body == nil {
+		return nil, skipped
+	}
+	live := p.liveResponseWriters(pkg, body)
+	gates, orAbort := p.collectAuthRejectGates(pkg, body.List, filterMethod, 0, map[token.Pos]bool{}, skipped, live)
+	if orAbort {
+		return nil, skipped
+	}
+	return gates, skipped
+}
+
+func (p *Program) noteSkippedAuthSchemes(pkg *packages.Package, ifs *ast.IfStmt, skipped map[string]bool) {
+	if skipped == nil {
+		return
+	}
+	schemes, _ := p.ifAuthSchemes(pkg, ifs)
+	for _, s := range schemes {
+		if s != "" {
+			skipped[s] = true
+		}
+	}
+}
+
+func (p *Program) collectAuthRejectGates(pkg *packages.Package, stmts []ast.Stmt, filterMethod string, depth int, seen map[token.Pos]bool, skipped map[string]bool, live map[types.Object]bool) (gates [][]SecurityRequirement, orAbort bool) {
+	if p == nil || depth > maxHandlerDepth {
+		return nil, false
+	}
+	for _, stmt := range stmts {
+		switch s := stmt.(type) {
+		case *ast.IfStmt:
+			reach := p.condMethodReachable(pkg, s.Cond, filterMethod)
+			switch reach {
+			case triFalse:
+				if s.Else != nil {
+					nested, abort := p.collectAuthRejectGates(pkg, elseStmts(s.Else), filterMethod, depth, seen, skipped, live)
+					if abort {
+						return nil, true
+					}
+					gates = append(gates, nested...)
+					if stmtDefinitelyReturns(s.Else) {
+						return gates, false
+					}
+				}
+			case triTrue:
+				g, ok, abort := p.ifSequentialGate(pkg, s, filterMethod, live)
+				if abort {
+					return nil, true
+				}
+				if ok {
+					gates = append(gates, g)
+				} else {
+					p.noteSkippedAuthSchemes(pkg, s, skipped)
+				}
+				if s.Body != nil {
+					nested, nAbort := p.collectAuthRejectGates(pkg, s.Body.List, filterMethod, depth, seen, skipped, live)
+					if nAbort {
+						return nil, true
+					}
+					gates = append(gates, nested...)
+					if stmtsDefinitelyReturn(s.Body.List) {
+						return gates, false
+					}
+				}
+			case triUnknown:
+				g, ok, abort := p.ifSequentialGate(pkg, s, filterMethod, live)
+				if abort {
+					return nil, true
+				}
+				if ok {
+					gates = append(gates, g)
+				} else {
+					p.noteSkippedAuthSchemes(pkg, s, skipped)
+				}
+			}
+		case *ast.BlockStmt:
+			nested, abort := p.collectAuthRejectGates(pkg, s.List, filterMethod, depth, seen, skipped, live)
+			if abort {
+				return nil, true
+			}
+			gates = append(gates, nested...)
+		case *ast.DeclStmt:
+			p.applyLiveWriterDecl(pkg, s, live)
+		case *ast.AssignStmt:
+			if m, known, isMethod := p.assignedRequestMethod(pkg, s); isMethod {
+				if known {
+					filterMethod = m
+				} else {
+					filterMethod = ""
+				}
+			}
+			p.applyLiveWriterAssign(pkg, s, live)
+		case *ast.ExprStmt:
+			call, ok := unparen(s.X).(*ast.CallExpr)
+			if !ok || p.callWritesAuthReject(pkg, call, live) {
+				continue
+			}
+			gates = append(gates, p.helperAuthRejectGates(pkg, call, filterMethod, depth, seen, skipped, live)...)
+		}
+	}
+	return gates, false
+}
+
+func (p *Program) helperAuthRejectGates(pkg *packages.Package, call *ast.CallExpr, filterMethod string, depth int, seen map[token.Pos]bool, skipped map[string]bool, live map[types.Object]bool) [][]SecurityRequirement {
+	if call == nil || seen == nil {
 		return nil
 	}
-	var gates [][]SecurityRequirement
-	for _, stmt := range body.List {
-		ifs, ok := stmt.(*ast.IfStmt)
-		if !ok {
-			continue
+	var impls [][][]SecurityRequirement
+	addBody := func(bodyPkg *packages.Package, fn ast.Node, body *ast.BlockStmt) {
+		if body == nil {
+			return
 		}
-		schemes, orCombined := condAuthSchemes(ifs.Cond)
-		if orCombined && len(schemes) > 1 {
-			return nil
+		pos := body.Pos()
+		localSeen := clonePosSet(seen)
+		if localSeen[pos] {
+			return
 		}
-		if !blockWritesAuthReject(ifs.Body) {
-			continue
+		localSeen[pos] = true
+		calleeLive := p.calleeLiveWriters(pkg, bodyPkg, call, fn, live)
+		nested, abort := p.collectAuthRejectGates(bodyPkg, body.List, filterMethod, depth+1, localSeen, skipped, calleeLive)
+		if abort {
+			return
 		}
-		if len(schemes) != 1 {
-			continue
-		}
-		gates = append(gates, []SecurityRequirement{{schemes[0]: {}}})
+		impls = append(impls, nested)
 	}
-	if len(gates) < 2 {
+	factoryAlts := false
+	if recv, ok := p.serveHTTPRecv(pkg, call); ok {
+		if recvCall, ok := unparen(recv).(*ast.CallExpr); ok {
+			hs := p.constructorReturnedHandlers(pkg, recvCall, depth+1)
+			if len(hs) > 1 {
+				factoryAlts = true
+				for _, h := range hs {
+					addBody(h.pkg, h.fn, h.body)
+				}
+			}
+		}
+	}
+	if !factoryAlts {
+		for _, ref := range p.calleeFuncDecls(pkg, call) {
+			if ref.decl == nil || ref.decl.Body == nil {
+				continue
+			}
+			// Scan the callee as invoked. Do not unwrap a returned handler
+			// closure: constructing factory(inner) as a statement must not
+			// import that closure's gates as if the result ran.
+			addBody(ref.pkg, ref.decl, ref.decl.Body)
+		}
+	}
+	if len(impls) == 0 {
 		return nil
 	}
-	return gates
+	if len(impls) == 1 {
+		return impls[0]
+	}
+	// Several concrete implementations of one interface call, or several
+	// handlers returned by a factory used as factory().ServeHTTP, are
+	// alternatives: AND within each body, then OR the results. An empty
+	// implementation is a public alternative.
+	var alts []SecurityRequirement
+	for _, nested := range impls {
+		combined := andSecurityGates(nested)
+		if len(combined) == 0 {
+			alts = append(alts, SecurityRequirement{})
+			continue
+		}
+		alts = append(alts, combined...)
+	}
+	alts = uniqueSecurityReqs(alts)
+	if len(alts) == 0 {
+		return nil
+	}
+	return [][]SecurityRequirement{alts}
+}
+
+func (p *Program) ifSequentialGate(pkg *packages.Package, ifs *ast.IfStmt, filterMethod string, live map[types.Object]bool) (gate []SecurityRequirement, ok bool, orAbort bool) {
+	if ifs == nil {
+		return nil, false, false
+	}
+	schemes, orCombined := p.ifAuthSchemes(pkg, ifs)
+	if orCombined && len(schemes) > 1 {
+		return nil, false, true
+	}
+	if !p.blockWritesAuthReject(pkg, ifs.Body, live) {
+		return nil, false, false
+	}
+	if len(schemes) != 1 {
+		return nil, false, false
+	}
+	if !p.ifIsPureAuthReject(pkg, ifs, filterMethod) {
+		return nil, false, false
+	}
+	return []SecurityRequirement{{schemes[0]: {}}}, true, false
+}
+
+func (p *Program) ifAuthSchemes(pkg *packages.Package, ifs *ast.IfStmt) (schemes []string, orCombined bool) {
+	if ifs == nil {
+		return nil, false
+	}
+	schemes, orCombined = p.condAuthSchemes(pkg, ifs.Cond)
+	if ifs.Init != nil {
+		initSchemes, initOR := p.stmtAuthSchemes(pkg, ifs.Init)
+		schemes = uniqueStrings(append(schemes, initSchemes...))
+		orCombined = orCombined || initOR
+	}
+	return schemes, orCombined
+}
+
+func (p *Program) stmtAuthSchemes(pkg *packages.Package, stmt ast.Stmt) (schemes []string, orCombined bool) {
+	if stmt == nil {
+		return nil, false
+	}
+	ast.Inspect(stmt, func(n ast.Node) bool {
+		if n == nil {
+			return false
+		}
+		if bin, ok := n.(*ast.BinaryExpr); ok && bin.Op == token.LOR {
+			orCombined = true
+		}
+		if call, ok := n.(*ast.CallExpr); ok {
+			if p.isStringsPrefixFunc(pkg, call) {
+				schemes = append(schemes, p.authSchemesFromCall(pkg, call)...)
+				return false
+			}
+			schemes = append(schemes, p.authSchemesFromCall(pkg, call)...)
+		}
+		return true
+	})
+	return uniqueStrings(schemes), orCombined
 }
 
 func requestPathBlock(body *ast.BlockStmt) *ast.BlockStmt {
@@ -165,14 +415,14 @@ func handlerFuncLit(expr ast.Expr) *ast.FuncLit {
 	return lit
 }
 
-func blockWritesAuthReject(body *ast.BlockStmt) bool {
+func (p *Program) blockWritesAuthReject(pkg *packages.Package, body *ast.BlockStmt, live map[types.Object]bool) bool {
 	if body == nil {
 		return false
 	}
 	sawReject := false
 	sawReturn := false
 	for _, stmt := range body.List {
-		if exprStmt, ok := stmt.(*ast.ExprStmt); ok && exprWritesAuthReject(exprStmt.X) {
+		if exprStmt, ok := stmt.(*ast.ExprStmt); ok && p.callWritesAuthReject(pkg, callExprOf(exprStmt.X), live) {
 			sawReject = true
 		}
 		if _, ok := stmt.(*ast.ReturnStmt); ok {
@@ -182,21 +432,40 @@ func blockWritesAuthReject(body *ast.BlockStmt) bool {
 	return sawReject && sawReturn
 }
 
-func exprWritesAuthReject(expr ast.Expr) bool {
-	call, ok := unparen(expr).(*ast.CallExpr)
-	if !ok {
+func callExprOf(expr ast.Expr) *ast.CallExpr {
+	call, _ := unparen(expr).(*ast.CallExpr)
+	return call
+}
+
+func (p *Program) callWritesAuthReject(pkg *packages.Package, call *ast.CallExpr, live map[types.Object]bool) bool {
+	if call == nil {
 		return false
 	}
-	name := callName(call)
-	switch name {
-	case "WriteHeader", "AbortWithStatus", "AbortWithStatusJSON", "AbortWithError":
+	sc := p.resolveCall(pkg, call)
+	if sc.Name == "Error" && sc.PkgPath == pkgNetHTTP && len(call.Args) >= 3 {
+		if !p.exprIsLiveWriter(pkg, call.Args[0], live) {
+			return false
+		}
+		return p.isAuthRejectStatus(pkg, call.Args[2])
+	}
+	sel, ok := unparen(call.Fun).(*ast.SelectorExpr)
+	if !ok || sel.Sel == nil {
+		return false
+	}
+	switch sel.Sel.Name {
+	case "WriteHeader":
+		if len(call.Args) < 1 || !p.exprIsLiveWriter(pkg, sel.X, live) {
+			return false
+		}
+		return p.isAuthRejectStatus(pkg, call.Args[0])
+	case "AbortWithStatus", "AbortWithStatusJSON", "AbortWithError":
+		if len(call.Args) < 1 || !p.exprIsLiveWriter(pkg, sel.X, live) {
+			return false
+		}
+		return p.isAuthRejectStatus(pkg, call.Args[0])
 	default:
 		return false
 	}
-	if len(call.Args) < 1 {
-		return false
-	}
-	return isAuthRejectStatusExpr(call.Args[0])
 }
 
 func callName(call *ast.CallExpr) string {
@@ -213,25 +482,458 @@ func callName(call *ast.CallExpr) string {
 	return ""
 }
 
-func isAuthRejectStatusExpr(expr ast.Expr) bool {
-	expr = unparen(expr)
-	switch x := expr.(type) {
-	case *ast.Ident:
-		return x.Name == "StatusUnauthorized" || x.Name == "StatusForbidden"
+func (p *Program) isAuthRejectStatus(pkg *packages.Package, expr ast.Expr) bool {
+	if expr == nil {
+		return false
+	}
+	if n, ok := p.intValue(pkg, expr); ok {
+		return n == http.StatusUnauthorized || n == http.StatusForbidden
+	}
+	return false
+}
+
+func (p *Program) isResponseWriterExpr(pkg *packages.Package, expr ast.Expr) bool {
+	return implementsHTTPResponseWriter(p.typeOf(pkg, expr))
+}
+
+func implementsHTTPResponseWriter(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	t = types.Unalias(t)
+	if isHTTPResponseWriterType(t) {
+		return true
+	}
+	if lookupMethod(t, "WriteHeader") == nil {
+		return false
+	}
+	if lookupMethod(t, "Header") == nil {
+		return false
+	}
+	if lookupMethod(t, "Write") == nil {
+		return false
+	}
+	return true
+}
+
+func (p *Program) isStringsPrefixFunc(pkg *packages.Package, call *ast.CallExpr) bool {
+	if call == nil || pkg == nil || pkg.TypesInfo == nil {
+		return false
+	}
+	fun := unwrapGenericInstantiation(pkg, call.Fun)
+	var obj types.Object
+	switch f := fun.(type) {
 	case *ast.SelectorExpr:
-		return x.Sel != nil && (x.Sel.Name == "StatusUnauthorized" || x.Sel.Name == "StatusForbidden")
-	case *ast.BasicLit:
-		if x.Kind != token.INT {
-			return false
+		if f.Sel != nil {
+			obj = pkg.TypesInfo.ObjectOf(f.Sel)
 		}
-		n, err := strconv.Atoi(x.Value)
-		return err == nil && (n == http.StatusUnauthorized || n == http.StatusForbidden)
+	case *ast.Ident:
+		obj = pkg.TypesInfo.ObjectOf(f)
+	}
+	fn, ok := obj.(*types.Func)
+	if !ok || fn == nil || fn.Pkg() == nil {
+		return false
+	}
+	if fn.Pkg().Path() != pkgStrings {
+		return false
+	}
+	switch fn.Name() {
+	case "HasPrefix", "TrimPrefix", "Cut", "CutPrefix":
+		return true
 	default:
 		return false
 	}
 }
 
-func condAuthSchemes(expr ast.Expr) (schemes []string, orCombined bool) {
+func (p *Program) liveResponseWriters(pkg *packages.Package, body *ast.BlockStmt) map[types.Object]bool {
+	live := map[types.Object]bool{}
+	if pkg == nil || body == nil {
+		return live
+	}
+	pos := body.Pos()
+	if !pos.IsValid() {
+		for _, stmt := range body.List {
+			if stmt != nil && stmt.Pos().IsValid() {
+				pos = stmt.Pos()
+				break
+			}
+		}
+	}
+	fn := enclosingFunc(pkg, pos)
+	for _, obj := range astParamObjects(pkg, fn) {
+		if obj == nil || !isLiveWriterType(obj.Type()) {
+			continue
+		}
+		live[obj] = true
+	}
+	if decl, ok := fn.(*ast.FuncDecl); ok {
+		if recv := methodRecvObj(pkg, decl); recv != nil && isLiveWriterType(recv.Type()) {
+			live[recv] = true
+		}
+	}
+	p.collectLiveWriterAliases(pkg, fn, body, live)
+	return live
+}
+
+func (p *Program) calleeLiveWriters(callPkg, bodyPkg *packages.Package, call *ast.CallExpr, fn ast.Node, callerLive map[types.Object]bool) map[types.Object]bool {
+	live := map[types.Object]bool{}
+	for obj, ok := range callerLive {
+		if ok {
+			live[obj] = true
+		}
+	}
+	if call == nil {
+		p.collectLiveWriterAliases(bodyPkg, fn, funcBodyOf(fn), live)
+		return live
+	}
+	params := astParamObjects(bodyPkg, fn)
+	args := call.Args
+	offset := methodExprArgOffset(callPkg, call)
+	if offset > 0 && offset <= len(args) {
+		args = args[offset:]
+	}
+	for i, arg := range args {
+		idx := astVariadicParamIndex(fn, i, len(params))
+		if idx < 0 || idx >= len(params) || params[idx] == nil {
+			continue
+		}
+		if !isLiveWriterType(params[idx].Type()) {
+			continue
+		}
+		if p.exprIsLiveWriter(callPkg, arg, callerLive) {
+			live[params[idx]] = true
+		}
+	}
+	if sel, ok := unparen(call.Fun).(*ast.SelectorExpr); ok && p.exprIsLiveWriter(callPkg, sel.X, callerLive) {
+		if decl, ok := fn.(*ast.FuncDecl); ok {
+			if recv := methodRecvObj(bodyPkg, decl); recv != nil && isLiveWriterType(recv.Type()) {
+				live[recv] = true
+			}
+		}
+	}
+	p.collectLiveWriterAliases(bodyPkg, fn, funcBodyOf(fn), live)
+	return live
+}
+
+func (p *Program) collectLiveWriterAliases(pkg *packages.Package, fn ast.Node, body *ast.BlockStmt, live map[types.Object]bool) {
+	if body == nil || live == nil {
+		return
+	}
+	mark := func(lhs ast.Expr, rhs ast.Expr) bool {
+		if !p.exprIsLiveWriter(pkg, rhs, live) {
+			return false
+		}
+		obj := p.objectOf(pkg, unparen(lhs))
+		if obj == nil || live[obj] {
+			return false
+		}
+		live[obj] = true
+		return true
+	}
+	for {
+		changed := false
+		ast.Inspect(body, func(n ast.Node) bool {
+			if n == nil {
+				return false
+			}
+			if lit, ok := n.(*ast.FuncLit); ok && lit != fn {
+				return false
+			}
+			switch n := n.(type) {
+			case *ast.AssignStmt:
+				for i, rhs := range n.Rhs {
+					var lhs ast.Expr
+					if len(n.Lhs) == 1 {
+						lhs = n.Lhs[0]
+					} else if i < len(n.Lhs) {
+						lhs = n.Lhs[i]
+					} else {
+						continue
+					}
+					if mark(lhs, rhs) {
+						changed = true
+					}
+				}
+			case *ast.ValueSpec:
+				for i, name := range n.Names {
+					if i >= len(n.Values) {
+						continue
+					}
+					if mark(name, n.Values[i]) {
+						changed = true
+					}
+				}
+			}
+			return true
+		})
+		if !changed {
+			break
+		}
+	}
+}
+
+func (p *Program) exprIsLiveWriter(pkg *packages.Package, expr ast.Expr, live map[types.Object]bool) bool {
+	if !p.exprIsLiveWriterAt(pkg, expr, live, 0) {
+		return false
+	}
+	return p.writeHeaderHitsLiveWriter(pkg, p.typeOf(pkg, expr))
+}
+
+func (p *Program) applyLiveWriterDecl(pkg *packages.Package, stmt *ast.DeclStmt, live map[types.Object]bool) {
+	if stmt == nil || live == nil {
+		return
+	}
+	gen, ok := stmt.Decl.(*ast.GenDecl)
+	if !ok || gen.Tok != token.VAR {
+		return
+	}
+	for _, spec := range gen.Specs {
+		vs, ok := spec.(*ast.ValueSpec)
+		if !ok {
+			continue
+		}
+		for i, name := range vs.Names {
+			if i >= len(vs.Values) {
+				continue
+			}
+			p.setLiveWriterAlias(pkg, name, vs.Values[i], live)
+		}
+	}
+}
+
+func (p *Program) applyLiveWriterAssign(pkg *packages.Package, stmt *ast.AssignStmt, live map[types.Object]bool) {
+	if stmt == nil || live == nil {
+		return
+	}
+	if len(stmt.Rhs) == 1 && len(stmt.Lhs) > 1 {
+		return
+	}
+	type pair struct {
+		lhs ast.Expr
+		rhs ast.Expr
+	}
+	pairs := make([]pair, 0, len(stmt.Rhs))
+	for i, rhs := range stmt.Rhs {
+		var lhs ast.Expr
+		if i < len(stmt.Lhs) {
+			lhs = stmt.Lhs[i]
+		} else {
+			continue
+		}
+		pairs = append(pairs, pair{lhs: lhs, rhs: rhs})
+	}
+	rhsLive := make([]bool, len(pairs))
+	for i, pr := range pairs {
+		rhsLive[i] = p.exprIsLiveWriter(pkg, pr.rhs, live)
+	}
+	for i, pr := range pairs {
+		p.setLiveWriterAliasLive(pkg, pr.lhs, rhsLive[i], live)
+	}
+}
+
+func (p *Program) setLiveWriterAlias(pkg *packages.Package, lhs, rhs ast.Expr, live map[types.Object]bool) {
+	p.setLiveWriterAliasLive(pkg, lhs, p.exprIsLiveWriter(pkg, rhs, live), live)
+}
+
+func (p *Program) setLiveWriterAliasLive(pkg *packages.Package, lhs ast.Expr, rhsLive bool, live map[types.Object]bool) {
+	if live == nil {
+		return
+	}
+	obj := p.objectOf(pkg, unparen(lhs))
+	if obj == nil || !isLiveWriterType(obj.Type()) {
+		return
+	}
+	if rhsLive {
+		live[obj] = true
+		return
+	}
+	if live[obj] {
+		live[obj] = false
+	}
+}
+
+// writeHeaderHitsLiveWriter reports whether calling WriteHeader on a value
+// of t actually writes through to an embedded live ResponseWriter (or is
+// the live writer interface itself). A user override that swallows
+// WriteHeader is not live; a promoted method or an override that forwards
+// to the embedded field is.
+func (p *Program) writeHeaderHitsLiveWriter(pkg *packages.Package, t types.Type) bool {
+	if t == nil {
+		return true
+	}
+	t = types.Unalias(t)
+	if isHTTPResponseWriterType(t) || isGinContextType(t) {
+		return true
+	}
+	if types.IsInterface(t) {
+		return isLiveWriterType(t)
+	}
+	fn := methodInSet(t, "WriteHeader")
+	if fn == nil {
+		return false
+	}
+	if fn.Pkg() != nil {
+		switch fn.Pkg().Path() {
+		case pkgNetHTTP, pkgGin:
+			return true
+		}
+	}
+	return p.methodForwardsWriteHeader(pkg, fn)
+}
+
+func methodInSet(t types.Type, name string) *types.Func {
+	if t == nil || name == "" {
+		return nil
+	}
+	sel := types.NewMethodSet(types.Unalias(t)).Lookup(nil, name)
+	if sel == nil {
+		return nil
+	}
+	fn, _ := sel.Obj().(*types.Func)
+	return fn
+}
+
+func (p *Program) methodForwardsWriteHeader(pkg *packages.Package, fn *types.Func) bool {
+	bodyPkg, decl := p.findFuncDecl(fn)
+	if decl == nil || decl.Body == nil {
+		return false
+	}
+	if bodyPkg == nil {
+		bodyPkg = pkg
+	}
+	recv := methodRecvObj(bodyPkg, decl)
+	if recv == nil {
+		return false
+	}
+	found := false
+	ast.Inspect(decl.Body, func(n ast.Node) bool {
+		if found || n == nil {
+			return false
+		}
+		if _, ok := n.(*ast.FuncLit); ok {
+			return false
+		}
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		sel, ok := unparen(call.Fun).(*ast.SelectorExpr)
+		if !ok || sel.Sel == nil || sel.Sel.Name != "WriteHeader" {
+			return true
+		}
+		x := unparen(sel.X)
+		if !isLiveWriterType(p.typeOf(bodyPkg, x)) {
+			return true
+		}
+		if !p.exprRootIsRecv(bodyPkg, x, recv) {
+			return true
+		}
+		found = true
+		return false
+	})
+	return found
+}
+
+func (p *Program) exprRootIsRecv(pkg *packages.Package, expr ast.Expr, recv types.Object) bool {
+	if recv == nil {
+		return false
+	}
+	for expr != nil {
+		expr = unparen(expr)
+		switch e := expr.(type) {
+		case *ast.SelectorExpr:
+			expr = e.X
+		case *ast.StarExpr:
+			expr = e.X
+		case *ast.Ident:
+			if p.objectOf(pkg, e) == recv {
+				return true
+			}
+			return recv.Name() != "" && e.Name == recv.Name()
+		default:
+			return false
+		}
+	}
+	return false
+}
+
+func (p *Program) exprIsLiveWriterAt(pkg *packages.Package, expr ast.Expr, live map[types.Object]bool, depth int) bool {
+	if expr == nil || len(live) == 0 || depth > maxHandlerDepth {
+		return false
+	}
+	expr = unparen(expr)
+	if star, ok := expr.(*ast.StarExpr); ok {
+		return p.exprIsLiveWriterAt(pkg, star.X, live, depth+1)
+	}
+	if unary, ok := expr.(*ast.UnaryExpr); ok && unary.Op == token.AND {
+		return p.exprIsLiveWriterAt(pkg, unary.X, live, depth+1)
+	}
+	if lit, ok := expr.(*ast.CompositeLit); ok {
+		return p.compositeLitHasLiveEmbeddedWriter(pkg, lit, func(e ast.Expr) bool {
+			return p.exprIsLiveWriterAt(pkg, e, live, depth+1)
+		})
+	}
+	if id, ok := expr.(*ast.Ident); ok {
+		return live[p.objectOf(pkg, id)]
+	}
+	obj := p.objectOf(pkg, expr)
+	return obj != nil && live[obj]
+}
+
+// compositeLitHasLiveEmbeddedWriter reports whether lit is a struct
+// composite whose embedded ResponseWriter (or gin.Context) field is a
+// live writer according to live. Keyed elements use the promoted field
+// name (ResponseWriter for an embedded http.ResponseWriter).
+func (p *Program) compositeLitHasLiveEmbeddedWriter(pkg *packages.Package, lit *ast.CompositeLit, live func(ast.Expr) bool) bool {
+	if p == nil || lit == nil || live == nil {
+		return false
+	}
+	t := p.typeOf(pkg, lit)
+	if t == nil {
+		return false
+	}
+	st, ok := deref(types.Unalias(t)).Underlying().(*types.Struct)
+	if !ok {
+		return false
+	}
+	embedIdx := map[int]bool{}
+	embedName := map[string]bool{}
+	for i := 0; i < st.NumFields(); i++ {
+		f := st.Field(i)
+		if f == nil || !f.Embedded() || !isLiveWriterType(f.Type()) {
+			continue
+		}
+		embedIdx[i] = true
+		embedName[f.Name()] = true
+	}
+	if len(embedIdx) == 0 {
+		return false
+	}
+	for i, elt := range lit.Elts {
+		if kv, ok := elt.(*ast.KeyValueExpr); ok {
+			if embedName[identName(kv.Key)] && live(kv.Value) {
+				return true
+			}
+			continue
+		}
+		if embedIdx[i] && live(elt) {
+			return true
+		}
+	}
+	return false
+}
+
+func clonePosSet(seen map[token.Pos]bool) map[token.Pos]bool {
+	out := make(map[token.Pos]bool, len(seen)+1)
+	for k, v := range seen {
+		if v {
+			out[k] = true
+		}
+	}
+	return out
+}
+
+func (p *Program) condAuthSchemes(pkg *packages.Package, expr ast.Expr) (schemes []string, orCombined bool) {
 	if expr == nil {
 		return nil, false
 	}
@@ -244,37 +946,46 @@ func condAuthSchemes(expr ast.Expr) (schemes []string, orCombined bool) {
 			orCombined = true
 		}
 		if call, ok := n.(*ast.CallExpr); ok {
-			names = append(names, authSchemesFromCall(call)...)
+			if p.isStringsPrefixFunc(pkg, call) {
+				names = append(names, p.authSchemesFromCall(pkg, call)...)
+				return false
+			}
+			names = append(names, p.authSchemesFromCall(pkg, call)...)
+		}
+		if id, ok := n.(*ast.Ident); ok {
+			names = append(names, p.authSchemesFromIdent(pkg, id)...)
 		}
 		return true
 	})
 	return uniqueStrings(names), orCombined
 }
 
-func authSchemesFromCall(call *ast.CallExpr) []string {
+func (p *Program) authSchemesFromCall(pkg *packages.Package, call *ast.CallExpr) []string {
 	if call == nil {
 		return nil
 	}
 	name := callName(call)
 	switch name {
 	case "BasicAuth":
+		if !p.isHTTPRequestExpr(pkg, recvOf(call)) {
+			return nil
+		}
 		return []string{schemeBasicAuth}
-	case "Get", "Values", "GetHeader":
-		if len(call.Args) < 1 {
+	case "Get", "Values":
+		if len(call.Args) < 1 || !p.isRequestHeaderRecv(pkg, call) {
 			return nil
 		}
-		hdr := headerNameLit(call.Args[0])
-		if hdr == "" {
+		return p.schemeFromHeaderNameArg(call.Args[0])
+	case "GetHeader":
+		if len(call.Args) < 1 || !isGinContextType(p.typeOf(pkg, recvOf(call))) {
 			return nil
 		}
-		if http.CanonicalHeaderKey(hdr) == "Authorization" {
-			return []string{schemeBearerAuth}
-		}
-		if s, ok := apiKeySchemeForHeader(hdr); ok {
-			return []string{s.Name}
-		}
+		return p.schemeFromHeaderNameArg(call.Args[0])
 	case "HasPrefix", "TrimPrefix", "Cut", "CutPrefix":
-		if len(call.Args) < 2 {
+		if !p.isStringsPrefixFunc(pkg, call) {
+			return nil
+		}
+		if len(call.Args) < 2 || !p.prefixArgIsAuthorizationHeader(pkg, call.Args[0]) {
 			return nil
 		}
 		s, ok := stringLit(call.Args[1])
@@ -290,8 +1001,377 @@ func authSchemesFromCall(call *ast.CallExpr) []string {
 			out = append(out, schemeBearerAuth)
 		}
 		return out
+	default:
+		return nil
+	}
+}
+
+func (p *Program) prefixArgIsAuthorizationHeader(pkg *packages.Package, expr ast.Expr) bool {
+	call, ok := unparen(expr).(*ast.CallExpr)
+	if !ok || len(call.Args) < 1 {
+		return false
+	}
+	switch callName(call) {
+	case "Get", "Values":
+		if !p.isRequestHeaderRecv(pkg, call) {
+			return false
+		}
+	case "GetHeader":
+		if !isGinContextType(p.typeOf(pkg, recvOf(call))) {
+			return false
+		}
+	default:
+		return false
+	}
+	schemes := p.schemeFromHeaderNameArg(call.Args[0])
+	return len(schemes) == 1 && schemes[0] == schemeBearerAuth
+}
+
+func (p *Program) schemeFromHeaderNameArg(arg ast.Expr) []string {
+	hdr := headerNameLit(arg)
+	if hdr == "" {
+		return nil
+	}
+	if http.CanonicalHeaderKey(hdr) == "Authorization" {
+		return []string{schemeBearerAuth}
+	}
+	if s, ok := apiKeySchemeForHeader(hdr); ok {
+		return []string{s.Name}
 	}
 	return nil
+}
+
+func recvOf(call *ast.CallExpr) ast.Expr {
+	if call == nil {
+		return nil
+	}
+	sel, ok := unparen(call.Fun).(*ast.SelectorExpr)
+	if !ok {
+		return nil
+	}
+	return sel.X
+}
+
+func (p *Program) isHTTPHeaderRecv(pkg *packages.Package, call *ast.CallExpr) bool {
+	return p.isRequestHeaderRecv(pkg, call)
+}
+
+func (p *Program) isRequestHeaderRecv(pkg *packages.Package, call *ast.CallExpr) bool {
+	return p.isRequestHeaderExpr(pkg, recvOf(call), 0)
+}
+
+// isRequestHeaderExpr reports whether expr is the incoming request's Header
+// (r.Header, a gin context's Request.Header, or a local alias of those).
+// w.Header() and a local http.Header map do not count.
+func (p *Program) isRequestHeaderExpr(pkg *packages.Package, expr ast.Expr, depth int) bool {
+	if pkg == nil || expr == nil || depth > maxHandlerDepth {
+		return false
+	}
+	expr = unparen(expr)
+	if sel, ok := expr.(*ast.SelectorExpr); ok && sel.Sel != nil && sel.Sel.Name == "Header" {
+		if p.isHTTPRequestExpr(pkg, sel.X) {
+			return true
+		}
+		reqSel, ok := unparen(sel.X).(*ast.SelectorExpr)
+		if ok && reqSel.Sel != nil && reqSel.Sel.Name == "Request" && isGinContextType(p.typeOf(pkg, reqSel.X)) {
+			return true
+		}
+		if id, ok := unparen(sel.X).(*ast.Ident); ok {
+			if init := p.uniqueLocalInitExpr(p.objectOf(pkg, id)); init != nil {
+				return p.isHTTPRequestExpr(pkg, init)
+			}
+		}
+		return false
+	}
+	id, ok := expr.(*ast.Ident)
+	if !ok {
+		return false
+	}
+	init := p.uniqueLocalInitExpr(p.objectOf(pkg, id))
+	if init == nil || init == expr {
+		return false
+	}
+	return p.isRequestHeaderExpr(pkg, init, depth+1)
+}
+
+func isHTTPHeaderType(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	t = types.Unalias(t)
+	return isNamed(t, pkgNetHTTP, "Header") || isNamed(t, "net/textproto", "MIMEHeader")
+}
+
+func (p *Program) isHTTPRequestExpr(pkg *packages.Package, expr ast.Expr) bool {
+	t := p.typeOf(pkg, expr)
+	if t == nil {
+		return false
+	}
+	return isHTTPRequestType(deref(types.Unalias(t)))
+}
+
+func (p *Program) ifIsPureAuthReject(pkg *packages.Package, ifs *ast.IfStmt, filterMethod string) bool {
+	if ifs == nil {
+		return false
+	}
+	if p.isPureAuthCondition(pkg, ifs.Cond, filterMethod) {
+		return true
+	}
+	if ifs.Init == nil {
+		return false
+	}
+	initSchemes, _ := p.stmtAuthSchemes(pkg, ifs.Init)
+	return len(initSchemes) == 1 && p.isOKAuthCheck(pkg, ifs.Cond, ifs.Init)
+}
+
+func (p *Program) isOKAuthCheck(pkg *packages.Package, expr ast.Expr, init ast.Stmt) bool {
+	id := okIdent(expr)
+	if id == nil {
+		return false
+	}
+	obj := p.objectOf(pkg, id)
+	if obj == nil {
+		return false
+	}
+	return p.stmtDefinesObj(pkg, init, obj)
+}
+
+func okIdent(expr ast.Expr) *ast.Ident {
+	expr = unparen(expr)
+	if un, ok := expr.(*ast.UnaryExpr); ok && un.Op == token.NOT {
+		id, ok := unparen(un.X).(*ast.Ident)
+		if !ok || id.Name != "ok" {
+			return nil
+		}
+		return id
+	}
+	bin, ok := expr.(*ast.BinaryExpr)
+	if !ok || (bin.Op != token.EQL && bin.Op != token.NEQ) {
+		id, isID := expr.(*ast.Ident)
+		if !isID || id.Name != "ok" {
+			return nil
+		}
+		return id
+	}
+	id, okID := unparen(bin.X).(*ast.Ident)
+	if okID && id.Name == "ok" {
+		return id
+	}
+	id, okID = unparen(bin.Y).(*ast.Ident)
+	if !okID || id.Name != "ok" {
+		return nil
+	}
+	return id
+}
+
+func (p *Program) stmtDefinesObj(pkg *packages.Package, stmt ast.Stmt, obj types.Object) bool {
+	if p == nil || pkg == nil || stmt == nil || obj == nil {
+		return false
+	}
+	as, ok := stmt.(*ast.AssignStmt)
+	if !ok {
+		return false
+	}
+	for _, lhs := range as.Lhs {
+		if p.objectOf(pkg, unparen(lhs)) == obj {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *Program) isPureAuthCondition(pkg *packages.Package, expr ast.Expr, filterMethod string) bool {
+	if expr == nil {
+		return false
+	}
+	expr = unparen(expr)
+	switch e := expr.(type) {
+	case *ast.BinaryExpr:
+		if e.Op == token.LAND {
+			lTauto := p.condMethodReachable(pkg, e.X, filterMethod)
+			rTauto := p.condMethodReachable(pkg, e.Y, filterMethod)
+			switch {
+			case lTauto == triTrue:
+				return p.isPureAuthCondition(pkg, e.Y, filterMethod)
+			case rTauto == triTrue:
+				return p.isPureAuthCondition(pkg, e.X, filterMethod)
+			default:
+				return p.isPureAuthCondition(pkg, e.X, filterMethod) && p.isPureAuthCondition(pkg, e.Y, filterMethod)
+			}
+		}
+		if e.Op == token.LOR {
+			return p.isPureAuthCondition(pkg, e.X, filterMethod) && p.isPureAuthCondition(pkg, e.Y, filterMethod)
+		}
+		if e.Op == token.EQL || e.Op == token.NEQ {
+			if p.isMethodComparison(pkg, e) {
+				return false
+			}
+			return p.isAuthEmptinessCompare(pkg, e)
+		}
+		return false
+	case *ast.UnaryExpr:
+		if e.Op != token.NOT {
+			return false
+		}
+		if call, ok := unparen(e.X).(*ast.CallExpr); ok {
+			return len(p.authSchemesFromCall(pkg, call)) > 0
+		}
+		return p.isPureAuthCondition(pkg, e.X, filterMethod)
+	case *ast.CallExpr:
+		return len(p.authSchemesFromCall(pkg, e)) > 0
+	default:
+		return false
+	}
+}
+
+func (p *Program) isAuthEmptinessCompare(pkg *packages.Package, bin *ast.BinaryExpr) bool {
+	if bin == nil {
+		return false
+	}
+	switch {
+	case p.isEmptyStringLit(bin.Y):
+		return len(p.authSchemesFromValue(pkg, bin.X)) == 1
+	case p.isEmptyStringLit(bin.X):
+		return len(p.authSchemesFromValue(pkg, bin.Y)) == 1
+	default:
+		return false
+	}
+}
+
+func (p *Program) authSchemesFromValue(pkg *packages.Package, expr ast.Expr) []string {
+	expr = unparen(expr)
+	if expr == nil {
+		return nil
+	}
+	if call, ok := expr.(*ast.CallExpr); ok {
+		return p.authSchemesFromCall(pkg, call)
+	}
+	id, ok := expr.(*ast.Ident)
+	if !ok {
+		return nil
+	}
+	return p.authSchemesFromIdent(pkg, id)
+}
+
+func (p *Program) authSchemesFromIdent(pkg *packages.Package, id *ast.Ident) []string {
+	if id == nil {
+		return nil
+	}
+	init := p.uniqueLocalInitExpr(p.objectOf(pkg, id))
+	if init == nil {
+		return nil
+	}
+	call, ok := unparen(init).(*ast.CallExpr)
+	if !ok {
+		return nil
+	}
+	return p.authSchemesFromCall(pkg, call)
+}
+
+func (p *Program) assignedRequestMethod(pkg *packages.Package, s *ast.AssignStmt) (method string, known bool, isAssign bool) {
+	if s == nil {
+		return "", false, false
+	}
+	for i, lhs := range s.Lhs {
+		if !p.isRequestMethodExpr(pkg, lhs) {
+			continue
+		}
+		var rhs ast.Expr
+		if len(s.Rhs) == 1 {
+			rhs = s.Rhs[0]
+		} else if i < len(s.Rhs) {
+			rhs = s.Rhs[i]
+		} else {
+			return "", false, true
+		}
+		if s.Tok != token.ASSIGN && s.Tok != token.DEFINE {
+			return "", false, true
+		}
+		m, ok := p.assignedMethodString(pkg, rhs)
+		if !ok || m == "" || !isHTTPMethod(m) {
+			return "", false, true
+		}
+		return m, true, true
+	}
+	return "", false, false
+}
+
+func (p *Program) isEmptyStringLit(expr ast.Expr) bool {
+	s, ok := stringLit(expr)
+	return ok && s == ""
+}
+
+func (p *Program) isMethodComparison(pkg *packages.Package, bin *ast.BinaryExpr) bool {
+	if bin == nil || (bin.Op != token.EQL && bin.Op != token.NEQ) {
+		return false
+	}
+	return p.isRequestMethodExpr(pkg, bin.X) || p.isRequestMethodExpr(pkg, bin.Y)
+}
+
+func (p *Program) isRequestMethodExpr(pkg *packages.Package, expr ast.Expr) bool {
+	sel, ok := unparen(expr).(*ast.SelectorExpr)
+	if !ok || sel.Sel == nil || sel.Sel.Name != "Method" {
+		return false
+	}
+	t := p.typeOf(pkg, sel.X)
+	if t == nil {
+		return false
+	}
+	return isHTTPRequestType(deref(types.Unalias(t)))
+}
+
+func (p *Program) condMethodReachable(pkg *packages.Package, expr ast.Expr, filterMethod string) tribool {
+	if expr == nil || filterMethod == "" {
+		return triUnknown
+	}
+	expr = unparen(expr)
+	switch e := expr.(type) {
+	case *ast.BinaryExpr:
+		if e.Op == token.LAND {
+			return triAnd(p.condMethodReachable(pkg, e.X, filterMethod), p.condMethodReachable(pkg, e.Y, filterMethod))
+		}
+		if e.Op == token.LOR {
+			return triOr(p.condMethodReachable(pkg, e.X, filterMethod), p.condMethodReachable(pkg, e.Y, filterMethod))
+		}
+		if e.Op == token.EQL || e.Op == token.NEQ {
+			m, eq, ok := p.methodEqualityOf(pkg, e)
+			if !ok {
+				return triUnknown
+			}
+			if methodBranchTaken(m, eq, filterMethod) {
+				return triTrue
+			}
+			return triFalse
+		}
+		return triUnknown
+	case *ast.UnaryExpr:
+		if e.Op == token.NOT {
+			return triNot(p.condMethodReachable(pkg, e.X, filterMethod))
+		}
+		return triUnknown
+	default:
+		return triUnknown
+	}
+}
+
+func (p *Program) methodEqualityOf(pkg *packages.Package, bin *ast.BinaryExpr) (method string, eq bool, ok bool) {
+	if bin == nil || (bin.Op != token.EQL && bin.Op != token.NEQ) {
+		return "", false, false
+	}
+	var methodExpr ast.Expr
+	switch {
+	case p.isRequestMethodExpr(pkg, bin.X):
+		methodExpr = bin.Y
+	case p.isRequestMethodExpr(pkg, bin.Y):
+		methodExpr = bin.X
+	default:
+		return "", false, false
+	}
+	m, mok := p.assignedMethodString(pkg, methodExpr)
+	if !mok || m == "" || !isHTTPMethod(m) {
+		return "", false, false
+	}
+	return m, bin.Op == token.EQL, true
 }
 
 func headerNameLit(expr ast.Expr) string {

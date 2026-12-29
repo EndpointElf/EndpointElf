@@ -134,6 +134,22 @@ func (c *docCloner) operation(in *openapi3.Operation) *openapi3.Operation {
 	out.RequestBody = c.requestBodyRef(in.RequestBody)
 	out.Responses = c.responses(in.Responses)
 	out.Callbacks = c.callbackRefMap(in.Callbacks)
+	if m, ok := out.Extensions[extInferredSecurity].(*inferredSecurityMarker); ok && m != nil {
+		stillInferred := isInferredOperation(in)
+		if out.Security != nil {
+			out.Security = cloneSecurityReqs(out.Security)
+		}
+		if stillInferred {
+			cp := *m
+			cp.ptr = out.Security
+			if out.Security != nil {
+				cp.val = cloneSecurityReqsValue(*out.Security)
+			}
+			out.Extensions[extInferredSecurity] = &cp
+		} else {
+			delete(out.Extensions, extInferredSecurity)
+		}
+	}
 	return &out
 }
 

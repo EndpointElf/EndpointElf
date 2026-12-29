@@ -9,7 +9,27 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"golang.org/x/tools/go/packages"
 )
+
+func TestInspectVisitKey_SkipAdoptReturns(t *testing.T) {
+	t.Parallel()
+	pkg := &packages.Package{PkgPath: "example.com/p"}
+	body := &ast.BlockStmt{}
+	h := resolvedHandler{pkg: pkg, name: "wrap", body: body}
+	without := inspectVisitKey(h, nil, methodKnow{}, "GET")
+	h.skipAdoptReturns = true
+	withSkip := inspectVisitKey(h, nil, methodKnow{}, "GET")
+	require.NotEqual(t, without, withSkip, "skipAdoptReturns must be part of the visit key")
+	require.Contains(t, without, "example.com/p")
+	require.Contains(t, without, "wrap")
+	require.Contains(t, without, "\x00f:GET")
+	require.Contains(t, withSkip, "example.com/p")
+	require.Contains(t, withSkip, "wrap")
+	require.Contains(t, withSkip, "\x00f:GET")
+	h.skipAdoptReturns = false
+	require.Equal(t, without, inspectVisitKey(h, nil, methodKnow{}, "GET"))
+}
 
 func TestJoinIntBindsUnknownBranch(t *testing.T) {
 	t.Parallel()

@@ -52,7 +52,9 @@ func pruneUnusedSchemas(doc *openapi3.T) {
 // referenced by document-level or operation security requirements, including
 // operations on webhooks, callbacks, and component callbacks. Kept schemes
 // whose $ref aliases another #/components/securitySchemes entry keep that
-// target transitively.
+// target transitively, including the enclosing component for a deeper local
+// pointer such as #/components/securitySchemes/{name}/x-auth and any
+// $ref found at that nested location.
 func pruneUnusedSecuritySchemes(doc *openapi3.T) {
 	if doc == nil || doc.Components == nil || len(doc.Components.SecuritySchemes) == 0 {
 		return
@@ -62,7 +64,6 @@ func pruneUnusedSecuritySchemes(doc *openapi3.T) {
 		used:          map[string]struct{}{},
 		seenPathItems: map[*openapi3.PathItem]struct{}{},
 		seenCallbacks: map[*openapi3.Callback]struct{}{},
-		seenAliases:   map[string]struct{}{},
 	}
 	for _, req := range doc.Security {
 		p.markRequirement(req)
@@ -87,7 +88,6 @@ type securitySchemePruner struct {
 	used          map[string]struct{}
 	seenPathItems map[*openapi3.PathItem]struct{}
 	seenCallbacks map[*openapi3.Callback]struct{}
-	seenAliases   map[string]struct{}
 }
 
 func (p *securitySchemePruner) markRequirement(req openapi3.SecurityRequirement) {
@@ -161,37 +161,109 @@ func (p *securitySchemePruner) walkCallback(cb *openapi3.Callback) {
 }
 
 func (p *securitySchemePruner) followAliases() {
-	for name := range p.used {
-		p.followAlias(name)
-	}
+	followSecuritySchemeRefs(p.schemes, p.used)
 }
 
-func (p *securitySchemePruner) followAlias(name string) {
-	if name == "" {
-		return
-	}
-	if _, ok := p.seenAliases[name]; ok {
-		return
-	}
-	p.seenAliases[name] = struct{}{}
-	s, ok := p.schemes[name]
-	if !ok || s == nil || s.Ref == "" {
-		return
-	}
-	target := securitySchemeRefName(s.Ref)
-	if target == "" {
-		return
-	}
-	p.used[target] = struct{}{}
-	p.followAlias(target)
-}
-
+// securitySchemeRefName returns the component name for a local $ref that is
+// exactly #/components/securitySchemes/{name}. Deeper pointers into a scheme
+// (for example .../{name}/x-auth) return empty so conflict comparison does
+// not treat the enclosing scheme as the referenced definition.
 func securitySchemeRefName(ref string) string {
-	tokens, ok := decodeLocalJSONPointerFragment(ref)
-	if !ok || len(tokens) < 3 || tokens[0] != "components" || tokens[1] != "securitySchemes" {
+	owner, extra := securitySchemeRefParts(ref)
+	if len(extra) != 0 {
 		return ""
 	}
-	return tokens[2]
+	return owner
+}
+
+// securitySchemeRefOwner returns the enclosing #/components/securitySchemes
+// component name for a local pointer, including deeper pointers into that
+// component.
+func securitySchemeRefOwner(ref string) string {
+	owner, _ := securitySchemeRefParts(ref)
+	return owner
+}
+
+func securitySchemeRefParts(ref string) (owner string, extra []string) {
+	tokens, ok := decodeLocalJSONPointerFragment(ref)
+	if !ok || len(tokens) < 3 || tokens[0] != "components" || tokens[1] != "securitySchemes" {
+		return "", nil
+	}
+	owner = tokens[2]
+	if owner == "" {
+		return "", nil
+	}
+	if len(tokens) > 3 {
+		extra = tokens[3:]
+	}
+	return owner, extra
+}
+
+// securitySchemeRefsAt returns $ref strings found at extra JSON-pointer
+// tokens inside scheme (for example ["x-auth"] for
+// #/components/securitySchemes/container/x-auth).
+func securitySchemeRefsAt(scheme *openapi3.SecuritySchemeRef, extra []string) []string {
+	if scheme == nil || len(extra) == 0 {
+		return nil
+	}
+	return collectRefStrings(securitySchemePointerValue(scheme, extra), 0)
+}
+
+func securitySchemePointerValue(scheme *openapi3.SecuritySchemeRef, extra []string) any {
+	if scheme == nil {
+		return nil
+	}
+	var cur any = scheme
+	for _, tok := range extra {
+		cur = jsonPointerIndex(cur, tok)
+		if cur == nil {
+			return nil
+		}
+	}
+	return cur
+}
+
+func jsonPointerIndex(v any, tok string) any {
+	switch x := v.(type) {
+	case *openapi3.SecuritySchemeRef:
+		if x == nil || x.Value == nil {
+			return nil
+		}
+		return x.Value.Extensions[tok]
+	case *openapi3.SecurityScheme:
+		if x == nil {
+			return nil
+		}
+		return x.Extensions[tok]
+	case map[string]any:
+		return x[tok]
+	default:
+		return nil
+	}
+}
+
+func collectRefStrings(v any, depth int) []string {
+	if v == nil || depth > 8 {
+		return nil
+	}
+	switch x := v.(type) {
+	case *openapi3.SecuritySchemeRef:
+		if x != nil && x.Ref != "" {
+			return []string{x.Ref}
+		}
+		return nil
+	case map[string]any:
+		if ref, ok := x["$ref"].(string); ok && ref != "" {
+			return []string{ref}
+		}
+		var out []string
+		for _, child := range x {
+			out = append(out, collectRefStrings(child, depth+1)...)
+		}
+		return out
+	default:
+		return nil
+	}
 }
 
 type schemaPruner struct {

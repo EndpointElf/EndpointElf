@@ -16,6 +16,28 @@ func TestEscapeJSONPointerToken(t *testing.T) {
 	require.Equal(t, "/files/{id}/a~b", round)
 }
 
+func TestSecuritySchemeRefName_ComponentRootOnly(t *testing.T) {
+	t.Parallel()
+	require.Equal(t, "bearerAuth", securitySchemeRefName("#/components/securitySchemes/bearerAuth"))
+	require.Equal(t, "realBearer", securitySchemeRefName("#%2Fcomponents%2FsecuritySchemes%2FrealBearer"))
+	require.Equal(t, "Foo/Bar", securitySchemeRefName("#/components/securitySchemes/Foo~1Bar"))
+	require.Equal(t, "", securitySchemeRefName("#/components/securitySchemes/container/x-auth"))
+	require.Equal(t, "", securitySchemeRefName("#/components/schemas/Foo"))
+	require.Equal(t, "", securitySchemeRefName("#/components/securitySchemes/"))
+	require.Equal(t, "", securitySchemeRefName(""))
+}
+
+func TestSecuritySchemeRefOwner_KeepsEnclosingComponent(t *testing.T) {
+	t.Parallel()
+	require.Equal(t, "bearerAuth", securitySchemeRefOwner("#/components/securitySchemes/bearerAuth"))
+	require.Equal(t, "container", securitySchemeRefOwner("#/components/securitySchemes/container/x-auth"))
+	require.Equal(t, "container", securitySchemeRefOwner("#%2Fcomponents%2FsecuritySchemes%2Fcontainer%2Fx-auth"))
+	require.Equal(t, "Foo/Bar", securitySchemeRefOwner("#/components/securitySchemes/Foo~1Bar/x-auth"))
+	require.Equal(t, "", securitySchemeRefOwner("#/components/schemas/Foo"))
+	require.Equal(t, "", securitySchemeRefOwner("#/components/securitySchemes/"))
+	require.Equal(t, "", securitySchemeRefOwner(""))
+}
+
 func TestSchemaNameFromRef(t *testing.T) {
 	require.Equal(t, "Envelope", schemaNameFromRef("#/components/schemas/Envelope"))
 	require.Equal(t, "Envelope", schemaNameFromRef("#/components/schemas/Envelope/properties/item"))
@@ -446,4 +468,87 @@ func TestPruneUnusedSecuritySchemes_WebhooksCallbacksAndAliases(t *testing.T) {
 	require.Contains(t, doc.Components.SecuritySchemes, "aliasBearer")
 	require.Contains(t, doc.Components.SecuritySchemes, "realBearer")
 	require.NotContains(t, doc.Components.SecuritySchemes, "unusedAuth")
+}
+
+func TestPruneUnusedSecuritySchemes_KeepsEnclosingSchemeForNestedPointer(t *testing.T) {
+	t.Parallel()
+	nestedSec := openapi3.SecurityRequirements{{"alias": []string{}}}
+	doc := &openapi3.T{
+		Paths: openapi3.NewPaths(),
+		Components: &openapi3.Components{
+			SecuritySchemes: openapi3.SecuritySchemes{
+				"container": {Value: &openapi3.SecurityScheme{Type: "http", Scheme: "bearer"}},
+				"outer":     {Ref: "#/components/securitySchemes/container/x-auth"},
+				"alias":     {Ref: "#/components/securitySchemes/outer"},
+				"unused":    {Value: &openapi3.SecurityScheme{Type: "http", Scheme: "basic"}},
+			},
+		},
+	}
+	doc.Paths.Set("/secret", &openapi3.PathItem{
+		Get: &openapi3.Operation{Security: &nestedSec, Responses: openapi3.NewResponses()},
+	})
+
+	pruneUnusedSecuritySchemes(doc)
+	require.Contains(t, doc.Components.SecuritySchemes, "alias")
+	require.Contains(t, doc.Components.SecuritySchemes, "outer")
+	require.Contains(t, doc.Components.SecuritySchemes, "container")
+	require.NotContains(t, doc.Components.SecuritySchemes, "unused")
+}
+
+func TestPruneUnusedSecuritySchemes_FollowsNestedPointerRefToTarget(t *testing.T) {
+	t.Parallel()
+	nestedSec := openapi3.SecurityRequirements{{"alias": []string{}}}
+	doc := &openapi3.T{
+		Paths: openapi3.NewPaths(),
+		Components: &openapi3.Components{
+			SecuritySchemes: openapi3.SecuritySchemes{
+				"container": {Value: &openapi3.SecurityScheme{
+					Type:   "http",
+					Scheme: "bearer",
+					Extensions: map[string]any{
+						"x-auth": map[string]any{"$ref": "#/components/securitySchemes/target"},
+					},
+				}},
+				"alias":  {Ref: "#/components/securitySchemes/container/x-auth"},
+				"target": {Value: &openapi3.SecurityScheme{Type: "http", Scheme: "bearer"}},
+				"unused": {Value: &openapi3.SecurityScheme{Type: "http", Scheme: "basic"}},
+			},
+		},
+	}
+	doc.Paths.Set("/secret", &openapi3.PathItem{
+		Get: &openapi3.Operation{Security: &nestedSec, Responses: openapi3.NewResponses()},
+	})
+
+	pruneUnusedSecuritySchemes(doc)
+	require.Contains(t, doc.Components.SecuritySchemes, "alias")
+	require.Contains(t, doc.Components.SecuritySchemes, "container")
+	require.Contains(t, doc.Components.SecuritySchemes, "target")
+	require.NotContains(t, doc.Components.SecuritySchemes, "unused")
+}
+
+func TestPruneUnusedSecuritySchemes_NestedPointerRefCycle(t *testing.T) {
+	t.Parallel()
+	nestedSec := openapi3.SecurityRequirements{{"alias": []string{}}}
+	doc := &openapi3.T{
+		Paths: openapi3.NewPaths(),
+		Components: &openapi3.Components{
+			SecuritySchemes: openapi3.SecuritySchemes{
+				"container": {Value: &openapi3.SecurityScheme{
+					Type:   "http",
+					Scheme: "bearer",
+					Extensions: map[string]any{
+						"x-auth": map[string]any{"$ref": "#/components/securitySchemes/alias"},
+					},
+				}},
+				"alias": {Ref: "#/components/securitySchemes/container/x-auth"},
+			},
+		},
+	}
+	doc.Paths.Set("/secret", &openapi3.PathItem{
+		Get: &openapi3.Operation{Security: &nestedSec, Responses: openapi3.NewResponses()},
+	})
+
+	pruneUnusedSecuritySchemes(doc)
+	require.Contains(t, doc.Components.SecuritySchemes, "alias")
+	require.Contains(t, doc.Components.SecuritySchemes, "container")
 }

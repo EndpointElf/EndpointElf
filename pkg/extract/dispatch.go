@@ -544,7 +544,7 @@ func (p *Program) inspectStmts(h resolvedHandler, stmts []ast.Stmt, schemas map[
 	info.auth = in.auth
 	info.onPathHeaders = in.onPathHeaders
 	info.onPathAuthGate = in.onPathAuthGate
-	attachSecurityGate(&info, h.body)
+	attachSecurityGate(p, &info, filterMethod, authBody{pkg: h.pkg, body: &ast.BlockStmt{List: stmts}})
 	return info
 }
 
@@ -1128,7 +1128,10 @@ func (p *Program) unwrapHandlerFactories(pkg *packages.Package, expr ast.Expr, d
 			out = append(out, h)
 		}
 	}
-	for _, a := range call.Args {
+	for i, a := range call.Args {
+		if !p.shouldFollowHandlerArg(pkg, call, i) {
+			continue
+		}
 		add(p.unwrapHandlerFactories(pkg, a, depth+1))
 	}
 	if len(out) > 0 {
