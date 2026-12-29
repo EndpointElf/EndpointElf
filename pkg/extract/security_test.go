@@ -808,6 +808,14 @@ func TestExtract_AuthReviewRound3(t *testing.T) {
 	require.Contains(t, got, "GET /var-writer-alias")
 	require.Equal(t, []extract.SecurityRequirement{{"apiKeyAuth": {}}}, got["GET /var-writer-alias"].Security, "var rw = w must track the live writer")
 
+	andKeyBearer := []extract.SecurityRequirement{
+		{"apiKeyAuth": {}, "bearerAuth": {}},
+	}
+	require.Contains(t, got, "GET /var-alias-and-bearer")
+	require.Equal(t, andKeyBearer, got["GET /var-alias-and-bearer"].Security, "var rw = w; checkAPIKey(rw) must AND with the later Bearer check")
+	require.Contains(t, got, "GET /short-alias-and-bearer")
+	require.Equal(t, andKeyBearer, got["GET /short-alias-and-bearer"].Security, "rw := w; checkAPIKey(rw) must AND with the later Bearer check")
+
 	require.Contains(t, got, "GET /discarded-then-assigned")
 	require.Equal(t, []extract.SecurityRequirement{{"bearerAuth": {}}}, got["GET /discarded-then-assigned"].Security, "bare wrap(leaf) must not poison the later assigned wrap(leaf); h(w, r) cache")
 

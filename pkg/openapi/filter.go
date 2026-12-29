@@ -15,9 +15,10 @@ import (
 // Security scheme definitions from primary are kept. Secondary schemes whose
 // names are absent from primary are added. If primary and secondary define the
 // same scheme name with incompatible Values, and a retained secondary
-// operation (operation-level security on a kept path) references that name
-// or a local $ref alias that resolves to it, FilterSecondaryPaths returns
-// an error naming the conflicting scheme. An unreferenced conflicting
+// operation (operation-level security on a kept path) references that name,
+// a local $ref alias that resolves to it, or a deeper local pointer into
+// #/components/securitySchemes/{name}/..., FilterSecondaryPaths returns an
+// error naming the conflicting scheme. An unreferenced conflicting
 // secondary definition is dropped with the primary definition kept.
 // Compatible (deep-equal Value) definitions share the name.
 func FilterSecondaryPaths(primary, secondary *openapi3.T) (*openapi3.T, error) {
@@ -307,7 +308,11 @@ func followSecuritySchemeRefs(schemes openapi3.SecuritySchemes, used map[string]
 		if !ok || s == nil || s.Ref == "" {
 			continue
 		}
-		target := securitySchemeRefName(s.Ref)
+		// Keep the enclosing component for deeper local pointers so a
+		// retained alias such as #/components/securitySchemes/container/x-auth
+		// conflict-checks container. Silently keeping a different primary
+		// container would change the nested $ref or leave it dangling.
+		target := securitySchemeRefOwner(s.Ref)
 		if target == "" {
 			continue
 		}

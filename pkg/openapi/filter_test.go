@@ -347,12 +347,9 @@ func TestFilterSecondaryPaths_DeeperSecuritySchemePointerUsesValue(t *testing.T)
 	})
 	secondary.Paths.Find("/secret").Get.Responses.Set("200", &openapi3.ResponseRef{Value: &openapi3.Response{Description: &desc}})
 
-	filtered, err := FilterSecondaryPaths(primary, secondary)
-	require.NoError(t, err, "deeper pointer must not treat container as the referenced scheme")
-	require.Contains(t, filtered.Components.SecuritySchemes, "alias")
-	if c := filtered.Components.SecuritySchemes["container"]; c != nil && c.Value != nil {
-		require.Equal(t, "bearer", c.Value.Scheme, "if container is kept it must be the primary definition")
-	}
+	_, err := FilterSecondaryPaths(primary, secondary)
+	require.Error(t, err, "retained nested $ref must not silently keep a different primary container")
+	require.Contains(t, err.Error(), "container")
 
 	primary.Components.SecuritySchemes["alias"] = &openapi3.SecuritySchemeRef{
 		Ref:   "#/components/securitySchemes/container/x-auth",
@@ -361,6 +358,81 @@ func TestFilterSecondaryPaths_DeeperSecuritySchemePointerUsesValue(t *testing.T)
 	_, err = FilterSecondaryPaths(primary, secondary)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "alias")
+}
+
+func TestFilterSecondaryPaths_NestedSecuritySchemePointerRoundTrip(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	primaryPath := filepath.Join(dir, "p.yaml")
+	secondaryPath := filepath.Join(dir, "s.yaml")
+	require.NoError(t, os.WriteFile(primaryPath, []byte(`openapi: 3.1.0
+info:
+  title: t
+  version: "1"
+paths:
+  /secret:
+    get:
+      responses:
+        "200":
+          description: OK
+`), 0o644))
+	require.NoError(t, os.WriteFile(secondaryPath, []byte(`openapi: 3.1.0
+info:
+  title: t
+  version: "1"
+paths:
+  /secret:
+    get:
+      security:
+        - alias: []
+      responses:
+        "200":
+          description: OK
+components:
+  securitySchemes:
+    container:
+      type: http
+      scheme: bearer
+      x-auth:
+        type: apiKey
+        in: header
+        name: X-Auth
+    alias:
+      $ref: '#/components/securitySchemes/container/x-auth'
+    unused:
+      type: http
+      scheme: basic
+`), 0o644))
+
+	primary, err := OpenDocument(primaryPath)
+	require.NoError(t, err)
+	secondary, err := OpenDocument(secondaryPath)
+	require.NoError(t, err)
+
+	filtered, err := FilterSecondaryPaths(primary, secondary)
+	require.NoError(t, err)
+	require.Contains(t, filtered.Components.SecuritySchemes, "alias")
+	require.Contains(t, filtered.Components.SecuritySchemes, "container")
+	require.NotContains(t, filtered.Components.SecuritySchemes, "unused")
+
+	outPath := filepath.Join(dir, "o.yaml")
+	require.NoError(t, WriteDocument(filtered, outPath))
+	reloaded, err := OpenDocument(outPath)
+	require.NoError(t, err)
+	require.Contains(t, reloaded.Components.SecuritySchemes, "alias")
+	require.Contains(t, reloaded.Components.SecuritySchemes, "container")
+	require.NotContains(t, reloaded.Components.SecuritySchemes, "unused")
+	container := reloaded.Components.SecuritySchemes["container"]
+	require.NotNil(t, container)
+	require.NotNil(t, container.Value)
+	require.Contains(t, container.Value.Extensions, "x-auth")
+	alias := reloaded.Components.SecuritySchemes["alias"]
+	require.NotNil(t, alias)
+	require.Equal(t, "#/components/securitySchemes/container/x-auth", alias.Ref)
+	require.NotNil(t, alias.Value)
+	require.Equal(t, "apiKey", alias.Value.Type)
+	require.Equal(t, "header", alias.Value.In)
+	require.Equal(t, "X-Auth", alias.Value.Name)
 }
 
 func newSchemeDoc(name, header, path string, reference bool) *openapi3.T {

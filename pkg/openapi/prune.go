@@ -52,7 +52,8 @@ func pruneUnusedSchemas(doc *openapi3.T) {
 // referenced by document-level or operation security requirements, including
 // operations on webhooks, callbacks, and component callbacks. Kept schemes
 // whose $ref aliases another #/components/securitySchemes entry keep that
-// target transitively.
+// target transitively, including the enclosing component for a deeper local
+// pointer such as #/components/securitySchemes/{name}/x-auth.
 func pruneUnusedSecuritySchemes(doc *openapi3.T) {
 	if doc == nil || doc.Components == nil || len(doc.Components.SecuritySchemes) == 0 {
 		return
@@ -178,7 +179,7 @@ func (p *securitySchemePruner) followAlias(name string) {
 	if !ok || s == nil || s.Ref == "" {
 		return
 	}
-	target := securitySchemeRefName(s.Ref)
+	target := securitySchemeRefOwner(s.Ref)
 	if target == "" {
 		return
 	}
@@ -186,12 +187,39 @@ func (p *securitySchemePruner) followAlias(name string) {
 	p.followAlias(target)
 }
 
+// securitySchemeRefName returns the component name for a local $ref that is
+// exactly #/components/securitySchemes/{name}. Deeper pointers into a scheme
+// (for example .../{name}/x-auth) return empty so conflict comparison does
+// not treat the enclosing scheme as the referenced definition.
 func securitySchemeRefName(ref string) string {
-	tokens, ok := decodeLocalJSONPointerFragment(ref)
-	if !ok || len(tokens) != 3 || tokens[0] != "components" || tokens[1] != "securitySchemes" || tokens[2] == "" {
+	owner, extra := securitySchemeRefParts(ref)
+	if len(extra) != 0 {
 		return ""
 	}
-	return tokens[2]
+	return owner
+}
+
+// securitySchemeRefOwner returns the enclosing #/components/securitySchemes
+// component name for a local pointer, including deeper pointers into that
+// component.
+func securitySchemeRefOwner(ref string) string {
+	owner, _ := securitySchemeRefParts(ref)
+	return owner
+}
+
+func securitySchemeRefParts(ref string) (owner string, extra []string) {
+	tokens, ok := decodeLocalJSONPointerFragment(ref)
+	if !ok || len(tokens) < 3 || tokens[0] != "components" || tokens[1] != "securitySchemes" {
+		return "", nil
+	}
+	owner = tokens[2]
+	if owner == "" {
+		return "", nil
+	}
+	if len(tokens) > 3 {
+		extra = tokens[3:]
+	}
+	return owner, extra
 }
 
 type schemaPruner struct {

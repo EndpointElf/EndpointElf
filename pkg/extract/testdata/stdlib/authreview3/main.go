@@ -13,6 +13,8 @@ func main() {
 	mux.HandleFunc("GET /embedded-direct", embeddedDirect)
 	mux.HandleFunc("GET /recorder-composite", recorderComposite)
 	mux.HandleFunc("GET /var-writer-alias", varWriterAlias)
+	mux.HandleFunc("GET /var-alias-and-bearer", varAliasAndBearer)
+	mux.HandleFunc("GET /short-alias-and-bearer", shortAliasAndBearer)
 	mux.HandleFunc("GET /discarded-then-assigned", discardedThenAssigned)
 	mux.HandleFunc("GET /only-discarded", onlyDiscarded)
 	mux.HandleFunc("GET /only-assigned", onlyAssigned)
@@ -77,6 +79,26 @@ func varWriterAlias(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusOK)
+}
+
+func varAliasAndBearer(w http.ResponseWriter, r *http.Request) {
+	var rw = w
+	checkAPIKey(rw, r)
+	if r.Header.Get("Authorization") == "" {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	w.WriteHeader(http.StatusCreated)
+}
+
+func shortAliasAndBearer(w http.ResponseWriter, r *http.Request) {
+	rw := w
+	checkAPIKey(rw, r)
+	if r.Header.Get("Authorization") == "" {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	w.WriteHeader(http.StatusCreated)
 }
 
 func wrapLeaf(next http.HandlerFunc) http.HandlerFunc {

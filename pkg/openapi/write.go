@@ -1183,6 +1183,13 @@ func securitySchemeNode(ref *openapi3.SecuritySchemeRef) *yaml.Node {
 	if s.BearerFormat != "" {
 		put(n, "bearerFormat", scalar(s.BearerFormat))
 	}
+	if len(s.Extensions) > 0 {
+		keys := keysOf(s.Extensions)
+		sort.Strings(keys)
+		for _, k := range keys {
+			put(n, k, anyNode(s.Extensions[k]))
+		}
+	}
 	return n
 }
 
