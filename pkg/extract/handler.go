@@ -5283,7 +5283,11 @@ func (in *inspector) isLiveWriterExprAt(expr ast.Expr, seen map[types.Object]boo
 	}
 	// Latest initializer may sit on one branch of an if/else while another
 	// branch assigns a private writer. Treat the alias as not live so the
-	// inspector agrees with sequential joinLiveWriterIf.
+	// inspector agrees with sequential joinLiveWriterIf. An unconditional
+	// assignment after those branches supersedes them.
+	if !in.p.exprAssignedInIf(in.pkg, init) {
+		return true
+	}
 	for _, prev := range in.p.varInitExprsBefore(obj, expr.Pos()) {
 		if prev == nil || prev == init {
 			continue

@@ -707,6 +707,66 @@ components:
 	require.Equal(t, "bearer", reloadedAlias.Value.Scheme)
 }
 
+func TestFilterSecondaryPaths_PrimaryBStopsTransitiveT(t *testing.T) {
+	t.Parallel()
+	desc := "OK"
+	withPath := func() *openapi3.T {
+		d := &openapi3.T{
+			OpenAPI:    "3.0.3",
+			Info:       &openapi3.Info{Title: "t", Version: "1"},
+			Paths:      openapi3.NewPaths(),
+			Components: &openapi3.Components{SecuritySchemes: openapi3.SecuritySchemes{}},
+		}
+		d.Paths.Set("/secret", &openapi3.PathItem{
+			Get: &openapi3.Operation{Responses: openapi3.NewResponses()},
+		})
+		d.Paths.Find("/secret").Get.Responses.Set("200", &openapi3.ResponseRef{Value: &openapi3.Response{Description: &desc}})
+		return d
+	}
+	secondary := withPath()
+	sec := openapi3.SecurityRequirements{{"A": []string{}}}
+	secondary.Paths.Find("/secret").Get.Security = &sec
+	secondary.Components.SecuritySchemes["A"] = &openapi3.SecuritySchemeRef{Ref: "#/components/securitySchemes/B"}
+	secondary.Components.SecuritySchemes["B"] = &openapi3.SecuritySchemeRef{Ref: "#/components/securitySchemes/T"}
+	secondary.Components.SecuritySchemes["T"] = &openapi3.SecuritySchemeRef{
+		Value: &openapi3.SecurityScheme{Type: "http", Scheme: "bearer"},
+	}
+
+	t.Run("compatible_primary_B_stops_T", func(t *testing.T) {
+		primary := withPath()
+		primary.Components.SecuritySchemes["B"] = &openapi3.SecuritySchemeRef{
+			Value: &openapi3.SecurityScheme{Type: "http", Scheme: "bearer"},
+		}
+		primary.Components.SecuritySchemes["T"] = &openapi3.SecuritySchemeRef{
+			Value: &openapi3.SecurityScheme{Type: "apiKey", In: "header", Name: "X-T"},
+		}
+		filtered, err := FilterSecondaryPaths(primary, secondary)
+		require.NoError(t, err, "compatible primary B must not expand secondary T")
+		require.Contains(t, filtered.Components.SecuritySchemes, "B")
+		require.NotContains(t, filtered.Components.SecuritySchemes, "T")
+		require.Contains(t, filtered.Components.SecuritySchemes, "A")
+	})
+
+	t.Run("incompatible_primary_B_conflicts", func(t *testing.T) {
+		primary := withPath()
+		primary.Components.SecuritySchemes["B"] = &openapi3.SecuritySchemeRef{
+			Value: &openapi3.SecurityScheme{Type: "http", Scheme: "basic"},
+		}
+		_, err := FilterSecondaryPaths(primary, secondary)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "B")
+	})
+
+	t.Run("unreplaced_B_expands", func(t *testing.T) {
+		primary := withPath()
+		filtered, err := FilterSecondaryPaths(primary, secondary)
+		require.NoError(t, err)
+		require.Contains(t, filtered.Components.SecuritySchemes, "A")
+		require.Contains(t, filtered.Components.SecuritySchemes, "B")
+		require.Contains(t, filtered.Components.SecuritySchemes, "T")
+	})
+}
+
 func newSchemeDoc(name, header, path string, reference bool) *openapi3.T {
 	doc := &openapi3.T{
 		OpenAPI: "3.0.3",

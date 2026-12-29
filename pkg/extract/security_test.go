@@ -1102,3 +1102,133 @@ func TestExtract_AuthReviewRound5(t *testing.T) {
 		require.False(t, hasSecurityScheme(hdr, "apiKeyAuth"))
 	})
 }
+
+func TestExtract_AuthReviewRound6(t *testing.T) {
+	spec := mustExtract(t, "stdlib/authreview6", extract.Options{Engine: "stdlib"})
+	got := indexRoutes(spec)
+
+	andKeyBearer := []extract.SecurityRequirement{
+		{"apiKeyAuth": {}, "bearerAuth": {}},
+	}
+	bearerOnly := []extract.SecurityRequirement{{"bearerAuth": {}}}
+
+	t.Run("superseded_branch", func(t *testing.T) {
+		require.Contains(t, got, "GET /superseded-branch")
+		r := got["GET /superseded-branch"]
+		require.Equal(t, andKeyBearer, r.Security, "unconditional rw = w after a branch assignment must keep apiKeyAuth")
+	})
+
+	t.Run("reject_no_return", func(t *testing.T) {
+		require.Contains(t, got, "GET /reject-no-return")
+		r := got["GET /reject-no-return"]
+		require.True(t, hasSecurityScheme(r, "apiKeyAuth"), "live 401 without a return is not private-writer evidence")
+	})
+
+	t.Run("nested_reject", func(t *testing.T) {
+		require.Contains(t, got, "GET /nested-reject")
+		r := got["GET /nested-reject"]
+		require.True(t, hasSecurityScheme(r, "apiKeyAuth"), "nested live 401 is not private-writer evidence")
+	})
+
+	t.Run("holder_callee", func(t *testing.T) {
+		require.Contains(t, got, "GET /holder-callee")
+		r := got["GET /holder-callee"]
+		require.Equal(t, andKeyBearer, r.Security, "field provenance must bind to a holder value parameter")
+	})
+
+	t.Run("holder_ptr_callee", func(t *testing.T) {
+		require.Contains(t, got, "GET /holder-ptr-callee")
+		r := got["GET /holder-ptr-callee"]
+		require.Equal(t, andKeyBearer, r.Security, "field provenance must bind to a *holder parameter")
+	})
+
+	t.Run("tuple_ptr_field", func(t *testing.T) {
+		require.Contains(t, got, "GET /tuple-ptr-field")
+		r := got["GET /tuple-ptr-field"]
+		require.Equal(t, andKeyBearer, r.Security, "p, p.W = &b, w writes w to a.W")
+	})
+
+	t.Run("struct_copy", func(t *testing.T) {
+		require.Contains(t, got, "GET /struct-copy")
+		r := got["GET /struct-copy"]
+		require.Equal(t, andKeyBearer, r.Security, "b := a must copy a.W field provenance")
+	})
+
+	t.Run("nested_field_ptr", func(t *testing.T) {
+		require.Contains(t, got, "GET /nested-field-ptr")
+		r := got["GET /nested-field-ptr"]
+		require.Equal(t, bearerOnly, r.Security, "p := &a.H; p.W = recorder must invalidate a.H.W")
+		require.False(t, hasSecurityScheme(r, "apiKeyAuth"))
+	})
+
+	t.Run("returning_branch", func(t *testing.T) {
+		require.Contains(t, got, "GET /returning-branch")
+		r := got["GET /returning-branch"]
+		require.Equal(t, andKeyBearer, r.Security, "returning branch must not join into the continuing writer state")
+	})
+
+	t.Run("forward_ten", func(t *testing.T) {
+		require.Contains(t, got, "GET /forward-ten")
+		r := got["GET /forward-ten"]
+		require.Equal(t, andKeyBearer, r.Security, "ten-helper forwarding chain must keep apiKeyAuth")
+	})
+
+	t.Run("forward_nine", func(t *testing.T) {
+		require.Contains(t, got, "GET /forward-nine")
+		r := got["GET /forward-nine"]
+		require.Equal(t, andKeyBearer, r.Security, "nine-helper suffix chain must keep apiKeyAuth")
+	})
+
+	t.Run("encoder_cycle", func(t *testing.T) {
+		require.Contains(t, got, "GET /encoder-cycle")
+		r := got["GET /encoder-cycle"]
+		require.Equal(t, andKeyBearer, r.Security, "cyclic encoder aliases must terminate and keep json forwarding")
+	})
+
+	t.Run("forward_loop", func(t *testing.T) {
+		require.Contains(t, got, "GET /forward-loop")
+		r := got["GET /forward-loop"]
+		require.Equal(t, andKeyBearer, r.Security, "WriteHeader inside a one-iteration loop must count as forwarding")
+	})
+
+	t.Run("forward_switch", func(t *testing.T) {
+		require.Contains(t, got, "GET /forward-switch")
+		r := got["GET /forward-switch"]
+		require.Equal(t, andKeyBearer, r.Security, "WriteHeader inside a default-only switch must count as forwarding")
+	})
+
+	t.Run("forward_join_if", func(t *testing.T) {
+		require.Contains(t, got, "GET /forward-join-if")
+		r := got["GET /forward-join-if"]
+		require.Equal(t, bearerOnly, r.Security, "joined if that assigns only private recorders must drop apiKeyAuth")
+		require.False(t, hasSecurityScheme(r, "apiKeyAuth"))
+	})
+
+	t.Run("inner_swallow", func(t *testing.T) {
+		require.Contains(t, got, "GET /inner-swallow")
+		r := got["GET /inner-swallow"]
+		require.Equal(t, bearerOnly, r.Security, "helper WriteHeader on a swallowing inner wrapper must drop apiKeyAuth")
+		require.False(t, hasSecurityScheme(r, "apiKeyAuth"))
+	})
+
+	t.Run("inner_forward", func(t *testing.T) {
+		require.Contains(t, got, "GET /inner-forward")
+		r := got["GET /inner-forward"]
+		require.Equal(t, andKeyBearer, r.Security, "helper WriteHeader on an inner wrapper that forwards must keep apiKeyAuth")
+	})
+}
+
+func TestExtract_AuthReviewFanoutHelpers(t *testing.T) {
+	for _, rel := range []string{"stdlib/authreview6fan7", "stdlib/authreview6fan8"} {
+		t.Run(rel, func(t *testing.T) {
+			start := time.Now()
+			spec := mustExtract(t, rel, extract.Options{Engine: "stdlib"})
+			elapsed := time.Since(start)
+			require.Less(t, elapsed, 2*time.Second, "completed negative helper scans must be memoized")
+			got := indexRoutes(spec)
+			require.Contains(t, got, "GET /fanout")
+			require.False(t, hasSecurityScheme(got["GET /fanout"], "apiKeyAuth"), "Header-only helpers must not count as forwarding")
+			require.True(t, hasBearerAuth(got["GET /fanout"]))
+		})
+	}
+}

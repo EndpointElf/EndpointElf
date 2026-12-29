@@ -93,7 +93,7 @@ func FilterSecondaryPaths(primary, secondary *openapi3.T) (*openapi3.T, error) {
 				imported[name] = struct{}{}
 			}
 		}
-		followSecuritySchemeRefs(secondary.Components.SecuritySchemes, imported)
+		followSecuritySchemeRefs(secondary.Components.SecuritySchemes, imported, primarySchemes)
 		for name := range imported {
 			retained[name] = struct{}{}
 		}
@@ -303,9 +303,20 @@ func (c *retainedSchemeCollector) walkCallback(cb *openapi3.Callback) {
 	}
 }
 
-func followSecuritySchemeRefs(schemes openapi3.SecuritySchemes, used map[string]struct{}) {
+func followSecuritySchemeRefs(schemes openapi3.SecuritySchemes, used map[string]struct{}, stopAt ...openapi3.SecuritySchemes) {
 	if len(schemes) == 0 || used == nil {
 		return
+	}
+	var primary openapi3.SecuritySchemes
+	if len(stopAt) > 0 {
+		primary = stopAt[0]
+	}
+	inPrimary := func(name string) bool {
+		if primary == nil {
+			return false
+		}
+		_, ok := primary[name]
+		return ok
 	}
 	queue := make([]string, 0, len(used))
 	for name := range used {
@@ -328,7 +339,12 @@ func followSecuritySchemeRefs(schemes openapi3.SecuritySchemes, used map[string]
 		}
 		if _, ok := used[owner]; !ok {
 			used[owner] = struct{}{}
-			queue = append(queue, owner)
+			if !inPrimary(owner) {
+				queue = append(queue, owner)
+			}
+		}
+		if inPrimary(owner) {
+			return
 		}
 		if len(extra) == 0 {
 			return
@@ -348,6 +364,9 @@ func followSecuritySchemeRefs(schemes openapi3.SecuritySchemes, used map[string]
 			continue
 		}
 		seenNames[name] = struct{}{}
+		if inPrimary(name) {
+			continue
+		}
 		s, ok := schemes[name]
 		if !ok || s == nil || s.Ref == "" {
 			continue

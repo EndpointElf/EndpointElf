@@ -116,6 +116,7 @@ func holderPtrRebind(w http.ResponseWriter, r *http.Request) {
 	other := logged{httptest.NewRecorder()}
 	p := &c
 	p = &other
+	_ = p
 	checkAPIKey(c.ResponseWriter, r)
 	protected(w, r)
 }

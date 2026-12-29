@@ -107,11 +107,12 @@ type Program struct {
 	ctorLoadReady bool
 
 	// writeHeaderFwd caches whether a user WriteHeader method forwards to
-	// an embedded live writer. Nil means not yet computed.
+	// an embedded live writer. Only completed walks are stored; a truncated
+	// false from the depth limit is not cached.
 	writeHeaderFwd map[*types.Func]bool
 	// helperWriteThru caches helper functions that write through a given
-	// set of live writer/encoder parameters. Only true results are stored
-	// so a cycle skip cannot poison a later complete walk.
+	// set of live writer/encoder parameters. Completed negatives are stored
+	// as false; truncated walks are left uncached.
 	helperWriteThru map[helperWriteKey]bool
 
 	// depPkgs and depFnParams cache syntax-only inspection of imported
