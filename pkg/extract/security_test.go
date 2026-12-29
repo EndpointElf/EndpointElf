@@ -837,3 +837,77 @@ func TestExtract_AuthReviewRound3(t *testing.T) {
 	require.Equal(t, []extract.SecurityRequirement{{"bearerAuth": {}}}, shared.Security, "factory-returned handlers that share a bearer helper must all require bearer")
 	require.False(t, hasEmptySecurityRequirement(shared), "second returned handler must not be treated as public because the helper was already seen")
 }
+
+func TestExtract_AuthReviewRound4(t *testing.T) {
+	spec := mustExtract(t, "stdlib/authreview4", extract.Options{Engine: "stdlib"})
+	got := indexRoutes(spec)
+
+	andKeyBearer := []extract.SecurityRequirement{
+		{"apiKeyAuth": {}, "bearerAuth": {}},
+	}
+	bearerOnly := []extract.SecurityRequirement{{"bearerAuth": {}}}
+
+	require.Contains(t, got, "GET /named")
+	named := got["GET /named"]
+	require.Equal(t, bearerOnly, named.Security, "bare return of named handler result must follow next")
+	require.True(t, hasStatus(named, http.StatusUnauthorized))
+	require.True(t, hasStatus(named, http.StatusCreated))
+	require.False(t, hasStatus(named, http.StatusOK), "following next must not invent an implicit 200")
+
+	require.Contains(t, got, "GET /explicit")
+	explicit := got["GET /explicit"]
+	require.Equal(t, bearerOnly, explicit.Security, "explicit return next is the control for named-result wrap")
+	require.True(t, hasStatus(explicit, http.StatusUnauthorized))
+	require.True(t, hasStatus(explicit, http.StatusCreated))
+
+	require.Contains(t, got, "GET /discard-named")
+	discarded := got["GET /discard-named"]
+	require.Empty(t, discarded.Security, "bare return of an unrelated named result must not follow the discarded argument")
+	require.False(t, hasBearerAuth(discarded))
+	require.True(t, hasStatus(discarded, http.StatusOK))
+	require.False(t, hasStatus(discarded, http.StatusCreated))
+
+	require.Contains(t, got, "GET /nested-bare")
+	nested := got["GET /nested-bare"]
+	require.Empty(t, nested.Security, "bare return in a nested function must not be attributed to the outer wrapper")
+	require.False(t, hasBearerAuth(nested))
+	require.True(t, hasStatus(nested, http.StatusOK))
+	require.False(t, hasStatus(nested, http.StatusCreated))
+
+	require.Contains(t, got, "GET /reassigned")
+	reassigned := got["GET /reassigned"]
+	require.Equal(t, bearerOnly, reassigned.Security, "unconditional reassignment to a private writer must drop the API-key helper")
+	require.False(t, hasSecurityScheme(reassigned, "apiKeyAuth"))
+	require.True(t, hasStatus(reassigned, http.StatusUnauthorized))
+	require.True(t, hasStatus(reassigned, http.StatusCreated))
+
+	require.Contains(t, got, "GET /use-before-reassign")
+	before := got["GET /use-before-reassign"]
+	require.Equal(t, andKeyBearer, before.Security, "API-key check on a live alias before reassignment must still AND with bearer")
+
+	require.Contains(t, got, "GET /stable-alias")
+	stable := got["GET /stable-alias"]
+	require.Equal(t, andKeyBearer, stable.Security, "stable declaration alias var rw = w must keep apiKeyAuth")
+
+	require.Contains(t, got, "GET /override")
+	over := got["GET /override"]
+	require.Equal(t, bearerOnly, over.Security, "WriteHeader override that swallows must not AND apiKeyAuth")
+	require.False(t, hasSecurityScheme(over, "apiKeyAuth"))
+
+	require.Contains(t, got, "GET /promoted")
+	prom := got["GET /promoted"]
+	require.Equal(t, andKeyBearer, prom.Security, "promoted WriteHeader through embedded live writer must keep apiKeyAuth")
+
+	require.Contains(t, got, "GET /forward")
+	fwd := got["GET /forward"]
+	require.Equal(t, andKeyBearer, fwd.Security, "override that forwards to c.ResponseWriter.WriteHeader must keep apiKeyAuth")
+
+	require.Contains(t, got, "GET /ptr-override-ptr")
+	ptrPtr := got["GET /ptr-override-ptr"]
+	require.Equal(t, bearerOnly, ptrPtr.Security, "pointer-receiver WriteHeader override swallows the API-key reject")
+	require.False(t, hasSecurityScheme(ptrPtr, "apiKeyAuth"))
+
+	require.Contains(t, got, "GET /forward-ptr")
+	fwdPtr := got["GET /forward-ptr"]
+	require.Equal(t, andKeyBearer, fwdPtr.Security, "pointer-receiver override that forwards to the embedded writer must keep apiKeyAuth")
+}

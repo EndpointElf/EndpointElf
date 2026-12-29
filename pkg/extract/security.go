@@ -239,6 +239,8 @@ func (p *Program) collectAuthRejectGates(pkg *packages.Package, stmts []ast.Stmt
 				return nil, true
 			}
 			gates = append(gates, nested...)
+		case *ast.DeclStmt:
+			p.applyLiveWriterDecl(pkg, s, live)
 		case *ast.AssignStmt:
 			if m, known, isMethod := p.assignedRequestMethod(pkg, s); isMethod {
 				if known {
@@ -247,6 +249,7 @@ func (p *Program) collectAuthRejectGates(pkg *packages.Package, stmts []ast.Stmt
 					filterMethod = ""
 				}
 			}
+			p.applyLiveWriterAssign(pkg, s, live)
 		case *ast.ExprStmt:
 			call, ok := unparen(s.X).(*ast.CallExpr)
 			if !ok || p.callWritesAuthReject(pkg, call, live) {
@@ -670,7 +673,188 @@ func (p *Program) collectLiveWriterAliases(pkg *packages.Package, fn ast.Node, b
 }
 
 func (p *Program) exprIsLiveWriter(pkg *packages.Package, expr ast.Expr, live map[types.Object]bool) bool {
-	return p.exprIsLiveWriterAt(pkg, expr, live, 0)
+	if !p.exprIsLiveWriterAt(pkg, expr, live, 0) {
+		return false
+	}
+	return p.writeHeaderHitsLiveWriter(pkg, p.typeOf(pkg, expr))
+}
+
+func (p *Program) applyLiveWriterDecl(pkg *packages.Package, stmt *ast.DeclStmt, live map[types.Object]bool) {
+	if stmt == nil || live == nil {
+		return
+	}
+	gen, ok := stmt.Decl.(*ast.GenDecl)
+	if !ok || gen.Tok != token.VAR {
+		return
+	}
+	for _, spec := range gen.Specs {
+		vs, ok := spec.(*ast.ValueSpec)
+		if !ok {
+			continue
+		}
+		for i, name := range vs.Names {
+			if i >= len(vs.Values) {
+				continue
+			}
+			p.setLiveWriterAlias(pkg, name, vs.Values[i], live)
+		}
+	}
+}
+
+func (p *Program) applyLiveWriterAssign(pkg *packages.Package, stmt *ast.AssignStmt, live map[types.Object]bool) {
+	if stmt == nil || live == nil {
+		return
+	}
+	if len(stmt.Rhs) == 1 && len(stmt.Lhs) > 1 {
+		return
+	}
+	type pair struct {
+		lhs ast.Expr
+		rhs ast.Expr
+	}
+	pairs := make([]pair, 0, len(stmt.Rhs))
+	for i, rhs := range stmt.Rhs {
+		var lhs ast.Expr
+		if i < len(stmt.Lhs) {
+			lhs = stmt.Lhs[i]
+		} else {
+			continue
+		}
+		pairs = append(pairs, pair{lhs: lhs, rhs: rhs})
+	}
+	rhsLive := make([]bool, len(pairs))
+	for i, pr := range pairs {
+		rhsLive[i] = p.exprIsLiveWriter(pkg, pr.rhs, live)
+	}
+	for i, pr := range pairs {
+		p.setLiveWriterAliasLive(pkg, pr.lhs, rhsLive[i], live)
+	}
+}
+
+func (p *Program) setLiveWriterAlias(pkg *packages.Package, lhs, rhs ast.Expr, live map[types.Object]bool) {
+	p.setLiveWriterAliasLive(pkg, lhs, p.exprIsLiveWriter(pkg, rhs, live), live)
+}
+
+func (p *Program) setLiveWriterAliasLive(pkg *packages.Package, lhs ast.Expr, rhsLive bool, live map[types.Object]bool) {
+	if live == nil {
+		return
+	}
+	obj := p.objectOf(pkg, unparen(lhs))
+	if obj == nil || !isLiveWriterType(obj.Type()) {
+		return
+	}
+	if rhsLive {
+		live[obj] = true
+		return
+	}
+	if live[obj] {
+		live[obj] = false
+	}
+}
+
+// writeHeaderHitsLiveWriter reports whether calling WriteHeader on a value
+// of t actually writes through to an embedded live ResponseWriter (or is
+// the live writer interface itself). A user override that swallows
+// WriteHeader is not live; a promoted method or an override that forwards
+// to the embedded field is.
+func (p *Program) writeHeaderHitsLiveWriter(pkg *packages.Package, t types.Type) bool {
+	if t == nil {
+		return true
+	}
+	t = types.Unalias(t)
+	if isHTTPResponseWriterType(t) || isGinContextType(t) {
+		return true
+	}
+	if types.IsInterface(t) {
+		return isLiveWriterType(t)
+	}
+	fn := methodInSet(t, "WriteHeader")
+	if fn == nil {
+		return false
+	}
+	if fn.Pkg() != nil {
+		switch fn.Pkg().Path() {
+		case pkgNetHTTP, pkgGin:
+			return true
+		}
+	}
+	return p.methodForwardsWriteHeader(pkg, fn)
+}
+
+func methodInSet(t types.Type, name string) *types.Func {
+	if t == nil || name == "" {
+		return nil
+	}
+	sel := types.NewMethodSet(types.Unalias(t)).Lookup(nil, name)
+	if sel == nil {
+		return nil
+	}
+	fn, _ := sel.Obj().(*types.Func)
+	return fn
+}
+
+func (p *Program) methodForwardsWriteHeader(pkg *packages.Package, fn *types.Func) bool {
+	bodyPkg, decl := p.findFuncDecl(fn)
+	if decl == nil || decl.Body == nil {
+		return false
+	}
+	if bodyPkg == nil {
+		bodyPkg = pkg
+	}
+	recv := methodRecvObj(bodyPkg, decl)
+	if recv == nil {
+		return false
+	}
+	found := false
+	ast.Inspect(decl.Body, func(n ast.Node) bool {
+		if found || n == nil {
+			return false
+		}
+		if _, ok := n.(*ast.FuncLit); ok {
+			return false
+		}
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		sel, ok := unparen(call.Fun).(*ast.SelectorExpr)
+		if !ok || sel.Sel == nil || sel.Sel.Name != "WriteHeader" {
+			return true
+		}
+		x := unparen(sel.X)
+		if !isLiveWriterType(p.typeOf(bodyPkg, x)) {
+			return true
+		}
+		if !p.exprRootIsRecv(bodyPkg, x, recv) {
+			return true
+		}
+		found = true
+		return false
+	})
+	return found
+}
+
+func (p *Program) exprRootIsRecv(pkg *packages.Package, expr ast.Expr, recv types.Object) bool {
+	if recv == nil {
+		return false
+	}
+	for expr != nil {
+		expr = unparen(expr)
+		switch e := expr.(type) {
+		case *ast.SelectorExpr:
+			expr = e.X
+		case *ast.StarExpr:
+			expr = e.X
+		case *ast.Ident:
+			if p.objectOf(pkg, e) == recv {
+				return true
+			}
+			return recv.Name() != "" && e.Name == recv.Name()
+		default:
+			return false
+		}
+	}
+	return false
 }
 
 func (p *Program) exprIsLiveWriterAt(pkg *packages.Package, expr ast.Expr, live map[types.Object]bool, depth int) bool {

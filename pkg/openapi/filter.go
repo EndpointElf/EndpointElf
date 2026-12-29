@@ -296,29 +296,47 @@ func followSecuritySchemeRefs(schemes openapi3.SecuritySchemes, used map[string]
 	for name := range used {
 		queue = append(queue, name)
 	}
-	seen := map[string]struct{}{}
+	seenNames := map[string]struct{}{}
+	seenRefs := map[string]struct{}{}
+	var followRef func(ref string)
+	followRef = func(ref string) {
+		if ref == "" {
+			return
+		}
+		if _, ok := seenRefs[ref]; ok {
+			return
+		}
+		seenRefs[ref] = struct{}{}
+		owner, extra := securitySchemeRefParts(ref)
+		if owner == "" {
+			return
+		}
+		if _, ok := used[owner]; !ok {
+			used[owner] = struct{}{}
+			queue = append(queue, owner)
+		}
+		if len(extra) == 0 {
+			return
+		}
+		s, ok := schemes[owner]
+		if !ok || s == nil {
+			return
+		}
+		for _, nested := range securitySchemeRefsAt(s, extra) {
+			followRef(nested)
+		}
+	}
 	for len(queue) > 0 {
 		name := queue[0]
 		queue = queue[1:]
-		if _, ok := seen[name]; ok {
+		if _, ok := seenNames[name]; ok {
 			continue
 		}
-		seen[name] = struct{}{}
+		seenNames[name] = struct{}{}
 		s, ok := schemes[name]
 		if !ok || s == nil || s.Ref == "" {
 			continue
 		}
-		// Keep the enclosing component for deeper local pointers so a
-		// retained alias such as #/components/securitySchemes/container/x-auth
-		// conflict-checks container. Silently keeping a different primary
-		// container would change the nested $ref or leave it dangling.
-		target := securitySchemeRefOwner(s.Ref)
-		if target == "" {
-			continue
-		}
-		if _, ok := used[target]; !ok {
-			used[target] = struct{}{}
-			queue = append(queue, target)
-		}
+		followRef(s.Ref)
 	}
 }

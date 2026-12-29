@@ -5236,7 +5236,10 @@ func (in *inspector) helperRejectNotOnLiveWriter(call *ast.CallExpr, h resolvedH
 }
 
 func (in *inspector) isLiveWriterExpr(expr ast.Expr) bool {
-	return in.isLiveWriterExprAt(expr, map[types.Object]bool{}, 0)
+	if !in.isLiveWriterExprAt(expr, map[types.Object]bool{}, 0) {
+		return false
+	}
+	return in.p.writeHeaderHitsLiveWriter(in.pkg, in.p.typeOf(in.pkg, expr))
 }
 
 func (in *inspector) isLiveWriterExprAt(expr ast.Expr, seen map[types.Object]bool, depth int) bool {
@@ -5266,8 +5269,8 @@ func (in *inspector) isLiveWriterExprAt(expr ast.Expr, seen map[types.Object]boo
 		return false
 	}
 	seen[obj] = true
-	init := in.p.uniqueLocalInitExpr(obj)
-	if init == nil || init == expr {
+	init, ok := in.p.varInitAt(obj, expr.Pos())
+	if !ok || init == nil || init == expr {
 		return false
 	}
 	return in.isLiveWriterExprAt(init, seen, depth+1)
@@ -7351,7 +7354,25 @@ func (p *Program) funcReturnsParamAt(pkg *packages.Package, fn ast.Node, argIdx 
 		if !ok {
 			return true
 		}
-		for _, r := range ret.Results {
+		results := ret.Results
+		if len(results) == 0 {
+			// Bare return: only the owning function's named results
+			// count. A nested FuncLit's return must not be attributed
+			// to the outer function, and an unrelated named result
+			// (for example (n int)) is not the handler parameter.
+			owner := enclosingFunc(pkg, ret.Pos())
+			if owner != fn {
+				return true
+			}
+			for _, res := range namedResultVars(pkg, funcTypeOf(fn)) {
+				if res != nil && aliases[res] {
+					found = true
+					return false
+				}
+			}
+			return true
+		}
+		for _, r := range results {
 			if p.exprIsHandlerAlias(pkg, unparen(r), aliases) {
 				found = true
 				return false

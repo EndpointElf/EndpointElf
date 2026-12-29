@@ -435,6 +435,140 @@ components:
 	require.Equal(t, "X-Auth", alias.Value.Name)
 }
 
+func TestFilterSecondaryPaths_NestedPointerRefToTargetRoundTrip(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	primaryPath := filepath.Join(dir, "p.yaml")
+	secondaryPath := filepath.Join(dir, "s.yaml")
+	require.NoError(t, os.WriteFile(primaryPath, []byte(`openapi: 3.1.0
+info:
+  title: t
+  version: "1"
+paths:
+  /secret:
+    get:
+      responses:
+        "200":
+          description: OK
+`), 0o644))
+	require.NoError(t, os.WriteFile(secondaryPath, []byte(`openapi: 3.1.0
+info:
+  title: t
+  version: "1"
+paths:
+  /secret:
+    get:
+      security:
+        - alias: []
+      responses:
+        "200":
+          description: OK
+components:
+  securitySchemes:
+    container:
+      type: http
+      scheme: bearer
+      x-auth:
+        $ref: '#/components/securitySchemes/target'
+    alias:
+      $ref: '#/components/securitySchemes/container/x-auth'
+    target:
+      type: http
+      scheme: bearer
+    unused:
+      type: http
+      scheme: basic
+`), 0o644))
+
+	primary, err := OpenDocument(primaryPath)
+	require.NoError(t, err)
+	secondary, err := OpenDocument(secondaryPath)
+	require.NoError(t, err)
+
+	filtered, err := FilterSecondaryPaths(primary, secondary)
+	require.NoError(t, err)
+	require.Contains(t, filtered.Components.SecuritySchemes, "alias")
+	require.Contains(t, filtered.Components.SecuritySchemes, "container")
+	require.Contains(t, filtered.Components.SecuritySchemes, "target", "nested $ref at container/x-auth must keep target")
+	require.NotContains(t, filtered.Components.SecuritySchemes, "unused")
+
+	outPath := filepath.Join(dir, "o.yaml")
+	require.NoError(t, WriteDocument(filtered, outPath))
+	reloaded, err := OpenDocument(outPath)
+	require.NoError(t, err)
+	require.Contains(t, reloaded.Components.SecuritySchemes, "alias")
+	require.Contains(t, reloaded.Components.SecuritySchemes, "container")
+	require.Contains(t, reloaded.Components.SecuritySchemes, "target")
+	require.NotContains(t, reloaded.Components.SecuritySchemes, "unused")
+	alias := reloaded.Components.SecuritySchemes["alias"]
+	require.NotNil(t, alias)
+	require.Equal(t, "#/components/securitySchemes/container/x-auth", alias.Ref)
+	target := reloaded.Components.SecuritySchemes["target"]
+	require.NotNil(t, target)
+	require.NotNil(t, target.Value)
+	require.Equal(t, "http", target.Value.Type)
+	require.Equal(t, "bearer", target.Value.Scheme)
+}
+
+func TestFilterSecondaryPaths_NestedPointerRefTargetConflict(t *testing.T) {
+	t.Parallel()
+	desc := "OK"
+	primary := &openapi3.T{
+		OpenAPI: "3.0.3",
+		Info:    &openapi3.Info{Title: "t", Version: "1"},
+		Paths:   openapi3.NewPaths(),
+		Components: &openapi3.Components{
+			SecuritySchemes: openapi3.SecuritySchemes{
+				"target": {Value: &openapi3.SecurityScheme{Type: "http", Scheme: "basic"}},
+			},
+		},
+	}
+	primary.Paths.Set("/secret", &openapi3.PathItem{
+		Get: &openapi3.Operation{Responses: openapi3.NewResponses()},
+	})
+	primary.Paths.Find("/secret").Get.Responses.Set("200", &openapi3.ResponseRef{Value: &openapi3.Response{Description: &desc}})
+
+	aliasSec := openapi3.SecurityRequirements{{"alias": []string{}}}
+	secondary := &openapi3.T{
+		OpenAPI: "3.0.3",
+		Info:    &openapi3.Info{Title: "t", Version: "1"},
+		Paths:   openapi3.NewPaths(),
+		Components: &openapi3.Components{
+			SecuritySchemes: openapi3.SecuritySchemes{
+				"container": {Value: &openapi3.SecurityScheme{
+					Type:   "http",
+					Scheme: "bearer",
+					Extensions: map[string]any{
+						"x-auth": map[string]any{"$ref": "#/components/securitySchemes/target"},
+					},
+				}},
+				"alias":  {Ref: "#/components/securitySchemes/container/x-auth"},
+				"target": {Value: &openapi3.SecurityScheme{Type: "http", Scheme: "bearer"}},
+			},
+		},
+	}
+	secondary.Paths.Set("/secret", &openapi3.PathItem{
+		Get: &openapi3.Operation{
+			Security:  &aliasSec,
+			Responses: openapi3.NewResponses(),
+		},
+	})
+	secondary.Paths.Find("/secret").Get.Responses.Set("200", &openapi3.ResponseRef{Value: &openapi3.Response{Description: &desc}})
+
+	_, err := FilterSecondaryPaths(primary, secondary)
+	require.Error(t, err, "nested $ref to a different primary target must conflict")
+	require.Contains(t, err.Error(), "target")
+
+	primary.Components.SecuritySchemes["target"] = &openapi3.SecuritySchemeRef{
+		Value: &openapi3.SecurityScheme{Type: "http", Scheme: "bearer"},
+	}
+	filtered, err := FilterSecondaryPaths(primary, secondary)
+	require.NoError(t, err, "compatible primary target is not a conflict")
+	require.Contains(t, filtered.Components.SecuritySchemes, "target")
+	require.Contains(t, filtered.Components.SecuritySchemes, "alias")
+	require.Contains(t, filtered.Components.SecuritySchemes, "container")
+}
+
 func newSchemeDoc(name, header, path string, reference bool) *openapi3.T {
 	doc := &openapi3.T{
 		OpenAPI: "3.0.3",

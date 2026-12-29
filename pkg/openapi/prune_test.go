@@ -494,3 +494,61 @@ func TestPruneUnusedSecuritySchemes_KeepsEnclosingSchemeForNestedPointer(t *test
 	require.Contains(t, doc.Components.SecuritySchemes, "container")
 	require.NotContains(t, doc.Components.SecuritySchemes, "unused")
 }
+
+func TestPruneUnusedSecuritySchemes_FollowsNestedPointerRefToTarget(t *testing.T) {
+	t.Parallel()
+	nestedSec := openapi3.SecurityRequirements{{"alias": []string{}}}
+	doc := &openapi3.T{
+		Paths: openapi3.NewPaths(),
+		Components: &openapi3.Components{
+			SecuritySchemes: openapi3.SecuritySchemes{
+				"container": {Value: &openapi3.SecurityScheme{
+					Type:   "http",
+					Scheme: "bearer",
+					Extensions: map[string]any{
+						"x-auth": map[string]any{"$ref": "#/components/securitySchemes/target"},
+					},
+				}},
+				"alias":  {Ref: "#/components/securitySchemes/container/x-auth"},
+				"target": {Value: &openapi3.SecurityScheme{Type: "http", Scheme: "bearer"}},
+				"unused": {Value: &openapi3.SecurityScheme{Type: "http", Scheme: "basic"}},
+			},
+		},
+	}
+	doc.Paths.Set("/secret", &openapi3.PathItem{
+		Get: &openapi3.Operation{Security: &nestedSec, Responses: openapi3.NewResponses()},
+	})
+
+	pruneUnusedSecuritySchemes(doc)
+	require.Contains(t, doc.Components.SecuritySchemes, "alias")
+	require.Contains(t, doc.Components.SecuritySchemes, "container")
+	require.Contains(t, doc.Components.SecuritySchemes, "target")
+	require.NotContains(t, doc.Components.SecuritySchemes, "unused")
+}
+
+func TestPruneUnusedSecuritySchemes_NestedPointerRefCycle(t *testing.T) {
+	t.Parallel()
+	nestedSec := openapi3.SecurityRequirements{{"alias": []string{}}}
+	doc := &openapi3.T{
+		Paths: openapi3.NewPaths(),
+		Components: &openapi3.Components{
+			SecuritySchemes: openapi3.SecuritySchemes{
+				"container": {Value: &openapi3.SecurityScheme{
+					Type:   "http",
+					Scheme: "bearer",
+					Extensions: map[string]any{
+						"x-auth": map[string]any{"$ref": "#/components/securitySchemes/alias"},
+					},
+				}},
+				"alias": {Ref: "#/components/securitySchemes/container/x-auth"},
+			},
+		},
+	}
+	doc.Paths.Set("/secret", &openapi3.PathItem{
+		Get: &openapi3.Operation{Security: &nestedSec, Responses: openapi3.NewResponses()},
+	})
+
+	pruneUnusedSecuritySchemes(doc)
+	require.Contains(t, doc.Components.SecuritySchemes, "alias")
+	require.Contains(t, doc.Components.SecuritySchemes, "container")
+}
