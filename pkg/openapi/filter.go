@@ -343,7 +343,11 @@ func followSecuritySchemeRefs(schemes openapi3.SecuritySchemes, used map[string]
 				queue = append(queue, owner)
 			}
 		}
-		if inPrimary(owner) {
+		// A primary-owned scheme stops alias-chain expansion so a compatible
+		// replacement does not pull unused secondary dependencies. A retained
+		// fragment pointer (container/x-auth) still has to follow nested $refs
+		// inside that fragment, even when the owner is in primary.
+		if inPrimary(owner) && len(extra) == 0 {
 			return
 		}
 		if len(extra) == 0 {

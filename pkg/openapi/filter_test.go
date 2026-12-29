@@ -569,6 +569,69 @@ func TestFilterSecondaryPaths_NestedPointerRefTargetConflict(t *testing.T) {
 	require.Contains(t, filtered.Components.SecuritySchemes, "container")
 }
 
+func TestFilterSecondaryPaths_PrimaryContainerFragmentTargetConflict(t *testing.T) {
+	t.Parallel()
+	desc := "OK"
+	container := func(ref string) *openapi3.SecuritySchemeRef {
+		return &openapi3.SecuritySchemeRef{Value: &openapi3.SecurityScheme{
+			Type:   "http",
+			Scheme: "bearer",
+			Extensions: map[string]any{
+				"x-auth": map[string]any{"$ref": ref},
+			},
+		}}
+	}
+	primary := &openapi3.T{
+		OpenAPI: "3.0.3",
+		Info:    &openapi3.Info{Title: "t", Version: "1"},
+		Paths:   openapi3.NewPaths(),
+		Components: &openapi3.Components{
+			SecuritySchemes: openapi3.SecuritySchemes{
+				"container": container("#/components/securitySchemes/target"),
+				"target":    {Value: &openapi3.SecurityScheme{Type: "http", Scheme: "basic"}},
+			},
+		},
+	}
+	primary.Paths.Set("/secret", &openapi3.PathItem{
+		Get: &openapi3.Operation{Responses: openapi3.NewResponses()},
+	})
+	primary.Paths.Find("/secret").Get.Responses.Set("200", &openapi3.ResponseRef{Value: &openapi3.Response{Description: &desc}})
+
+	aliasSec := openapi3.SecurityRequirements{{"alias": []string{}}}
+	secondary := &openapi3.T{
+		OpenAPI: "3.0.3",
+		Info:    &openapi3.Info{Title: "t", Version: "1"},
+		Paths:   openapi3.NewPaths(),
+		Components: &openapi3.Components{
+			SecuritySchemes: openapi3.SecuritySchemes{
+				"container": container("#/components/securitySchemes/target"),
+				"alias":     {Ref: "#/components/securitySchemes/container/x-auth"},
+				"target":    {Value: &openapi3.SecurityScheme{Type: "http", Scheme: "bearer"}},
+			},
+		},
+	}
+	secondary.Paths.Set("/secret", &openapi3.PathItem{
+		Get: &openapi3.Operation{
+			Security:  &aliasSec,
+			Responses: openapi3.NewResponses(),
+		},
+	})
+	secondary.Paths.Find("/secret").Get.Responses.Set("200", &openapi3.ResponseRef{Value: &openapi3.Response{Description: &desc}})
+
+	_, err := FilterSecondaryPaths(primary, secondary)
+	require.Error(t, err, "identical primary container must not hide a conflicting fragment target")
+	require.Contains(t, err.Error(), "target")
+
+	primary.Components.SecuritySchemes["target"] = &openapi3.SecuritySchemeRef{
+		Value: &openapi3.SecurityScheme{Type: "http", Scheme: "bearer"},
+	}
+	filtered, err := FilterSecondaryPaths(primary, secondary)
+	require.NoError(t, err, "compatible primary target is not a conflict")
+	require.Contains(t, filtered.Components.SecuritySchemes, "target")
+	require.Contains(t, filtered.Components.SecuritySchemes, "alias")
+	require.Contains(t, filtered.Components.SecuritySchemes, "container")
+}
+
 func TestFilterSecondaryPaths_CompatiblePrimaryAliasDropsUnusedTarget(t *testing.T) {
 	t.Parallel()
 	desc := "OK"

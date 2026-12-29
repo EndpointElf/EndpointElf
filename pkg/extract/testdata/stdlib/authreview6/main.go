@@ -19,12 +19,23 @@ func main() {
 	mux.HandleFunc("GET /returning-branch", returningBranch)
 	mux.HandleFunc("GET /forward-ten", forwardTen)
 	mux.HandleFunc("GET /forward-nine", forwardNine)
+	mux.HandleFunc("GET /forward-seventeen", forwardSeventeen)
+	mux.HandleFunc("GET /forward-sixteen", forwardSixteen)
+	mux.HandleFunc("GET /cycle-ab", cycleABRoute)
+	mux.HandleFunc("GET /cycle-b", cycleBRoute)
 	mux.HandleFunc("GET /encoder-cycle", encoderCycle)
 	mux.HandleFunc("GET /forward-loop", forwardLoop)
 	mux.HandleFunc("GET /forward-switch", forwardSwitch)
+	mux.HandleFunc("GET /forward-switch-assign", forwardSwitchAssign)
+	mux.HandleFunc("GET /overwrite-then-branch", overwriteThenBranch)
 	mux.HandleFunc("GET /forward-join-if", forwardJoinIf)
 	mux.HandleFunc("GET /inner-swallow", innerSwallowRoute)
 	mux.HandleFunc("GET /inner-forward", innerForwardRoute)
+	mux.HandleFunc("GET /private-then-live", privateThenLive)
+	mux.HandleFunc("GET /ptr-branch-both-live", ptrBranchBothLive)
+	mux.HandleFunc("GET /recursive-wrapper", recursiveWrapperRoute)
+	mux.HandleFunc("GET /loop-never", loopNeverRoute)
+	mux.HandleFunc("GET /loop-once-recorder", loopOnceRecorderRoute)
 	http.ListenAndServe(":8080", mux)
 }
 
@@ -166,6 +177,77 @@ func forwardNine(w http.ResponseWriter, r *http.Request) {
 	protected(w, r)
 }
 
+type seventeenForwarded struct{ http.ResponseWriter }
+
+func (c seventeenForwarded) WriteHeader(code int) {
+	d1(c.ResponseWriter, code)
+}
+
+type sixteenForwarded struct{ http.ResponseWriter }
+
+func (c sixteenForwarded) WriteHeader(code int) {
+	d2(c.ResponseWriter, code)
+}
+
+func d1(w http.ResponseWriter, code int)  { d2(w, code) }
+func d2(w http.ResponseWriter, code int)  { d3(w, code) }
+func d3(w http.ResponseWriter, code int)  { d4(w, code) }
+func d4(w http.ResponseWriter, code int)  { d5(w, code) }
+func d5(w http.ResponseWriter, code int)  { d6(w, code) }
+func d6(w http.ResponseWriter, code int)  { d7(w, code) }
+func d7(w http.ResponseWriter, code int)  { d8(w, code) }
+func d8(w http.ResponseWriter, code int)  { d9(w, code) }
+func d9(w http.ResponseWriter, code int)  { d10(w, code) }
+func d10(w http.ResponseWriter, code int) { d11(w, code) }
+func d11(w http.ResponseWriter, code int) { d12(w, code) }
+func d12(w http.ResponseWriter, code int) { d13(w, code) }
+func d13(w http.ResponseWriter, code int) { d14(w, code) }
+func d14(w http.ResponseWriter, code int) { d15(w, code) }
+func d15(w http.ResponseWriter, code int) { d16(w, code) }
+func d16(w http.ResponseWriter, code int) { d17(w, code) }
+func d17(w http.ResponseWriter, code int) { w.WriteHeader(code) }
+
+func forwardSeventeen(w http.ResponseWriter, r *http.Request) {
+	checkAPIKey(seventeenForwarded{w}, r)
+	protected(w, r)
+}
+
+func forwardSixteen(w http.ResponseWriter, r *http.Request) {
+	checkAPIKey(sixteenForwarded{w}, r)
+	protected(w, r)
+}
+
+type cycleAB struct{ http.ResponseWriter }
+
+func (c cycleAB) WriteHeader(code int) {
+	cycleA(c.ResponseWriter, code)
+}
+
+type cycleBOnly struct{ http.ResponseWriter }
+
+func (c cycleBOnly) WriteHeader(code int) {
+	cycleB(c.ResponseWriter, code)
+}
+
+func cycleA(w http.ResponseWriter, code int) {
+	cycleB(w, code)
+	w.WriteHeader(code)
+}
+
+func cycleB(w http.ResponseWriter, code int) {
+	cycleA(w, code)
+}
+
+func cycleABRoute(w http.ResponseWriter, r *http.Request) {
+	checkAPIKey(cycleAB{w}, r)
+	protected(w, r)
+}
+
+func cycleBRoute(w http.ResponseWriter, r *http.Request) {
+	checkAPIKey(cycleBOnly{w}, r)
+	protected(w, r)
+}
+
 type cycleEnc struct{ http.ResponseWriter }
 
 func (c cycleEnc) WriteHeader(code int) {
@@ -204,6 +286,35 @@ func (c switchForwarded) WriteHeader(code int) {
 
 func forwardSwitch(w http.ResponseWriter, r *http.Request) {
 	checkAPIKey(switchForwarded{w}, r)
+	protected(w, r)
+}
+
+type switchAssignForwarded struct{ http.ResponseWriter }
+
+func (c switchAssignForwarded) WriteHeader(code int) {
+	var out http.ResponseWriter
+	switch {
+	default:
+		out = c.ResponseWriter
+	}
+	out.WriteHeader(code)
+}
+
+func forwardSwitchAssign(w http.ResponseWriter, r *http.Request) {
+	checkAPIKey(switchAssignForwarded{w}, r)
+	protected(w, r)
+}
+
+func overwriteThenBranch(w http.ResponseWriter, r *http.Request) {
+	rw := w
+	if r.URL.Query().Get("buf") != "" {
+		rw = httptest.NewRecorder()
+	}
+	rw = w
+	if r.URL.Query().Get("other") != "" {
+		rw = w
+	}
+	checkAPIKey(rw, r)
 	protected(w, r)
 }
 
@@ -263,5 +374,75 @@ func (c outerInnerFwd) WriteHeader(code int) {
 
 func innerForwardRoute(w http.ResponseWriter, r *http.Request) {
 	checkAPIKey(outerInnerFwd{w, innerFwd{w}}, r)
+	protected(w, r)
+}
+
+func privateThenLive(w http.ResponseWriter, r *http.Request) {
+	out := httptest.NewRecorder()
+	if r.Header.Get("X-API-Key") == "shadow" {
+		out.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	if r.Header.Get("X-API-Key") == "" {
+		w.WriteHeader(http.StatusUnauthorized)
+	}
+	w.WriteHeader(http.StatusCreated)
+}
+
+func ptrBranchBothLive(w http.ResponseWriter, r *http.Request) {
+	var a, b holder
+	a.W = w
+	b.W = w
+	p := &a
+	if r.URL.Query().Get("b") != "" {
+		p = &b
+	}
+	checkAPIKey(p.W, r)
+	protected(w, r)
+}
+
+type recWrap struct {
+	http.ResponseWriter
+	inner *recWrap
+}
+
+func (c *recWrap) WriteHeader(code int) {
+	if c.inner != nil {
+		forwardIface(c.inner, code)
+	} else {
+		c.ResponseWriter.WriteHeader(code)
+	}
+}
+
+func recursiveWrapperRoute(w http.ResponseWriter, r *http.Request) {
+	checkAPIKey(&recWrap{ResponseWriter: w}, r)
+	protected(w, r)
+}
+
+type loopNever struct{ http.ResponseWriter }
+
+func (c loopNever) WriteHeader(code int) {
+	for i := 0; i < 0; i++ {
+		c = loopNever{httptest.NewRecorder()}
+	}
+	c.ResponseWriter.WriteHeader(code)
+}
+
+func loopNeverRoute(w http.ResponseWriter, r *http.Request) {
+	checkAPIKey(loopNever{w}, r)
+	protected(w, r)
+}
+
+type loopOnceRecorder struct{ http.ResponseWriter }
+
+func (c loopOnceRecorder) WriteHeader(code int) {
+	for i := 0; i < 1; i++ {
+		c = loopOnceRecorder{httptest.NewRecorder()}
+	}
+	c.ResponseWriter.WriteHeader(code)
+}
+
+func loopOnceRecorderRoute(w http.ResponseWriter, r *http.Request) {
+	checkAPIKey(loopOnceRecorder{w}, r)
 	protected(w, r)
 }

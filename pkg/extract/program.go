@@ -112,8 +112,10 @@ type Program struct {
 	writeHeaderFwd map[*types.Func]bool
 	// helperWriteThru caches helper functions that write through a given
 	// set of live writer/encoder parameters. Completed negatives are stored
-	// as false; truncated walks are left uncached.
-	helperWriteThru map[helperWriteKey]bool
+	// as found=false; truncated or cycle-cut walks are left uncached.
+	// A positive entry is reused only when the remaining depth budget is
+	// at least the remain recorded when the write was found.
+	helperWriteThru map[helperWriteKey]helperWriteCache
 
 	// depPkgs and depFnParams cache syntax-only inspection of imported
 	// non-stdlib packages when a tracked *http.Request, *url.URL, or

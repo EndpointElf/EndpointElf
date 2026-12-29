@@ -2,6 +2,7 @@ package extract
 
 import (
 	"go/ast"
+	"go/constant"
 	"go/token"
 	"go/types"
 	"net/http"
@@ -111,7 +112,7 @@ func attachSecurityGate(p *Program, info *handlerInfo, filterMethod string, bodi
 		if b.body == nil {
 			continue
 		}
-		gates, skipped, writerSkipped := p.sequentialAuthRejectGates(b.pkg, requestPathBlock(b.body), filterMethod)
+		gates, skipped, writerSkipped, liveUnsupported := p.sequentialAuthRejectGates(b.pkg, requestPathBlock(b.body), filterMethod)
 		// A sequential scan that missed an inspector-observed scheme is
 		// incomplete. Keep the inspector's OR alternatives rather than
 		// dropping schemes or promoting conditional alternatives to AND.
@@ -122,13 +123,15 @@ func attachSecurityGate(p *Program, info *handlerInfo, filterMethod string, bodi
 		// because the 401/403 does not hit the live writer: the inspector
 		// must not re-introduce that dropped gate. Impure / multi-scheme
 		// ifs with no sequential gates still fall through to inspector OR.
+		// A private-writer skip must not suppress inspector fallback when
+		// the same scheme also has a live but unsupported rejection.
 		if sequentialCoversInspector(gates, skipped, *info) {
 			info.securityGates = append(append([][]SecurityRequirement(nil), info.securityGates...), gates...)
 			if len(gates) > 0 {
 				info.sequentialAuth = true
 				return
 			}
-			if sequentialCoversInspector(nil, writerSkipped, *info) && len(schemesFromInfo(*info)) > 0 {
+			if sequentialCoversInspector(nil, writerSkipped, *info) && len(schemesFromInfo(*info)) > 0 && !inspectorSchemeMarked(*info, liveUnsupported) {
 				info.sequentialAuth = true
 				return
 			}
@@ -163,24 +166,37 @@ func sequentialCoversInspector(gates [][]SecurityRequirement, skipped map[string
 	return true
 }
 
+func inspectorSchemeMarked(info handlerInfo, marked map[string]bool) bool {
+	if marked == nil {
+		return false
+	}
+	for _, s := range schemesFromInfo(info) {
+		if s.Name != "" && marked[s.Name] {
+			return true
+		}
+	}
+	return false
+}
+
 // sequentialAuthRejectGates reports independent early-reject checks on
 // different auth headers in one body, each returning 401/403, with no OR
 // combining them. Reachable checks are AND gates. A body that OR-combines
 // schemes in one condition is left to gateAlternativesFromInfo. Only checks
 // reachable for filterMethod that apply on every successful path are
 // included, plus unconditional helper calls.
-func (p *Program) sequentialAuthRejectGates(pkg *packages.Package, body *ast.BlockStmt, filterMethod string) (gates [][]SecurityRequirement, skipped, writerSkipped map[string]bool) {
+func (p *Program) sequentialAuthRejectGates(pkg *packages.Package, body *ast.BlockStmt, filterMethod string) (gates [][]SecurityRequirement, skipped, writerSkipped, liveUnsupported map[string]bool) {
 	skipped = map[string]bool{}
 	writerSkipped = map[string]bool{}
+	liveUnsupported = map[string]bool{}
 	if body == nil {
-		return nil, skipped, writerSkipped
+		return nil, skipped, writerSkipped, liveUnsupported
 	}
 	live := p.liveResponseWriters(pkg, body)
-	gates, orAbort := p.collectAuthRejectGates(pkg, body.List, filterMethod, 0, map[token.Pos]bool{}, skipped, writerSkipped, live)
+	gates, orAbort := p.collectAuthRejectGates(pkg, body.List, filterMethod, 0, map[token.Pos]bool{}, skipped, writerSkipped, liveUnsupported, live)
 	if orAbort {
-		return nil, skipped, writerSkipped
+		return nil, skipped, writerSkipped, liveUnsupported
 	}
-	return gates, skipped, writerSkipped
+	return gates, skipped, writerSkipped, liveUnsupported
 }
 
 func (p *Program) noteSkippedAuthSchemes(pkg *packages.Package, ifs *ast.IfStmt, skipped map[string]bool) {
@@ -195,7 +211,7 @@ func (p *Program) noteSkippedAuthSchemes(pkg *packages.Package, ifs *ast.IfStmt,
 	}
 }
 
-func (p *Program) collectAuthRejectGates(pkg *packages.Package, stmts []ast.Stmt, filterMethod string, depth int, seen map[token.Pos]bool, skipped, writerSkipped map[string]bool, live *liveWriters) (gates [][]SecurityRequirement, orAbort bool) {
+func (p *Program) collectAuthRejectGates(pkg *packages.Package, stmts []ast.Stmt, filterMethod string, depth int, seen map[token.Pos]bool, skipped, writerSkipped, liveUnsupported map[string]bool, live *liveWriters) (gates [][]SecurityRequirement, orAbort bool) {
 	if p == nil || depth > maxHandlerDepth {
 		return nil, false
 	}
@@ -209,7 +225,7 @@ func (p *Program) collectAuthRejectGates(pkg *packages.Package, stmts []ast.Stmt
 			switch reach {
 			case triFalse:
 				if s.Else != nil {
-					nested, abort := p.collectAuthRejectGates(pkg, elseStmts(s.Else), filterMethod, depth, seen, skipped, writerSkipped, live)
+					nested, abort := p.collectAuthRejectGates(pkg, elseStmts(s.Else), filterMethod, depth, seen, skipped, writerSkipped, liveUnsupported, live)
 					if abort {
 						return nil, true
 					}
@@ -226,10 +242,10 @@ func (p *Program) collectAuthRejectGates(pkg *packages.Package, stmts []ast.Stmt
 				if ok {
 					gates = append(gates, g)
 				} else {
-					p.noteFailedSequentialGate(pkg, s, skipped, writerSkipped, live)
+					p.noteFailedSequentialGate(pkg, s, skipped, writerSkipped, liveUnsupported, live)
 				}
 				if s.Body != nil {
-					nested, nAbort := p.collectAuthRejectGates(pkg, s.Body.List, filterMethod, depth, seen, skipped, writerSkipped, live)
+					nested, nAbort := p.collectAuthRejectGates(pkg, s.Body.List, filterMethod, depth, seen, skipped, writerSkipped, liveUnsupported, live)
 					if nAbort {
 						return nil, true
 					}
@@ -246,12 +262,12 @@ func (p *Program) collectAuthRejectGates(pkg *packages.Package, stmts []ast.Stmt
 				if ok {
 					gates = append(gates, g)
 				} else {
-					p.noteFailedSequentialGate(pkg, s, skipped, writerSkipped, live)
+					p.noteFailedSequentialGate(pkg, s, skipped, writerSkipped, liveUnsupported, live)
 				}
 				p.joinLiveWriterIf(pkg, s, live, depth)
 			}
 		case *ast.BlockStmt:
-			nested, abort := p.collectAuthRejectGates(pkg, s.List, filterMethod, depth, seen, skipped, writerSkipped, live)
+			nested, abort := p.collectAuthRejectGates(pkg, s.List, filterMethod, depth, seen, skipped, writerSkipped, liveUnsupported, live)
 			if abort {
 				return nil, true
 			}
@@ -272,20 +288,24 @@ func (p *Program) collectAuthRejectGates(pkg *packages.Package, stmts []ast.Stmt
 			if !ok || p.callWritesAuthReject(pkg, call, live) {
 				continue
 			}
-			gates = append(gates, p.helperAuthRejectGates(pkg, call, filterMethod, depth, seen, skipped, writerSkipped, live)...)
+			gates = append(gates, p.helperAuthRejectGates(pkg, call, filterMethod, depth, seen, skipped, writerSkipped, liveUnsupported, live)...)
 		}
 	}
 	return gates, false
 }
 
-func (p *Program) noteFailedSequentialGate(pkg *packages.Package, ifs *ast.IfStmt, skipped, writerSkipped map[string]bool, live *liveWriters) {
+func (p *Program) noteFailedSequentialGate(pkg *packages.Package, ifs *ast.IfStmt, skipped, writerSkipped, liveUnsupported map[string]bool, live *liveWriters) {
 	p.noteSkippedAuthSchemes(pkg, ifs, skipped)
 	if p.blockRejectsOnlyPrivateWriter(pkg, ifs.Body, live) {
 		p.noteSkippedAuthSchemes(pkg, ifs, writerSkipped)
+		return
+	}
+	if p.blockWritesLiveAuthReject(pkg, ifs.Body, live) {
+		p.noteSkippedAuthSchemes(pkg, ifs, liveUnsupported)
 	}
 }
 
-func (p *Program) helperAuthRejectGates(pkg *packages.Package, call *ast.CallExpr, filterMethod string, depth int, seen map[token.Pos]bool, skipped, writerSkipped map[string]bool, live *liveWriters) [][]SecurityRequirement {
+func (p *Program) helperAuthRejectGates(pkg *packages.Package, call *ast.CallExpr, filterMethod string, depth int, seen map[token.Pos]bool, skipped, writerSkipped, liveUnsupported map[string]bool, live *liveWriters) [][]SecurityRequirement {
 	if call == nil || seen == nil {
 		return nil
 	}
@@ -301,7 +321,7 @@ func (p *Program) helperAuthRejectGates(pkg *packages.Package, call *ast.CallExp
 		}
 		localSeen[pos] = true
 		calleeLive := p.calleeLiveWriters(pkg, bodyPkg, call, fn, live)
-		nested, abort := p.collectAuthRejectGates(bodyPkg, body.List, filterMethod, depth+1, localSeen, skipped, writerSkipped, calleeLive)
+		nested, abort := p.collectAuthRejectGates(bodyPkg, body.List, filterMethod, depth+1, localSeen, skipped, writerSkipped, liveUnsupported, calleeLive)
 		if abort {
 			return
 		}
@@ -488,6 +508,35 @@ func (p *Program) blockRejectsOnlyPrivateWriter(pkg *packages.Package, body *ast
 		return true
 	})
 	return sawPrivate && !sawLive
+}
+
+func (p *Program) blockWritesLiveAuthReject(pkg *packages.Package, body *ast.BlockStmt, live *liveWriters) bool {
+	if body == nil {
+		return false
+	}
+	sawLive := false
+	ast.Inspect(body, func(n ast.Node) bool {
+		if n == nil || sawLive {
+			return false
+		}
+		if _, ok := n.(*ast.FuncLit); ok {
+			return false
+		}
+		es, ok := n.(*ast.ExprStmt)
+		if !ok {
+			return true
+		}
+		w := p.authRejectWriter(pkg, callExprOf(es.X))
+		if w == nil {
+			return true
+		}
+		if p.exprIsLiveWriter(pkg, w, live) {
+			sawLive = true
+			return false
+		}
+		return true
+	})
+	return sawLive
 }
 
 func callExprOf(expr ast.Expr) *ast.CallExpr {
@@ -689,12 +738,56 @@ func joinLiveWriters(a, b *liveWriters) *liveWriters {
 			out.fields[k] = false
 		}
 	}
-	for k, v := range a.ptrs {
-		if v.root != nil && b.ptrs[k] == v {
-			out.ptrs[k] = v
+	seenPtrs := make(map[types.Object]struct{}, len(a.ptrs)+len(b.ptrs))
+	for k := range a.ptrs {
+		seenPtrs[k] = struct{}{}
+	}
+	for k := range b.ptrs {
+		seenPtrs[k] = struct{}{}
+	}
+	for k := range seenPtrs {
+		av, aok := a.ptrs[k]
+		bv, bok := b.ptrs[k]
+		if aok && bok && av.root != nil && av == bv {
+			out.ptrs[k] = av
+			continue
+		}
+		if aok && bok && av.root != nil && bv.root != nil {
+			promoteJoinedPtrFields(out, k, av, bv, a, b)
 		}
 	}
 	return out
+}
+
+func promoteJoinedPtrFields(out *liveWriters, ptr types.Object, locA, locB writerField, a, b *liveWriters) {
+	if out == nil || ptr == nil || locA.root == nil || locB.root == nil || a == nil || b == nil {
+		return
+	}
+	for k, v := range a.fields {
+		if !v || k.root != locA.root {
+			continue
+		}
+		rel, ok := fieldPathUnder(k.path, locA.path)
+		if !ok || rel == "" {
+			continue
+		}
+		if b.fields[writerField{root: locB.root, path: joinFieldPath(locB.path, rel)}] {
+			out.fields[writerField{root: ptr, path: rel}] = true
+		}
+	}
+}
+
+func joinFieldPath(prefix, rel string) string {
+	if rel == "" {
+		return prefix
+	}
+	if prefix == "" {
+		return rel
+	}
+	if strings.HasPrefix(rel, ".") {
+		return prefix + rel
+	}
+	return prefix + "." + rel
 }
 
 func (s *liveWriters) empty() bool {
@@ -1171,6 +1264,10 @@ func (p *Program) joinLiveWriterIf(pkg *packages.Package, ifs *ast.IfStmt, live 
 // WriteHeader is not live; a promoted method or an override that forwards
 // to the embedded field is.
 func (p *Program) writeHeaderHitsLiveWriter(pkg *packages.Package, t types.Type) bool {
+	return p.writeHeaderHitsLiveWriterAt(pkg, t, nil)
+}
+
+func (p *Program) writeHeaderHitsLiveWriterAt(pkg *packages.Package, t types.Type, visiting map[*types.Func]bool) bool {
 	if t == nil {
 		return true
 	}
@@ -1191,7 +1288,7 @@ func (p *Program) writeHeaderHitsLiveWriter(pkg *packages.Package, t types.Type)
 			return true
 		}
 	}
-	return p.methodForwardsWriteHeader(pkg, fn)
+	return p.methodForwardsWriteHeaderAt(pkg, fn, visiting)
 }
 
 func methodInSet(t types.Type, name string) *types.Func {
@@ -1329,6 +1426,17 @@ type helperWriteKey struct {
 	emask uint64
 }
 
+// helperWriteCache is a completed helperWritesThroughWriter result.
+// found is true when the helper writes through. remain is
+// maxWriteThruDepth minus the entry depth at which that write was
+// observed; a later lookup may reuse a positive result only when its
+// remaining budget is at least remain. Completed negatives leave remain
+// unused.
+type helperWriteCache struct {
+	found  bool
+	remain int
+}
+
 func trackedMask(m map[types.Object]bool, recv types.Object, params []types.Object) uint64 {
 	var mask uint64
 	if recv != nil && m[recv] {
@@ -1345,7 +1453,7 @@ func trackedMask(m map[types.Object]bool, recv types.Object, params []types.Obje
 	return mask
 }
 
-func (p *Program) applyRecvWriteDecl(pkg *packages.Package, stmt *ast.DeclStmt, st *recvWriteState) {
+func (p *Program) applyRecvWriteDecl(pkg *packages.Package, stmt *ast.DeclStmt, st *recvWriteState, visiting map[*types.Func]bool) {
 	if stmt == nil || st == nil {
 		return
 	}
@@ -1362,12 +1470,12 @@ func (p *Program) applyRecvWriteDecl(pkg *packages.Package, stmt *ast.DeclStmt, 
 			if i >= len(vs.Values) {
 				continue
 			}
-			p.setRecvWriteAlias(pkg, name, vs.Values[i], st)
+			p.setRecvWriteAlias(pkg, name, vs.Values[i], st, visiting)
 		}
 	}
 }
 
-func (p *Program) applyRecvWriteAssign(pkg *packages.Package, stmt *ast.AssignStmt, st *recvWriteState) {
+func (p *Program) applyRecvWriteAssign(pkg *packages.Package, stmt *ast.AssignStmt, st *recvWriteState, visiting map[*types.Func]bool) {
 	if stmt == nil || st == nil {
 		return
 	}
@@ -1390,7 +1498,7 @@ func (p *Program) applyRecvWriteAssign(pkg *packages.Package, stmt *ast.AssignSt
 	encoded := make([]bool, len(pairs))
 	for i, pr := range pairs {
 		tracked[i] = p.exprRefersToTrackedWriter(pkg, pr.rhs, st)
-		headers[i] = p.headerFwdFrom(pkg, pr.rhs, tracked[i], st)
+		headers[i] = p.headerFwdFrom(pkg, pr.rhs, tracked[i], st, visiting)
 		encoded[i] = p.exprIsEncoderToTracked(pkg, pr.rhs, st)
 	}
 	for i, pr := range pairs {
@@ -1398,12 +1506,12 @@ func (p *Program) applyRecvWriteAssign(pkg *packages.Package, stmt *ast.AssignSt
 	}
 }
 
-func (p *Program) setRecvWriteAlias(pkg *packages.Package, lhs, rhs ast.Expr, st *recvWriteState) {
+func (p *Program) setRecvWriteAlias(pkg *packages.Package, lhs, rhs ast.Expr, st *recvWriteState, visiting map[*types.Func]bool) {
 	tracked := p.exprRefersToTrackedWriter(pkg, rhs, st)
-	p.setRecvWriteAliasLive(pkg, lhs, tracked, p.headerFwdFrom(pkg, rhs, tracked, st), p.exprIsEncoderToTracked(pkg, rhs, st), st)
+	p.setRecvWriteAliasLive(pkg, lhs, tracked, p.headerFwdFrom(pkg, rhs, tracked, st, visiting), p.exprIsEncoderToTracked(pkg, rhs, st), st)
 }
 
-func (p *Program) headerFwdFrom(pkg *packages.Package, rhs ast.Expr, tracked bool, st *recvWriteState) bool {
+func (p *Program) headerFwdFrom(pkg *packages.Package, rhs ast.Expr, tracked bool, st *recvWriteState, visiting map[*types.Func]bool) bool {
 	if !tracked || st == nil {
 		return false
 	}
@@ -1416,7 +1524,7 @@ func (p *Program) headerFwdFrom(pkg *packages.Package, rhs ast.Expr, tracked boo
 			return false
 		}
 	}
-	return p.writeHeaderHitsLiveWriter(pkg, p.typeOf(pkg, rhs))
+	return p.writeHeaderHitsLiveWriterAt(pkg, p.typeOf(pkg, rhs), visiting)
 }
 
 func (p *Program) setRecvWriteAliasLive(pkg *packages.Package, lhs ast.Expr, tracked, headerFwd, encoded bool, st *recvWriteState) {
@@ -1531,6 +1639,103 @@ func (p *Program) stmtsWriteThrough(pkg *packages.Package, stmts []ast.Stmt, st 
 	return false, anyTrunc
 }
 
+func (p *Program) forStmtMayEnter(pkg *packages.Package, s *ast.ForStmt) bool {
+	if s == nil {
+		return false
+	}
+	if s.Cond == nil {
+		return true
+	}
+	if v, ok := p.exprBoolConst(pkg, s.Cond); ok {
+		return v
+	}
+	obj, val, ok := p.forInitConstInt(pkg, s.Init)
+	if !ok {
+		return true
+	}
+	if falseKnown, ok := p.identCmpIntIsFalse(pkg, s.Cond, obj, val); ok {
+		return !falseKnown
+	}
+	return true
+}
+
+func (p *Program) exprBoolConst(pkg *packages.Package, expr ast.Expr) (bool, bool) {
+	if pkg == nil || pkg.TypesInfo == nil || expr == nil {
+		return false, false
+	}
+	tv, ok := pkg.TypesInfo.Types[unparen(expr)]
+	if !ok || tv.Value == nil || tv.Value.Kind() != constant.Bool {
+		return false, false
+	}
+	return constant.BoolVal(tv.Value), true
+}
+
+func (p *Program) forInitConstInt(pkg *packages.Package, init ast.Stmt) (types.Object, int, bool) {
+	as, ok := init.(*ast.AssignStmt)
+	if !ok || len(as.Lhs) != 1 || len(as.Rhs) != 1 {
+		return nil, 0, false
+	}
+	obj := p.objectOf(pkg, unparen(as.Lhs[0]))
+	n, ok := p.intValue(pkg, as.Rhs[0])
+	if obj == nil || !ok {
+		return nil, 0, false
+	}
+	return obj, n, true
+}
+
+func (p *Program) identCmpIntIsFalse(pkg *packages.Package, cond ast.Expr, obj types.Object, val int) (bool, bool) {
+	bin, ok := unparen(cond).(*ast.BinaryExpr)
+	if !ok {
+		return false, false
+	}
+	leftObj := p.objectOf(pkg, unparen(bin.X))
+	rightObj := p.objectOf(pkg, unparen(bin.Y))
+	var a, b int
+	switch {
+	case leftObj == obj:
+		n, ok := p.intValue(pkg, bin.Y)
+		if !ok {
+			return false, false
+		}
+		a, b = val, n
+	case rightObj == obj:
+		n, ok := p.intValue(pkg, bin.X)
+		if !ok {
+			return false, false
+		}
+		a, b = n, val
+	default:
+		return false, false
+	}
+	res, ok := intCmp(a, bin.Op, b)
+	if !ok {
+		return false, false
+	}
+	return !res, true
+}
+
+func intCmp(a int, op token.Token, b int) (bool, bool) {
+	if op == token.LSS {
+		return a < b, true
+	}
+	if op == token.GTR {
+		return a > b, true
+	}
+	if op == token.LEQ {
+		return a <= b, true
+	}
+	if op == token.GEQ {
+		return a >= b, true
+	}
+	if op == token.EQL {
+		return a == b, true
+	}
+	if op == token.NEQ {
+		return a != b, true
+	}
+	return false, false
+}
+
 func (p *Program) stmtWriteThrough(pkg *packages.Package, stmt ast.Stmt, st *recvWriteState, visiting map[*types.Func]bool, depth int) (found, trunc bool) {
 	if stmt == nil {
 		return false, false
@@ -1574,11 +1779,14 @@ func (p *Program) stmtWriteThrough(pkg *packages.Package, stmt ast.Stmt, st *rec
 		} else if t {
 			trunc = true
 		}
-		if s.Body != nil {
-			f, t := p.stmtsWriteThrough(pkg, s.Body.List, st, visiting, depth)
-			return f, trunc || t
+		if s.Body == nil {
+			return false, trunc
 		}
-		return false, trunc
+		if !p.forStmtMayEnter(pkg, s) {
+			return false, trunc
+		}
+		f, t := p.stmtsWriteThrough(pkg, s.Body.List, st, visiting, depth)
+		return f, trunc || t
 	case *ast.RangeStmt:
 		if s.Body != nil {
 			return p.stmtsWriteThrough(pkg, s.Body.List, st, visiting, depth)
@@ -1593,20 +1801,44 @@ func (p *Program) stmtWriteThrough(pkg *packages.Package, stmt ast.Stmt, st *rec
 		if s.Body == nil {
 			return false, trunc
 		}
+		hasDefault := false
+		var live []*recvWriteState
+		allRet := true
 		for _, stmt := range s.Body.List {
 			cc, ok := stmt.(*ast.CaseClause)
 			if !ok {
 				continue
 			}
-			f, t := p.stmtsWriteThrough(pkg, cc.Body, st.clone(), visiting, depth)
+			if cc.List == nil {
+				hasDefault = true
+			}
+			caseSt := st.clone()
+			f, t := p.stmtsWriteThrough(pkg, cc.Body, caseSt, visiting, depth)
 			if f {
 				return true, false
 			}
 			trunc = trunc || t
+			if stmtsDefinitelyReturn(cc.Body) {
+				continue
+			}
+			allRet = false
+			live = append(live, caseSt)
 		}
+		if !hasDefault {
+			allRet = false
+			live = append(live, st.clone())
+		}
+		if allRet || len(live) == 0 {
+			return false, trunc
+		}
+		joined := live[0]
+		for _, extra := range live[1:] {
+			joined = joinRecvWriteState(joined, extra)
+		}
+		st.copyFrom(joined)
 		return false, trunc
 	case *ast.DeclStmt:
-		p.applyRecvWriteDecl(pkg, s, st)
+		p.applyRecvWriteDecl(pkg, s, st, visiting)
 		return false, false
 	case *ast.ExprStmt:
 		return p.callWritesThroughWriter(pkg, callExprOf(s.X), st, visiting, depth)
@@ -1618,7 +1850,7 @@ func (p *Program) stmtWriteThrough(pkg *packages.Package, stmt ast.Stmt, st *rec
 				trunc = true
 			}
 		}
-		p.applyRecvWriteAssign(pkg, s, st)
+		p.applyRecvWriteAssign(pkg, s, st, visiting)
 		return false, trunc
 	case *ast.ReturnStmt:
 		for _, r := range s.Results {
@@ -1707,6 +1939,7 @@ func (p *Program) helperWritesThroughWriter(pkg *packages.Package, call *ast.Cal
 			fn, _ = ref.pkg.TypesInfo.Defs[ref.decl.Name].(*types.Func)
 		}
 		if fn != nil && visiting[fn] {
+			anyTrunc = true
 			continue
 		}
 		callee := newRecvWriteState()
@@ -1723,7 +1956,7 @@ func (p *Program) helperWritesThroughWriter(pkg *packages.Package, call *ast.Cal
 			}
 			if p.exprRefersToTrackedWriter(pkg, arg, st) && isLiveWriterType(params[idx].Type()) {
 				callee.writers[params[idx]] = true
-				if p.headerFwdFrom(pkg, arg, true, st) {
+				if p.headerFwdFrom(pkg, arg, true, st, visiting) {
 					callee.headers[params[idx]] = true
 				}
 			}
@@ -1736,7 +1969,7 @@ func (p *Program) helperWritesThroughWriter(pkg *packages.Package, call *ast.Cal
 			recv = methodRecvObj(ref.pkg, ref.decl)
 			if recv != nil {
 				callee.writers[recv] = true
-				if p.headerFwdFrom(pkg, sel.X, true, st) {
+				if p.headerFwdFrom(pkg, sel.X, true, st, visiting) {
 					callee.headers[recv] = true
 				}
 			}
@@ -1751,27 +1984,34 @@ func (p *Program) helperWritesThroughWriter(pkg *packages.Package, call *ast.Cal
 				hmask: trackedMask(callee.headers, recv, params),
 				emask: trackedMask(callee.encoders, nil, params),
 			}
+			remain := maxWriteThruDepth - depth
 			if v, ok := p.helperWriteThru[key]; ok {
-				if v {
+				if !v.found {
+					continue
+				}
+				if remain >= v.remain {
 					return true, false
 				}
-				continue
 			}
 			visiting[fn] = true
 			found, trunc := p.stmtsWriteThrough(ref.pkg, ref.decl.Body.List, callee, visiting, depth+1)
 			delete(visiting, fn)
 			if found {
 				if p.helperWriteThru == nil {
-					p.helperWriteThru = map[helperWriteKey]bool{}
+					p.helperWriteThru = map[helperWriteKey]helperWriteCache{}
 				}
-				p.helperWriteThru[key] = true
+				if old, ok := p.helperWriteThru[key]; !ok || !old.found || remain < old.remain {
+					p.helperWriteThru[key] = helperWriteCache{found: true, remain: remain}
+				}
 				return true, false
 			}
 			if !trunc {
 				if p.helperWriteThru == nil {
-					p.helperWriteThru = map[helperWriteKey]bool{}
+					p.helperWriteThru = map[helperWriteKey]helperWriteCache{}
 				}
-				p.helperWriteThru[key] = false
+				if _, ok := p.helperWriteThru[key]; !ok {
+					p.helperWriteThru[key] = helperWriteCache{found: false}
+				}
 			}
 			anyTrunc = anyTrunc || trunc
 			continue

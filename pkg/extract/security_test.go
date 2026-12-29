@@ -1179,6 +1179,31 @@ func TestExtract_AuthReviewRound6(t *testing.T) {
 		require.Equal(t, andKeyBearer, r.Security, "nine-helper suffix chain must keep apiKeyAuth")
 	})
 
+	t.Run("forward_seventeen", func(t *testing.T) {
+		require.Contains(t, got, "GET /forward-seventeen")
+		r := got["GET /forward-seventeen"]
+		require.Equal(t, bearerOnly, r.Security, "chain beyond the write-through depth limit must not count as forwarding")
+		require.False(t, hasSecurityScheme(r, "apiKeyAuth"))
+	})
+
+	t.Run("forward_sixteen", func(t *testing.T) {
+		require.Contains(t, got, "GET /forward-sixteen")
+		r := got["GET /forward-sixteen"]
+		require.Equal(t, andKeyBearer, r.Security, "sixteen-helper suffix chain must keep apiKeyAuth")
+	})
+
+	t.Run("cycle_ab", func(t *testing.T) {
+		require.Contains(t, got, "GET /cycle-ab")
+		r := got["GET /cycle-ab"]
+		require.Equal(t, andKeyBearer, r.Security, "A writes after calling B")
+	})
+
+	t.Run("cycle_b", func(t *testing.T) {
+		require.Contains(t, got, "GET /cycle-b")
+		r := got["GET /cycle-b"]
+		require.Equal(t, andKeyBearer, r.Security, "B must still forward when A was scanned first")
+	})
+
 	t.Run("encoder_cycle", func(t *testing.T) {
 		require.Contains(t, got, "GET /encoder-cycle")
 		r := got["GET /encoder-cycle"]
@@ -1195,6 +1220,18 @@ func TestExtract_AuthReviewRound6(t *testing.T) {
 		require.Contains(t, got, "GET /forward-switch")
 		r := got["GET /forward-switch"]
 		require.Equal(t, andKeyBearer, r.Security, "WriteHeader inside a default-only switch must count as forwarding")
+	})
+
+	t.Run("forward_switch_assign", func(t *testing.T) {
+		require.Contains(t, got, "GET /forward-switch-assign")
+		r := got["GET /forward-switch-assign"]
+		require.Equal(t, andKeyBearer, r.Security, "WriteHeader after a default-only switch assignment must count as forwarding")
+	})
+
+	t.Run("overwrite_then_branch", func(t *testing.T) {
+		require.Contains(t, got, "GET /overwrite-then-branch")
+		r := got["GET /overwrite-then-branch"]
+		require.Equal(t, andKeyBearer, r.Security, "unconditional rw = w must supersede an earlier recorder assignment")
 	})
 
 	t.Run("forward_join_if", func(t *testing.T) {
@@ -1215,6 +1252,37 @@ func TestExtract_AuthReviewRound6(t *testing.T) {
 		require.Contains(t, got, "GET /inner-forward")
 		r := got["GET /inner-forward"]
 		require.Equal(t, andKeyBearer, r.Security, "helper WriteHeader on an inner wrapper that forwards must keep apiKeyAuth")
+	})
+
+	t.Run("private_then_live", func(t *testing.T) {
+		require.Contains(t, got, "GET /private-then-live")
+		r := got["GET /private-then-live"]
+		require.True(t, hasSecurityScheme(r, "apiKeyAuth"), "private 401 must not suppress a later live 401 without return")
+	})
+
+	t.Run("ptr_branch_both_live", func(t *testing.T) {
+		require.Contains(t, got, "GET /ptr-branch-both-live")
+		r := got["GET /ptr-branch-both-live"]
+		require.Equal(t, andKeyBearer, r.Security, "p.W must stay live when both pointer targets hold the live writer")
+	})
+
+	t.Run("recursive_wrapper", func(t *testing.T) {
+		require.Contains(t, got, "GET /recursive-wrapper")
+		r := got["GET /recursive-wrapper"]
+		require.Equal(t, andKeyBearer, r.Security, "recursive wrapper else-branch WriteHeader must keep apiKeyAuth")
+	})
+
+	t.Run("loop_never", func(t *testing.T) {
+		require.Contains(t, got, "GET /loop-never")
+		r := got["GET /loop-never"]
+		require.Equal(t, andKeyBearer, r.Security, "unentered loop must not drop the live receiver")
+	})
+
+	t.Run("loop_once_recorder", func(t *testing.T) {
+		require.Contains(t, got, "GET /loop-once-recorder")
+		r := got["GET /loop-once-recorder"]
+		require.Equal(t, bearerOnly, r.Security, "loop that replaces the receiver with a recorder must drop apiKeyAuth")
+		require.False(t, hasSecurityScheme(r, "apiKeyAuth"))
 	})
 }
 
