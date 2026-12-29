@@ -218,24 +218,73 @@ func retainedOperationSchemeNames(doc *openapi3.T) map[string]struct{} {
 	if doc == nil || doc.Paths == nil {
 		return names
 	}
+	c := retainedSchemeCollector{
+		names:         names,
+		seenPathItems: map[*openapi3.PathItem]struct{}{},
+		seenCallbacks: map[*openapi3.Callback]struct{}{},
+	}
 	for _, item := range doc.Paths.Map() {
-		if item == nil {
-			continue
-		}
-		for _, op := range item.Operations() {
-			if op == nil || op.Security == nil {
-				continue
-			}
-			for _, req := range *op.Security {
-				for n := range req {
-					if n != "" {
-						names[n] = struct{}{}
-					}
-				}
+		c.walkPathItem(item)
+	}
+	return names
+}
+
+type retainedSchemeCollector struct {
+	names         map[string]struct{}
+	seenPathItems map[*openapi3.PathItem]struct{}
+	seenCallbacks map[*openapi3.Callback]struct{}
+}
+
+func (c *retainedSchemeCollector) walkPathItem(item *openapi3.PathItem) {
+	if item == nil {
+		return
+	}
+	if _, ok := c.seenPathItems[item]; ok {
+		return
+	}
+	c.seenPathItems[item] = struct{}{}
+	for _, op := range item.Operations() {
+		c.walkOperation(op)
+	}
+}
+
+func (c *retainedSchemeCollector) walkOperation(op *openapi3.Operation) {
+	if op == nil {
+		return
+	}
+	for _, cb := range op.Callbacks {
+		c.walkCallbackRef(cb)
+	}
+	if op.Security == nil {
+		return
+	}
+	for _, req := range *op.Security {
+		for n := range req {
+			if n != "" {
+				c.names[n] = struct{}{}
 			}
 		}
 	}
-	return names
+}
+
+func (c *retainedSchemeCollector) walkCallbackRef(ref *openapi3.CallbackRef) {
+	if ref == nil {
+		return
+	}
+	c.walkCallback(ref.Value)
+}
+
+func (c *retainedSchemeCollector) walkCallback(cb *openapi3.Callback) {
+	if cb == nil {
+		return
+	}
+	if _, ok := c.seenCallbacks[cb]; ok {
+		return
+	}
+	c.seenCallbacks[cb] = struct{}{}
+	for _, item := range cb.Map() {
+		c.walkPathItem(item)
+	}
 }
 
 func followSecuritySchemeRefs(schemes openapi3.SecuritySchemes, used map[string]struct{}) {

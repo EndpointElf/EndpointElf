@@ -358,15 +358,19 @@ func methodKnowKey(k methodKnow) string {
 }
 
 // inspectVisitKey identifies a completed inspection. The result depends on
-// argument bindings, filterMethod, and incoming r.Method state. Depth is
-// omitted: this set also guards recursion, and maxHandlerDepth already caps
-// nested walks. Keying on depth would re-enter the same helper at every depth.
+// argument bindings, filterMethod, incoming r.Method state, and whether
+// returned handlers are adopted (skipAdoptReturns). Depth is omitted: this
+// set also guards recursion, and maxHandlerDepth already caps nested walks.
+// Keying on depth would re-enter the same helper at every depth.
 func inspectVisitKey(h resolvedHandler, bind *argBindings, incoming methodKnow, filterMethod string) string {
 	key := h.pkg.PkgPath + ":" + h.name + ":" + strconv.Itoa(int(h.body.Pos()))
 	// Generic instantiation and inherited WriteHeader status change the
 	// inspection result, so they are part of the cache key (PR #76).
 	key += inspectKeySuffix(h)
 	key += "\x00f:" + filterMethod + "\x00m:" + methodKnowKey(incoming)
+	if h.skipAdoptReturns {
+		key += "\x00skipAdopt"
+	}
 	if bind == nil {
 		return key
 	}
@@ -5232,22 +5236,41 @@ func (in *inspector) helperRejectNotOnLiveWriter(call *ast.CallExpr, h resolvedH
 }
 
 func (in *inspector) isLiveWriterExpr(expr ast.Expr) bool {
-	if expr == nil {
+	return in.isLiveWriterExprAt(expr, map[types.Object]bool{}, 0)
+}
+
+func (in *inspector) isLiveWriterExprAt(expr ast.Expr, seen map[types.Object]bool, depth int) bool {
+	if in == nil || expr == nil || depth > maxHandlerDepth {
 		return false
 	}
 	expr = unparen(expr)
 	if in.isWriterRecv(expr) || in.isGinContext(expr) {
 		return true
 	}
+	if star, ok := expr.(*ast.StarExpr); ok {
+		return in.isLiveWriterExprAt(star.X, seen, depth+1)
+	}
+	if unary, ok := expr.(*ast.UnaryExpr); ok && unary.Op == token.AND {
+		return in.isLiveWriterExprAt(unary.X, seen, depth+1)
+	}
+	if lit, ok := expr.(*ast.CompositeLit); ok {
+		return in.p.compositeLitHasLiveEmbeddedWriter(in.pkg, lit, func(e ast.Expr) bool {
+			return in.isLiveWriterExprAt(e, seen, depth+1)
+		})
+	}
 	obj := in.p.objectOf(in.pkg, expr)
 	if obj == nil {
 		return false
 	}
+	if seen[obj] {
+		return false
+	}
+	seen[obj] = true
 	init := in.p.uniqueLocalInitExpr(obj)
 	if init == nil || init == expr {
 		return false
 	}
-	return in.isLiveWriterExpr(init)
+	return in.isLiveWriterExprAt(init, seen, depth+1)
 }
 
 func (in *inspector) isRequestIdent(expr ast.Expr) bool {

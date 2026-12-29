@@ -268,12 +268,13 @@ func (p *Program) helperAuthRejectGates(pkg *packages.Package, call *ast.CallExp
 			return
 		}
 		pos := body.Pos()
-		if seen[pos] {
+		localSeen := clonePosSet(seen)
+		if localSeen[pos] {
 			return
 		}
-		seen[pos] = true
+		localSeen[pos] = true
 		calleeLive := p.calleeLiveWriters(pkg, bodyPkg, call, fn, live)
-		nested, abort := p.collectAuthRejectGates(bodyPkg, body.List, filterMethod, depth+1, seen, skipped, calleeLive)
+		nested, abort := p.collectAuthRejectGates(bodyPkg, body.List, filterMethod, depth+1, localSeen, skipped, calleeLive)
 		if abort {
 			return
 		}
@@ -615,6 +616,17 @@ func (p *Program) collectLiveWriterAliases(pkg *packages.Package, fn ast.Node, b
 	if body == nil || live == nil {
 		return
 	}
+	mark := func(lhs ast.Expr, rhs ast.Expr) bool {
+		if !p.exprIsLiveWriter(pkg, rhs, live) {
+			return false
+		}
+		obj := p.objectOf(pkg, unparen(lhs))
+		if obj == nil || live[obj] {
+			return false
+		}
+		live[obj] = true
+		return true
+	}
 	for {
 		changed := false
 		ast.Inspect(body, func(n ast.Node) bool {
@@ -624,28 +636,30 @@ func (p *Program) collectLiveWriterAliases(pkg *packages.Package, fn ast.Node, b
 			if lit, ok := n.(*ast.FuncLit); ok && lit != fn {
 				return false
 			}
-			as, ok := n.(*ast.AssignStmt)
-			if !ok {
-				return true
-			}
-			for i, rhs := range as.Rhs {
-				if !p.exprIsLiveWriter(pkg, rhs, live) {
-					continue
+			switch n := n.(type) {
+			case *ast.AssignStmt:
+				for i, rhs := range n.Rhs {
+					var lhs ast.Expr
+					if len(n.Lhs) == 1 {
+						lhs = n.Lhs[0]
+					} else if i < len(n.Lhs) {
+						lhs = n.Lhs[i]
+					} else {
+						continue
+					}
+					if mark(lhs, rhs) {
+						changed = true
+					}
 				}
-				var lhs ast.Expr
-				if len(as.Lhs) == 1 {
-					lhs = as.Lhs[0]
-				} else if i < len(as.Lhs) {
-					lhs = as.Lhs[i]
-				} else {
-					continue
+			case *ast.ValueSpec:
+				for i, name := range n.Names {
+					if i >= len(n.Values) {
+						continue
+					}
+					if mark(name, n.Values[i]) {
+						changed = true
+					}
 				}
-				obj := p.objectOf(pkg, unparen(lhs))
-				if obj == nil || live[obj] {
-					continue
-				}
-				live[obj] = true
-				changed = true
 			}
 			return true
 		})
@@ -656,18 +670,83 @@ func (p *Program) collectLiveWriterAliases(pkg *packages.Package, fn ast.Node, b
 }
 
 func (p *Program) exprIsLiveWriter(pkg *packages.Package, expr ast.Expr, live map[types.Object]bool) bool {
-	if expr == nil || len(live) == 0 {
+	return p.exprIsLiveWriterAt(pkg, expr, live, 0)
+}
+
+func (p *Program) exprIsLiveWriterAt(pkg *packages.Package, expr ast.Expr, live map[types.Object]bool, depth int) bool {
+	if expr == nil || len(live) == 0 || depth > maxHandlerDepth {
 		return false
 	}
 	expr = unparen(expr)
 	if star, ok := expr.(*ast.StarExpr); ok {
-		expr = unparen(star.X)
+		return p.exprIsLiveWriterAt(pkg, star.X, live, depth+1)
+	}
+	if unary, ok := expr.(*ast.UnaryExpr); ok && unary.Op == token.AND {
+		return p.exprIsLiveWriterAt(pkg, unary.X, live, depth+1)
+	}
+	if lit, ok := expr.(*ast.CompositeLit); ok {
+		return p.compositeLitHasLiveEmbeddedWriter(pkg, lit, func(e ast.Expr) bool {
+			return p.exprIsLiveWriterAt(pkg, e, live, depth+1)
+		})
 	}
 	if id, ok := expr.(*ast.Ident); ok {
 		return live[p.objectOf(pkg, id)]
 	}
 	obj := p.objectOf(pkg, expr)
 	return obj != nil && live[obj]
+}
+
+// compositeLitHasLiveEmbeddedWriter reports whether lit is a struct
+// composite whose embedded ResponseWriter (or gin.Context) field is a
+// live writer according to live. Keyed elements use the promoted field
+// name (ResponseWriter for an embedded http.ResponseWriter).
+func (p *Program) compositeLitHasLiveEmbeddedWriter(pkg *packages.Package, lit *ast.CompositeLit, live func(ast.Expr) bool) bool {
+	if p == nil || lit == nil || live == nil {
+		return false
+	}
+	t := p.typeOf(pkg, lit)
+	if t == nil {
+		return false
+	}
+	st, ok := deref(types.Unalias(t)).Underlying().(*types.Struct)
+	if !ok {
+		return false
+	}
+	embedIdx := map[int]bool{}
+	embedName := map[string]bool{}
+	for i := 0; i < st.NumFields(); i++ {
+		f := st.Field(i)
+		if f == nil || !f.Embedded() || !isLiveWriterType(f.Type()) {
+			continue
+		}
+		embedIdx[i] = true
+		embedName[f.Name()] = true
+	}
+	if len(embedIdx) == 0 {
+		return false
+	}
+	for i, elt := range lit.Elts {
+		if kv, ok := elt.(*ast.KeyValueExpr); ok {
+			if embedName[identName(kv.Key)] && live(kv.Value) {
+				return true
+			}
+			continue
+		}
+		if embedIdx[i] && live(elt) {
+			return true
+		}
+	}
+	return false
+}
+
+func clonePosSet(seen map[token.Pos]bool) map[token.Pos]bool {
+	out := make(map[token.Pos]bool, len(seen)+1)
+	for k, v := range seen {
+		if v {
+			out[k] = true
+		}
+	}
+	return out
 }
 
 func (p *Program) condAuthSchemes(pkg *packages.Package, expr ast.Expr) (schemes []string, orCombined bool) {

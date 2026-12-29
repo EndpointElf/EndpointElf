@@ -16,6 +16,17 @@ func TestEscapeJSONPointerToken(t *testing.T) {
 	require.Equal(t, "/files/{id}/a~b", round)
 }
 
+func TestSecuritySchemeRefName_ComponentRootOnly(t *testing.T) {
+	t.Parallel()
+	require.Equal(t, "bearerAuth", securitySchemeRefName("#/components/securitySchemes/bearerAuth"))
+	require.Equal(t, "realBearer", securitySchemeRefName("#%2Fcomponents%2FsecuritySchemes%2FrealBearer"))
+	require.Equal(t, "Foo/Bar", securitySchemeRefName("#/components/securitySchemes/Foo~1Bar"))
+	require.Equal(t, "", securitySchemeRefName("#/components/securitySchemes/container/x-auth"))
+	require.Equal(t, "", securitySchemeRefName("#/components/schemas/Foo"))
+	require.Equal(t, "", securitySchemeRefName("#/components/securitySchemes/"))
+	require.Equal(t, "", securitySchemeRefName(""))
+}
+
 func TestSchemaNameFromRef(t *testing.T) {
 	require.Equal(t, "Envelope", schemaNameFromRef("#/components/schemas/Envelope"))
 	require.Equal(t, "Envelope", schemaNameFromRef("#/components/schemas/Envelope/properties/item"))

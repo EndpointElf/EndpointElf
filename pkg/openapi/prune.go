@@ -188,7 +188,7 @@ func (p *securitySchemePruner) followAlias(name string) {
 
 func securitySchemeRefName(ref string) string {
 	tokens, ok := decodeLocalJSONPointerFragment(ref)
-	if !ok || len(tokens) < 3 || tokens[0] != "components" || tokens[1] != "securitySchemes" {
+	if !ok || len(tokens) != 3 || tokens[0] != "components" || tokens[1] != "securitySchemes" || tokens[2] == "" {
 		return ""
 	}
 	return tokens[2]

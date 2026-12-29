@@ -785,3 +785,47 @@ func TestExtract_AuthFollowupRound5(t *testing.T) {
 		{"bearerAuth": {}},
 	}, excl.Security, "exclusive mode checks stay OR")
 }
+
+func TestExtract_AuthReviewRound3(t *testing.T) {
+	spec := mustExtractWithin(t, "stdlib/authreview3", extract.Options{Engine: "stdlib"}, 10*time.Second, "cyclic writer aliases must not overflow isLiveWriterExpr")
+	got := indexRoutes(spec)
+
+	for _, key := range []string{
+		"GET /embedded-writer",
+		"GET /embedded-named",
+		"GET /embedded-ptr",
+		"GET /embedded-direct",
+	} {
+		require.Contains(t, got, key)
+		require.Equal(t, []extract.SecurityRequirement{{"apiKeyAuth": {}}}, got[key].Security, "%s: helper write through embedded live writer must keep apiKeyAuth", key)
+	}
+
+	require.Contains(t, got, "GET /recorder-composite")
+	rec := got["GET /recorder-composite"]
+	require.Equal(t, []extract.SecurityRequirement{{"bearerAuth": {}}}, rec.Security, "API-key check against a recorder wrapped in an embedded writer must not become a route gate")
+	require.False(t, hasSecurityScheme(rec, "apiKeyAuth"))
+
+	require.Contains(t, got, "GET /var-writer-alias")
+	require.Equal(t, []extract.SecurityRequirement{{"apiKeyAuth": {}}}, got["GET /var-writer-alias"].Security, "var rw = w must track the live writer")
+
+	require.Contains(t, got, "GET /discarded-then-assigned")
+	require.Equal(t, []extract.SecurityRequirement{{"bearerAuth": {}}}, got["GET /discarded-then-assigned"].Security, "bare wrap(leaf) must not poison the later assigned wrap(leaf); h(w, r) cache")
+
+	require.Contains(t, got, "GET /only-discarded")
+	discarded := got["GET /only-discarded"]
+	require.Empty(t, discarded.Security, "discarded wrap(leaf) construction must not adopt the returned handler's bearer")
+	require.False(t, hasBearerAuth(discarded))
+
+	require.Contains(t, got, "GET /only-assigned")
+	require.Equal(t, []extract.SecurityRequirement{{"bearerAuth": {}}}, got["GET /only-assigned"].Security, "h := wrap(leaf); h(w, r) must keep bearer")
+
+	require.Contains(t, got, "GET /cyclic-writer")
+	cyclic := got["GET /cyclic-writer"]
+	require.Equal(t, []extract.SecurityRequirement{{"bearerAuth": {}}}, cyclic.Security, "cyclic x=y; y=x writer aliases must terminate and not AND a non-live helper")
+	require.False(t, hasSecurityScheme(cyclic, "apiKeyAuth"))
+
+	require.Contains(t, got, "GET /shared-helper-factory")
+	shared := got["GET /shared-helper-factory"]
+	require.Equal(t, []extract.SecurityRequirement{{"bearerAuth": {}}}, shared.Security, "factory-returned handlers that share a bearer helper must all require bearer")
+	require.False(t, hasEmptySecurityRequirement(shared), "second returned handler must not be treated as public because the helper was already seen")
+}

@@ -277,6 +277,92 @@ func TestFilterSecondaryPaths_RetainsAliasTargets(t *testing.T) {
 	require.NotContains(t, filtered.Components.SecuritySchemes, "apiKeyAuth")
 }
 
+func TestFilterSecondaryPaths_CallbackSchemeConflict(t *testing.T) {
+	primary := newSchemeDoc("cbAuth", "X-Primary", "/items", false)
+	desc := "OK"
+	cbSec := openapi3.SecurityRequirements{{"cbAuth": []string{}}}
+	cb := openapi3.NewCallback(openapi3.WithCallback("{$url}", &openapi3.PathItem{
+		Post: &openapi3.Operation{Security: &cbSec, Responses: openapi3.NewResponses()},
+	}))
+	secondary := newSchemeDoc("cbAuth", "X-Secondary", "/items", false)
+	secondary.Paths.Find("/items").Get.Callbacks = openapi3.Callbacks{
+		"onEvent": {Value: cb},
+	}
+	secondary.Paths.Find("/items").Get.Responses.Set("200", &openapi3.ResponseRef{Value: &openapi3.Response{Description: &desc}})
+
+	_, err := FilterSecondaryPaths(primary, secondary)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "cbAuth")
+
+	dropped := newSchemeDoc("cbAuth", "X-Secondary", "/other", false)
+	dropped.Paths.Find("/other").Get.Callbacks = openapi3.Callbacks{
+		"onEvent": {Value: cb},
+	}
+	kept := newSchemeDoc("cbAuth", "X-Secondary", "/items", false)
+	kept.Paths.Set("/other", dropped.Paths.Find("/other"))
+	filtered, err := FilterSecondaryPaths(primary, kept)
+	require.NoError(t, err)
+	require.NotNil(t, filtered)
+	require.NotNil(t, filtered.Paths.Find("/items"))
+	require.Nil(t, filtered.Paths.Find("/other"))
+}
+
+func TestFilterSecondaryPaths_DeeperSecuritySchemePointerUsesValue(t *testing.T) {
+	desc := "OK"
+	primary := &openapi3.T{
+		OpenAPI: "3.0.3",
+		Info:    &openapi3.Info{Title: "t", Version: "1"},
+		Paths:   openapi3.NewPaths(),
+		Components: &openapi3.Components{
+			SecuritySchemes: openapi3.SecuritySchemes{
+				"container": {Value: &openapi3.SecurityScheme{Type: "http", Scheme: "bearer"}},
+			},
+		},
+	}
+	primary.Paths.Set("/secret", &openapi3.PathItem{
+		Get: &openapi3.Operation{Responses: openapi3.NewResponses()},
+	})
+	primary.Paths.Find("/secret").Get.Responses.Set("200", &openapi3.ResponseRef{Value: &openapi3.Response{Description: &desc}})
+
+	aliasSec := openapi3.SecurityRequirements{{"alias": []string{}}}
+	secondary := &openapi3.T{
+		OpenAPI: "3.0.3",
+		Info:    &openapi3.Info{Title: "t", Version: "1"},
+		Paths:   openapi3.NewPaths(),
+		Components: &openapi3.Components{
+			SecuritySchemes: openapi3.SecuritySchemes{
+				"container": {Value: &openapi3.SecurityScheme{Type: "apiKey", In: "header", Name: "X-Container"}},
+				"alias": {
+					Ref:   "#/components/securitySchemes/container/x-auth",
+					Value: &openapi3.SecurityScheme{Type: "apiKey", In: "header", Name: "X-Auth"},
+				},
+			},
+		},
+	}
+	secondary.Paths.Set("/secret", &openapi3.PathItem{
+		Get: &openapi3.Operation{
+			Security:  &aliasSec,
+			Responses: openapi3.NewResponses(),
+		},
+	})
+	secondary.Paths.Find("/secret").Get.Responses.Set("200", &openapi3.ResponseRef{Value: &openapi3.Response{Description: &desc}})
+
+	filtered, err := FilterSecondaryPaths(primary, secondary)
+	require.NoError(t, err, "deeper pointer must not treat container as the referenced scheme")
+	require.Contains(t, filtered.Components.SecuritySchemes, "alias")
+	if c := filtered.Components.SecuritySchemes["container"]; c != nil && c.Value != nil {
+		require.Equal(t, "bearer", c.Value.Scheme, "if container is kept it must be the primary definition")
+	}
+
+	primary.Components.SecuritySchemes["alias"] = &openapi3.SecuritySchemeRef{
+		Ref:   "#/components/securitySchemes/container/x-auth",
+		Value: &openapi3.SecurityScheme{Type: "http", Scheme: "bearer"},
+	}
+	_, err = FilterSecondaryPaths(primary, secondary)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "alias")
+}
+
 func newSchemeDoc(name, header, path string, reference bool) *openapi3.T {
 	doc := &openapi3.T{
 		OpenAPI: "3.0.3",
