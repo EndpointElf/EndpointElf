@@ -106,6 +106,14 @@ type Program struct {
 	// imported syntax without nesting packages.Load under the go-command pin.
 	ctorLoadReady bool
 
+	// writeHeaderFwd caches whether a user WriteHeader method forwards to
+	// an embedded live writer. Nil means not yet computed.
+	writeHeaderFwd map[*types.Func]bool
+	// helperWriteThru caches helper functions that write through a given
+	// set of live writer/encoder parameters. Only true results are stored
+	// so a cycle skip cannot poison a later complete walk.
+	helperWriteThru map[helperWriteKey]bool
+
 	// depPkgs and depFnParams cache syntax-only inspection of imported
 	// non-stdlib packages when a tracked *http.Request, *url.URL, or
 	// url.Values is passed to a function defined there.

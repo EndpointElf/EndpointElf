@@ -911,3 +911,194 @@ func TestExtract_AuthReviewRound4(t *testing.T) {
 	fwdPtr := got["GET /forward-ptr"]
 	require.Equal(t, andKeyBearer, fwdPtr.Security, "pointer-receiver override that forwards to the embedded writer must keep apiKeyAuth")
 }
+
+func TestExtract_AuthReviewRound5(t *testing.T) {
+	spec := mustExtract(t, "stdlib/authreview5", extract.Options{Engine: "stdlib"})
+	got := indexRoutes(spec)
+
+	andKeyBearer := []extract.SecurityRequirement{
+		{"apiKeyAuth": {}, "bearerAuth": {}},
+	}
+	bearerOnly := []extract.SecurityRequirement{{"bearerAuth": {}}}
+
+	t.Run("holder_field_provenance", func(t *testing.T) {
+		require.Contains(t, got, "GET /holder-split")
+		split := got["GET /holder-split"]
+		require.Equal(t, andKeyBearer, split.Security, "assigning a private writer to b.W must not clear live tracking of a.W")
+		require.True(t, hasStatus(split, http.StatusUnauthorized))
+		require.True(t, hasStatus(split, http.StatusCreated))
+	})
+
+	t.Run("holder_ptr_alias_invalidates", func(t *testing.T) {
+		require.Contains(t, got, "GET /holder-ptr-alias")
+		ptr := got["GET /holder-ptr-alias"]
+		require.Equal(t, bearerOnly, ptr.Security, "p := &a; p.W = recorder must invalidate a.W")
+		require.False(t, hasSecurityScheme(ptr, "apiKeyAuth"))
+	})
+
+	t.Run("holder_nested_field", func(t *testing.T) {
+		require.Contains(t, got, "GET /holder-nested")
+		nested := got["GET /holder-nested"]
+		require.Equal(t, andKeyBearer, nested.Security, "nested a.H.W must stay independent of b.H.W")
+	})
+
+	t.Run("holder_composite_literal", func(t *testing.T) {
+		require.Contains(t, got, "GET /holder-composite")
+		comp := got["GET /holder-composite"]
+		require.Equal(t, andKeyBearer, comp.Security, "composite literal with embedded live writer must keep apiKeyAuth")
+	})
+
+	t.Run("holder_cond_embed_field", func(t *testing.T) {
+		require.Contains(t, got, "GET /holder-cond-embed")
+		cond := got["GET /holder-cond-embed"]
+		require.Equal(t, bearerOnly, cond.Security, "conditional overwrite of an embedded writer field must not fall back to the live wrapper")
+		require.False(t, hasSecurityScheme(cond, "apiKeyAuth"))
+	})
+
+	t.Run("holder_uncond_embed_field", func(t *testing.T) {
+		require.Contains(t, got, "GET /holder-uncond-embed")
+		uncond := got["GET /holder-uncond-embed"]
+		require.Equal(t, bearerOnly, uncond.Security, "unconditional overwrite of an embedded writer field must stay dead across a later empty if")
+		require.False(t, hasSecurityScheme(uncond, "apiKeyAuth"))
+	})
+
+	t.Run("holder_ptr_rebind_keeps_original", func(t *testing.T) {
+		require.Contains(t, got, "GET /holder-ptr-rebind")
+		rebind := got["GET /holder-ptr-rebind"]
+		require.Equal(t, andKeyBearer, rebind.Security, "p = &other must not clear liveness of the original wrapper c")
+	})
+
+	t.Run("holder_ptr_rebind_field_follows_pointer", func(t *testing.T) {
+		require.Contains(t, got, "GET /holder-ptr-rebind-field")
+		field := got["GET /holder-ptr-rebind-field"]
+		require.Equal(t, bearerOnly, field.Security, "p.ResponseWriter after p = &other must follow the new pointer")
+		require.False(t, hasSecurityScheme(field, "apiKeyAuth"))
+	})
+
+	t.Run("forward_writeheader_alias", func(t *testing.T) {
+		require.Contains(t, got, "GET /forward-alias")
+		alias := got["GET /forward-alias"]
+		require.Equal(t, andKeyBearer, alias.Security, "WriteHeader that forwards through a local alias of the embedded writer must keep apiKeyAuth")
+	})
+
+	t.Run("forward_writeheader_helper", func(t *testing.T) {
+		require.Contains(t, got, "GET /forward-helper")
+		helper := got["GET /forward-helper"]
+		require.Equal(t, andKeyBearer, helper.Security, "WriteHeader that forwards through a helper call must keep apiKeyAuth")
+	})
+
+	t.Run("forward_alias_reassign_unmarks", func(t *testing.T) {
+		require.Contains(t, got, "GET /forward-alias-reassign")
+		re := got["GET /forward-alias-reassign"]
+		require.Equal(t, bearerOnly, re.Security, "rw := live; rw = recorder; rw.WriteHeader must not count as forwarding")
+		require.False(t, hasSecurityScheme(re, "apiKeyAuth"))
+	})
+
+	t.Run("forward_diamond_helpers", func(t *testing.T) {
+		require.Contains(t, got, "GET /forward-diamond")
+		d := got["GET /forward-diamond"]
+		require.Equal(t, andKeyBearer, d.Security, "helpers that each call the next twice must still see the write and keep apiKeyAuth")
+	})
+
+	t.Run("forward_alias_private_recorder", func(t *testing.T) {
+		require.Contains(t, got, "GET /forward-alias-recorder")
+		rec := got["GET /forward-alias-recorder"]
+		require.Equal(t, bearerOnly, rec.Security, "WriteHeader that writes only to a private recorder must drop apiKeyAuth")
+		require.False(t, hasSecurityScheme(rec, "apiKeyAuth"))
+	})
+
+	t.Run("forward_helper_private_recorder", func(t *testing.T) {
+		require.Contains(t, got, "GET /forward-helper-recorder")
+		rec := got["GET /forward-helper-recorder"]
+		require.Equal(t, bearerOnly, rec.Security, "helper that writes only to a private recorder must drop apiKeyAuth")
+		require.False(t, hasSecurityScheme(rec, "apiKeyAuth"))
+	})
+
+	t.Run("forward_alias_cycle", func(t *testing.T) {
+		require.Contains(t, got, "GET /forward-cycle")
+		cyc := got["GET /forward-cycle"]
+		require.Equal(t, andKeyBearer, cyc.Security, "cyclic writer aliases in a forwarding override must terminate and keep apiKeyAuth")
+	})
+
+	t.Run("forward_recursive_helper", func(t *testing.T) {
+		require.Contains(t, got, "GET /forward-recursive")
+		rec := got["GET /forward-recursive"]
+		require.Equal(t, andKeyBearer, rec.Security, "recursive helper that eventually writes must terminate and keep apiKeyAuth")
+	})
+
+	t.Run("conditional_reassign", func(t *testing.T) {
+		require.Contains(t, got, "GET /conditional-reassign")
+		cond := got["GET /conditional-reassign"]
+		require.Equal(t, bearerOnly, cond.Security, "conditional reassignment of a writer alias must conservatively drop the API-key helper")
+		require.False(t, hasSecurityScheme(cond, "apiKeyAuth"))
+	})
+
+	t.Run("conditional_else", func(t *testing.T) {
+		require.Contains(t, got, "GET /conditional-else")
+		els := got["GET /conditional-else"]
+		require.Equal(t, bearerOnly, els.Security, "else-branch reassignment of a writer alias must conservatively drop the API-key helper")
+		require.False(t, hasSecurityScheme(els, "apiKeyAuth"))
+	})
+
+	t.Run("conditional_before", func(t *testing.T) {
+		require.Contains(t, got, "GET /conditional-before")
+		before := got["GET /conditional-before"]
+		require.Equal(t, andKeyBearer, before.Security, "API-key check on a live alias before a conditional reassignment must still AND with bearer")
+	})
+
+	t.Run("unconditional_alias", func(t *testing.T) {
+		require.Contains(t, got, "GET /unconditional-alias")
+		stable := got["GET /unconditional-alias"]
+		require.Equal(t, andKeyBearer, stable.Security, "unconditional live alias must keep apiKeyAuth")
+	})
+
+	t.Run("conditional_only_inspector_agrees", func(t *testing.T) {
+		require.Contains(t, got, "GET /conditional-only")
+		only := got["GET /conditional-only"]
+		require.Empty(t, only.Security, "inspector must not re-introduce apiKeyAuth after sequential drops it")
+		require.False(t, hasSecurityScheme(only, "apiKeyAuth"))
+	})
+
+	t.Run("forward_http_error", func(t *testing.T) {
+		require.Contains(t, got, "GET /forward-http-error")
+		errFwd := got["GET /forward-http-error"]
+		require.Equal(t, andKeyBearer, errFwd.Security, "WriteHeader that forwards via http.Error must keep apiKeyAuth")
+	})
+
+	t.Run("forward_write", func(t *testing.T) {
+		require.Contains(t, got, "GET /forward-write")
+		wr := got["GET /forward-write"]
+		require.Equal(t, andKeyBearer, wr.Security, "WriteHeader that forwards via Write must keep apiKeyAuth")
+	})
+
+	t.Run("forward_fprint", func(t *testing.T) {
+		require.Contains(t, got, "GET /forward-fprint")
+		fp := got["GET /forward-fprint"]
+		require.Equal(t, andKeyBearer, fp.Security, "WriteHeader that forwards via fmt.Fprint must keep apiKeyAuth")
+	})
+
+	t.Run("forward_writestring", func(t *testing.T) {
+		require.Contains(t, got, "GET /forward-writestring")
+		ws := got["GET /forward-writestring"]
+		require.Equal(t, andKeyBearer, ws.Security, "WriteHeader that forwards via io.WriteString must keep apiKeyAuth")
+	})
+
+	t.Run("forward_redirect", func(t *testing.T) {
+		require.Contains(t, got, "GET /forward-redirect")
+		rd := got["GET /forward-redirect"]
+		require.Equal(t, andKeyBearer, rd.Security, "WriteHeader that forwards via http.Redirect must keep apiKeyAuth")
+	})
+
+	t.Run("forward_json", func(t *testing.T) {
+		require.Contains(t, got, "GET /forward-json")
+		js := got["GET /forward-json"]
+		require.Equal(t, andKeyBearer, js.Security, "WriteHeader that forwards via json.Encoder must keep apiKeyAuth")
+	})
+
+	t.Run("forward_header_only", func(t *testing.T) {
+		require.Contains(t, got, "GET /forward-header-only")
+		hdr := got["GET /forward-header-only"]
+		require.Equal(t, bearerOnly, hdr.Security, "Header-only override must not count as forwarding")
+		require.False(t, hasSecurityScheme(hdr, "apiKeyAuth"))
+	})
+}

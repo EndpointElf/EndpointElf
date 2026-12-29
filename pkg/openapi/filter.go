@@ -18,8 +18,11 @@ import (
 // operation (operation-level security on a kept path) references that name,
 // a local $ref alias that resolves to it, or a deeper local pointer into
 // #/components/securitySchemes/{name}/..., FilterSecondaryPaths returns an
-// error naming the conflicting scheme. An unreferenced conflicting
-// secondary definition is dropped with the primary definition kept.
+// error naming the conflicting scheme. Secondary alias-chain dependencies
+// are expanded only when the output imports that alias from secondary; a
+// compatible primary replacement of the alias does not pull those
+// dependencies in. An unreferenced conflicting secondary definition is
+// dropped with the primary definition kept.
 // Compatible (deep-equal Value) definitions share the name.
 func FilterSecondaryPaths(primary, secondary *openapi3.T) (*openapi3.T, error) {
 	if primary == nil || secondary == nil {
@@ -77,12 +80,24 @@ func FilterSecondaryPaths(primary, secondary *openapi3.T) (*openapi3.T, error) {
 
 	if secondary.Components != nil && secondary.Components.SecuritySchemes != nil {
 		retained := retainedOperationSchemeNames(filtered)
-		followSecuritySchemeRefs(secondary.Components.SecuritySchemes, retained)
-		var conflicts []string
 		primarySchemes := openapi3.SecuritySchemes{}
 		if filtered.Components != nil {
 			primarySchemes = filtered.Components.SecuritySchemes
 		}
+		// Follow secondary alias chains only for names the output actually
+		// imports from secondary. A compatible primary replacement of an
+		// alias does not pull in that alias's secondary dependencies.
+		imported := map[string]struct{}{}
+		for name := range retained {
+			if _, inPrimary := primarySchemes[name]; !inPrimary {
+				imported[name] = struct{}{}
+			}
+		}
+		followSecuritySchemeRefs(secondary.Components.SecuritySchemes, imported)
+		for name := range imported {
+			retained[name] = struct{}{}
+		}
+		var conflicts []string
 		for name, scheme := range secondary.Components.SecuritySchemes {
 			existing, exists := filtered.Components.SecuritySchemes[name]
 			if !exists {
