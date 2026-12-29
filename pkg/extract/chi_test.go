@@ -580,6 +580,19 @@ func TestExtract_ChiRouteRemount(t *testing.T) {
 	}
 }
 
+func TestExtract_ChiFakeServeTLSDoesNotMarkIndependent(t *testing.T) {
+	for _, engine := range []string{"auto", "chi", "stdlib"} {
+		t.Run(engine, func(t *testing.T) {
+			spec := mustExtract(t, "chi/fakeservetls", extract.Options{Engine: engine})
+			got := indexRoutes(spec)
+
+			require.Contains(t, got, "GET /api/ok")
+			require.NotContains(t, got, "GET /ok")
+			require.True(t, hasStatus(got["GET /api/ok"], http.StatusOK))
+		})
+	}
+}
+
 func TestExtract_ChiIndependentlyServedMux(t *testing.T) {
 	for _, engine := range []string{"auto", "stdlib"} {
 		t.Run(engine, func(t *testing.T) {
