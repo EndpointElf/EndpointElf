@@ -36,6 +36,7 @@ go.work.sum
 .DS_Store
 
 /bin/
+/dist/
 /lint-project.sh
 
 # Generated OpenAPI files in the working tree

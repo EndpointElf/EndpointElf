@@ -12,22 +12,25 @@ Requires a Go toolchain.
 go install github.com/EndpointElf/EndpointElf/cmd/endpointelf@latest
 ```
 
-The listed v0.3.7 archives are older pre-release builds of the previous CLI. `go install` builds the current CLI.
+### Download a release binary
+
+Pre-built zip archives for Linux, macOS, and Windows (amd64 and arm64) are published on
+[GitHub Releases](https://github.com/EndpointElf/EndpointElf/releases).
+SHA-256 checksums are in `checksums.txt` on each release.
+
+Replace `TAG` with a release tag from that page, for example `v1.0.0`.
 
 {{< tabs "install-endpointelf" >}}
 
 {{< tab "MacOS" >}}
 ### Download
 
-Download the [v0.3.7 archive](https://endpointelf-releases.nyc3.cdn.digitaloceanspaces.com/dl/EndpointElf_darwin_arm64_v0.3.7.zip) and unzip.
-
-This legacy archive does not support the `update -o` form used in "Running EndpointElf" below and in the CLI Reference. Install with `go install` (above) to follow those commands.
+Download `EndpointElf_darwin_arm64_<tag>.zip` (Apple Silicon) or `EndpointElf_darwin_amd64_<tag>.zip` (Intel) from [GitHub Releases](https://github.com/EndpointElf/EndpointElf/releases) and unzip.
 
 ```
-wget https://endpointelf-releases.nyc3.cdn.digitaloceanspaces.com/dl/EndpointElf_darwin_arm64_v0.3.7.zip
-```
-```
-unzip EndpointElf_darwin_arm64_v0.3.7.zip
+TAG=v1.0.0
+wget https://github.com/EndpointElf/EndpointElf/releases/download/${TAG}/EndpointElf_darwin_arm64_${TAG}.zip
+unzip EndpointElf_darwin_arm64_${TAG}.zip
 ```
 
 {{< /tab >}}
@@ -35,15 +38,12 @@ unzip EndpointElf_darwin_arm64_v0.3.7.zip
 {{< tab "MacOS (Intel)" >}}
 ### Download
 
-Download the [v0.3.7 archive](https://endpointelf-releases.nyc3.cdn.digitaloceanspaces.com/dl/EndpointElf_darwin_amd64_v0.3.7.zip) and unzip.
-
-This legacy archive does not support the `update -o` form used in "Running EndpointElf" below and in the CLI Reference. Install with `go install` (above) to follow those commands.
+Download `EndpointElf_darwin_amd64_<tag>.zip` from [GitHub Releases](https://github.com/EndpointElf/EndpointElf/releases) and unzip.
 
 ```
-wget https://endpointelf-releases.nyc3.cdn.digitaloceanspaces.com/dl/EndpointElf_darwin_amd64_v0.3.7.zip
-```
-```
-unzip EndpointElf_darwin_amd64_v0.3.7.zip
+TAG=v1.0.0
+wget https://github.com/EndpointElf/EndpointElf/releases/download/${TAG}/EndpointElf_darwin_amd64_${TAG}.zip
+unzip EndpointElf_darwin_amd64_${TAG}.zip
 ```
 
 {{< /tab >}}
@@ -51,15 +51,12 @@ unzip EndpointElf_darwin_amd64_v0.3.7.zip
 {{< tab "Linux" >}}
 ### Download
 
-Download the [v0.3.7 archive](https://endpointelf-releases.nyc3.cdn.digitaloceanspaces.com/dl/EndpointElf_linux_amd64_v0.3.7.zip) and unzip.
-
-This legacy archive does not support the `update -o` form used in "Running EndpointElf" below and in the CLI Reference. Install with `go install` (above) to follow those commands.
+Download `EndpointElf_linux_amd64_<tag>.zip` or `EndpointElf_linux_arm64_<tag>.zip` from [GitHub Releases](https://github.com/EndpointElf/EndpointElf/releases) and unzip.
 
 ```
-wget https://endpointelf-releases.nyc3.cdn.digitaloceanspaces.com/dl/EndpointElf_linux_amd64_v0.3.7.zip
-```
-```
-unzip EndpointElf_linux_amd64_v0.3.7.zip
+TAG=v1.0.0
+wget https://github.com/EndpointElf/EndpointElf/releases/download/${TAG}/EndpointElf_linux_amd64_${TAG}.zip
+unzip EndpointElf_linux_amd64_${TAG}.zip
 ```
 
 {{< /tab >}}
@@ -67,15 +64,12 @@ unzip EndpointElf_linux_amd64_v0.3.7.zip
 {{< tab "Windows" >}}
 ### Download
 
-Download the [v0.3.7 archive](https://endpointelf-releases.nyc3.cdn.digitaloceanspaces.com/dl/EndpointElf_windows_amd64_v0.3.7.zip) and unzip.
-
-This legacy archive does not support the `update -o` form used in "Running EndpointElf" below and in the CLI Reference. Install with `go install` (above) to follow those commands.
+Download `EndpointElf_windows_amd64_<tag>.zip` or `EndpointElf_windows_arm64_<tag>.zip` from [GitHub Releases](https://github.com/EndpointElf/EndpointElf/releases) and unzip. The archive contains `endpointelf.exe`.
 
 ```
-wget https://endpointelf-releases.nyc3.cdn.digitaloceanspaces.com/dl/EndpointElf_windows_amd64_v0.3.7.zip
-```
-```
-unzip EndpointElf_windows_amd64_v0.3.7.zip
+TAG=v1.0.0
+wget https://github.com/EndpointElf/EndpointElf/releases/download/${TAG}/EndpointElf_windows_amd64_${TAG}.zip
+unzip EndpointElf_windows_amd64_${TAG}.zip
 ```
 
 {{< /tab >}}
