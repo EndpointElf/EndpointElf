@@ -147,6 +147,43 @@ func TestConvertGinWildcards(t *testing.T) {
 	}
 }
 
+func TestFilterParamsToPathTemplate(t *testing.T) {
+	t.Parallel()
+	owner := Param{Name: "owner", In: InPath, Required: true, Schema: &Schema{Type: "string"}}
+	repo := Param{Name: "repo_name", In: InPath, Required: true, Schema: &Schema{Type: "string"}}
+	format := Param{Name: "format", In: InQuery, Schema: &Schema{Type: "string"}}
+	hdr := Param{Name: "X-Request-Id", In: InHeader, Schema: &Schema{Type: "string"}}
+	catchAll := Param{Name: "filepath", In: InPath, Required: true, Schema: &Schema{Type: "string"}}
+	ellipsis := Param{Name: "id...", In: InPath, Required: true, Schema: &Schema{Type: "string"}}
+	star := Param{Name: "*", In: InPath, Required: true, Schema: &Schema{Type: "string"}}
+	hyphen := Param{Name: "user-id", In: InPath, Required: true, Schema: &Schema{Type: "string"}}
+
+	got := filterParamsToPathTemplate([]Param{owner, repo, format, hdr}, "/badges/{owner}")
+	require.Equal(t, []Param{owner, format, hdr}, got)
+
+	got = filterParamsToPathTemplate([]Param{owner, repo, format, hdr}, "/badges/{owner}/{repo_name}")
+	require.Equal(t, []Param{owner, repo, format, hdr}, got)
+
+	got = filterParamsToPathTemplate([]Param{catchAll, repo}, "/files/{filepath}")
+	require.Equal(t, []Param{catchAll}, got)
+
+	got = filterParamsToPathTemplate([]Param{ellipsis, repo}, "/files/{id...}")
+	require.Equal(t, []Param{ellipsis}, got)
+
+	got = filterParamsToPathTemplate([]Param{star, repo}, "/files/{*}")
+	require.Equal(t, []Param{star}, got)
+
+	got = filterParamsToPathTemplate([]Param{hyphen, repo}, "/users/{user-id}")
+	require.Equal(t, []Param{hyphen}, got)
+
+	got = filterParamsToPathTemplate([]Param{owner, repo}, "/users/{id:[0-9]+}")
+	require.Empty(t, got)
+
+	unchanged := []Param{owner, format}
+	got = filterParamsToPathTemplate(unchanged, "/badges/{owner}")
+	require.Equal(t, unchanged, got)
+}
+
 func TestJoinPaths(t *testing.T) {
 	t.Parallel()
 	require.Equal(t, "/api/users", joinPaths("/api", "/users"))

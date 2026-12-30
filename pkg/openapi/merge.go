@@ -81,6 +81,7 @@ func MergePreserving(base, generated *openapi3.T) *openapi3.T {
 
 	out.Paths = openapi3.NewPaths()
 	seenShape := map[string]bool{}
+	generatedPaths := map[string]struct{}{}
 
 	if generated.Paths != nil {
 		for path, genItem := range generated.Paths.Map() {
@@ -107,6 +108,7 @@ func MergePreserving(base, generated *openapi3.T) *openapi3.T {
 			}
 			out.Paths.Set(canonical, merged)
 			seenShape[templatedPathShape(canonical)] = true
+			generatedPaths[canonical] = struct{}{}
 		}
 	}
 	if base.Paths != nil {
@@ -138,6 +140,7 @@ func MergePreserving(base, generated *openapi3.T) *openapi3.T {
 	if len(remaps) > 0 {
 		retargetLocalPathRefs(&out, remaps)
 	}
+	filterDocumentPathParams(&out, generatedPaths)
 	return &out
 }
 
@@ -1390,6 +1393,77 @@ func parameterByIdentity(params openapi3.Parameters, key string) *openapi3.Param
 		}
 	}
 	return nil
+}
+
+func filterDocumentPathParams(doc *openapi3.T, paths map[string]struct{}) {
+	if doc == nil || doc.Paths == nil || len(paths) == 0 {
+		return
+	}
+	for path := range paths {
+		item := doc.Paths.Value(path)
+		if filtered := filterPathItemParamsToTemplate(item, path); filtered != item {
+			doc.Paths.Set(path, filtered)
+		}
+	}
+}
+
+// filterPathItemParamsToTemplate drops in:path parameters whose names are not
+// placeholders in path. Query, header, and cookie parameters are unchanged.
+// The input is returned when nothing changes.
+func filterPathItemParamsToTemplate(item *openapi3.PathItem, path string) *openapi3.PathItem {
+	if item == nil {
+		return item
+	}
+	allowed := pathTemplateParamSet(path)
+	newParams, paramsChanged := filterOpenAPIParamsToTemplate(item.Parameters, allowed)
+	var out *openapi3.PathItem
+	ensure := func() *openapi3.PathItem {
+		if out == nil {
+			cp := *item
+			out = &cp
+		}
+		return out
+	}
+	if paramsChanged {
+		ensure().Parameters = newParams
+	}
+	for method, op := range item.Operations() {
+		if op == nil {
+			continue
+		}
+		filtered, changed := filterOpenAPIParamsToTemplate(op.Parameters, allowed)
+		if !changed {
+			continue
+		}
+		cp := *op
+		cp.Parameters = filtered
+		ensure().SetOperation(method, &cp)
+	}
+	if out == nil {
+		return item
+	}
+	return out
+}
+
+func filterOpenAPIParamsToTemplate(params openapi3.Parameters, allowed map[string]struct{}) (openapi3.Parameters, bool) {
+	if len(params) == 0 {
+		return params, false
+	}
+	out := make(openapi3.Parameters, 0, len(params))
+	skipped := false
+	for _, p := range params {
+		if p != nil && p.Value != nil && p.Value.In == openapi3.ParameterInPath {
+			if _, ok := allowed[p.Value.Name]; !ok {
+				skipped = true
+				continue
+			}
+		}
+		out = append(out, p)
+	}
+	if !skipped {
+		return params, false
+	}
+	return out, true
 }
 
 func mergeParametersKeepExtra(base, gen openapi3.Parameters) openapi3.Parameters {

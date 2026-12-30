@@ -82,6 +82,193 @@ func TestMergePreserving_EquivalentPathTemplates(t *testing.T) {
 	require.NoError(t, merged.Validate(context.Background()))
 }
 
+func TestMergePreserving_DropsPathParamsMissingFromTemplate(t *testing.T) {
+	stringParam := func(name string) extract.Param {
+		return extract.Param{
+			Name:     name,
+			In:       extract.InPath,
+			Required: true,
+			Schema:   &extract.Schema{Type: "string"},
+		}
+	}
+	ok := []extract.Response{{Status: http.StatusOK, Description: "OK"}}
+
+	base := FromSpec(&extract.Spec{
+		Title:   "badges",
+		Version: "1.0.0",
+		Routes: []extract.Route{
+			{
+				Method: http.MethodGet,
+				Path:   "/badges/{owner}",
+				Params: []extract.Param{
+					stringParam("owner"),
+					{Name: "format", In: extract.InQuery, Schema: &extract.Schema{Type: "string"}},
+				},
+				Responses: ok,
+				Summary:   "Get badge",
+			},
+		},
+	})
+	baseOp := base.Paths.Find("/badges/{owner}").Get
+	baseOp.Description = "Hand-written badge"
+	baseOp.Parameters = append(baseOp.Parameters,
+		&openapi3.ParameterRef{Value: openapi3.NewPathParameter("repo_name").WithSchema(openapi3.NewStringSchema())},
+		&openapi3.ParameterRef{Value: &openapi3.Parameter{
+			Name:   "X-Request-Id",
+			In:     openapi3.ParameterInHeader,
+			Schema: &openapi3.SchemaRef{Value: openapi3.NewStringSchema()},
+		}},
+		&openapi3.ParameterRef{Value: &openapi3.Parameter{
+			Name:   "session",
+			In:     openapi3.ParameterInCookie,
+			Schema: &openapi3.SchemaRef{Value: openapi3.NewStringSchema()},
+		}},
+	)
+
+	generated := FromSpec(&extract.Spec{
+		Title:   "badges",
+		Version: "1.0.0",
+		Routes: []extract.Route{
+			{
+				Method: http.MethodGet,
+				Path:   "/badges/{owner}",
+				Params: []extract.Param{
+					stringParam("owner"),
+					{Name: "format", In: extract.InQuery, Schema: &extract.Schema{Type: "string"}},
+				},
+				Responses: ok,
+			},
+			{
+				Method: http.MethodGet,
+				Path:   "/badges/{owner}/{repo_name}",
+				Params: []extract.Param{
+					stringParam("owner"),
+					stringParam("repo_name"),
+				},
+				Responses: ok,
+			},
+		},
+	})
+	generated.Paths.Find("/badges/{owner}").Get.Parameters = append(
+		generated.Paths.Find("/badges/{owner}").Get.Parameters,
+		&openapi3.ParameterRef{Value: openapi3.NewPathParameter("repo_name").WithSchema(openapi3.NewStringSchema())},
+	)
+
+	merged := MergePreserving(base, generated)
+	owner := merged.Paths.Find("/badges/{owner}")
+	require.NotNil(t, owner)
+	require.NotNil(t, owner.Get)
+	require.Equal(t, "Get badge", owner.Get.Summary)
+	require.Equal(t, "Hand-written badge", owner.Get.Description)
+	require.Equal(t, []string{"owner"}, mergePathParamNames(t, owner.Get))
+	require.True(t, mergeHasParam(t, owner.Get, openapi3.ParameterInQuery, "format"))
+	require.True(t, mergeHasParam(t, owner.Get, openapi3.ParameterInHeader, "X-Request-Id"))
+	require.True(t, mergeHasParam(t, owner.Get, openapi3.ParameterInCookie, "session"))
+	require.False(t, mergeHasParam(t, owner.Get, openapi3.ParameterInPath, "repo_name"))
+
+	both := merged.Paths.Find("/badges/{owner}/{repo_name}")
+	require.NotNil(t, both)
+	require.Equal(t, []string{"owner", "repo_name"}, mergePathParamNames(t, both.Get))
+
+	require.NoError(t, merged.Validate(context.Background()))
+}
+
+func TestMergePreserving_KeepsReorderedBasePathParams(t *testing.T) {
+	ok := []extract.Response{{Status: http.StatusOK, Description: "OK"}}
+	reordered := []extract.Param{
+		{
+			Name:     "user",
+			In:       extract.InPath,
+			Required: true,
+			Schema:   &extract.Schema{Type: "string", Pattern: "^(?:user)$"},
+		},
+		{
+			Name:     "team",
+			In:       extract.InPath,
+			Required: true,
+			Schema:   &extract.Schema{Type: "string", Pattern: "^(?:team)$"},
+		},
+	}
+	base := FromSpec(&extract.Spec{
+		Title:   "teams",
+		Version: "1.0.0",
+		Routes: []extract.Route{
+			{Method: http.MethodGet, Path: "/teams/{team}/users/{user}", Params: reordered, Responses: ok},
+			{Method: http.MethodGet, Path: "/legacy/{team}/users/{user}", Params: reordered, Responses: ok},
+		},
+	})
+	generated := FromSpec(&extract.Spec{
+		Title:   "teams",
+		Version: "1.0.0",
+		Routes: []extract.Route{
+			{Method: http.MethodGet, Path: "/teams/{team}/users/{user}", Params: reordered, Responses: ok},
+			{Method: http.MethodGet, Path: "/health", Responses: ok},
+		},
+	})
+
+	merged := MergePreserving(base, generated)
+	assertReordered := func(path string) {
+		t.Helper()
+		item := merged.Paths.Value(path)
+		require.NotNil(t, item)
+		require.Equal(t, []string{"user", "team"}, mergePathParamNames(t, item.Get))
+		require.Equal(t, "^(?:user)$", item.Get.Parameters[0].Value.Schema.Value.Pattern)
+		require.Equal(t, "^(?:team)$", item.Get.Parameters[1].Value.Schema.Value.Pattern)
+	}
+	assertReordered("/teams/{team}/users/{user}")
+	assertReordered("/legacy/{team}/users/{user}")
+}
+
+func TestMergePreserving_DropsSingleForeignPathParam(t *testing.T) {
+	ok := []extract.Response{{Status: http.StatusOK, Description: "OK"}}
+	base := FromSpec(&extract.Spec{
+		Title:   "badges",
+		Version: "1.0.0",
+		Routes: []extract.Route{
+			{Method: http.MethodGet, Path: "/health", Responses: ok},
+		},
+	})
+	generated := FromSpec(&extract.Spec{
+		Title:   "badges",
+		Version: "1.0.0",
+		Routes: []extract.Route{
+			{
+				Method: http.MethodGet,
+				Path:   "/badges/{owner}",
+				Params: []extract.Param{{
+					Name:     "owner",
+					In:       extract.InPath,
+					Required: true,
+					Schema:   &extract.Schema{Type: "string"},
+				}},
+				Responses: ok,
+			},
+		},
+	})
+	generated.Paths.Find("/badges/{owner}").Get.Parameters = openapi3.Parameters{
+		{Value: openapi3.NewPathParameter("repo_name").WithSchema(openapi3.NewStringSchema())},
+	}
+
+	merged := MergePreserving(base, generated)
+	owner := merged.Paths.Find("/badges/{owner}")
+	require.NotNil(t, owner)
+	require.NotNil(t, owner.Get)
+	require.Empty(t, mergePathParamNames(t, owner.Get))
+	require.False(t, mergeHasParam(t, owner.Get, openapi3.ParameterInPath, "repo_name"))
+	require.False(t, mergeHasParam(t, owner.Get, openapi3.ParameterInPath, "owner"))
+}
+
+func mergeHasParam(t *testing.T, op *openapi3.Operation, in, name string) bool {
+	t.Helper()
+	require.NotNil(t, op)
+	for _, p := range op.Parameters {
+		if p != nil && p.Value != nil && p.Value.In == in && p.Value.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
 func mergePathParamNames(t *testing.T, op *openapi3.Operation) []string {
 	t.Helper()
 	require.NotNil(t, op)
@@ -377,6 +564,7 @@ func TestMergePreserving_PathItemParametersByShapeAndCollapse(t *testing.T) {
 	// A second generated path of the same shape collapses onto the canonical key.
 	post := *generated.Paths.Value("/files/{fileID}/validate").Post
 	post.OperationID = "putFilesFileIDValidate"
+	post.Parameters = rewriteOpenAPIParameters(post.Parameters, "/files/{fileID}/validate", "/files/{id}/validate")
 	generated.Paths.Set("/files/{id}/validate", &openapi3.PathItem{
 		Parameters: openapi3.Parameters{param("validateTotals")},
 		Put:        &post,
@@ -407,6 +595,73 @@ func TestMergePreserving_PathItemParametersByShapeAndCollapse(t *testing.T) {
 	loaded, err := openapi3.NewLoader().LoadFromData(raw)
 	require.NoError(t, err)
 	require.NoError(t, loaded.Validate(context.Background()))
+}
+
+func TestMergePreserving_EquivalentTemplatesKeepStoredParamNames(t *testing.T) {
+	ok := []extract.Response{{Status: http.StatusOK, Description: "OK"}}
+	param := func(name string) extract.Param {
+		return extract.Param{
+			Name:     name,
+			In:       extract.InPath,
+			Required: true,
+			Schema:   &extract.Schema{Type: "string", Pattern: "^(?:" + name + ")$"},
+		}
+	}
+	base := FromSpec(&extract.Spec{
+		Title:   "x",
+		Version: "1.0.0",
+		Routes: []extract.Route{
+			{Method: http.MethodPost, Path: "/x/{a}/{b}", Params: []extract.Param{param("a"), param("b")}, Responses: ok},
+		},
+	})
+	generated := FromSpec(&extract.Spec{
+		Title:   "x",
+		Version: "1.0.0",
+		Routes: []extract.Route{
+			{Method: http.MethodGet, Path: "/x/{a}/{b}", Params: []extract.Param{param("a"), param("b")}, Responses: ok},
+		},
+	})
+	putDoc := FromSpec(&extract.Spec{
+		Title:   "x",
+		Version: "1.0.0",
+		Routes: []extract.Route{
+			{Method: http.MethodPut, Path: "/x/{b}/{a}", Params: []extract.Param{param("b"), param("a")}, Responses: ok},
+		},
+	})
+	generated.Paths.Set("/x/{b}/{a}", putDoc.Paths.Value("/x/{b}/{a}"))
+
+	sawAB := false
+	for i := 0; i < 50; i++ {
+		merged := MergePreserving(base, generated)
+		path, item := findPathByTemplate(merged.Paths, "/x/{a}/{b}")
+		require.NotNil(t, item)
+		require.NotNil(t, item.Get)
+		require.NotNil(t, item.Post)
+		require.NotNil(t, item.Put)
+		if path != "/x/{a}/{b}" {
+			continue
+		}
+		sawAB = true
+		require.Equal(t, []string{"a", "b"}, mergePathParamNames(t, item.Get))
+		require.Equal(t, "^(?:a)$", pathParamPattern(t, item.Get, "a"))
+		require.Equal(t, "^(?:b)$", pathParamPattern(t, item.Get, "b"))
+	}
+	require.True(t, sawAB, "did not observe canonical /x/{a}/{b}")
+}
+
+func pathParamPattern(t *testing.T, op *openapi3.Operation, name string) string {
+	t.Helper()
+	require.NotNil(t, op)
+	for _, p := range op.Parameters {
+		if p == nil || p.Value == nil || p.Value.In != openapi3.ParameterInPath || p.Value.Name != name {
+			continue
+		}
+		require.NotNil(t, p.Value.Schema)
+		require.NotNil(t, p.Value.Schema.Value)
+		return p.Value.Schema.Value.Pattern
+	}
+	t.Fatalf("missing path parameter %q", name)
+	return ""
 }
 
 const referencedPathParamBaseYAML = `
