@@ -1,8 +1,10 @@
 ---
 weight: 60
+seoTitle: EndpointElf License Key
+description: Set an EndpointElf license key with ENDPOINTELF_LICENSE_KEY or endpointelf.yaml to use the full CLI feature set.
 ---
 
-## Getting a License Key
+# Getting a License Key
 
 To use EndpointElf's full feature set and fully document your service a license key is required. After purchasing, you’ll receive a unique license key via email, which you can enter in the EndpointElf settings to activate. If you don’t see the email, be sure to check your spam folder or [contact support](mailto:support@endpointelf.com) for assistance.
 

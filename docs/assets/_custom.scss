@@ -1,0 +1,48 @@
+.book-breadcrumbs {
+  font-size: 0.875em;
+  margin-bottom: 1em;
+
+  ol {
+    list-style: none;
+    padding: 0;
+    margin: 0;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.35em;
+  }
+
+  li:not(:last-child)::after {
+    content: "/";
+    margin-left: 0.35em;
+    opacity: 0.6;
+  }
+}
+
+.book-page-nav {
+  margin-top: 2em;
+  padding-top: 1em;
+  border-top: 1px solid var(--gray-200, #e5e7eb);
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 1em;
+}
+
+.book-related {
+  margin-top: 1.5em;
+
+  p {
+    margin-bottom: 0.5em;
+    font-weight: bolder;
+  }
+}
+
+.book-footer-links {
+  gap: 1em;
+  margin-top: 0.5em;
+}
+
+.book-footer-date {
+  margin-top: 0.5em;
+  opacity: 0.8;
+}

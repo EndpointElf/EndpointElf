@@ -1,10 +1,12 @@
 ---
 weight: 40
+seoTitle: Go OpenAPI Generation Configuration
+description: "Configure EndpointElf with endpointelf.yaml: set output files, OpenAPI version, router detection, skipped directories and route filters."
 ---
 
-## Configuration
+# Configuration
 
-The config file is chosen from the `ENDPOINTELF_CONFIG` environment variable if it is set; otherwise from `-c`/`--config`; otherwise EndpointElf looks for `endpointelf.yaml` and then `endpointelf.yml` in the current directory. `ENDPOINTELF_CONFIG` therefore takes precedence over `-c`/`--config`. Values set by command-line flags override the corresponding values in the loaded config file.
+The config file is chosen from the `ENDPOINTELF_CONFIG` environment variable if it is set; otherwise from `-c`/`--config`; otherwise EndpointElf looks for `endpointelf.yaml` and then `endpointelf.yml` in the current directory. `ENDPOINTELF_CONFIG` therefore takes precedence over `-c`/`--config`. Values set by command-line flags override the corresponding values in the loaded config file. See the [CLI reference](/docs/usage/cli/) for the flag names.
 
 ```yaml
 # Existing document to merge extracted routes into
@@ -54,7 +56,7 @@ TypeSpec is selected automatically. TypeSpec's default `outputPath` is `main.tsp
 The generated file uses `@typespec/http`; compile with `tsp compile main.tsp`
 after installing `@typespec/compiler` and `@typespec/http`.
 
-### Route filters
+## Route filters
 
 `includeRoutes` and `excludeRoutes` select operations by URL path (and optional
 HTTP method) after extraction. Filtering runs before the operation limit, so
@@ -94,7 +96,7 @@ unfiltered base (`baseDocument`) separate from the filtered output
 (`outputPath`) so hand-edited base-only operations are not overwritten by a
 later run that reads the filtered file as the base.
 
-### License
+## License
 
 ```yaml
 license:

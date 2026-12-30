@@ -1,10 +1,18 @@
 baseURL = 'https://endpointelf.com/'
 languageCode = 'en-us'
 title = 'EndpointElf'
-# theme = "hugo-book"
+enableGitInfo = true
+disableKinds = ['taxonomy', 'term', 'RSS']
+
+[frontmatter]
+lastmod = [':git', 'lastmod', 'date']
 
 [params]
 BookToC = false
+BookRepo = 'https://github.com/EndpointElf/EndpointElf'
+BookDateFormat = 'January 2, 2006'
+description = 'Generate OpenAPI 3.0 or 3.1 specs directly from Go code. Analyze net/http, gorilla/mux, Gin, chi and httprouter routes locally with AST parsing.'
+images = ['og-image.png']
 
 [[params.contact]]
 email = "contact@endpointelf.com"

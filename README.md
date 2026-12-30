@@ -2,6 +2,9 @@
 
 Generate OpenAPI documents from Go HTTP source — the opposite of code-from-spec tools.
 
+Documentation: [endpointelf.com](https://endpointelf.com).
+Go package: [pkg.go.dev/github.com/EndpointElf/EndpointElf](https://pkg.go.dev/github.com/EndpointElf/EndpointElf).
+
 EndpointElf type-checks your module with `go/packages` and walks the AST with type
 information. It does **not** send source to an AI model.
 
@@ -19,9 +22,10 @@ Supported today:
 go install github.com/EndpointElf/EndpointElf/cmd/endpointelf@latest
 ```
 
-Pre-built binaries for Linux, macOS, and Windows (amd64 and arm64) will be published on
-[GitHub Releases](https://github.com/EndpointElf/EndpointElf/releases) when a version is tagged.
-There are no GitHub Releases yet; use `go install` until then.
+`go install` is the recommended method. Pre-built binaries for Linux, macOS, and
+Windows (amd64 and arm64) are published on
+[GitHub Releases](https://github.com/EndpointElf/EndpointElf/releases) when a
+version is tagged.
 
 ## Usage
 
@@ -32,12 +36,21 @@ endpointelf update --base existing.yaml --output api.yaml .
 endpointelf update --openapi-version 3.1.1 ./cmd/api
 endpointelf update --format typespec ./cmd/api
 endpointelf update -o api.tsp ./cmd/api
-endpointelf update --include-route '/api/inventory/**' --exclude-route 'POST /debug' ./cmd/api
+endpointelf update --base openapi.yaml -o public-api.yaml --include-route '/api/inventory/**' --exclude-route 'POST /debug' ./cmd/api
 ```
 
 `update` writes `openapi.yaml` in the current directory unless `-o`/`outputPath` is set.
 If the output file already exists it is used as the base document so hand-edited
 `info`, `summary`, `description`, and `tags` are kept.
+
+When filtering routes, keep the unfiltered base file separate from the filtered
+output. Create that base first with `endpointelf update -o openapi.yaml ./cmd/api`,
+or pass an existing unfiltered document as `--base`; the base file must exist
+before the filtered command.
+
+If the base and filtered output are the same file, filtered-out hand-edited operations are
+lost: if `-o` already exists and `--base` is omitted, `update` loads that file
+as the implicit base and overwrites it.
 
 Output is OpenAPI 3.0.3 by default. Pass `--openapi-version 3.1.1` (or `3.1`) to emit
 OpenAPI 3.1.1. Re-running `update` on a 3.1 document keeps 3.1.1 unless you explicitly

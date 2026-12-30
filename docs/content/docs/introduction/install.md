@@ -1,28 +1,30 @@
 ---
 weight: 20
+seoTitle: Install the Go OpenAPI Generator CLI
+description: Install EndpointElf with go install and generate your first OpenAPI document from the included Go example project.
 ---
 
-## Install
+# Install
 
-### Install with Go
+## Install with Go
 
-Requires a Go toolchain. This is the supported install method until a GitHub Release is published.
+Requires a Go toolchain. `go install` is the recommended method.
 
 ```
 go install github.com/EndpointElf/EndpointElf/cmd/endpointelf@latest
 ```
 
-### Download a release binary
+## Download a release binary
 
 {{< hint info >}}
-Pre-built GitHub Release archives are not available yet. Use `go install` above until a `v*` tag is published.
+`go install` is the recommended install method. Pre-built zip archives are published on [GitHub Releases](https://github.com/EndpointElf/EndpointElf/releases) when a version is tagged. Use `go install` if you prefer to build from source or if your platform is not listed.
 {{< /hint >}}
 
-After a release is published, zip archives for Linux, macOS, and Windows (amd64 and arm64) will be on
-[GitHub Releases](https://github.com/EndpointElf/EndpointElf/releases).
-SHA-256 checksums will be in `checksums.txt` on each release.
+Zip archives for Linux, macOS, and Windows (amd64 and arm64) are published on
+[GitHub Releases](https://github.com/EndpointElf/EndpointElf/releases) when a version is tagged.
+SHA-256 checksums are in `checksums.txt` on each release.
 
-Set `TAG` to a published tag from that page (for example `v0.4.0`). The download commands below fail until that release exists.
+Set `TAG` to a published tag from that page (for example `v0.4.0`).
 
 {{< tabs "install-endpointelf" >}}
 
@@ -75,10 +77,21 @@ If `/usr/local/bin` is not writable, use a directory you control that is already
 
 Download `EndpointElf_linux_amd64_<tag>.zip` or `EndpointElf_linux_arm64_<tag>.zip` from [GitHub Releases](https://github.com/EndpointElf/EndpointElf/releases) and unzip.
 
+Linux amd64:
+
 ```
 TAG=v0.4.0
 wget https://github.com/EndpointElf/EndpointElf/releases/download/${TAG}/EndpointElf_linux_amd64_${TAG}.zip
 unzip EndpointElf_linux_amd64_${TAG}.zip
+chmod +x endpointelf
+```
+
+Linux arm64:
+
+```
+TAG=v0.4.0
+wget https://github.com/EndpointElf/EndpointElf/releases/download/${TAG}/EndpointElf_linux_arm64_${TAG}.zip
+unzip EndpointElf_linux_arm64_${TAG}.zip
 chmod +x endpointelf
 ```
 
@@ -199,8 +212,12 @@ OPTIONS:
    --config value, -c value               Path to an EndpointElf config file (endpointelf.yaml)
    --engine value                         Route detector: auto, stdlib, gorilla, gin, chi, or httprouter (default: auto)
    --openapi-version value                OpenAPI version to emit: 3.0.3 (default) or 3.1.1; aliases 3.0 and 3.1 (default: 3.0.3)
+   --include-route value                  Keep only routes matching PATH or "METHOD PATH" (repeatable). Overrides config includeRoutes
+   --exclude-route value                  Drop routes matching PATH or "METHOD PATH" (repeatable). Overrides config excludeRoutes
    --license-key value                    Offline license key (overrides config license.key; ENDPOINTELF_LICENSE_KEY is also honored)
    --help, -h                             show help
 ```
 
 `--verbose` is a global flag and goes before the command, for example `endpointelf --verbose update ./pkg/api/`.
+
+See the [gorilla/mux example](/docs/introduction/example/) and the [CLI reference](/docs/usage/cli/) for more ways to run EndpointElf.

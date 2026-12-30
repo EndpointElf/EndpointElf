@@ -1,0 +1,71 @@
+{{- if and (not .IsHome) (ne .Kind "404") -}}
+{{- $docsPages := slice -}}
+{{- with .Site.GetPage "docs" -}}
+  {{- range (where .Pages "Params.bookhidden" "ne" true) -}}
+    {{- if .IsSection -}}
+      {{- range (where .Pages "Params.bookhidden" "ne" true) -}}
+        {{- if and .IsPage .Content (not (in .RelPermalink "/pricing")) -}}
+          {{- $docsPages = $docsPages | append . -}}
+        {{- end -}}
+      {{- end -}}
+    {{- else if and .IsPage .Content (not (in .RelPermalink "/pricing")) -}}
+      {{- $docsPages = $docsPages | append . -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- $prev := false -}}
+{{- $next := false -}}
+{{- range $i, $p := $docsPages -}}
+  {{- if eq $p.RelPermalink $.RelPermalink -}}
+    {{- if gt $i 0 -}}{{ $prev = index $docsPages (sub $i 1) }}{{- end -}}
+    {{- if lt $i (sub (len $docsPages) 1) -}}{{ $next = index $docsPages (add $i 1) }}{{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- if or $prev $next }}
+<nav class="book-page-nav" aria-label="Adjacent pages">
+  <div>
+    {{- with $prev }}
+    <a href="{{ .RelPermalink }}">Previous: {{ partial "docs/title" . }}</a>
+    {{- end }}
+  </div>
+  <div>
+    {{- with $next }}
+    <a href="{{ .RelPermalink }}">Next: {{ partial "docs/title" . }}</a>
+    {{- end }}
+  </div>
+</nav>
+{{- end -}}
+{{- $exclude := slice .RelPermalink -}}
+{{- with $prev }}{{ $exclude = $exclude | append .RelPermalink }}{{ end -}}
+{{- with $next }}{{ $exclude = $exclude | append .RelPermalink }}{{ end -}}
+{{- $related := slice -}}
+{{- $sectionPages := slice -}}
+{{- with .CurrentSection -}}
+  {{- $sectionPages = where .RegularPages "Params.bookhidden" "ne" true -}}
+  {{- $sectionPages = $sectionPages.ByWeight -}}
+{{- end -}}
+{{- range $sectionPages -}}
+  {{- if and (not (in $exclude .RelPermalink)) (not (in .RelPermalink "/pricing")) .Content -}}
+    {{- $related = $related | append . -}}
+  {{- end -}}
+{{- end -}}
+{{- if not $related -}}
+  {{- range (slice "/docs/introduction/install/" "/docs/introduction/example/" "/docs/usage/cli/" "/docs/usage/configuration/" "/docs/usage/troubleshoot/") -}}
+    {{- with $.Site.GetPage . -}}
+      {{- if and (not (in $exclude .RelPermalink)) .Content -}}
+        {{- $related = $related | append . -}}
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- with $related }}
+<nav class="book-related" aria-label="Related pages">
+  <p>See also</p>
+  <ul>
+    {{- range . }}
+    <li><a href="{{ .RelPermalink }}">{{ partial "docs/title" . }}</a></li>
+    {{- end }}
+  </ul>
+</nav>
+{{- end -}}
+{{- end -}}

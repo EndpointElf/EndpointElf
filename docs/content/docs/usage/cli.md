@@ -1,11 +1,14 @@
 ---
 weight: 10
+title: CLI
+seoTitle: Go OpenAPI CLI Commands and Flags
+description: Use the EndpointElf CLI to generate OpenAPI or TypeSpec files, merge into an existing spec, choose a router, and include or exclude routes.
 ---
 
-## Command Line Tool
+# Command Line Tool
 
 EndpointElf inspects Go source with `go/packages` and writes an OpenAPI 3 document.
-No AI model is used.
+No AI model is used. Install the CLI with [`go install`](/docs/introduction/install/), then point it at your Go module. Route filters, output format, and engine selection can also be set in [`endpointelf.yaml`](/docs/usage/configuration/).
 
 ```
 endpointelf [global options] command [command options]
@@ -14,7 +17,7 @@ endpointelf update [options] <source-dir> [source-dir...]
 
 If no source directory is given, the current directory is used.
 
-### Global flags
+## Global flags
 
 | Flag | Description |
 | --- | --- |
@@ -24,7 +27,7 @@ If no source directory is given, the current directory is used.
 
 Example: `endpointelf --verbose update ./cmd/api`
 
-### Flags
+## Flags
 
 Update flags belong after `update`. Flags placed before `update` (for example `endpointelf -output api.yaml update`) fail with `flag provided but not defined`.
 
@@ -71,7 +74,7 @@ you want to merge.
 The generated TypeSpec uses `@typespec/http`. After installing
 `@typespec/compiler` and `@typespec/http`, compile with `tsp compile main.tsp`.
 
-### Examples
+## Examples
 
 ```
 endpointelf update ./cmd/api
