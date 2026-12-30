@@ -228,12 +228,45 @@ func fieldNameForSchemaTag(tag, fieldName, tagKey string) (string, jsonOpts, boo
 		}
 		return fieldName, jsonOpts{}, false
 	}
+	switch tagKey {
+	case "yaml":
+		// goccy/go-yaml: yaml tag, then json tag, then lowercased Go name.
+		return decoderFieldName(tag, fieldName, "yaml", true, true)
+	case "toml":
+		// pelletier/go-toml v2: toml tag, then the Go field name. No json.
+		return decoderFieldName(tag, fieldName, "toml", false, false)
+	case "bson":
+		// mongo-driver bson.Unmarshal (Gin's BSON binding): bson tag, then
+		// lowercased Go name. Gin does not enable UseJSONStructTags.
+		return decoderFieldName(tag, fieldName, "bson", false, true)
+	}
 	if tagKey == "" {
 		tagKey = "json"
 	}
 	name, opts := parseFieldTag(tag, fieldName, tagKey)
 	if name == "-" {
 		return "", opts, true
+	}
+	return name, opts, false
+}
+
+func decoderFieldName(tag, fieldName, tagKey string, jsonFallback, lowerDefault bool) (string, jsonOpts, bool) {
+	name, opts, ok := lookupStructTag(tag, tagKey)
+	if !ok && jsonFallback {
+		name, opts, ok = lookupStructTag(tag, "json")
+	}
+	fallback := fieldName
+	if lowerDefault {
+		fallback = strings.ToLower(fieldName)
+	}
+	if !ok {
+		return fallback, jsonOpts{}, false
+	}
+	if name == "-" {
+		return "", opts, true
+	}
+	if name == "" {
+		return fallback, opts, false
 	}
 	return name, opts, false
 }

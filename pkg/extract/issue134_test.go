@@ -60,7 +60,18 @@ func TestExtract_GinIssue134BindAndShouldBind(t *testing.T) {
 		r := got[key]
 		requireNegotiateBody(t, r.RequestBody)
 	}
-	require.True(t, hasStatus(got["PUT /agents/{id}"], http.StatusBadRequest), "Bind aborts")
+	put := got["PUT /agents/{id}"]
+	require.True(t, hasStatus(put, http.StatusBadRequest), "Bind aborts")
+	putOK := responseByStatus(put, http.StatusOK)
+	require.NotNil(t, putOK)
+	require.NotNil(t, putOK.Body)
+	require.Equal(t, "application/json", putOK.Body.ContentType)
+	require.Equal(t, "Agent", putOK.Body.Schema.Ref)
+	putBad := responseByStatus(put, http.StatusBadRequest)
+	require.NotNil(t, putBad)
+	require.NotNil(t, putBad.Body, "ignored Bind error still writes the later JSON under 400")
+	require.Equal(t, "application/json", putBad.Body.ContentType)
+	require.Equal(t, "Agent", putBad.Body.Schema.Ref)
 	require.False(t, hasStatus(got["PATCH /agents/{id}"], http.StatusBadRequest), "ShouldBind does not abort")
 	require.True(t, hasStatus(got["DELETE /agents/{id}"], http.StatusBadRequest))
 	require.False(t, hasStatus(got["OPTIONS /agents"], http.StatusBadRequest))
@@ -74,6 +85,18 @@ func TestExtract_GinIssue134BindAndShouldBind(t *testing.T) {
 	require.NotNil(t, formSch)
 	require.True(t, hasProp(formSch, "form_name"))
 	require.False(t, hasProp(formSch, "json_name"))
+	yamlDual := contentTypeBody(postDual.RequestBody, "application/yaml")
+	require.NotNil(t, yamlDual)
+	yamlDualSch := bodySchema(spec, yamlDual)
+	require.NotNil(t, yamlDualSch)
+	require.True(t, hasProp(yamlDualSch, "json_name"), "YAML falls back to the json tag")
+	require.False(t, hasProp(yamlDualSch, "JSONName"))
+	tomlDual := contentTypeBody(postDual.RequestBody, "application/toml")
+	require.NotNil(t, tomlDual)
+	tomlDualSch := bodySchema(spec, tomlDual)
+	require.NotNil(t, tomlDualSch)
+	require.True(t, hasProp(tomlDualSch, "JSONName"), "TOML uses the Go field name when toml is absent")
+	require.False(t, hasProp(tomlDualSch, "json_name"))
 
 	getDual := got["GET /dual"]
 	require.Nil(t, getDual.RequestBody)
@@ -103,6 +126,39 @@ func TestExtract_GinIssue134BindAndShouldBind(t *testing.T) {
 	require.NotNil(t, bson.RequestBody)
 	require.Equal(t, "application/bson", bson.RequestBody.ContentType)
 	require.True(t, hasStatus(bson, http.StatusBadRequest))
+	bsonSch := bodySchema(spec, bson.RequestBody)
+	require.NotNil(t, bsonSch)
+	require.True(t, hasProp(bsonSch, "bson_user"))
+	require.True(t, hasProp(bsonSch, "onlyjson"), "BSON lowercases the Go name when bson is absent")
+	require.True(t, hasProp(bsonSch, "bare"))
+	require.False(t, hasProp(bsonSch, "user_name"))
+	require.False(t, hasProp(bsonSch, "only_json"))
+
+	yaml := got["POST /yaml"]
+	require.NotNil(t, yaml.RequestBody)
+	require.Equal(t, "application/yaml", yaml.RequestBody.ContentType)
+	yamlSch := bodySchema(spec, yaml.RequestBody)
+	require.NotNil(t, yamlSch)
+	require.True(t, hasProp(yamlSch, "yaml_user"))
+	require.True(t, hasProp(yamlSch, "only_json"), "YAML falls back to the json tag")
+	require.True(t, hasProp(yamlSch, "bare"), "YAML lowercases the Go name when yaml and json are absent")
+	require.False(t, hasProp(yamlSch, "user_name"))
+	require.False(t, hasProp(yamlSch, "UserName"))
+	require.False(t, hasProp(yamlSch, "Bare"))
+
+	toml := got["POST /toml"]
+	require.NotNil(t, toml.RequestBody)
+	require.Equal(t, "application/toml", toml.RequestBody.ContentType)
+	tomlSch := bodySchema(spec, toml.RequestBody)
+	require.NotNil(t, tomlSch)
+	require.True(t, hasProp(tomlSch, "toml_user"))
+	require.True(t, hasProp(tomlSch, "OnlyJSON"), "TOML does not fall back to json")
+	require.True(t, hasProp(tomlSch, "Bare"))
+	require.False(t, hasProp(tomlSch, "user_name"))
+	require.False(t, hasProp(tomlSch, "only_json"))
+
+	orHelper := got["POST /json-or-helper"]
+	requireNegotiateBody(t, orHelper.RequestBody)
 
 	plain := got["POST /plain"]
 	require.NotNil(t, plain.RequestBody)

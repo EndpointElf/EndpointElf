@@ -956,12 +956,30 @@ func (in *inspector) setGinRequestBody(body *Body) {
 	}
 }
 
+// mergeGinHelperBody keeps explicit-binder ranking from setGinRequestBody,
+// and merges negotiated alternates when the primary content types tie.
+func (in *inspector) mergeGinHelperBody(body *Body) {
+	if body == nil {
+		return
+	}
+	if in.reqBody != nil && ginBodyRank(body.ContentType) == ginBodyRank(in.reqBody.ContentType) {
+		in.reqBody = mergeRequestBody(cloneRequestBody(in.reqBody), body)
+		return
+	}
+	in.setGinRequestBody(body)
+}
+
 func (in *inspector) applyGinBind(sc staticCall, kind string) {
 	if ginBindMustAbort(sc.Name) {
 		// Binding fails only on the error path, which aborts the request.
 		// Record that 400 without committing it as this path's status, so a
 		// later success write (c.JSON(200, ...)) keeps its own status and body.
 		in.recordResponse(http.StatusBadRequest, nil)
+		if sc.Call != nil && in.discardedResultCalls[sc.Call] {
+			// Gin AbortWithError commits 400 but the current handler continues.
+			// Later writes still run and become the 400 body at runtime.
+			in.ginBindShadow400 = true
+		}
 	}
 	if len(sc.Args) < 1 {
 		return
@@ -1009,7 +1027,11 @@ func (in *inspector) addGinNegotiateRequestBody(t types.Type) {
 		in.reqBody = mergeRequestBody(in.reqBody, &Body{
 			ContentType: ct,
 			Schema:      in.p.schemaOfTag(t, in.schemas, ginSchemaTag(kind)),
-			Required:    true,
+			// OpenAPI requestBody.required is the negotiated body object.
+			// Form-from-query is a Gin fallback, not the JSON/XML/YAML/TOML
+			// or multipart contract, and OpenAPI cannot mark one content type
+			// optional while requiring the others.
+			Required: true,
 		})
 	}
 }
@@ -1020,6 +1042,12 @@ func ginSchemaTag(kind string) string {
 		return "form"
 	case "XML":
 		return "xml"
+	case "YAML":
+		return "yaml"
+	case "TOML":
+		return "toml"
+	case "BSON":
+		return "bson"
 	default:
 		return "json"
 	}

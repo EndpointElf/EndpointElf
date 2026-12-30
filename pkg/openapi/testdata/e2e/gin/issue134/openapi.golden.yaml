@@ -14,7 +14,12 @@ paths:
               $ref: "#/components/schemas/Agent"
           application/toml:
             schema:
-              $ref: "#/components/schemas/Agent"
+              type: object
+              properties:
+                Name:
+                  type: string
+              required:
+                - Name
           application/x-www-form-urlencoded:
             schema:
               type: object
@@ -33,7 +38,12 @@ paths:
                 - Name
           application/yaml:
             schema:
-              $ref: "#/components/schemas/Agent"
+              type: object
+              properties:
+                name:
+                  type: string
+              required:
+                - name
           multipart/form-data:
             schema:
               type: object

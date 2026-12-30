@@ -41,7 +41,12 @@ paths:
               $ref: "#/components/schemas/Item"
           application/toml:
             schema:
-              $ref: "#/components/schemas/Item"
+              type: object
+              properties:
+                Name:
+                  type: string
+              required:
+                - Name
           application/x-www-form-urlencoded:
             schema:
               type: object
@@ -60,7 +65,12 @@ paths:
                 - Name
           application/yaml:
             schema:
-              $ref: "#/components/schemas/Item"
+              type: object
+              properties:
+                name:
+                  type: string
+              required:
+                - name
           multipart/form-data:
             schema:
               type: object
@@ -136,7 +146,12 @@ paths:
               $ref: "#/components/schemas/Item"
           application/toml:
             schema:
-              $ref: "#/components/schemas/Item"
+              type: object
+              properties:
+                Name:
+                  type: string
+              required:
+                - Name
           application/x-www-form-urlencoded:
             schema:
               type: object
@@ -155,7 +170,12 @@ paths:
                 - Name
           application/yaml:
             schema:
-              $ref: "#/components/schemas/Item"
+              type: object
+              properties:
+                name:
+                  type: string
+              required:
+                - name
           multipart/form-data:
             schema:
               type: object
@@ -178,6 +198,15 @@ paths:
                 $ref: "#/components/schemas/Item"
         "400":
           description: Bad Request
+          headers:
+            Content-Type:
+              description: application/json
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Item"
     delete:
       operationId: deleteItemsId
       parameters:
@@ -194,7 +223,12 @@ paths:
               $ref: "#/components/schemas/Item"
           application/toml:
             schema:
-              $ref: "#/components/schemas/Item"
+              type: object
+              properties:
+                Name:
+                  type: string
+              required:
+                - Name
           application/x-www-form-urlencoded:
             schema:
               type: object
@@ -213,7 +247,12 @@ paths:
                 - Name
           application/yaml:
             schema:
-              $ref: "#/components/schemas/Item"
+              type: object
+              properties:
+                name:
+                  type: string
+              required:
+                - name
           multipart/form-data:
             schema:
               type: object
@@ -243,7 +282,12 @@ paths:
               $ref: "#/components/schemas/Item"
           application/toml:
             schema:
-              $ref: "#/components/schemas/Item"
+              type: object
+              properties:
+                Name:
+                  type: string
+              required:
+                - Name
           application/x-www-form-urlencoded:
             schema:
               type: object
@@ -262,7 +306,12 @@ paths:
                 - Name
           application/yaml:
             schema:
-              $ref: "#/components/schemas/Item"
+              type: object
+              properties:
+                name:
+                  type: string
+              required:
+                - name
           multipart/form-data:
             schema:
               type: object

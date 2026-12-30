@@ -116,8 +116,9 @@ func TestGinSchemaTag(t *testing.T) {
 	require.Equal(t, "form", ginSchemaTag("FormMultipart"))
 	require.Equal(t, "xml", ginSchemaTag("XML"))
 	require.Equal(t, "json", ginSchemaTag("JSON"))
-	require.Equal(t, "json", ginSchemaTag("YAML"))
-	require.Equal(t, "json", ginSchemaTag("TOML"))
+	require.Equal(t, "yaml", ginSchemaTag("YAML"))
+	require.Equal(t, "toml", ginSchemaTag("TOML"))
+	require.Equal(t, "bson", ginSchemaTag("BSON"))
 	require.Equal(t, "json", ginSchemaTag(""))
 }
 
@@ -301,4 +302,150 @@ func TestSetGinRequestBodyRank(t *testing.T) {
 	require.Equal(t, "application/json", in.reqBody.ContentType)
 	in.setGinRequestBody(&Body{ContentType: "text/plain"})
 	require.Equal(t, "application/json", in.reqBody.ContentType)
+}
+
+func TestMergeGinHelperBodyEqualJSONRankKeepsAlternates(t *testing.T) {
+	t.Parallel()
+	in := &inspector{}
+	in.setGinRequestBody(&Body{ContentType: "application/json"})
+	in.mergeGinHelperBody(&Body{
+		ContentType: "application/json",
+		Alternates: []*Body{
+			{ContentType: "application/xml"},
+			{ContentType: "application/yaml"},
+			{ContentType: "application/toml"},
+			{ContentType: "application/x-www-form-urlencoded"},
+			{ContentType: "multipart/form-data"},
+		},
+	})
+	require.Equal(t, "application/json", in.reqBody.ContentType)
+	cts := map[string]bool{in.reqBody.ContentType: true}
+	for _, alt := range in.reqBody.Alternates {
+		if alt != nil {
+			cts[alt.ContentType] = true
+		}
+	}
+	for _, ct := range []string{
+		"application/xml", "application/yaml", "application/toml",
+		"application/x-www-form-urlencoded", "multipart/form-data",
+	} {
+		require.True(t, cts[ct], "missing alternate %s", ct)
+	}
+}
+
+func TestMergeGinHelperBodyHigherRankReplaces(t *testing.T) {
+	t.Parallel()
+	in := &inspector{}
+	in.mergeGinHelperBody(&Body{ContentType: "application/x-www-form-urlencoded"})
+	in.mergeGinHelperBody(&Body{ContentType: "application/json"})
+	require.Equal(t, "application/json", in.reqBody.ContentType)
+	require.Empty(t, in.reqBody.Alternates)
+}
+
+func TestApplyGinBindDiscardedSetsShadow(t *testing.T) {
+	t.Parallel()
+	call := &ast.CallExpr{}
+	in := &inspector{
+		p:                    &Program{},
+		schemas:              map[string]*Schema{},
+		discardedResultCalls: map[*ast.CallExpr]bool{call: true},
+	}
+	in.applyGinBind(staticCall{Name: "Bind", Call: call}, "Negotiate")
+	require.True(t, in.ginBindShadow400)
+
+	in2 := &inspector{p: &Program{}, schemas: map[string]*Schema{}}
+	in2.applyGinBind(staticCall{Name: "Bind", Call: call}, "Negotiate")
+	require.False(t, in2.ginBindShadow400)
+}
+
+func TestGinBindShadowAttachesLaterBody(t *testing.T) {
+	t.Parallel()
+	in := &inspector{p: &Program{}, schemas: map[string]*Schema{}, ginBindShadow400: true}
+	in.recordResponse(http.StatusBadRequest, nil)
+	in.addStatusCodes([]int{http.StatusOK}, &Body{
+		ContentType: "application/json",
+		Schema:      &Schema{Ref: "Agent"},
+	})
+	require.Equal(t, http.StatusOK, in.activeStatus)
+	var bad, ok *Response
+	for i := range in.responses {
+		switch in.responses[i].Status {
+		case http.StatusBadRequest:
+			bad = &in.responses[i]
+		case http.StatusOK:
+			ok = &in.responses[i]
+		}
+	}
+	require.NotNil(t, ok)
+	require.NotNil(t, ok.Body)
+	require.Equal(t, "Agent", ok.Body.Schema.Ref)
+	require.NotNil(t, bad)
+	require.NotNil(t, bad.Body)
+	require.Equal(t, "application/json", bad.Body.ContentType)
+	require.Equal(t, "Agent", bad.Body.Schema.Ref)
+}
+
+func TestAssignDiscardsResults(t *testing.T) {
+	t.Parallel()
+	require.False(t, assignDiscardsResults(nil))
+	require.False(t, assignDiscardsResults(&ast.AssignStmt{}))
+	require.True(t, assignDiscardsResults(&ast.AssignStmt{
+		Lhs: []ast.Expr{ast.NewIdent("_")},
+	}))
+	require.False(t, assignDiscardsResults(&ast.AssignStmt{
+		Lhs: []ast.Expr{ast.NewIdent("err")},
+	}))
+	require.False(t, assignDiscardsResults(&ast.AssignStmt{
+		Lhs: []ast.Expr{ast.NewIdent("err"), ast.NewIdent("_")},
+	}))
+}
+
+func TestFieldNameForSchemaTagYAMLTOMLBSON(t *testing.T) {
+	t.Parallel()
+	tag := `json:"user_name" yaml:"yaml_user" toml:"toml_user" bson:"bson_user"`
+	name, _, skip := fieldNameForSchemaTag(tag, "UserName", "yaml")
+	require.Equal(t, "yaml_user", name)
+	require.False(t, skip)
+	name, _, skip = fieldNameForSchemaTag(tag, "UserName", "toml")
+	require.Equal(t, "toml_user", name)
+	require.False(t, skip)
+	name, _, skip = fieldNameForSchemaTag(tag, "UserName", "bson")
+	require.Equal(t, "bson_user", name)
+	require.False(t, skip)
+	name, _, skip = fieldNameForSchemaTag(tag, "UserName", "json")
+	require.Equal(t, "user_name", name)
+	require.False(t, skip)
+
+	jsonOnly := `json:"only_json"`
+	name, _, skip = fieldNameForSchemaTag(jsonOnly, "OnlyJSON", "yaml")
+	require.Equal(t, "only_json", name)
+	require.False(t, skip)
+	name, _, skip = fieldNameForSchemaTag(jsonOnly, "OnlyJSON", "toml")
+	require.Equal(t, "OnlyJSON", name)
+	require.False(t, skip)
+	name, _, skip = fieldNameForSchemaTag(jsonOnly, "OnlyJSON", "bson")
+	require.Equal(t, "onlyjson", name)
+	require.False(t, skip)
+
+	name, _, skip = fieldNameForSchemaTag("", "Bare", "yaml")
+	require.Equal(t, "bare", name)
+	require.False(t, skip)
+	name, _, skip = fieldNameForSchemaTag("", "Bare", "toml")
+	require.Equal(t, "Bare", name)
+	require.False(t, skip)
+	name, _, skip = fieldNameForSchemaTag("", "Bare", "bson")
+	require.Equal(t, "bare", name)
+	require.False(t, skip)
+
+	_, _, skip = fieldNameForSchemaTag(`yaml:"-"`, "Secret", "yaml")
+	require.True(t, skip)
+	_, _, skip = fieldNameForSchemaTag(`toml:"-"`, "Secret", "toml")
+	require.True(t, skip)
+	_, _, skip = fieldNameForSchemaTag(`bson:"-"`, "Secret", "bson")
+	require.True(t, skip)
+	_, _, skip = fieldNameForSchemaTag(`json:"-"`, "Secret", "yaml")
+	require.True(t, skip)
+	name, _, skip = fieldNameForSchemaTag(`json:"-"`, "Secret", "toml")
+	require.Equal(t, "Secret", name)
+	require.False(t, skip)
 }

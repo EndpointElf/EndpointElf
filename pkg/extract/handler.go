@@ -39,6 +39,9 @@ type handlerInfo struct {
 	// wroteAll is true when every path that returns to the caller wrote a
 	// status. mergeChild uses it to decide whether the caller has written.
 	wroteAll bool
+	// ginBindShadow400 is true when this helper discarded a Gin Bind error
+	// so a later write on the caller still describes the committed 400 body.
+	ginBindShadow400 bool
 	// methodOut is the method seen by the next middleware. For a returned
 	// request-path closure that delegates (next.ServeHTTP / next(w, r) /
 	// c.Next()), this is the method at delegation; otherwise it is the
@@ -338,6 +341,7 @@ func (p *Program) inspectResolvedBoundIn(h resolvedHandler, schemas map[string]*
 	info.fallOpen = in.fallOpen
 	info.alwaysWrites = in.wroteDefinite && !in.fallOpen
 	info.wroteAll = in.mustWrite
+	info.ginBindShadow400 = in.ginBindShadow400
 	info.methodLive = in.snapshotMethodKnow()
 	info.methodOut = info.methodLive
 	if in.hadAdoptedMethod {
@@ -734,6 +738,10 @@ type inspector struct {
 	// ginRelated is true for gin.Context handlers and functions that write
 	// via Gin, so implicit-200 tracking does not change other engines.
 	ginRelated bool
+	// ginBindShadow400 is true when a Gin Bind/MustBind* error was discarded
+	// so the handler continues. Gin has already committed 400; later writes
+	// describe that error-path body as well as the successful continuation.
+	ginBindShadow400 bool
 
 	// statusBinds maps helper parameter objects to call-site integer constants.
 	// Mutated in place so Program.intValue (via the bind stack) stays in sync.
@@ -807,6 +815,30 @@ type argBindings struct {
 	nextHandlers map[types.Object]bool
 }
 
+func (in *inspector) markDiscardedCall(expr ast.Expr) {
+	call, ok := unparen(expr).(*ast.CallExpr)
+	if !ok {
+		return
+	}
+	if in.discardedResultCalls == nil {
+		in.discardedResultCalls = map[*ast.CallExpr]bool{}
+	}
+	in.discardedResultCalls[call] = true
+}
+
+func assignDiscardsResults(s *ast.AssignStmt) bool {
+	if s == nil || len(s.Lhs) == 0 {
+		return false
+	}
+	for _, lhs := range s.Lhs {
+		ident, ok := unparen(lhs).(*ast.Ident)
+		if !ok || ident.Name != "_" {
+			return false
+		}
+	}
+	return true
+}
+
 func (in *inspector) walkBlock(block *ast.BlockStmt) {
 	if block == nil {
 		return
@@ -833,14 +865,14 @@ func (in *inspector) walkStmt(stmt ast.Stmt) {
 	case *ast.ExprStmt:
 		// A call whose result is discarded by an expression statement only
 		// constructs any handler it returns; that handler does not run.
-		if call, ok := unparen(s.X).(*ast.CallExpr); ok {
-			if in.discardedResultCalls == nil {
-				in.discardedResultCalls = map[*ast.CallExpr]bool{}
-			}
-			in.discardedResultCalls[call] = true
-		}
+		in.markDiscardedCall(s.X)
 		in.walkExpr(s.X)
 	case *ast.AssignStmt:
+		if assignDiscardsResults(s) {
+			for _, rhs := range s.Rhs {
+				in.markDiscardedCall(rhs)
+			}
+		}
 		for _, rhs := range s.Rhs {
 			in.walkExpr(rhs)
 		}
@@ -2326,9 +2358,12 @@ func (in *inspector) mergeChildKeep(child handlerInfo, applyWrite bool) {
 	in.mergeSecurityProvenance(child)
 	in.params = mergeParams(in.params, child.params)
 	if in.ginRelated {
-		in.setGinRequestBody(child.body)
+		in.mergeGinHelperBody(child.body)
 	} else {
 		in.reqBody = mergeRequestBody(in.reqBody, child.body)
+	}
+	if child.ginBindShadow400 {
+		in.ginBindShadow400 = true
 	}
 	in.responses = mergeResponses(in.responses, child.responses, in.schemas)
 	in.methods = sortMethods(append(in.methods, child.methods...))
@@ -4970,6 +5005,7 @@ func (in *inspector) addResponse(code int, body *Body) {
 	in.statusChoices = nil
 	in.mustWrite = true
 	in.recordResponse(code, body)
+	in.attachGinBindShadowBody(body)
 }
 
 // addStatusCodes records the status codes of one WriteHeader-like call. Several
@@ -5001,6 +5037,7 @@ func (in *inspector) addStatusCodes(codes []int, body *Body) {
 		}
 	}
 	if len(finals) == 0 {
+		in.attachGinBindShadowBody(body)
 		return
 	}
 	in.sawWrite = true
@@ -5008,11 +5045,13 @@ func (in *inspector) addStatusCodes(codes []int, body *Body) {
 	if len(finals) == 1 {
 		in.activeStatus = finals[0]
 		in.statusChoices = nil
+		in.attachGinBindShadowBody(body)
 		return
 	}
 	sort.Ints(finals)
 	in.activeStatus = 0
 	in.statusChoices = finals
+	in.attachGinBindShadowBody(body)
 }
 
 // finalStatusCommitted reports whether this path already committed a final
@@ -5077,6 +5116,7 @@ func (in *inspector) attachBody(body *Body) {
 	if body == nil {
 		return
 	}
+	defer in.attachGinBindShadowBody(body)
 	if len(in.statusChoices) > 0 {
 		// Branches committed different final statuses; the body is written
 		// under whichever of them the request committed.
@@ -5163,6 +5203,43 @@ func (in *inspector) attachBody(body *Body) {
 		}
 	}
 	in.responses[idx].Body = mergeBody(in.responses[idx].Body, body, in.schemas)
+}
+
+// attachGinBindShadowBody copies a later write onto the 400 that Gin already
+// committed when Bind failed and the handler ignored the error.
+func (in *inspector) attachGinBindShadowBody(body *Body) {
+	if in == nil || !in.ginBindShadow400 || body == nil {
+		return
+	}
+	found := false
+	for i := range in.responses {
+		if in.responses[i].Status != http.StatusBadRequest {
+			continue
+		}
+		in.responses[i].Body = mergeBody(in.responses[i].Body, body, in.schemas)
+		if body.ContentType != "" {
+			ct := normalizeContentType(body.ContentType)
+			hasCT := false
+			for _, h := range in.responses[i].Headers {
+				if strings.EqualFold(h.Name, "Content-Type") {
+					hasCT = true
+					break
+				}
+			}
+			if !hasCT {
+				in.responses[i].Headers = append(in.responses[i].Headers, Header{
+					Name:        "Content-Type",
+					Description: ct,
+					Schema:      &Schema{Type: "string"},
+				})
+			}
+		}
+		found = true
+		break
+	}
+	if !found {
+		in.recordResponse(http.StatusBadRequest, body)
+	}
 }
 
 func mergeBody(dst, src *Body, schemas map[string]*Schema) *Body {

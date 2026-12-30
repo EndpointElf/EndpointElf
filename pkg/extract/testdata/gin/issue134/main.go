@@ -23,6 +23,14 @@ type DualRep struct {
 	JSONName string `json:"json_name" form:"form_name"`
 }
 
+// CodecNames uses distinct json, yaml, toml, and bson names so decoder rules
+// can be checked independently of the JSON component schema.
+type CodecNames struct {
+	UserName string `json:"user_name" yaml:"yaml_user" toml:"toml_user" bson:"bson_user"`
+	OnlyJSON string `json:"only_json"`
+	Bare     string
+}
+
 func main() {
 	r := gin.New()
 	r.POST("/bind", bindAgent)
@@ -42,6 +50,9 @@ func main() {
 	r.POST("/plain", bindPlain)
 	r.POST("/msgpack", bindMsgPack)
 	r.GET("/query-shortcut", bindQueryShortcut)
+	r.POST("/yaml", bindYAML)
+	r.POST("/toml", bindTOML)
+	r.POST("/json-or-helper", jsonOrHelper)
 }
 
 func bindAgent(c *gin.Context) {
@@ -133,9 +144,35 @@ func bindHelper(c *gin.Context, obj any) error {
 }
 
 func bindBSON(c *gin.Context) {
-	var in Agent
+	var in CodecNames
 	_ = c.MustBindWith(&in, binding.BSON)
 	c.Status(http.StatusOK)
+}
+
+func bindYAML(c *gin.Context) {
+	var in CodecNames
+	_ = c.BindYAML(&in)
+	c.Status(http.StatusOK)
+}
+
+func bindTOML(c *gin.Context) {
+	var in CodecNames
+	_ = c.BindTOML(&in)
+	c.Status(http.StatusOK)
+}
+
+func jsonOrHelper(c *gin.Context) {
+	var p Agent
+	if c.GetHeader("X-Mode") == "json" {
+		_ = c.ShouldBindJSON(&p)
+	} else {
+		bindNegotiated(c, &p)
+	}
+	c.JSON(http.StatusOK, p)
+}
+
+func bindNegotiated(c *gin.Context, p *Agent) {
+	_ = c.ShouldBind(p)
 }
 
 func bindPlain(c *gin.Context) {
