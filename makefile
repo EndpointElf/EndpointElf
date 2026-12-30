@@ -38,12 +38,16 @@ examples:
 
 .PHONY: clean
 clean:
-	@rm -rf ./bin/ ./tmp/ coverage.txt misspell* staticcheck lint-project.sh
+	@rm -rf ./bin/ ./dist/ ./tmp/ coverage.txt misspell* staticcheck lint-project.sh
 
 LICENSE_PUBLIC_KEY_LDFLAGS :=
 ifneq ($(ENDPOINTELF_LICENSE_PUBLIC_KEY),)
 LICENSE_PUBLIC_KEY_LDFLAGS := -X github.com/EndpointElf/EndpointElf/internal/license.DefaultPublicKeyBase64=$(ENDPOINTELF_LICENSE_PUBLIC_KEY)
 endif
+
+.PHONY: require-license-public-key
+require-license-public-key:
+	@if [ -z "$$ENDPOINTELF_LICENSE_PUBLIC_KEY" ]; then echo "ERROR: ENDPOINTELF_LICENSE_PUBLIC_KEY is unset; refusing to build without a verifying public key." >&2; exit 1; fi
 
 .PHONY: dist
 dist: clean

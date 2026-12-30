@@ -6,76 +6,121 @@ weight: 20
 
 ### Install with Go
 
-Requires a Go toolchain.
+Requires a Go toolchain. This is the supported install method until a GitHub Release is published.
 
 ```
 go install github.com/EndpointElf/EndpointElf/cmd/endpointelf@latest
 ```
 
-The listed v0.3.7 archives are older pre-release builds of the previous CLI. `go install` builds the current CLI.
+### Download a release binary
+
+{{< hint info >}}
+Pre-built GitHub Release archives are not available yet. Use `go install` above until a `v*` tag is published.
+{{< /hint >}}
+
+After a release is published, zip archives for Linux, macOS, and Windows (amd64 and arm64) will be on
+[GitHub Releases](https://github.com/EndpointElf/EndpointElf/releases).
+SHA-256 checksums will be in `checksums.txt` on each release.
+
+Set `TAG` to a published tag from that page (for example `v0.4.0`). The download commands below fail until that release exists.
 
 {{< tabs "install-endpointelf" >}}
 
 {{< tab "MacOS" >}}
 ### Download
 
-Download the [v0.3.7 archive](https://endpointelf-releases.nyc3.cdn.digitaloceanspaces.com/dl/EndpointElf_darwin_arm64_v0.3.7.zip) and unzip.
-
-This legacy archive does not support the `update -o` form used in "Running EndpointElf" below and in the CLI Reference. Install with `go install` (above) to follow those commands.
+Download `EndpointElf_darwin_arm64_<tag>.zip` (Apple Silicon) or `EndpointElf_darwin_amd64_<tag>.zip` (Intel) from [GitHub Releases](https://github.com/EndpointElf/EndpointElf/releases) and unzip.
 
 ```
-wget https://endpointelf-releases.nyc3.cdn.digitaloceanspaces.com/dl/EndpointElf_darwin_arm64_v0.3.7.zip
+TAG=v0.4.0
+wget https://github.com/EndpointElf/EndpointElf/releases/download/${TAG}/EndpointElf_darwin_arm64_${TAG}.zip
+unzip EndpointElf_darwin_arm64_${TAG}.zip
+chmod +x endpointelf
 ```
+
+Move `endpointelf` into a directory on your `PATH` so you can change directories and still run it, for example:
+
 ```
-unzip EndpointElf_darwin_arm64_v0.3.7.zip
+mv endpointelf /usr/local/bin/
 ```
+
+If `/usr/local/bin` is not writable, use a directory you control that is already on `PATH`, such as `$HOME/bin`. Add that directory to `PATH` in your shell profile if it is missing.
 
 {{< /tab >}}
 
 {{< tab "MacOS (Intel)" >}}
 ### Download
 
-Download the [v0.3.7 archive](https://endpointelf-releases.nyc3.cdn.digitaloceanspaces.com/dl/EndpointElf_darwin_amd64_v0.3.7.zip) and unzip.
-
-This legacy archive does not support the `update -o` form used in "Running EndpointElf" below and in the CLI Reference. Install with `go install` (above) to follow those commands.
+Download `EndpointElf_darwin_amd64_<tag>.zip` from [GitHub Releases](https://github.com/EndpointElf/EndpointElf/releases) and unzip.
 
 ```
-wget https://endpointelf-releases.nyc3.cdn.digitaloceanspaces.com/dl/EndpointElf_darwin_amd64_v0.3.7.zip
+TAG=v0.4.0
+wget https://github.com/EndpointElf/EndpointElf/releases/download/${TAG}/EndpointElf_darwin_amd64_${TAG}.zip
+unzip EndpointElf_darwin_amd64_${TAG}.zip
+chmod +x endpointelf
 ```
+
+Move `endpointelf` into a directory on your `PATH` so you can change directories and still run it, for example:
+
 ```
-unzip EndpointElf_darwin_amd64_v0.3.7.zip
+mv endpointelf /usr/local/bin/
 ```
+
+If `/usr/local/bin` is not writable, use a directory you control that is already on `PATH`, such as `$HOME/bin`. Add that directory to `PATH` in your shell profile if it is missing.
 
 {{< /tab >}}
 
 {{< tab "Linux" >}}
 ### Download
 
-Download the [v0.3.7 archive](https://endpointelf-releases.nyc3.cdn.digitaloceanspaces.com/dl/EndpointElf_linux_amd64_v0.3.7.zip) and unzip.
-
-This legacy archive does not support the `update -o` form used in "Running EndpointElf" below and in the CLI Reference. Install with `go install` (above) to follow those commands.
+Download `EndpointElf_linux_amd64_<tag>.zip` or `EndpointElf_linux_arm64_<tag>.zip` from [GitHub Releases](https://github.com/EndpointElf/EndpointElf/releases) and unzip.
 
 ```
-wget https://endpointelf-releases.nyc3.cdn.digitaloceanspaces.com/dl/EndpointElf_linux_amd64_v0.3.7.zip
+TAG=v0.4.0
+wget https://github.com/EndpointElf/EndpointElf/releases/download/${TAG}/EndpointElf_linux_amd64_${TAG}.zip
+unzip EndpointElf_linux_amd64_${TAG}.zip
+chmod +x endpointelf
 ```
+
+Move `endpointelf` into a directory on your `PATH` so you can change directories and still run it, for example:
+
 ```
-unzip EndpointElf_linux_amd64_v0.3.7.zip
+mv endpointelf /usr/local/bin/
 ```
+
+If `/usr/local/bin` is not writable, use a directory you control that is already on `PATH`, such as `$HOME/bin`. Add that directory to `PATH` in your shell profile if it is missing.
 
 {{< /tab >}}
 
 {{< tab "Windows" >}}
 ### Download
 
-Download the [v0.3.7 archive](https://endpointelf-releases.nyc3.cdn.digitaloceanspaces.com/dl/EndpointElf_windows_amd64_v0.3.7.zip) and unzip.
+In PowerShell, download `EndpointElf_windows_amd64_<tag>.zip` or `EndpointElf_windows_arm64_<tag>.zip` from [GitHub Releases](https://github.com/EndpointElf/EndpointElf/releases) and extract it. The archive contains `endpointelf.exe`.
 
-This legacy archive does not support the `update -o` form used in "Running EndpointElf" below and in the CLI Reference. Install with `go install` (above) to follow those commands.
+```powershell
+$TAG = "v0.4.0"
+$asset = "EndpointElf_windows_amd64_$TAG.zip"
+Invoke-WebRequest -Uri "https://github.com/EndpointElf/EndpointElf/releases/download/$TAG/$asset" -OutFile $asset
+Expand-Archive -Path $asset -DestinationPath . -Force
+```
 
+Copy `endpointelf.exe` into a directory on your `PATH` so you can change directories and still run it:
+
+```powershell
+$installDir = Join-Path $env:LOCALAPPDATA "EndpointElf"
+New-Item -ItemType Directory -Force -Path $installDir | Out-Null
+Copy-Item -Force .\endpointelf.exe (Join-Path $installDir "endpointelf.exe")
+$env:Path = "$installDir;$env:Path"
 ```
-wget https://endpointelf-releases.nyc3.cdn.digitaloceanspaces.com/dl/EndpointElf_windows_amd64_v0.3.7.zip
-```
-```
-unzip EndpointElf_windows_amd64_v0.3.7.zip
+
+To keep `endpointelf` on `PATH` in new terminals, add `%LOCALAPPDATA%\EndpointElf` to your user Path in System Properties, or run:
+
+```powershell
+$installDir = Join-Path $env:LOCALAPPDATA "EndpointElf"
+$userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+if ($userPath -notlike "*$installDir*") {
+  [Environment]::SetEnvironmentVariable("Path", "$userPath;$installDir", "User")
+}
 ```
 
 {{< /tab >}}

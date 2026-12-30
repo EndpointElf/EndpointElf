@@ -1,0 +1,47 @@
+# yaml-language-server: $schema=https://goreleaser.com/static/schema.json
+version: 2
+
+project_name: EndpointElf
+
+before:
+  hooks:
+    - make require-license-public-key
+
+builds:
+  - id: endpointelf
+    main: ./cmd/endpointelf
+    binary: endpointelf
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+      - darwin
+      - windows
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - -X github.com/EndpointElf/EndpointElf.GitTag={{ if .IsSnapshot }}{{ .Version }}{{ else }}{{ .Tag }}{{ end }}
+      - -X github.com/EndpointElf/EndpointElf/internal/license.DefaultPublicKeyBase64={{ .Env.ENDPOINTELF_LICENSE_PUBLIC_KEY }}
+
+archives:
+  - id: default
+    formats: [zip]
+    name_template: "EndpointElf_{{ .Os }}_{{ .Arch }}_{{ if .IsSnapshot }}{{ .Version }}{{ else }}{{ .Tag }}{{ end }}"
+
+checksum:
+  name_template: checksums.txt
+  algorithm: sha256
+
+changelog:
+  sort: asc
+  filters:
+    exclude:
+      - "^Merge pull request"
+      - "^Merge branch"
+
+release:
+  prerelease: auto
+  github:
+    owner: EndpointElf
+    name: EndpointElf

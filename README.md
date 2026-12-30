@@ -19,6 +19,10 @@ Supported today:
 go install github.com/EndpointElf/EndpointElf/cmd/endpointelf@latest
 ```
 
+Pre-built binaries for Linux, macOS, and Windows (amd64 and arm64) will be published on
+[GitHub Releases](https://github.com/EndpointElf/EndpointElf/releases) when a version is tagged.
+There are no GitHub Releases yet; use `go install` until then.
+
 ## Usage
 
 ```
