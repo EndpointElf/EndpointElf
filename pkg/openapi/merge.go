@@ -1559,14 +1559,33 @@ func (m *paramIndexRemap) compose(next *paramIndexRemap) {
 	}
 }
 
+type paramRefRewriter struct {
+	remaps      *paramArrayRemaps
+	seenItem    map[*openapi3.PathItem]*openapi3.PathItem
+	walkingItem map[*openapi3.PathItem]struct{}
+	seenOp      map[*openapi3.Operation]*openapi3.Operation
+	walkingOp   map[*openapi3.Operation]struct{}
+	seenCB      map[*openapi3.Callback]*openapi3.Callback
+	walkingCB   map[*openapi3.Callback]struct{}
+}
+
 func rewriteParameterArrayPointers(doc *openapi3.T, remaps *paramArrayRemaps) {
 	if doc == nil || remaps.empty() {
 		return
 	}
+	w := &paramRefRewriter{
+		remaps:      remaps,
+		seenItem:    map[*openapi3.PathItem]*openapi3.PathItem{},
+		walkingItem: map[*openapi3.PathItem]struct{}{},
+		seenOp:      map[*openapi3.Operation]*openapi3.Operation{},
+		walkingOp:   map[*openapi3.Operation]struct{}{},
+		seenCB:      map[*openapi3.Callback]*openapi3.Callback{},
+		walkingCB:   map[*openapi3.Callback]struct{}{},
+	}
 	if doc.Paths != nil {
 		for _, path := range append([]string(nil), doc.Paths.Keys()...) {
 			item := doc.Paths.Value(path)
-			if next := rewritePathItemParameterRefs(item, remaps); next != item {
+			if next := w.pathItem(item); next != item {
 				doc.Paths.Set(path, next)
 			}
 		}
@@ -1597,7 +1616,7 @@ func rewriteParameterArrayPointers(doc *openapi3.T, remaps *paramArrayRemaps) {
 		out := make(map[string]*openapi3.PathItem, len(doc.Webhooks))
 		for _, name := range names {
 			item := doc.Webhooks[name]
-			next := rewritePathItemParameterRefs(item, remaps)
+			next := w.pathItem(item)
 			if next != item {
 				changed = true
 			}
@@ -1608,7 +1627,7 @@ func rewriteParameterArrayPointers(doc *openapi3.T, remaps *paramArrayRemaps) {
 		}
 	}
 	if doc.Components != nil && len(doc.Components.Callbacks) > 0 {
-		cbs, changed := rewriteCallbackMapParameterRefs(doc.Components.Callbacks, remaps)
+		cbs, changed := w.callbackMap(doc.Components.Callbacks)
 		if changed {
 			comps := *doc.Components
 			comps.Callbacks = cbs
@@ -1617,10 +1636,17 @@ func rewriteParameterArrayPointers(doc *openapi3.T, remaps *paramArrayRemaps) {
 	}
 }
 
-func rewritePathItemParameterRefs(item *openapi3.PathItem, remaps *paramArrayRemaps) *openapi3.PathItem {
+func (w *paramRefRewriter) pathItem(item *openapi3.PathItem) *openapi3.PathItem {
 	if item == nil {
 		return item
 	}
+	if next, ok := w.seenItem[item]; ok {
+		return next
+	}
+	if _, inProgress := w.walkingItem[item]; inProgress {
+		return item
+	}
+	w.walkingItem[item] = struct{}{}
 	var out *openapi3.PathItem
 	ensure := func() *openapi3.PathItem {
 		if out == nil {
@@ -1629,28 +1655,40 @@ func rewritePathItemParameterRefs(item *openapi3.PathItem, remaps *paramArrayRem
 		}
 		return out
 	}
-	if params, changed := rewriteParameterSliceRefs(item.Parameters, remaps); changed {
+	if params, changed := rewriteParameterSliceRefs(item.Parameters, w.remaps); changed {
 		ensure().Parameters = params
 	}
 	for method, op := range item.Operations() {
-		nop := rewriteOperationParameterRefs(op, remaps)
+		nop := w.operation(op)
 		if nop != op {
 			ensure().SetOperation(method, nop)
 		}
 	}
+	delete(w.walkingItem, item)
 	if out == nil {
+		w.seenItem[item] = item
 		return item
 	}
+	w.seenItem[item] = out
 	return out
 }
 
-func rewriteOperationParameterRefs(op *openapi3.Operation, remaps *paramArrayRemaps) *openapi3.Operation {
+func (w *paramRefRewriter) operation(op *openapi3.Operation) *openapi3.Operation {
 	if op == nil {
 		return op
 	}
-	params, pChanged := rewriteParameterSliceRefs(op.Parameters, remaps)
-	cbs, cChanged := rewriteCallbackMapParameterRefs(op.Callbacks, remaps)
+	if next, ok := w.seenOp[op]; ok {
+		return next
+	}
+	if _, inProgress := w.walkingOp[op]; inProgress {
+		return op
+	}
+	w.walkingOp[op] = struct{}{}
+	params, pChanged := rewriteParameterSliceRefs(op.Parameters, w.remaps)
+	cbs, cChanged := w.callbackMap(op.Callbacks)
+	delete(w.walkingOp, op)
 	if !pChanged && !cChanged {
+		w.seenOp[op] = op
 		return op
 	}
 	cp := *op
@@ -1660,10 +1698,11 @@ func rewriteOperationParameterRefs(op *openapi3.Operation, remaps *paramArrayRem
 	if cChanged {
 		cp.Callbacks = cbs
 	}
+	w.seenOp[op] = &cp
 	return &cp
 }
 
-func rewriteCallbackMapParameterRefs(cbs openapi3.Callbacks, remaps *paramArrayRemaps) (openapi3.Callbacks, bool) {
+func (w *paramRefRewriter) callbackMap(cbs openapi3.Callbacks) (openapi3.Callbacks, bool) {
 	if len(cbs) == 0 {
 		return cbs, false
 	}
@@ -1676,7 +1715,7 @@ func rewriteCallbackMapParameterRefs(cbs openapi3.Callbacks, remaps *paramArrayR
 	sort.Strings(names)
 	for _, name := range names {
 		ref := cbs[name]
-		nr := rewriteCallbackRefParameterRefs(ref, remaps)
+		nr := w.callbackRef(ref)
 		if nr == ref {
 			continue
 		}
@@ -1695,11 +1734,11 @@ func rewriteCallbackMapParameterRefs(cbs openapi3.Callbacks, remaps *paramArrayR
 	return out, true
 }
 
-func rewriteCallbackRefParameterRefs(ref *openapi3.CallbackRef, remaps *paramArrayRemaps) *openapi3.CallbackRef {
+func (w *paramRefRewriter) callbackRef(ref *openapi3.CallbackRef) *openapi3.CallbackRef {
 	if ref == nil || ref.Value == nil {
 		return ref
 	}
-	cb := rewriteCallbackParameterRefs(ref.Value, remaps)
+	cb := w.callback(ref.Value)
 	if cb == ref.Value {
 		return ref
 	}
@@ -1708,22 +1747,30 @@ func rewriteCallbackRefParameterRefs(ref *openapi3.CallbackRef, remaps *paramArr
 	return &cp
 }
 
-func rewriteCallbackParameterRefs(cb *openapi3.Callback, remaps *paramArrayRemaps) *openapi3.Callback {
+func (w *paramRefRewriter) callback(cb *openapi3.Callback) *openapi3.Callback {
 	if cb == nil {
 		return cb
 	}
-	m := cb.Map()
+	if prev, ok := w.seenCB[cb]; ok {
+		return prev
+	}
+	if _, inProgress := w.walkingCB[cb]; inProgress {
+		return cb
+	}
+	w.walkingCB[cb] = struct{}{}
 	changed := false
-	nextItems := make(map[string]*openapi3.PathItem, len(m))
+	nextItems := make(map[string]*openapi3.PathItem, len(cb.Map()))
 	for _, k := range cb.Keys() {
 		item := cb.Value(k)
-		next := rewritePathItemParameterRefs(item, remaps)
+		next := w.pathItem(item)
 		nextItems[k] = next
 		if next != item {
 			changed = true
 		}
 	}
+	delete(w.walkingCB, cb)
 	if !changed {
+		w.seenCB[cb] = cb
 		return cb
 	}
 	out := openapi3.NewCallbackWithCapacity(len(nextItems))
@@ -1732,6 +1779,7 @@ func rewriteCallbackParameterRefs(cb *openapi3.Callback, remaps *paramArrayRemap
 	for _, k := range cb.Keys() {
 		out.Set(k, nextItems[k])
 	}
+	w.seenCB[cb] = out
 	return out
 }
 

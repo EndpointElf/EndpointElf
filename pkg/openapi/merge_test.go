@@ -1,13 +1,17 @@
 package openapi
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"net/http"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/EndpointElf/EndpointElf/pkg/extract"
 	"github.com/getkin/kin-openapi/openapi3"
@@ -445,6 +449,113 @@ func TestMergePreserving_RemapsParameterArrayRefs(t *testing.T) {
 	require.Equal(t, "format", loaded.Paths.Value("/health").Get.Parameters[0].Value.Name)
 	require.Equal(t, openapi3.ParameterInQuery, loaded.Paths.Value("/health").Get.Parameters[0].Value.In)
 	require.Equal(t, "format", loaded.Paths.Value("/ready").Get.Parameters[0].Value.Name)
+}
+
+const mergeCallbackCycleHelperEnv = "OPENAPI_MERGE_CALLBACK_CYCLE_HELPER"
+
+func TestMergePreserving_CallbackPathItemAliasCycle(t *testing.T) {
+	runMergeCallbackCycleHelper(t, "path-item", mergeCallbackPathItemAliasCycle)
+}
+
+func TestMergePreserving_CallbackComponentRefCycle(t *testing.T) {
+	runMergeCallbackCycleHelper(t, "component", mergeCallbackComponentRefCycle)
+}
+
+func runMergeCallbackCycleHelper(t *testing.T, kind string, fn func()) {
+	t.Helper()
+	if os.Getenv(mergeCallbackCycleHelperEnv) == kind {
+		fn()
+		return
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^"+regexp.QuoteMeta(t.Name())+"$", "-test.count=1")
+	cmd.Env = append(os.Environ(), mergeCallbackCycleHelperEnv+"="+kind)
+	var buf bytes.Buffer
+	cmd.Stdout = &buf
+	cmd.Stderr = &buf
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("callback cycle helper %s: %v\n%s", kind, err, buf.String())
+		}
+	case <-time.After(10 * time.Second):
+		_ = cmd.Process.Kill()
+		t.Fatalf("callback cycle helper %s hung", kind)
+	}
+}
+
+func mergeCallbackCycleGenerated() *openapi3.T {
+	return FromSpec(&extract.Spec{
+		Title:   "cycle",
+		Version: "1.0.0",
+		Routes: []extract.Route{{
+			Method:    http.MethodGet,
+			Path:      "/a",
+			Responses: []extract.Response{{Status: http.StatusOK, Description: "OK"}},
+		}},
+	})
+}
+
+func mergeCallbackCycleOp() *openapi3.Operation {
+	desc := "ok"
+	return &openapi3.Operation{
+		OperationID: "getA",
+		Parameters: openapi3.Parameters{
+			{Value: openapi3.NewPathParameter("repo_name").WithSchema(openapi3.NewStringSchema())},
+		},
+		Responses: openapi3.NewResponses(openapi3.WithStatus(200, &openapi3.ResponseRef{
+			Value: &openapi3.Response{Description: &desc},
+		})),
+	}
+}
+
+func mergeCallbackPathItemAliasCycle() {
+	op := mergeCallbackCycleOp()
+	item := &openapi3.PathItem{Get: op}
+	op.Callbacks = openapi3.Callbacks{
+		"self": {Value: openapi3.NewCallback(openapi3.WithCallback("/hook", item))},
+	}
+	item.Ref = "#/paths/~1a"
+	paths := openapi3.NewPaths()
+	paths.Set("/a", item)
+	base := &openapi3.T{
+		OpenAPI: Version303,
+		Info:    &openapi3.Info{Title: "cycle", Version: "1.0.0"},
+		Paths:   paths,
+	}
+	if MergePreserving(base, mergeCallbackCycleGenerated()) == nil {
+		panic("merge returned nil")
+	}
+}
+
+func mergeCallbackComponentRefCycle() {
+	op := mergeCallbackCycleOp()
+	cb := openapi3.NewCallback(openapi3.WithCallback("/hook", &openapi3.PathItem{
+		Ref: "#/paths/~1a",
+		Get: op,
+	}))
+	op.Callbacks = openapi3.Callbacks{
+		"self": {Ref: "#/components/callbacks/OnSelf", Value: cb},
+	}
+	paths := openapi3.NewPaths()
+	paths.Set("/a", &openapi3.PathItem{Get: op})
+	base := &openapi3.T{
+		OpenAPI: Version303,
+		Info:    &openapi3.Info{Title: "cycle", Version: "1.0.0"},
+		Paths:   paths,
+		Components: &openapi3.Components{
+			Callbacks: openapi3.Callbacks{
+				"OnSelf": {Value: cb},
+			},
+		},
+	}
+	if MergePreserving(base, mergeCallbackCycleGenerated()) == nil {
+		panic("merge returned nil")
+	}
 }
 
 func mergeHasParam(t *testing.T, op *openapi3.Operation, in, name string) bool {
