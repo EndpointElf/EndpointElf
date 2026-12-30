@@ -106,6 +106,26 @@ type Program struct {
 	// imported syntax without nesting packages.Load under the go-command pin.
 	ctorLoadReady bool
 
+	// writeHeaderFwd caches whether a user WriteHeader method forwards to
+	// an embedded live writer. Only completed walks are stored; a truncated
+	// false from the depth limit is not cached. A negative that depends on
+	// a method-cycle cutoff is also left uncached.
+	writeHeaderFwd map[*types.Func]bool
+	// writeHeaderCycleCut is set when methodForwardsWriteHeaderAt hits a
+	// method already on the visiting stack. Nested analyses save and restore
+	// it so a sibling walk does not inherit another walk's cutoff. A top-level
+	// analysis clears it on the way out. helperWritesThroughWriter isolates
+	// the flag per helper invocation so an earlier sibling's cutoff does not
+	// reject an otherwise complete negative cache entry; incompleteness is
+	// still propagated to the parent.
+	writeHeaderCycleCut bool
+	// helperWriteThru caches helper functions that write through a given
+	// set of live writer/encoder parameters. Completed negatives are stored
+	// as found=false; truncated or cycle-cut walks are left uncached.
+	// A positive entry is reused only when the remaining depth budget is
+	// at least the remain recorded when the write was found.
+	helperWriteThru map[helperWriteKey]helperWriteCache
+
 	// depPkgs and depFnParams cache syntax-only inspection of imported
 	// non-stdlib packages when a tracked *http.Request, *url.URL, or
 	// url.Values is passed to a function defined there.

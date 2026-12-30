@@ -60,6 +60,11 @@ type handlerInfo struct {
 	// is one gate's OR alternatives (schemes accepted within one middleware
 	// or handler). Gates combine by AND (cross product) at finishRoute.
 	securityGates [][]SecurityRequirement
+	// sequentialAuth is true when sequentialAuthRejectGates covered the
+	// inspector-observed schemes (including schemes it considered and
+	// skipped). applyAuthSecurity must not fall back to inspector OR
+	// alternatives, even when the sequential result is empty.
+	sequentialAuth bool
 }
 
 type resolvedHandler struct {
@@ -5273,7 +5278,73 @@ func (in *inspector) isLiveWriterExprAt(expr ast.Expr, seen map[types.Object]boo
 	if !ok || init == nil || init == expr {
 		return false
 	}
-	return in.isLiveWriterExprAt(init, seen, depth+1)
+	// Capture visit state before walking the latest initializer so each
+	// earlier initializer is checked with an independent copy. Resolving
+	// the latest alias (rw = out) must not make the earlier rw := out
+	// look like a cycle.
+	baseSeen := cloneObjBoolMap(seen)
+	if !in.isLiveWriterExprAt(init, seen, depth+1) {
+		return false
+	}
+	// Latest initializer may sit on one branch of an if/else while another
+	// branch assigns a private writer. Treat the alias as not live so the
+	// inspector agrees with sequential joinLiveWriterIf. An unconditional
+	// assignment after those branches supersedes them, including when a
+	// later branch assigns the live writer again.
+	if !in.p.exprAssignedInIf(in.pkg, init) {
+		return true
+	}
+	okSoFar := true
+	for _, prev := range in.p.varInitExprsBefore(obj, expr.Pos()) {
+		if prev == nil || prev == init {
+			continue
+		}
+		branchSeen := cloneObjBoolMap(baseSeen)
+		live := in.isLiveWriterExprAt(prev, branchSeen, depth+1)
+		if !in.p.exprAssignedInIf(in.pkg, prev) {
+			okSoFar = live
+			continue
+		}
+		if !live {
+			okSoFar = false
+		}
+	}
+	return okSoFar
+}
+
+func (p *Program) exprAssignedInIf(pkg *packages.Package, expr ast.Expr) bool {
+	if p == nil || pkg == nil || expr == nil || !expr.Pos().IsValid() {
+		return false
+	}
+	fn := enclosingFunc(pkg, expr.Pos())
+	body := funcBodyOf(fn)
+	if body == nil {
+		return false
+	}
+	pos := expr.Pos()
+	found := false
+	ast.Inspect(body, func(n ast.Node) bool {
+		if n == nil || found {
+			return false
+		}
+		ifs, ok := n.(*ast.IfStmt)
+		if !ok {
+			return true
+		}
+		if stmtContainsPos(ifs.Body, pos) || stmtContainsPos(ifs.Else, pos) {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+func stmtContainsPos(stmt ast.Stmt, pos token.Pos) bool {
+	if stmt == nil || !pos.IsValid() {
+		return false
+	}
+	return stmt.Pos() <= pos && pos < stmt.End()
 }
 
 func (in *inspector) isRequestIdent(expr ast.Expr) bool {

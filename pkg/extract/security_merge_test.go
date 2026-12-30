@@ -84,6 +84,32 @@ func TestApplyAuthSecurity_OnPathProvenance(t *testing.T) {
 	})
 	require.Empty(t, gateOnly.Security, "header without on-path 401/403 must not infer security")
 	require.Len(t, gateOnly.Params, 1)
+
+	seqEmpty := Route{
+		Params:    []Param{keyParam, authzParam},
+		Responses: resps,
+	}
+	applyAuthSecurity(&seqEmpty, handlerInfo{
+		params:         seqEmpty.Params,
+		responses:      resps,
+		onPathHeaders:  []string{"X-Api-Key", "Authorization"},
+		onPathAuthGate: true,
+		sequentialAuth: true,
+	})
+	require.Empty(t, seqEmpty.Security, "sequentialAuth with empty gates must not fall back to inspector OR")
+}
+
+func TestMergeSecurityProvenance_SequentialAuth(t *testing.T) {
+	var info handlerInfo
+	info.mergeSecurityProvenance(handlerInfo{
+		onPathAuthGate: true,
+		sequentialAuth: true,
+	})
+	require.True(t, info.sequentialAuth)
+	require.True(t, info.onPathAuthGate)
+
+	info.mergeSecurityProvenance(handlerInfo{})
+	require.True(t, info.sequentialAuth, "sequentialAuth must survive a later merge without the flag")
 }
 
 func TestApplyAuthSecurity_IndependentGatesAND(t *testing.T) {

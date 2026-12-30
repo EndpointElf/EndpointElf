@@ -18,8 +18,11 @@ import (
 // operation (operation-level security on a kept path) references that name,
 // a local $ref alias that resolves to it, or a deeper local pointer into
 // #/components/securitySchemes/{name}/..., FilterSecondaryPaths returns an
-// error naming the conflicting scheme. An unreferenced conflicting
-// secondary definition is dropped with the primary definition kept.
+// error naming the conflicting scheme. Secondary alias-chain dependencies
+// are expanded only when the output imports that alias from secondary; a
+// compatible primary replacement of the alias does not pull those
+// dependencies in. An unreferenced conflicting secondary definition is
+// dropped with the primary definition kept.
 // Compatible (deep-equal Value) definitions share the name.
 func FilterSecondaryPaths(primary, secondary *openapi3.T) (*openapi3.T, error) {
 	if primary == nil || secondary == nil {
@@ -77,12 +80,34 @@ func FilterSecondaryPaths(primary, secondary *openapi3.T) (*openapi3.T, error) {
 
 	if secondary.Components != nil && secondary.Components.SecuritySchemes != nil {
 		retained := retainedOperationSchemeNames(filtered)
-		followSecuritySchemeRefs(secondary.Components.SecuritySchemes, retained)
-		var conflicts []string
 		primarySchemes := openapi3.SecuritySchemes{}
 		if filtered.Components != nil {
 			primarySchemes = filtered.Components.SecuritySchemes
 		}
+		// Follow secondary alias chains only for names the output actually
+		// imports from secondary. A compatible primary replacement of an
+		// alias does not pull in that alias's secondary dependencies.
+		imported := map[string]struct{}{}
+		for name := range retained {
+			if _, inPrimary := primarySchemes[name]; !inPrimary {
+				imported[name] = struct{}{}
+				continue
+			}
+			// A compatible inline primary replacement does not pull secondary
+			// dependencies. Unresolved $ref aliases that resolve to compatible
+			// values are the same: keep the primary alias and skip secondary
+			// targets. Fragment chains that do not resolve to values still
+			// have to be followed so nested targets receive conflict checking.
+			if unresolvedSecuritySchemeRef(primarySchemes[name]) && unresolvedSecuritySchemeRef(secondary.Components.SecuritySchemes[name]) &&
+				!securitySchemeResolvedValuesCompatible(primarySchemes[name], secondary.Components.SecuritySchemes[name], primarySchemes, secondary.Components.SecuritySchemes) {
+				imported[name] = struct{}{}
+			}
+		}
+		followSecuritySchemeRefs(secondary.Components.SecuritySchemes, imported, primarySchemes)
+		for name := range imported {
+			retained[name] = struct{}{}
+		}
+		var conflicts []string
 		for name, scheme := range secondary.Components.SecuritySchemes {
 			existing, exists := filtered.Components.SecuritySchemes[name]
 			if !exists {
@@ -132,6 +157,15 @@ func securitySchemeRefsCompatible(a, b *openapi3.SecuritySchemeRef, aSchemes, bS
 		return securitySchemeValuesCompatible(av, bv)
 	}
 	return securitySchemeDefsCompatible(a, b)
+}
+
+func securitySchemeResolvedValuesCompatible(a, b *openapi3.SecuritySchemeRef, aSchemes, bSchemes openapi3.SecuritySchemes) bool {
+	av := resolvedSecuritySchemeValue(aSchemes, a)
+	bv := resolvedSecuritySchemeValue(bSchemes, b)
+	if av == nil || bv == nil {
+		return false
+	}
+	return securitySchemeValuesCompatible(av, bv)
 }
 
 func resolvedSecuritySchemeValue(schemes openapi3.SecuritySchemes, ref *openapi3.SecuritySchemeRef) *openapi3.SecurityScheme {
@@ -288,9 +322,20 @@ func (c *retainedSchemeCollector) walkCallback(cb *openapi3.Callback) {
 	}
 }
 
-func followSecuritySchemeRefs(schemes openapi3.SecuritySchemes, used map[string]struct{}) {
+func followSecuritySchemeRefs(schemes openapi3.SecuritySchemes, used map[string]struct{}, stopAt ...openapi3.SecuritySchemes) {
 	if len(schemes) == 0 || used == nil {
 		return
+	}
+	var primary openapi3.SecuritySchemes
+	if len(stopAt) > 0 {
+		primary = stopAt[0]
+	}
+	inPrimary := func(name string) bool {
+		if primary == nil {
+			return false
+		}
+		_, ok := primary[name]
+		return ok
 	}
 	queue := make([]string, 0, len(used))
 	for name := range used {
@@ -313,7 +358,25 @@ func followSecuritySchemeRefs(schemes openapi3.SecuritySchemes, used map[string]
 		}
 		if _, ok := used[owner]; !ok {
 			used[owner] = struct{}{}
-			queue = append(queue, owner)
+			if !inPrimary(owner) {
+				queue = append(queue, owner)
+			}
+		}
+		// A primary-owned scheme stops alias-chain expansion so a compatible
+		// inline replacement does not pull unused secondary dependencies. A
+		// retained fragment pointer (container/x-auth) still has to follow
+		// nested $refs inside that fragment, even when the owner is in
+		// primary. An unresolved $ref alias is walked only when the two
+		// aliases do not resolve to compatible values, so fragment chains
+		// still receive conflict checking.
+		if inPrimary(owner) && len(extra) == 0 {
+			if unresolvedSecuritySchemeRef(primary[owner]) {
+				if s, ok := schemes[owner]; ok && unresolvedSecuritySchemeRef(s) &&
+					!securitySchemeResolvedValuesCompatible(primary[owner], s, primary, schemes) {
+					followRef(s.Ref)
+				}
+			}
+			return
 		}
 		if len(extra) == 0 {
 			return
@@ -337,6 +400,19 @@ func followSecuritySchemeRefs(schemes openapi3.SecuritySchemes, used map[string]
 		if !ok || s == nil || s.Ref == "" {
 			continue
 		}
+		if inPrimary(name) && !unresolvedSecuritySchemeRef(primary[name]) {
+			continue
+		}
+		if inPrimary(name) && !unresolvedSecuritySchemeRef(s) {
+			continue
+		}
+		if inPrimary(name) && securitySchemeResolvedValuesCompatible(primary[name], s, primary, schemes) {
+			continue
+		}
 		followRef(s.Ref)
 	}
+}
+
+func unresolvedSecuritySchemeRef(s *openapi3.SecuritySchemeRef) bool {
+	return s != nil && s.Value == nil && s.Ref != ""
 }

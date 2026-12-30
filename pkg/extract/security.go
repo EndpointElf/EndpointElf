@@ -2,6 +2,7 @@ package extract
 
 import (
 	"go/ast"
+	"go/constant"
 	"go/token"
 	"go/types"
 	"net/http"
@@ -41,6 +42,7 @@ func (info *handlerInfo) mergeSecurityProvenance(src handlerInfo) {
 	}
 	info.onPathHeaders = mergeHeaderNames(info.onPathHeaders, src.onPathHeaders)
 	info.onPathAuthGate = info.onPathAuthGate || src.onPathAuthGate
+	info.sequentialAuth = info.sequentialAuth || src.sequentialAuth
 }
 
 func finishRoute(r Route, info handlerInfo) Route {
@@ -59,8 +61,10 @@ func applyAuthSecurity(r *Route, info handlerInfo) {
 		if !info.onPathAuthGate {
 			return
 		}
-		if alts := gateAlternativesFromInfo(info); len(alts) > 0 {
-			gates = [][]SecurityRequirement{alts}
+		if !info.sequentialAuth {
+			if alts := gateAlternativesFromInfo(info); len(alts) > 0 {
+				gates = [][]SecurityRequirement{alts}
+			}
 		}
 	}
 	if m := matcherGate(*r); len(m) > 0 {
@@ -108,19 +112,30 @@ func attachSecurityGate(p *Program, info *handlerInfo, filterMethod string, bodi
 		if b.body == nil {
 			continue
 		}
-		gates, skipped := p.sequentialAuthRejectGates(b.pkg, requestPathBlock(b.body), filterMethod)
-		if len(gates) == 0 {
-			continue
-		}
+		gates, skipped, writerSkipped, liveUnsupported := p.sequentialAuthRejectGates(b.pkg, requestPathBlock(b.body), filterMethod)
 		// A sequential scan that missed an inspector-observed scheme is
 		// incomplete. Keep the inspector's OR alternatives rather than
 		// dropping schemes or promoting conditional alternatives to AND.
 		// Schemes sequential considered on a reachable if and rejected as
 		// not a pure auth gate (unrelated `ok`, writer/local headers) are
-		// not misses.
-		if sequentialCoversInspector(gates, skipped, *info) {
+		// not misses when sequential also found other gates. An empty
+		// sequential result wins only when inspector schemes were skipped
+		// because the 401/403 does not hit the live writer: the inspector
+		// must not re-introduce that dropped gate. Impure / multi-scheme
+		// ifs with no sequential gates still fall through to inspector OR.
+		// A private-writer skip must not suppress inspector fallback when
+		// the same scheme also has a live but unsupported rejection.
+		if sequentialCoversInspector(gates, skipped, writerSkipped, liveUnsupported, *info) {
 			info.securityGates = append(append([][]SecurityRequirement(nil), info.securityGates...), gates...)
-			return
+			if len(gates) > 0 {
+				info.sequentialAuth = true
+				return
+			}
+			if sequentialCoversInspector(nil, writerSkipped, writerSkipped, liveUnsupported, *info) && len(schemesFromInfo(*info)) > 0 {
+				info.sequentialAuth = true
+				return
+			}
+			continue
 		}
 	}
 	alts := gateAlternativesFromInfo(*info)
@@ -130,7 +145,7 @@ func attachSecurityGate(p *Program, info *handlerInfo, filterMethod string, bodi
 	info.securityGates = append(info.securityGates, alts)
 }
 
-func sequentialCoversInspector(gates [][]SecurityRequirement, skipped map[string]bool, info handlerInfo) bool {
+func sequentialCoversInspector(gates [][]SecurityRequirement, skipped, writerSkipped, liveUnsupported map[string]bool, info handlerInfo) bool {
 	schemes := schemesFromInfo(info)
 	if len(schemes) == 0 {
 		return true
@@ -144,9 +159,18 @@ func sequentialCoversInspector(gates [][]SecurityRequirement, skipped map[string
 		}
 	}
 	for _, s := range schemes {
-		if s.Name != "" && !found[s.Name] && !skipped[s.Name] {
-			return false
+		if s.Name == "" {
+			continue
 		}
+		if found[s.Name] {
+			continue
+		}
+		// A private-writer skip must not suppress inspector fallback when
+		// the same scheme also has a live but unsupported rejection.
+		if skipped[s.Name] && !(writerSkipped[s.Name] && liveUnsupported[s.Name]) {
+			continue
+		}
+		return false
 	}
 	return true
 }
@@ -157,17 +181,19 @@ func sequentialCoversInspector(gates [][]SecurityRequirement, skipped map[string
 // schemes in one condition is left to gateAlternativesFromInfo. Only checks
 // reachable for filterMethod that apply on every successful path are
 // included, plus unconditional helper calls.
-func (p *Program) sequentialAuthRejectGates(pkg *packages.Package, body *ast.BlockStmt, filterMethod string) (gates [][]SecurityRequirement, skipped map[string]bool) {
+func (p *Program) sequentialAuthRejectGates(pkg *packages.Package, body *ast.BlockStmt, filterMethod string) (gates [][]SecurityRequirement, skipped, writerSkipped, liveUnsupported map[string]bool) {
 	skipped = map[string]bool{}
+	writerSkipped = map[string]bool{}
+	liveUnsupported = map[string]bool{}
 	if body == nil {
-		return nil, skipped
+		return nil, skipped, writerSkipped, liveUnsupported
 	}
 	live := p.liveResponseWriters(pkg, body)
-	gates, orAbort := p.collectAuthRejectGates(pkg, body.List, filterMethod, 0, map[token.Pos]bool{}, skipped, live)
+	gates, orAbort := p.collectAuthRejectGates(pkg, body.List, filterMethod, 0, map[token.Pos]bool{}, skipped, writerSkipped, liveUnsupported, live)
 	if orAbort {
-		return nil, skipped
+		return nil, skipped, writerSkipped, liveUnsupported
 	}
-	return gates, skipped
+	return gates, skipped, writerSkipped, liveUnsupported
 }
 
 func (p *Program) noteSkippedAuthSchemes(pkg *packages.Package, ifs *ast.IfStmt, skipped map[string]bool) {
@@ -182,18 +208,21 @@ func (p *Program) noteSkippedAuthSchemes(pkg *packages.Package, ifs *ast.IfStmt,
 	}
 }
 
-func (p *Program) collectAuthRejectGates(pkg *packages.Package, stmts []ast.Stmt, filterMethod string, depth int, seen map[token.Pos]bool, skipped map[string]bool, live map[types.Object]bool) (gates [][]SecurityRequirement, orAbort bool) {
+func (p *Program) collectAuthRejectGates(pkg *packages.Package, stmts []ast.Stmt, filterMethod string, depth int, seen map[token.Pos]bool, skipped, writerSkipped, liveUnsupported map[string]bool, live *liveWriters) (gates [][]SecurityRequirement, orAbort bool) {
 	if p == nil || depth > maxHandlerDepth {
 		return nil, false
 	}
 	for _, stmt := range stmts {
 		switch s := stmt.(type) {
 		case *ast.IfStmt:
+			if s.Init != nil {
+				p.applyLiveWriterStmt(pkg, s.Init, live, depth)
+			}
 			reach := p.condMethodReachable(pkg, s.Cond, filterMethod)
 			switch reach {
 			case triFalse:
 				if s.Else != nil {
-					nested, abort := p.collectAuthRejectGates(pkg, elseStmts(s.Else), filterMethod, depth, seen, skipped, live)
+					nested, abort := p.collectAuthRejectGates(pkg, elseStmts(s.Else), filterMethod, depth, seen, skipped, writerSkipped, liveUnsupported, live)
 					if abort {
 						return nil, true
 					}
@@ -210,10 +239,10 @@ func (p *Program) collectAuthRejectGates(pkg *packages.Package, stmts []ast.Stmt
 				if ok {
 					gates = append(gates, g)
 				} else {
-					p.noteSkippedAuthSchemes(pkg, s, skipped)
+					p.noteFailedSequentialGate(pkg, s, skipped, writerSkipped, liveUnsupported, live)
 				}
 				if s.Body != nil {
-					nested, nAbort := p.collectAuthRejectGates(pkg, s.Body.List, filterMethod, depth, seen, skipped, live)
+					nested, nAbort := p.collectAuthRejectGates(pkg, s.Body.List, filterMethod, depth, seen, skipped, writerSkipped, liveUnsupported, live)
 					if nAbort {
 						return nil, true
 					}
@@ -230,11 +259,12 @@ func (p *Program) collectAuthRejectGates(pkg *packages.Package, stmts []ast.Stmt
 				if ok {
 					gates = append(gates, g)
 				} else {
-					p.noteSkippedAuthSchemes(pkg, s, skipped)
+					p.noteFailedSequentialGate(pkg, s, skipped, writerSkipped, liveUnsupported, live)
 				}
+				p.joinLiveWriterIf(pkg, s, live, depth)
 			}
 		case *ast.BlockStmt:
-			nested, abort := p.collectAuthRejectGates(pkg, s.List, filterMethod, depth, seen, skipped, live)
+			nested, abort := p.collectAuthRejectGates(pkg, s.List, filterMethod, depth, seen, skipped, writerSkipped, liveUnsupported, live)
 			if abort {
 				return nil, true
 			}
@@ -255,13 +285,24 @@ func (p *Program) collectAuthRejectGates(pkg *packages.Package, stmts []ast.Stmt
 			if !ok || p.callWritesAuthReject(pkg, call, live) {
 				continue
 			}
-			gates = append(gates, p.helperAuthRejectGates(pkg, call, filterMethod, depth, seen, skipped, live)...)
+			gates = append(gates, p.helperAuthRejectGates(pkg, call, filterMethod, depth, seen, skipped, writerSkipped, liveUnsupported, live)...)
 		}
 	}
 	return gates, false
 }
 
-func (p *Program) helperAuthRejectGates(pkg *packages.Package, call *ast.CallExpr, filterMethod string, depth int, seen map[token.Pos]bool, skipped map[string]bool, live map[types.Object]bool) [][]SecurityRequirement {
+func (p *Program) noteFailedSequentialGate(pkg *packages.Package, ifs *ast.IfStmt, skipped, writerSkipped, liveUnsupported map[string]bool, live *liveWriters) {
+	p.noteSkippedAuthSchemes(pkg, ifs, skipped)
+	if p.blockRejectsOnlyPrivateWriter(pkg, ifs.Body, live) {
+		p.noteSkippedAuthSchemes(pkg, ifs, writerSkipped)
+		return
+	}
+	if p.blockWritesLiveAuthReject(pkg, ifs.Body, live) {
+		p.noteSkippedAuthSchemes(pkg, ifs, liveUnsupported)
+	}
+}
+
+func (p *Program) helperAuthRejectGates(pkg *packages.Package, call *ast.CallExpr, filterMethod string, depth int, seen map[token.Pos]bool, skipped, writerSkipped, liveUnsupported map[string]bool, live *liveWriters) [][]SecurityRequirement {
 	if call == nil || seen == nil {
 		return nil
 	}
@@ -277,7 +318,7 @@ func (p *Program) helperAuthRejectGates(pkg *packages.Package, call *ast.CallExp
 		}
 		localSeen[pos] = true
 		calleeLive := p.calleeLiveWriters(pkg, bodyPkg, call, fn, live)
-		nested, abort := p.collectAuthRejectGates(bodyPkg, body.List, filterMethod, depth+1, localSeen, skipped, calleeLive)
+		nested, abort := p.collectAuthRejectGates(bodyPkg, body.List, filterMethod, depth+1, localSeen, skipped, writerSkipped, liveUnsupported, calleeLive)
 		if abort {
 			return
 		}
@@ -332,7 +373,7 @@ func (p *Program) helperAuthRejectGates(pkg *packages.Package, call *ast.CallExp
 	return [][]SecurityRequirement{alts}
 }
 
-func (p *Program) ifSequentialGate(pkg *packages.Package, ifs *ast.IfStmt, filterMethod string, live map[types.Object]bool) (gate []SecurityRequirement, ok bool, orAbort bool) {
+func (p *Program) ifSequentialGate(pkg *packages.Package, ifs *ast.IfStmt, filterMethod string, live *liveWriters) (gate []SecurityRequirement, ok bool, orAbort bool) {
 	if ifs == nil {
 		return nil, false, false
 	}
@@ -415,7 +456,7 @@ func handlerFuncLit(expr ast.Expr) *ast.FuncLit {
 	return lit
 }
 
-func (p *Program) blockWritesAuthReject(pkg *packages.Package, body *ast.BlockStmt, live map[types.Object]bool) bool {
+func (p *Program) blockWritesAuthReject(pkg *packages.Package, body *ast.BlockStmt, live *liveWriters) bool {
 	if body == nil {
 		return false
 	}
@@ -432,40 +473,108 @@ func (p *Program) blockWritesAuthReject(pkg *packages.Package, body *ast.BlockSt
 	return sawReject && sawReturn
 }
 
+// blockRejectsOnlyPrivateWriter reports that the body writes an auth reject
+// status to a non-live writer and never to a live one. Nested or return-less
+// live rejects are unsupported gate structure, not private-writer evidence.
+func (p *Program) blockRejectsOnlyPrivateWriter(pkg *packages.Package, body *ast.BlockStmt, live *liveWriters) bool {
+	if body == nil {
+		return false
+	}
+	sawLive := false
+	sawPrivate := false
+	ast.Inspect(body, func(n ast.Node) bool {
+		if n == nil {
+			return false
+		}
+		if _, ok := n.(*ast.FuncLit); ok {
+			return false
+		}
+		es, ok := n.(*ast.ExprStmt)
+		if !ok {
+			return true
+		}
+		w := p.authRejectWriter(pkg, callExprOf(es.X))
+		if w == nil {
+			return true
+		}
+		if p.exprIsLiveWriter(pkg, w, live) {
+			sawLive = true
+		} else {
+			sawPrivate = true
+		}
+		return true
+	})
+	return sawPrivate && !sawLive
+}
+
+func (p *Program) blockWritesLiveAuthReject(pkg *packages.Package, body *ast.BlockStmt, live *liveWriters) bool {
+	if body == nil {
+		return false
+	}
+	sawLive := false
+	ast.Inspect(body, func(n ast.Node) bool {
+		if n == nil || sawLive {
+			return false
+		}
+		if _, ok := n.(*ast.FuncLit); ok {
+			return false
+		}
+		es, ok := n.(*ast.ExprStmt)
+		if !ok {
+			return true
+		}
+		w := p.authRejectWriter(pkg, callExprOf(es.X))
+		if w == nil {
+			return true
+		}
+		if p.exprIsLiveWriter(pkg, w, live) {
+			sawLive = true
+			return false
+		}
+		return true
+	})
+	return sawLive
+}
+
 func callExprOf(expr ast.Expr) *ast.CallExpr {
 	call, _ := unparen(expr).(*ast.CallExpr)
 	return call
 }
 
-func (p *Program) callWritesAuthReject(pkg *packages.Package, call *ast.CallExpr, live map[types.Object]bool) bool {
-	if call == nil {
+func (p *Program) callWritesAuthReject(pkg *packages.Package, call *ast.CallExpr, live *liveWriters) bool {
+	w := p.authRejectWriter(pkg, call)
+	if w == nil {
 		return false
+	}
+	return p.exprIsLiveWriter(pkg, w, live)
+}
+
+func (p *Program) authRejectWriter(pkg *packages.Package, call *ast.CallExpr) ast.Expr {
+	if call == nil {
+		return nil
 	}
 	sc := p.resolveCall(pkg, call)
 	if sc.Name == "Error" && sc.PkgPath == pkgNetHTTP && len(call.Args) >= 3 {
-		if !p.exprIsLiveWriter(pkg, call.Args[0], live) {
-			return false
+		if p.isAuthRejectStatus(pkg, call.Args[2]) {
+			return call.Args[0]
 		}
-		return p.isAuthRejectStatus(pkg, call.Args[2])
+		return nil
 	}
 	sel, ok := unparen(call.Fun).(*ast.SelectorExpr)
 	if !ok || sel.Sel == nil {
-		return false
+		return nil
 	}
 	switch sel.Sel.Name {
 	case "WriteHeader":
-		if len(call.Args) < 1 || !p.exprIsLiveWriter(pkg, sel.X, live) {
-			return false
+		if len(call.Args) >= 1 && p.isAuthRejectStatus(pkg, call.Args[0]) {
+			return sel.X
 		}
-		return p.isAuthRejectStatus(pkg, call.Args[0])
 	case "AbortWithStatus", "AbortWithStatusJSON", "AbortWithError":
-		if len(call.Args) < 1 || !p.exprIsLiveWriter(pkg, sel.X, live) {
-			return false
+		if len(call.Args) >= 1 && p.isAuthRejectStatus(pkg, call.Args[0]) {
+			return sel.X
 		}
-		return p.isAuthRejectStatus(pkg, call.Args[0])
-	default:
-		return false
 	}
+	return nil
 }
 
 func callName(call *ast.CallExpr) string {
@@ -545,8 +654,228 @@ func (p *Program) isStringsPrefixFunc(pkg *packages.Package, call *ast.CallExpr)
 	}
 }
 
-func (p *Program) liveResponseWriters(pkg *packages.Package, body *ast.BlockStmt) map[types.Object]bool {
-	live := map[types.Object]bool{}
+type writerField struct {
+	root types.Object
+	path string
+}
+
+// liveWriters tracks which ResponseWriter values still write to the
+// client. Object keys are local writer variables. Field keys are
+// (instance, field path) so a.W and b.W stay independent. ptrs maps a
+// pointer variable to the locations it may alias (root plus field path),
+// so p := &a; p.W invalidates a.W and p := &a.H; p.W invalidates a.H.W.
+// After a join of distinct targets, ptrs holds every possible location
+// and matching live fields are also stored on the pointer itself.
+type liveWriters struct {
+	objs   map[types.Object]bool
+	fields map[writerField]bool
+	ptrs   map[types.Object][]writerField
+}
+
+func newLiveWriters() *liveWriters {
+	return &liveWriters{
+		objs:   map[types.Object]bool{},
+		fields: map[writerField]bool{},
+		ptrs:   map[types.Object][]writerField{},
+	}
+}
+
+func (s *liveWriters) clone() *liveWriters {
+	out := newLiveWriters()
+	if s == nil {
+		return out
+	}
+	out.copyFrom(s)
+	return out
+}
+
+func (s *liveWriters) copyFrom(src *liveWriters) {
+	if s == nil || src == nil {
+		return
+	}
+	s.objs = make(map[types.Object]bool, len(src.objs))
+	for k, v := range src.objs {
+		s.objs[k] = v
+	}
+	s.fields = make(map[writerField]bool, len(src.fields))
+	for k, v := range src.fields {
+		s.fields[k] = v
+	}
+	s.ptrs = make(map[types.Object][]writerField, len(src.ptrs))
+	for k, v := range src.ptrs {
+		s.ptrs[k] = append([]writerField(nil), v...)
+	}
+}
+
+func joinLiveWriters(a, b *liveWriters) *liveWriters {
+	out := newLiveWriters()
+	if a == nil || b == nil {
+		return out
+	}
+	for k, v := range a.objs {
+		if v && b.objs[k] {
+			out.objs[k] = true
+		}
+	}
+	seen := make(map[writerField]struct{}, len(a.fields)+len(b.fields))
+	for k := range a.fields {
+		seen[k] = struct{}{}
+	}
+	for k := range b.fields {
+		seen[k] = struct{}{}
+	}
+	for k := range seen {
+		av, aok := a.fields[k]
+		bv, bok := b.fields[k]
+		if av && bv {
+			out.fields[k] = true
+			continue
+		}
+		// Keep explicit false so exprIsLiveWriterAt does not fall back to a
+		// live parent wrapper after one branch overwrote the field.
+		if (aok && !av) || (bok && !bv) {
+			out.fields[k] = false
+		}
+	}
+	seenPtrs := make(map[types.Object]struct{}, len(a.ptrs)+len(b.ptrs))
+	for k := range a.ptrs {
+		seenPtrs[k] = struct{}{}
+	}
+	for k := range b.ptrs {
+		seenPtrs[k] = struct{}{}
+	}
+	for k := range seenPtrs {
+		av, aok := a.ptrs[k]
+		bv, bok := b.ptrs[k]
+		if !aok || !bok {
+			continue
+		}
+		merged := mergePtrTargets(av, bv)
+		if len(merged) == 0 {
+			continue
+		}
+		out.ptrs[k] = merged
+		if len(merged) == 1 {
+			continue
+		}
+		promoteJoinedPtrFields(out, k, av, bv, a, b)
+	}
+	return out
+}
+
+func mergePtrTargets(a, b []writerField) []writerField {
+	seen := make(map[writerField]struct{}, len(a)+len(b))
+	out := make([]writerField, 0, len(a)+len(b))
+	for _, loc := range a {
+		if loc.root == nil {
+			continue
+		}
+		if _, ok := seen[loc]; ok {
+			continue
+		}
+		seen[loc] = struct{}{}
+		out = append(out, loc)
+	}
+	for _, loc := range b {
+		if loc.root == nil {
+			continue
+		}
+		if _, ok := seen[loc]; ok {
+			continue
+		}
+		seen[loc] = struct{}{}
+		out = append(out, loc)
+	}
+	return out
+}
+
+func promoteJoinedPtrFields(out *liveWriters, ptr types.Object, aLocs, bLocs []writerField, a, b *liveWriters) {
+	if out == nil || ptr == nil || a == nil || b == nil {
+		return
+	}
+	rels := map[string]struct{}{}
+	collectPromotablePtrRels(rels, ptr, aLocs, a)
+	collectPromotablePtrRels(rels, ptr, bLocs, b)
+	for rel := range rels {
+		if ptrFieldLiveOn(a, ptr, aLocs, rel) && ptrFieldLiveOn(b, ptr, bLocs, rel) {
+			out.fields[writerField{root: ptr, path: rel}] = true
+		}
+	}
+}
+
+func collectPromotablePtrRels(rels map[string]struct{}, ptr types.Object, locs []writerField, st *liveWriters) {
+	if st == nil || rels == nil {
+		return
+	}
+	for k, v := range st.fields {
+		if !v {
+			continue
+		}
+		if k.root == ptr && k.path != "" {
+			rels[k.path] = struct{}{}
+			continue
+		}
+		for _, loc := range locs {
+			if loc.root == nil || k.root != loc.root {
+				continue
+			}
+			rel, ok := fieldPathUnder(k.path, loc.path)
+			if ok && rel != "" {
+				rels[rel] = struct{}{}
+			}
+		}
+	}
+}
+
+func ptrFieldLiveOn(st *liveWriters, ptr types.Object, locs []writerField, rel string) bool {
+	if st == nil || rel == "" {
+		return false
+	}
+	if st.fields[writerField{root: ptr, path: rel}] {
+		return true
+	}
+	if len(locs) == 0 {
+		return false
+	}
+	for _, loc := range locs {
+		if loc.root == nil || !st.fields[writerField{root: loc.root, path: joinFieldPath(loc.path, rel)}] {
+			return false
+		}
+	}
+	return true
+}
+
+func joinFieldPath(prefix, rel string) string {
+	if rel == "" {
+		return prefix
+	}
+	if prefix == "" {
+		return rel
+	}
+	if strings.HasPrefix(rel, ".") {
+		return prefix + rel
+	}
+	return prefix + "." + rel
+}
+
+func (s *liveWriters) empty() bool {
+	return s == nil || (len(s.objs) == 0 && len(s.fields) == 0)
+}
+
+func isPointerToStruct(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	ptr, ok := types.Unalias(t).(*types.Pointer)
+	if !ok {
+		return false
+	}
+	_, ok = deref(ptr.Elem()).Underlying().(*types.Struct)
+	return ok
+}
+
+func (p *Program) liveResponseWriters(pkg *packages.Package, body *ast.BlockStmt) *liveWriters {
+	live := newLiveWriters()
 	if pkg == nil || body == nil {
 		return live
 	}
@@ -564,24 +893,19 @@ func (p *Program) liveResponseWriters(pkg *packages.Package, body *ast.BlockStmt
 		if obj == nil || !isLiveWriterType(obj.Type()) {
 			continue
 		}
-		live[obj] = true
+		live.objs[obj] = true
 	}
 	if decl, ok := fn.(*ast.FuncDecl); ok {
 		if recv := methodRecvObj(pkg, decl); recv != nil && isLiveWriterType(recv.Type()) {
-			live[recv] = true
+			live.objs[recv] = true
 		}
 	}
 	p.collectLiveWriterAliases(pkg, fn, body, live)
 	return live
 }
 
-func (p *Program) calleeLiveWriters(callPkg, bodyPkg *packages.Package, call *ast.CallExpr, fn ast.Node, callerLive map[types.Object]bool) map[types.Object]bool {
-	live := map[types.Object]bool{}
-	for obj, ok := range callerLive {
-		if ok {
-			live[obj] = true
-		}
-	}
+func (p *Program) calleeLiveWriters(callPkg, bodyPkg *packages.Package, call *ast.CallExpr, fn ast.Node, callerLive *liveWriters) *liveWriters {
+	live := callerLive.clone()
 	if call == nil {
 		p.collectLiveWriterAliases(bodyPkg, fn, funcBodyOf(fn), live)
 		return live
@@ -597,17 +921,18 @@ func (p *Program) calleeLiveWriters(callPkg, bodyPkg *packages.Package, call *as
 		if idx < 0 || idx >= len(params) || params[idx] == nil {
 			continue
 		}
+		p.bindCalleeWriterArg(callPkg, params[idx], arg, callerLive, live)
 		if !isLiveWriterType(params[idx].Type()) {
 			continue
 		}
 		if p.exprIsLiveWriter(callPkg, arg, callerLive) {
-			live[params[idx]] = true
+			live.objs[params[idx]] = true
 		}
 	}
 	if sel, ok := unparen(call.Fun).(*ast.SelectorExpr); ok && p.exprIsLiveWriter(callPkg, sel.X, callerLive) {
 		if decl, ok := fn.(*ast.FuncDecl); ok {
 			if recv := methodRecvObj(bodyPkg, decl); recv != nil && isLiveWriterType(recv.Type()) {
-				live[recv] = true
+				live.objs[recv] = true
 			}
 		}
 	}
@@ -615,20 +940,16 @@ func (p *Program) calleeLiveWriters(callPkg, bodyPkg *packages.Package, call *as
 	return live
 }
 
-func (p *Program) collectLiveWriterAliases(pkg *packages.Package, fn ast.Node, body *ast.BlockStmt, live map[types.Object]bool) {
+func (p *Program) collectLiveWriterAliases(pkg *packages.Package, fn ast.Node, body *ast.BlockStmt, live *liveWriters) {
 	if body == nil || live == nil {
 		return
 	}
 	mark := func(lhs ast.Expr, rhs ast.Expr) bool {
+		p.notePtrAlias(pkg, lhs, rhs, live)
 		if !p.exprIsLiveWriter(pkg, rhs, live) {
 			return false
 		}
-		obj := p.objectOf(pkg, unparen(lhs))
-		if obj == nil || live[obj] {
-			return false
-		}
-		live[obj] = true
-		return true
+		return p.markLiveWriterLoc(pkg, lhs, live)
 	}
 	for {
 		changed := false
@@ -672,14 +993,37 @@ func (p *Program) collectLiveWriterAliases(pkg *packages.Package, fn ast.Node, b
 	}
 }
 
-func (p *Program) exprIsLiveWriter(pkg *packages.Package, expr ast.Expr, live map[types.Object]bool) bool {
+func (p *Program) markLiveWriterLoc(pkg *packages.Package, lhs ast.Expr, live *liveWriters) bool {
+	if live == nil {
+		return false
+	}
+	root, path, ok := p.writerLoc(pkg, lhs, live)
+	if !ok || root == nil {
+		return false
+	}
+	if path != "" {
+		key := writerField{root: root, path: path}
+		if live.fields[key] {
+			return false
+		}
+		live.fields[key] = true
+		return true
+	}
+	if !isLiveWriterType(root.Type()) || live.objs[root] {
+		return false
+	}
+	live.objs[root] = true
+	return true
+}
+
+func (p *Program) exprIsLiveWriter(pkg *packages.Package, expr ast.Expr, live *liveWriters) bool {
 	if !p.exprIsLiveWriterAt(pkg, expr, live, 0) {
 		return false
 	}
 	return p.writeHeaderHitsLiveWriter(pkg, p.typeOf(pkg, expr))
 }
 
-func (p *Program) applyLiveWriterDecl(pkg *packages.Package, stmt *ast.DeclStmt, live map[types.Object]bool) {
+func (p *Program) applyLiveWriterDecl(pkg *packages.Package, stmt *ast.DeclStmt, live *liveWriters) {
 	if stmt == nil || live == nil {
 		return
 	}
@@ -701,7 +1045,7 @@ func (p *Program) applyLiveWriterDecl(pkg *packages.Package, stmt *ast.DeclStmt,
 	}
 }
 
-func (p *Program) applyLiveWriterAssign(pkg *packages.Package, stmt *ast.AssignStmt, live map[types.Object]bool) {
+func (p *Program) applyLiveWriterAssign(pkg *packages.Package, stmt *ast.AssignStmt, live *liveWriters) {
 	if stmt == nil || live == nil {
 		return
 	}
@@ -709,46 +1053,477 @@ func (p *Program) applyLiveWriterAssign(pkg *packages.Package, stmt *ast.AssignS
 		return
 	}
 	type pair struct {
-		lhs ast.Expr
-		rhs ast.Expr
+		lhs     ast.Expr
+		rhs     ast.Expr
+		root    types.Object
+		path    string
+		ok      bool
+		rhsLive bool
+		rhsPtr  []writerField
 	}
 	pairs := make([]pair, 0, len(stmt.Rhs))
 	for i, rhs := range stmt.Rhs {
-		var lhs ast.Expr
-		if i < len(stmt.Lhs) {
-			lhs = stmt.Lhs[i]
-		} else {
+		if i >= len(stmt.Lhs) {
 			continue
 		}
-		pairs = append(pairs, pair{lhs: lhs, rhs: rhs})
+		lhs := stmt.Lhs[i]
+		root, path, ok := p.writerLoc(pkg, lhs, live)
+		pairs = append(pairs, pair{
+			lhs:     lhs,
+			rhs:     rhs,
+			root:    root,
+			path:    path,
+			ok:      ok,
+			rhsLive: p.exprIsLiveWriter(pkg, rhs, live),
+			rhsPtr:  p.ptrAliasTargets(pkg, rhs, live),
+		})
 	}
-	rhsLive := make([]bool, len(pairs))
-	for i, pr := range pairs {
-		rhsLive[i] = p.exprIsLiveWriter(pkg, pr.rhs, live)
-	}
-	for i, pr := range pairs {
-		p.setLiveWriterAliasLive(pkg, pr.lhs, rhsLive[i], live)
+	src := live.clone()
+	for _, pr := range pairs {
+		p.setPtrAlias(pkg, pr.lhs, pr.rhsPtr, live)
+		if pr.ok {
+			p.setLiveWriterLocLive(pr.root, pr.path, pr.rhsLive, live)
+			if pr.path == "" {
+				p.copyWriterFieldsTo(pkg, pr.root, pr.rhs, src, live)
+				p.syncJoinedPtrFields(pr.root, "", live)
+			}
+		}
 	}
 }
 
-func (p *Program) setLiveWriterAlias(pkg *packages.Package, lhs, rhs ast.Expr, live map[types.Object]bool) {
+func (p *Program) setLiveWriterAlias(pkg *packages.Package, lhs, rhs ast.Expr, live *liveWriters) {
+	p.setPtrAlias(pkg, lhs, p.ptrAliasTargets(pkg, rhs, live), live)
 	p.setLiveWriterAliasLive(pkg, lhs, p.exprIsLiveWriter(pkg, rhs, live), live)
+	root, path, ok := p.writerLoc(pkg, lhs, live)
+	if ok && path == "" {
+		p.copyWriterFieldsTo(pkg, root, rhs, live, live)
+		p.syncJoinedPtrFields(root, "", live)
+	}
 }
 
-func (p *Program) setLiveWriterAliasLive(pkg *packages.Package, lhs ast.Expr, rhsLive bool, live map[types.Object]bool) {
+func (p *Program) setLiveWriterAliasLive(pkg *packages.Package, lhs ast.Expr, rhsLive bool, live *liveWriters) {
 	if live == nil {
 		return
 	}
-	obj := p.objectOf(pkg, unparen(lhs))
-	if obj == nil || !isLiveWriterType(obj.Type()) {
+	root, path, ok := p.writerLoc(pkg, lhs, live)
+	if !ok {
 		return
 	}
-	if rhsLive {
-		live[obj] = true
+	p.setLiveWriterLocLive(root, path, rhsLive, live)
+}
+
+func (p *Program) setLiveWriterLocLive(root types.Object, path string, rhsLive bool, live *liveWriters) {
+	if live == nil || root == nil {
 		return
 	}
-	if live[obj] {
-		live[obj] = false
+	if path == "" {
+		live.clearFieldsUnder(root, "")
+	}
+	p.storeLiveWriterLoc(root, path, rhsLive, live)
+	locs := live.ptrs[root]
+	multi := len(locs) > 1
+	// A live write through a joined pointer is a weak update: p.W = w
+	// does not mean every possible target was written. Conservative
+	// kills (rhsLive == false) still invalidate every target.
+	if path != "" && (!multi || !rhsLive) {
+		for _, loc := range locs {
+			if loc.root == nil {
+				continue
+			}
+			tpath := joinFieldPath(loc.path, path)
+			p.storeLiveWriterLoc(loc.root, tpath, rhsLive, live)
+			p.syncJoinedPtrFields(loc.root, tpath, live)
+		}
+	}
+	if multi && rhsLive && path != "" {
+		return
+	}
+	// Whole-value replacement clears fields first; the caller copies
+	// snapshotted RHS fields onto the destination and then syncs.
+	if path == "" {
+		return
+	}
+	p.syncJoinedPtrFields(root, path, live)
+}
+
+func (s *liveWriters) clearFieldsUnder(root types.Object, prefix string) {
+	if s == nil || root == nil {
+		return
+	}
+	for k := range s.fields {
+		if k.root != root {
+			continue
+		}
+		if prefix == "" {
+			s.fields[k] = false
+			continue
+		}
+		if k.path == prefix {
+			s.fields[k] = false
+			continue
+		}
+		if rel, ok := fieldPathUnder(k.path, prefix); ok && rel != "" {
+			s.fields[k] = false
+		}
+	}
+}
+
+func ptrTargetsFieldLive(st *liveWriters, locs []writerField, rel string) bool {
+	if st == nil || rel == "" || len(locs) == 0 {
+		return false
+	}
+	for _, loc := range locs {
+		if loc.root == nil || !st.fields[writerField{root: loc.root, path: joinFieldPath(loc.path, rel)}] {
+			return false
+		}
+	}
+	return true
+}
+
+func (p *Program) storeLiveWriterLoc(root types.Object, path string, rhsLive bool, live *liveWriters) {
+	if live == nil || root == nil {
+		return
+	}
+	if path != "" {
+		live.fields[writerField{root: root, path: path}] = rhsLive
+		return
+	}
+	if !isLiveWriterType(root.Type()) {
+		return
+	}
+	live.objs[root] = rhsLive
+}
+
+func (p *Program) syncJoinedPtrFields(root types.Object, path string, live *liveWriters) {
+	if live == nil || root == nil {
+		return
+	}
+	for ptr, locs := range live.ptrs {
+		if len(locs) < 2 {
+			continue
+		}
+		if ptr == root {
+			if path != "" {
+				live.fields[writerField{root: ptr, path: path}] = ptrTargetsFieldLive(live, locs, path)
+			}
+			continue
+		}
+		if path == "" {
+			if !ptrAliasesRoot(locs, root) {
+				continue
+			}
+			for k := range live.fields {
+				if k.root != ptr || k.path == "" {
+					continue
+				}
+				storeJoinedPtrField(live, ptr, k.path, locs, root)
+			}
+			continue
+		}
+		for _, loc := range locs {
+			if loc.root != root {
+				continue
+			}
+			rel, ok := fieldPathUnder(path, loc.path)
+			if !ok || rel == "" {
+				continue
+			}
+			storeJoinedPtrField(live, ptr, rel, locs, root)
+		}
+	}
+}
+
+func storeJoinedPtrField(live *liveWriters, ptr types.Object, rel string, locs []writerField, target types.Object) {
+	if live == nil || ptr == nil || rel == "" {
+		return
+	}
+	key := writerField{root: ptr, path: rel}
+	computed := ptrTargetsFieldLive(live, locs, rel)
+	if computed {
+		live.fields[key] = true
+		return
+	}
+	// A live write to one possible target must not kill an already-live
+	// pointer field. A private writer on a possible target still does.
+	if live.fields[key] && joinedTargetFieldLive(live, locs, target, rel) {
+		return
+	}
+	live.fields[key] = false
+}
+
+func joinedTargetFieldLive(live *liveWriters, locs []writerField, target types.Object, rel string) bool {
+	if live == nil || target == nil || rel == "" {
+		return false
+	}
+	for _, loc := range locs {
+		if loc.root != target {
+			continue
+		}
+		if live.fields[writerField{root: target, path: joinFieldPath(loc.path, rel)}] {
+			return true
+		}
+	}
+	return false
+}
+
+func ptrAliasesRoot(locs []writerField, root types.Object) bool {
+	for _, loc := range locs {
+		if loc.root == root {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *Program) bindCalleeWriterArg(pkg *packages.Package, param types.Object, arg ast.Expr, caller, callee *liveWriters) {
+	if param == nil || callee == nil {
+		return
+	}
+	if locs := p.ptrAliasTargets(pkg, arg, caller); len(locs) > 0 {
+		callee.ptrs[param] = locs
+	}
+	p.copyWriterFieldsTo(pkg, param, arg, caller, callee)
+}
+
+func (p *Program) copyWriterFieldsTo(pkg *packages.Package, dst types.Object, rhs ast.Expr, srcLive, dstLive *liveWriters) {
+	if dst == nil || srcLive == nil || dstLive == nil {
+		return
+	}
+	if lit, ok := unparen(rhs).(*ast.CompositeLit); ok {
+		p.copyCompositeWriterFields(pkg, dst, lit, srcLive, dstLive)
+		return
+	}
+	srcRoot, srcPath, ok := p.writerLoc(pkg, rhs, srcLive)
+	if !ok || srcRoot == nil {
+		return
+	}
+	srcRoot, srcPath = canonWriterLoc(srcRoot, srcPath, srcLive)
+	type hit struct {
+		path string
+		live bool
+	}
+	var hits []hit
+	for k, v := range srcLive.fields {
+		if k.root != srcRoot {
+			continue
+		}
+		rel, ok := fieldPathUnder(k.path, srcPath)
+		if !ok {
+			continue
+		}
+		hits = append(hits, hit{path: rel, live: v})
+	}
+	for _, h := range hits {
+		dstLive.fields[writerField{root: dst, path: h.path}] = h.live
+	}
+}
+
+func (p *Program) copyCompositeWriterFields(pkg *packages.Package, dst types.Object, lit *ast.CompositeLit, srcLive, dstLive *liveWriters) {
+	if p == nil || dst == nil || lit == nil || dstLive == nil {
+		return
+	}
+	t := p.typeOf(pkg, lit)
+	if t == nil {
+		return
+	}
+	st, ok := deref(types.Unalias(t)).Underlying().(*types.Struct)
+	if !ok {
+		return
+	}
+	setField := func(name string, val ast.Expr) {
+		if name == "" || val == nil {
+			return
+		}
+		dstLive.fields[writerField{root: dst, path: "." + name}] = p.exprIsLiveWriter(pkg, val, srcLive)
+	}
+	for i, elt := range lit.Elts {
+		if kv, ok := elt.(*ast.KeyValueExpr); ok {
+			setField(identName(kv.Key), kv.Value)
+			continue
+		}
+		if i < st.NumFields() {
+			f := st.Field(i)
+			if f != nil {
+				setField(f.Name(), elt)
+			}
+		}
+	}
+}
+
+func fieldPathUnder(path, prefix string) (string, bool) {
+	if prefix == "" {
+		return path, true
+	}
+	if path == prefix {
+		return "", true
+	}
+	if strings.HasPrefix(path, prefix) && len(path) > len(prefix) && path[len(prefix)] == '.' {
+		return path[len(prefix):], true
+	}
+	return "", false
+}
+
+func (p *Program) writerLoc(pkg *packages.Package, expr ast.Expr, live *liveWriters) (root types.Object, path string, ok bool) {
+	if expr == nil {
+		return nil, "", false
+	}
+	expr = unparen(expr)
+	switch e := expr.(type) {
+	case *ast.Ident:
+		obj := p.objectOf(pkg, e)
+		if obj == nil {
+			return nil, "", false
+		}
+		// Do not canonicalize a pointer ident here. Assignment to p replaces
+		// the pointer; p.F and *p follow ptrs via canonWriterLoc.
+		return obj, "", true
+	case *ast.SelectorExpr:
+		root, path, ok = p.writerLoc(pkg, e.X, live)
+		if !ok || e.Sel == nil || e.Sel.Name == "" {
+			return nil, "", false
+		}
+		root, path = canonWriterLoc(root, path, live)
+		return root, path + "." + e.Sel.Name, true
+	case *ast.StarExpr:
+		root, path, ok = p.writerLoc(pkg, e.X, live)
+		if !ok {
+			return nil, "", false
+		}
+		root, path = canonWriterLoc(root, path, live)
+		return root, path, true
+	default:
+		return nil, "", false
+	}
+}
+
+func canonWriterLoc(root types.Object, path string, live *liveWriters) (types.Object, string) {
+	if live == nil || root == nil || path != "" {
+		return root, path
+	}
+	locs := live.ptrs[root]
+	if len(locs) == 1 && locs[0].root != nil {
+		return locs[0].root, locs[0].path
+	}
+	return root, path
+}
+
+func (p *Program) ptrAliasTargets(pkg *packages.Package, rhs ast.Expr, live *liveWriters) []writerField {
+	if rhs == nil {
+		return nil
+	}
+	rhs = unparen(rhs)
+	if u, ok := rhs.(*ast.UnaryExpr); ok && u.Op == token.AND {
+		root, path, ok := p.writerLoc(pkg, unparen(u.X), live)
+		if !ok || root == nil {
+			return nil
+		}
+		root, path = canonWriterLoc(root, path, live)
+		return []writerField{{root: root, path: path}}
+	}
+	id, ok := rhs.(*ast.Ident)
+	if !ok {
+		return nil
+	}
+	obj := p.objectOf(pkg, id)
+	if obj == nil {
+		return nil
+	}
+	if live != nil {
+		if locs := live.ptrs[obj]; len(locs) > 0 {
+			return append([]writerField(nil), locs...)
+		}
+	}
+	if isPointerToStruct(obj.Type()) {
+		return []writerField{{root: obj}}
+	}
+	return nil
+}
+
+func (p *Program) notePtrAlias(pkg *packages.Package, lhs, rhs ast.Expr, live *liveWriters) {
+	p.setPtrAlias(pkg, lhs, p.ptrAliasTargets(pkg, rhs, live), live)
+}
+
+func (p *Program) setPtrAlias(pkg *packages.Package, lhs ast.Expr, targets []writerField, live *liveWriters) {
+	if live == nil {
+		return
+	}
+	id, ok := unparen(lhs).(*ast.Ident)
+	if !ok {
+		return
+	}
+	obj := p.objectOf(pkg, id)
+	if obj == nil {
+		return
+	}
+	clean := make([]writerField, 0, len(targets))
+	seen := make(map[writerField]struct{}, len(targets))
+	for _, loc := range targets {
+		if loc.root == nil {
+			continue
+		}
+		if _, ok := seen[loc]; ok {
+			continue
+		}
+		seen[loc] = struct{}{}
+		clean = append(clean, loc)
+	}
+	if len(clean) == 0 {
+		delete(live.ptrs, obj)
+		return
+	}
+	live.ptrs[obj] = clean
+}
+
+func (p *Program) applyLiveWriterStmt(pkg *packages.Package, stmt ast.Stmt, live *liveWriters, depth int) {
+	if stmt == nil || live == nil || depth > maxHandlerDepth {
+		return
+	}
+	switch s := stmt.(type) {
+	case *ast.DeclStmt:
+		p.applyLiveWriterDecl(pkg, s, live)
+	case *ast.AssignStmt:
+		p.applyLiveWriterAssign(pkg, s, live)
+	case *ast.BlockStmt:
+		p.applyLiveWriterStmts(pkg, s.List, live, depth+1)
+	case *ast.IfStmt:
+		p.joinLiveWriterIf(pkg, s, live, depth)
+	}
+}
+
+func (p *Program) applyLiveWriterStmts(pkg *packages.Package, stmts []ast.Stmt, live *liveWriters, depth int) {
+	if live == nil || depth > maxHandlerDepth {
+		return
+	}
+	for _, stmt := range stmts {
+		p.applyLiveWriterStmt(pkg, stmt, live, depth)
+	}
+}
+
+func (p *Program) joinLiveWriterIf(pkg *packages.Package, ifs *ast.IfStmt, live *liveWriters, depth int) {
+	if ifs == nil || live == nil || depth > maxHandlerDepth {
+		return
+	}
+	if ifs.Init != nil {
+		p.applyLiveWriterStmt(pkg, ifs.Init, live, depth+1)
+	}
+	thenLive := live.clone()
+	thenRet := false
+	if ifs.Body != nil {
+		p.applyLiveWriterStmts(pkg, ifs.Body.List, thenLive, depth+1)
+		thenRet = stmtsDefinitelyReturn(ifs.Body.List)
+	}
+	elseLive := live.clone()
+	p.applyLiveWriterStmts(pkg, elseStmts(ifs.Else), elseLive, depth+1)
+	elseRet := ifs.Else != nil && stmtDefinitelyReturns(ifs.Else)
+	switch {
+	case thenRet && elseRet:
+		return
+	case thenRet:
+		live.copyFrom(elseLive)
+	case elseRet:
+		live.copyFrom(thenLive)
+	default:
+		live.copyFrom(joinLiveWriters(thenLive, elseLive))
 	}
 }
 
@@ -758,6 +1533,10 @@ func (p *Program) setLiveWriterAliasLive(pkg *packages.Package, lhs ast.Expr, rh
 // WriteHeader is not live; a promoted method or an override that forwards
 // to the embedded field is.
 func (p *Program) writeHeaderHitsLiveWriter(pkg *packages.Package, t types.Type) bool {
+	return p.writeHeaderHitsLiveWriterAt(pkg, t, nil)
+}
+
+func (p *Program) writeHeaderHitsLiveWriterAt(pkg *packages.Package, t types.Type, visiting map[*types.Func]bool) bool {
 	if t == nil {
 		return true
 	}
@@ -778,7 +1557,7 @@ func (p *Program) writeHeaderHitsLiveWriter(pkg *packages.Package, t types.Type)
 			return true
 		}
 	}
-	return p.methodForwardsWriteHeader(pkg, fn)
+	return p.methodForwardsWriteHeaderAt(pkg, fn, visiting)
 }
 
 func methodInSet(t types.Type, name string) *types.Func {
@@ -794,71 +1573,785 @@ func methodInSet(t types.Type, name string) *types.Func {
 }
 
 func (p *Program) methodForwardsWriteHeader(pkg *packages.Package, fn *types.Func) bool {
+	return p.methodForwardsWriteHeaderAt(pkg, fn, nil)
+}
+
+func (p *Program) methodForwardsWriteHeaderAt(pkg *packages.Package, fn *types.Func, visiting map[*types.Func]bool) bool {
+	if fn == nil {
+		return false
+	}
+	if p.writeHeaderFwd != nil {
+		if v, ok := p.writeHeaderFwd[fn]; ok {
+			return v
+		}
+	}
+	if visiting[fn] {
+		p.writeHeaderCycleCut = true
+		return false
+	}
+	top := visiting == nil
+	if visiting == nil {
+		visiting = map[*types.Func]bool{}
+	}
+	saved := p.writeHeaderCycleCut
+	p.writeHeaderCycleCut = false
+	visiting[fn] = true
+	v, trunc := p.computeMethodForwardsWriteHeader(pkg, fn, visiting)
+	cut := p.writeHeaderCycleCut
+	if !trunc && !(cut && !v) {
+		if p.writeHeaderFwd == nil {
+			p.writeHeaderFwd = map[*types.Func]bool{}
+		}
+		p.writeHeaderFwd[fn] = v
+	}
+	if top {
+		p.writeHeaderCycleCut = false
+	} else {
+		p.writeHeaderCycleCut = saved || cut
+	}
+	return v
+}
+
+func (p *Program) computeMethodForwardsWriteHeader(pkg *packages.Package, fn *types.Func, visiting map[*types.Func]bool) (found, trunc bool) {
 	bodyPkg, decl := p.findFuncDecl(fn)
 	if decl == nil || decl.Body == nil {
-		return false
+		return false, false
 	}
 	if bodyPkg == nil {
 		bodyPkg = pkg
 	}
 	recv := methodRecvObj(bodyPkg, decl)
 	if recv == nil {
-		return false
+		return false, false
 	}
-	found := false
-	ast.Inspect(decl.Body, func(n ast.Node) bool {
-		if found || n == nil {
-			return false
+	st := newRecvWriteState()
+	st.writers[recv] = true
+	return p.stmtsWriteThrough(bodyPkg, decl.Body.List, st, visiting, 0)
+}
+
+const maxWriteThruDepth = 16
+
+type recvWriteState struct {
+	writers  map[types.Object]bool
+	headers  map[types.Object]bool
+	encoders map[types.Object]bool
+}
+
+func newRecvWriteState() *recvWriteState {
+	return &recvWriteState{
+		writers:  map[types.Object]bool{},
+		headers:  map[types.Object]bool{},
+		encoders: map[types.Object]bool{},
+	}
+}
+
+func (s *recvWriteState) clone() *recvWriteState {
+	out := newRecvWriteState()
+	out.copyFrom(s)
+	return out
+}
+
+func (s *recvWriteState) copyFrom(src *recvWriteState) {
+	if s == nil || src == nil {
+		return
+	}
+	s.writers = map[types.Object]bool{}
+	s.headers = map[types.Object]bool{}
+	s.encoders = map[types.Object]bool{}
+	for k, v := range src.writers {
+		if v {
+			s.writers[k] = true
 		}
-		if _, ok := n.(*ast.FuncLit); ok {
-			return false
+	}
+	for k, v := range src.headers {
+		if v {
+			s.headers[k] = true
 		}
-		call, ok := n.(*ast.CallExpr)
+	}
+	for k, v := range src.encoders {
+		if v {
+			s.encoders[k] = true
+		}
+	}
+}
+
+func joinRecvWriteState(a, b *recvWriteState) *recvWriteState {
+	out := newRecvWriteState()
+	if a == nil || b == nil {
+		return out
+	}
+	for k, v := range a.writers {
+		if v && b.writers[k] {
+			out.writers[k] = true
+		}
+	}
+	for k, v := range a.headers {
+		if v && b.headers[k] {
+			out.headers[k] = true
+		}
+	}
+	for k, v := range a.encoders {
+		if v && b.encoders[k] {
+			out.encoders[k] = true
+		}
+	}
+	return out
+}
+
+type helperWriteKey struct {
+	fn    *types.Func
+	wmask uint64
+	hmask uint64
+	emask uint64
+}
+
+// helperWriteCache is a completed helperWritesThroughWriter result.
+// found is true when the helper writes through. remain is
+// maxWriteThruDepth minus the entry depth at which that write was
+// observed; a later lookup may reuse a positive result only when its
+// remaining budget is at least remain. Completed negatives leave remain
+// unused.
+type helperWriteCache struct {
+	found  bool
+	remain int
+}
+
+func trackedMask(m map[types.Object]bool, recv types.Object, params []types.Object) uint64 {
+	var mask uint64
+	if recv != nil && m[recv] {
+		mask |= 1
+	}
+	for i, obj := range params {
+		if i >= 62 {
+			break
+		}
+		if obj != nil && m[obj] {
+			mask |= uint64(1) << (uint(i) + 1)
+		}
+	}
+	return mask
+}
+
+func (p *Program) applyRecvWriteDecl(pkg *packages.Package, stmt *ast.DeclStmt, st *recvWriteState, visiting map[*types.Func]bool) {
+	if stmt == nil || st == nil {
+		return
+	}
+	gen, ok := stmt.Decl.(*ast.GenDecl)
+	if !ok || gen.Tok != token.VAR {
+		return
+	}
+	for _, spec := range gen.Specs {
+		vs, ok := spec.(*ast.ValueSpec)
 		if !ok {
-			return true
+			continue
 		}
-		sel, ok := unparen(call.Fun).(*ast.SelectorExpr)
-		if !ok || sel.Sel == nil || sel.Sel.Name != "WriteHeader" {
-			return true
+		for i, name := range vs.Names {
+			if i >= len(vs.Values) {
+				continue
+			}
+			p.setRecvWriteAlias(pkg, name, vs.Values[i], st, visiting)
 		}
-		x := unparen(sel.X)
-		if !isLiveWriterType(p.typeOf(bodyPkg, x)) {
-			return true
-		}
-		if !p.exprRootIsRecv(bodyPkg, x, recv) {
-			return true
-		}
-		found = true
-		return false
-	})
-	return found
+	}
 }
 
-func (p *Program) exprRootIsRecv(pkg *packages.Package, expr ast.Expr, recv types.Object) bool {
-	if recv == nil {
+func (p *Program) applyRecvWriteAssign(pkg *packages.Package, stmt *ast.AssignStmt, st *recvWriteState, visiting map[*types.Func]bool) {
+	if stmt == nil || st == nil {
+		return
+	}
+	if len(stmt.Rhs) == 1 && len(stmt.Lhs) > 1 {
+		return
+	}
+	type pair struct {
+		lhs ast.Expr
+		rhs ast.Expr
+	}
+	pairs := make([]pair, 0, len(stmt.Rhs))
+	for i, rhs := range stmt.Rhs {
+		if i >= len(stmt.Lhs) {
+			continue
+		}
+		pairs = append(pairs, pair{lhs: stmt.Lhs[i], rhs: rhs})
+	}
+	tracked := make([]bool, len(pairs))
+	headers := make([]bool, len(pairs))
+	encoded := make([]bool, len(pairs))
+	for i, pr := range pairs {
+		tracked[i] = p.exprRefersToTrackedWriter(pkg, pr.rhs, st)
+		headers[i] = p.headerFwdFrom(pkg, pr.rhs, tracked[i], st, visiting)
+		encoded[i] = p.exprIsEncoderToTracked(pkg, pr.rhs, st)
+	}
+	for i, pr := range pairs {
+		p.setRecvWriteAliasLive(pkg, pr.lhs, tracked[i], headers[i], encoded[i], st)
+	}
+}
+
+func (p *Program) setRecvWriteAlias(pkg *packages.Package, lhs, rhs ast.Expr, st *recvWriteState, visiting map[*types.Func]bool) {
+	tracked := p.exprRefersToTrackedWriter(pkg, rhs, st)
+	p.setRecvWriteAliasLive(pkg, lhs, tracked, p.headerFwdFrom(pkg, rhs, tracked, st, visiting), p.exprIsEncoderToTracked(pkg, rhs, st), st)
+}
+
+func (p *Program) headerFwdFrom(pkg *packages.Package, rhs ast.Expr, tracked bool, st *recvWriteState, visiting map[*types.Func]bool) bool {
+	if !tracked || st == nil {
 		return false
 	}
-	for expr != nil {
-		expr = unparen(expr)
-		switch e := expr.(type) {
-		case *ast.SelectorExpr:
-			expr = e.X
-		case *ast.StarExpr:
-			expr = e.X
-		case *ast.Ident:
-			if p.objectOf(pkg, e) == recv {
-				return true
-			}
-			return recv.Name() != "" && e.Name == recv.Name()
-		default:
+	if id, ok := unparen(rhs).(*ast.Ident); ok {
+		obj := p.objectOf(pkg, id)
+		if st.headers[obj] {
+			return true
+		}
+		if st.writers[obj] {
 			return false
 		}
 	}
-	return false
+	return p.writeHeaderHitsLiveWriterAt(pkg, p.typeOf(pkg, rhs), visiting)
 }
 
-func (p *Program) exprIsLiveWriterAt(pkg *packages.Package, expr ast.Expr, live map[types.Object]bool, depth int) bool {
-	if expr == nil || len(live) == 0 || depth > maxHandlerDepth {
+func (p *Program) setRecvWriteAliasLive(pkg *packages.Package, lhs ast.Expr, tracked, headerFwd, encoded bool, st *recvWriteState) {
+	id, ok := unparen(lhs).(*ast.Ident)
+	if !ok || st == nil {
+		return
+	}
+	obj := p.objectOf(pkg, id)
+	if obj == nil {
+		return
+	}
+	if tracked {
+		st.writers[obj] = true
+	} else {
+		delete(st.writers, obj)
+	}
+	if headerFwd {
+		st.headers[obj] = true
+	} else {
+		delete(st.headers, obj)
+	}
+	if encoded {
+		st.encoders[obj] = true
+	} else {
+		delete(st.encoders, obj)
+	}
+}
+
+func (p *Program) exprRefersToTrackedWriter(pkg *packages.Package, expr ast.Expr, st *recvWriteState) bool {
+	return p.exprRefersToTrackedWriterAt(pkg, expr, st, 0)
+}
+
+func (p *Program) exprRefersToTrackedWriterAt(pkg *packages.Package, expr ast.Expr, st *recvWriteState, depth int) bool {
+	if expr == nil || st == nil || depth > maxHandlerDepth {
+		return false
+	}
+	expr = unparen(expr)
+	if star, ok := expr.(*ast.StarExpr); ok {
+		return p.exprRefersToTrackedWriterAt(pkg, star.X, st, depth+1)
+	}
+	if unary, ok := expr.(*ast.UnaryExpr); ok && unary.Op == token.AND {
+		return p.exprRefersToTrackedWriterAt(pkg, unary.X, st, depth+1)
+	}
+	if id, ok := expr.(*ast.Ident); ok {
+		return st.writers[p.objectOf(pkg, id)]
+	}
+	sel, ok := expr.(*ast.SelectorExpr)
+	if !ok {
+		return false
+	}
+	if !isLiveWriterType(p.typeOf(pkg, expr)) {
+		return false
+	}
+	if p.exprRefersToTrackedWriterAt(pkg, sel.X, st, depth+1) {
+		return true
+	}
+	return st.writers[p.objectOf(pkg, sel.X)]
+}
+
+func (p *Program) exprIsEncoderToTracked(pkg *packages.Package, expr ast.Expr, st *recvWriteState) bool {
+	return p.exprIsEncoderToTrackedAt(pkg, expr, st, nil, 0)
+}
+
+func (p *Program) exprIsEncoderToTrackedAt(pkg *packages.Package, expr ast.Expr, st *recvWriteState, seen map[types.Object]bool, depth int) bool {
+	if expr == nil || st == nil || depth > maxHandlerDepth {
+		return false
+	}
+	expr = unparen(expr)
+	if id, ok := expr.(*ast.Ident); ok {
+		obj := p.objectOf(pkg, id)
+		if obj != nil && st.encoders[obj] {
+			return true
+		}
+		if obj == nil || seen[obj] {
+			return false
+		}
+		if init := p.uniqueLocalInitExpr(obj); init != nil && init != expr {
+			if seen == nil {
+				seen = map[types.Object]bool{}
+			}
+			seen[obj] = true
+			return p.exprIsEncoderToTrackedAt(pkg, init, st, seen, depth+1)
+		}
+		return false
+	}
+	call, ok := expr.(*ast.CallExpr)
+	if !ok {
+		return false
+	}
+	sc := p.resolveCall(pkg, call)
+	if sc.Name != "NewEncoder" {
+		return false
+	}
+	if sc.PkgPath != pkgEncodingJSON && sc.PkgPath != pkgEncodingXML {
+		return false
+	}
+	return len(call.Args) > 0 && p.exprRefersToTrackedWriter(pkg, call.Args[0], st)
+}
+
+func (p *Program) stmtsWriteThrough(pkg *packages.Package, stmts []ast.Stmt, st *recvWriteState, visiting map[*types.Func]bool, depth int) (found, trunc bool) {
+	if depth > maxWriteThruDepth {
+		return false, true
+	}
+	anyTrunc := false
+	for _, stmt := range stmts {
+		f, t := p.stmtWriteThrough(pkg, stmt, st, visiting, depth)
+		if f {
+			return true, false
+		}
+		anyTrunc = anyTrunc || t
+	}
+	return false, anyTrunc
+}
+
+func (p *Program) forStmtMayEnter(pkg *packages.Package, s *ast.ForStmt) bool {
+	if s == nil {
+		return false
+	}
+	if s.Cond == nil {
+		return true
+	}
+	if v, ok := p.exprBoolConst(pkg, s.Cond); ok {
+		return v
+	}
+	obj, val, ok := p.forInitConstInt(pkg, s.Init)
+	if !ok {
+		return true
+	}
+	if falseKnown, ok := p.identCmpIntIsFalse(pkg, s.Cond, obj, val); ok {
+		return !falseKnown
+	}
+	return true
+}
+
+func (p *Program) exprBoolConst(pkg *packages.Package, expr ast.Expr) (bool, bool) {
+	if pkg == nil || pkg.TypesInfo == nil || expr == nil {
+		return false, false
+	}
+	tv, ok := pkg.TypesInfo.Types[unparen(expr)]
+	if !ok || tv.Value == nil || tv.Value.Kind() != constant.Bool {
+		return false, false
+	}
+	return constant.BoolVal(tv.Value), true
+}
+
+func (p *Program) forInitConstInt(pkg *packages.Package, init ast.Stmt) (types.Object, int, bool) {
+	as, ok := init.(*ast.AssignStmt)
+	if !ok || len(as.Lhs) != 1 || len(as.Rhs) != 1 {
+		return nil, 0, false
+	}
+	id, ok := unparen(as.Lhs[0]).(*ast.Ident)
+	if !ok {
+		return nil, 0, false
+	}
+	obj := p.objectOf(pkg, id)
+	n, ok := p.constIntValue(pkg, as.Rhs[0])
+	if obj == nil || !ok {
+		return nil, 0, false
+	}
+	return obj, n, true
+}
+
+func (p *Program) identCmpIntIsFalse(pkg *packages.Package, cond ast.Expr, obj types.Object, val int) (bool, bool) {
+	bin, ok := unparen(cond).(*ast.BinaryExpr)
+	if !ok {
+		return false, false
+	}
+	var a, b int
+	switch {
+	case identObject(pkg, bin.X) == obj:
+		n, ok := p.constIntValue(pkg, bin.Y)
+		if !ok {
+			return false, false
+		}
+		a, b = val, n
+	case identObject(pkg, bin.Y) == obj:
+		n, ok := p.constIntValue(pkg, bin.X)
+		if !ok {
+			return false, false
+		}
+		a, b = n, val
+	default:
+		return false, false
+	}
+	res, ok := intCmp(a, bin.Op, b)
+	if !ok {
+		return false, false
+	}
+	return !res, true
+}
+
+func identObject(pkg *packages.Package, expr ast.Expr) types.Object {
+	if pkg == nil || pkg.TypesInfo == nil || expr == nil {
+		return nil
+	}
+	id, ok := unparen(expr).(*ast.Ident)
+	if !ok {
+		return nil
+	}
+	return pkg.TypesInfo.ObjectOf(id)
+}
+
+func (p *Program) constIntValue(pkg *packages.Package, expr ast.Expr) (int, bool) {
+	if pkg == nil || pkg.TypesInfo == nil || expr == nil {
+		return 0, false
+	}
+	expr = unparen(expr)
+	if tv, ok := pkg.TypesInfo.Types[expr]; ok && tv.Value != nil {
+		return constantToInt(tv.Value)
+	}
+	if id, ok := expr.(*ast.Ident); ok {
+		if obj := pkg.TypesInfo.ObjectOf(id); obj != nil {
+			if c, ok := obj.(*types.Const); ok {
+				return constantToInt(c.Val())
+			}
+		}
+	}
+	if lit, ok := expr.(*ast.BasicLit); ok && lit.Kind == token.INT {
+		n, err := strconv.Atoi(lit.Value)
+		return n, err == nil
+	}
+	return 0, false
+}
+
+func intCmp(a int, op token.Token, b int) (bool, bool) {
+	if op == token.LSS {
+		return a < b, true
+	}
+	if op == token.GTR {
+		return a > b, true
+	}
+	if op == token.LEQ {
+		return a <= b, true
+	}
+	if op == token.GEQ {
+		return a >= b, true
+	}
+	if op == token.EQL {
+		return a == b, true
+	}
+	if op == token.NEQ {
+		return a != b, true
+	}
+	return false, false
+}
+
+func (p *Program) stmtWriteThrough(pkg *packages.Package, stmt ast.Stmt, st *recvWriteState, visiting map[*types.Func]bool, depth int) (found, trunc bool) {
+	if stmt == nil {
+		return false, false
+	}
+	switch s := stmt.(type) {
+	case *ast.BlockStmt:
+		return p.stmtsWriteThrough(pkg, s.List, st, visiting, depth)
+	case *ast.IfStmt:
+		if f, t := p.stmtWriteThrough(pkg, s.Init, st, visiting, depth); f || t {
+			if f {
+				return true, false
+			}
+			trunc = t
+		}
+		thenSt := st.clone()
+		thenHit, thenTrunc := false, false
+		thenRet := false
+		if s.Body != nil {
+			thenHit, thenTrunc = p.stmtsWriteThrough(pkg, s.Body.List, thenSt, visiting, depth)
+			thenRet = stmtsDefinitelyReturn(s.Body.List)
+		}
+		elseSt := st.clone()
+		elseHit, elseTrunc := p.stmtWriteThrough(pkg, s.Else, elseSt, visiting, depth)
+		elseRet := s.Else != nil && stmtDefinitelyReturns(s.Else)
+		switch {
+		case thenRet && elseRet:
+		case thenRet:
+			st.copyFrom(elseSt)
+		case elseRet:
+			st.copyFrom(thenSt)
+		default:
+			st.copyFrom(joinRecvWriteState(thenSt, elseSt))
+		}
+		if thenHit || elseHit {
+			return true, false
+		}
+		return false, trunc || thenTrunc || elseTrunc
+	case *ast.ForStmt:
+		if f, t := p.stmtWriteThrough(pkg, s.Init, st, visiting, depth); f {
+			return true, false
+		} else if t {
+			trunc = true
+		}
+		if s.Body == nil {
+			return false, trunc
+		}
+		if !p.forStmtMayEnter(pkg, s) {
+			return false, trunc
+		}
+		f, t := p.stmtsWriteThrough(pkg, s.Body.List, st, visiting, depth)
+		return f, trunc || t
+	case *ast.RangeStmt:
+		if s.Body != nil {
+			return p.stmtsWriteThrough(pkg, s.Body.List, st, visiting, depth)
+		}
+		return false, false
+	case *ast.SwitchStmt:
+		if f, t := p.stmtWriteThrough(pkg, s.Init, st, visiting, depth); f {
+			return true, false
+		} else if t {
+			trunc = true
+		}
+		if s.Body == nil {
+			return false, trunc
+		}
+		hasDefault := false
+		var live []*recvWriteState
+		allRet := true
+		for _, stmt := range s.Body.List {
+			cc, ok := stmt.(*ast.CaseClause)
+			if !ok {
+				continue
+			}
+			if cc.List == nil {
+				hasDefault = true
+			}
+			caseSt := st.clone()
+			f, t := p.stmtsWriteThrough(pkg, cc.Body, caseSt, visiting, depth)
+			if f {
+				return true, false
+			}
+			trunc = trunc || t
+			if stmtsDefinitelyReturn(cc.Body) {
+				continue
+			}
+			allRet = false
+			live = append(live, caseSt)
+		}
+		if !hasDefault {
+			allRet = false
+			live = append(live, st.clone())
+		}
+		if allRet || len(live) == 0 {
+			return false, trunc
+		}
+		joined := live[0]
+		for _, extra := range live[1:] {
+			joined = joinRecvWriteState(joined, extra)
+		}
+		st.copyFrom(joined)
+		return false, trunc
+	case *ast.DeclStmt:
+		p.applyRecvWriteDecl(pkg, s, st, visiting)
+		return false, false
+	case *ast.ExprStmt:
+		return p.callWritesThroughWriter(pkg, callExprOf(s.X), st, visiting, depth)
+	case *ast.AssignStmt:
+		for _, rhs := range s.Rhs {
+			if f, t := p.callWritesThroughWriter(pkg, callExprOf(rhs), st, visiting, depth); f {
+				return true, false
+			} else if t {
+				trunc = true
+			}
+		}
+		p.applyRecvWriteAssign(pkg, s, st, visiting)
+		return false, trunc
+	case *ast.ReturnStmt:
+		for _, r := range s.Results {
+			if f, t := p.callWritesThroughWriter(pkg, callExprOf(r), st, visiting, depth); f {
+				return true, false
+			} else if t {
+				trunc = true
+			}
+		}
+		return false, trunc
+	case *ast.GoStmt:
+		return p.callWritesThroughWriter(pkg, s.Call, st, visiting, depth)
+	case *ast.DeferStmt:
+		return p.callWritesThroughWriter(pkg, s.Call, st, visiting, depth)
+	}
+	return false, false
+}
+
+func (p *Program) callWritesThroughWriter(pkg *packages.Package, call *ast.CallExpr, st *recvWriteState, visiting map[*types.Func]bool, depth int) (found, trunc bool) {
+	if call == nil || st == nil {
+		return false, false
+	}
+	sc := p.resolveCall(pkg, call)
+	fun := unparen(call.Fun)
+	if sel, ok := fun.(*ast.SelectorExpr); ok && sel.Sel != nil {
+		switch sel.Sel.Name {
+		case "WriteHeader":
+			if p.exprWriteHeaderThrough(pkg, sel.X, st) {
+				return true, false
+			}
+		case "Write":
+			if p.exprRefersToTrackedWriter(pkg, sel.X, st) {
+				return true, false
+			}
+		case "Encode":
+			if p.exprIsEncoderToTracked(pkg, sel.X, st) {
+				return true, false
+			}
+		case "Header":
+			return false, false
+		}
+	}
+	if len(call.Args) > 0 && p.exprRefersToTrackedWriter(pkg, call.Args[0], st) {
+		switch {
+		case sc.PkgPath == pkgNetHTTP && (sc.Name == "Error" || sc.Name == "Redirect" || sc.Name == "NotFound"):
+			return true, false
+		case sc.PkgPath == pkgFmt && strings.HasPrefix(sc.Name, "Fprint"):
+			return true, false
+		case sc.PkgPath == pkgIO && (sc.Name == "WriteString" || sc.Name == "Copy"):
+			return true, false
+		}
+	}
+	return p.helperWritesThroughWriter(pkg, call, st, visiting, depth)
+}
+
+func (p *Program) exprWriteHeaderThrough(pkg *packages.Package, expr ast.Expr, st *recvWriteState) bool {
+	if expr == nil || st == nil {
+		return false
+	}
+	if id, ok := unparen(expr).(*ast.Ident); ok {
+		obj := p.objectOf(pkg, id)
+		if st.headers[obj] {
+			return true
+		}
+		if st.writers[obj] {
+			return false
+		}
+	}
+	return p.exprRefersToTrackedWriter(pkg, expr, st)
+}
+
+func (p *Program) helperWritesThroughWriter(pkg *packages.Package, call *ast.CallExpr, st *recvWriteState, visiting map[*types.Func]bool, depth int) (found, trunc bool) {
+	if depth >= maxWriteThruDepth {
+		return false, true
+	}
+	if visiting == nil {
+		visiting = map[*types.Func]bool{}
+	}
+	anyTrunc := false
+	for _, ref := range p.calleeFuncDecls(pkg, call) {
+		if ref.decl == nil || ref.decl.Body == nil {
+			continue
+		}
+		savedCut := p.writeHeaderCycleCut
+		p.writeHeaderCycleCut = false
+		found, trunc := p.scanHelperWriteThru(pkg, call, ref, st, visiting, depth)
+		cut := p.writeHeaderCycleCut
+		p.writeHeaderCycleCut = savedCut || cut
+		if found {
+			return true, false
+		}
+		anyTrunc = anyTrunc || trunc || cut
+	}
+	return false, anyTrunc
+}
+
+func (p *Program) scanHelperWriteThru(pkg *packages.Package, call *ast.CallExpr, ref funcDeclRef, st *recvWriteState, visiting map[*types.Func]bool, depth int) (found, trunc bool) {
+	var fn *types.Func
+	if ref.pkg != nil && ref.pkg.TypesInfo != nil && ref.decl.Name != nil {
+		fn, _ = ref.pkg.TypesInfo.Defs[ref.decl.Name].(*types.Func)
+	}
+	if fn != nil && visiting[fn] {
+		return false, true
+	}
+	callee := newRecvWriteState()
+	params := astParamObjects(ref.pkg, ref.decl)
+	args := call.Args
+	offset := methodExprArgOffset(pkg, call)
+	if offset > 0 && offset <= len(args) {
+		args = args[offset:]
+	}
+	for i, arg := range args {
+		idx := astVariadicParamIndex(ref.decl, i, len(params))
+		if idx < 0 || idx >= len(params) || params[idx] == nil {
+			continue
+		}
+		if p.exprRefersToTrackedWriter(pkg, arg, st) && isLiveWriterType(params[idx].Type()) {
+			callee.writers[params[idx]] = true
+			if p.headerFwdFrom(pkg, arg, true, st, visiting) {
+				callee.headers[params[idx]] = true
+			}
+		}
+		if p.exprIsEncoderToTracked(pkg, arg, st) {
+			callee.encoders[params[idx]] = true
+		}
+	}
+	var recv types.Object
+	if sel, ok := unparen(call.Fun).(*ast.SelectorExpr); ok && p.exprRefersToTrackedWriter(pkg, sel.X, st) {
+		recv = methodRecvObj(ref.pkg, ref.decl)
+		if recv != nil {
+			callee.writers[recv] = true
+			if p.headerFwdFrom(pkg, sel.X, true, st, visiting) {
+				callee.headers[recv] = true
+			}
+		}
+	}
+	if len(callee.writers) == 0 && len(callee.encoders) == 0 {
+		return false, false
+	}
+	if fn != nil {
+		key := helperWriteKey{
+			fn:    fn,
+			wmask: trackedMask(callee.writers, recv, params),
+			hmask: trackedMask(callee.headers, recv, params),
+			emask: trackedMask(callee.encoders, nil, params),
+		}
+		remain := maxWriteThruDepth - depth
+		if v, ok := p.helperWriteThru[key]; ok {
+			if !v.found {
+				return false, false
+			}
+			if remain >= v.remain {
+				return true, false
+			}
+		}
+		visiting[fn] = true
+		found, trunc := p.stmtsWriteThrough(ref.pkg, ref.decl.Body.List, callee, visiting, depth+1)
+		delete(visiting, fn)
+		cut := p.writeHeaderCycleCut
+		if found {
+			if p.helperWriteThru == nil {
+				p.helperWriteThru = map[helperWriteKey]helperWriteCache{}
+			}
+			if old, ok := p.helperWriteThru[key]; !ok || !old.found || remain < old.remain {
+				p.helperWriteThru[key] = helperWriteCache{found: true, remain: remain}
+			}
+			return true, false
+		}
+		if !trunc && !cut {
+			if p.helperWriteThru == nil {
+				p.helperWriteThru = map[helperWriteKey]helperWriteCache{}
+			}
+			if _, ok := p.helperWriteThru[key]; !ok {
+				p.helperWriteThru[key] = helperWriteCache{found: false}
+			}
+		}
+		return false, trunc || cut
+	}
+	found, trunc = p.stmtsWriteThrough(ref.pkg, ref.decl.Body.List, callee, visiting, depth+1)
+	if found {
+		return true, false
+	}
+	return false, trunc
+}
+
+func (p *Program) exprIsLiveWriterAt(pkg *packages.Package, expr ast.Expr, live *liveWriters, depth int) bool {
+	if expr == nil || live.empty() || depth > maxHandlerDepth {
 		return false
 	}
 	expr = unparen(expr)
@@ -874,10 +2367,23 @@ func (p *Program) exprIsLiveWriterAt(pkg *packages.Package, expr ast.Expr, live 
 		})
 	}
 	if id, ok := expr.(*ast.Ident); ok {
-		return live[p.objectOf(pkg, id)]
+		return live.objs[p.objectOf(pkg, id)]
+	}
+	if sel, ok := expr.(*ast.SelectorExpr); ok {
+		root, path, ok := p.writerLoc(pkg, sel, live)
+		if ok && path != "" {
+			key := writerField{root: root, path: path}
+			if v, set := live.fields[key]; set {
+				return v
+			}
+		}
+		if isLiveWriterType(p.typeOf(pkg, sel)) && p.exprIsLiveWriterAt(pkg, sel.X, live, depth+1) {
+			return true
+		}
+		return false
 	}
 	obj := p.objectOf(pkg, expr)
-	return obj != nil && live[obj]
+	return obj != nil && live.objs[obj]
 }
 
 // compositeLitHasLiveEmbeddedWriter reports whether lit is a struct
