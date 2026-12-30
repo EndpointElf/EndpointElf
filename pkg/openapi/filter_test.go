@@ -897,6 +897,78 @@ func TestFilterSecondaryPaths_PrimaryBStopsTransitiveT(t *testing.T) {
 	})
 }
 
+func TestFilterSecondaryPaths_CompatibleUnresolvedPrimaryAlias(t *testing.T) {
+	t.Parallel()
+	desc := "OK"
+	withPath := func() *openapi3.T {
+		d := &openapi3.T{
+			OpenAPI:    "3.0.3",
+			Info:       &openapi3.Info{Title: "t", Version: "1"},
+			Paths:      openapi3.NewPaths(),
+			Components: &openapi3.Components{SecuritySchemes: openapi3.SecuritySchemes{}},
+		}
+		d.Paths.Set("/secret", &openapi3.PathItem{
+			Get: &openapi3.Operation{Responses: openapi3.NewResponses()},
+		})
+		d.Paths.Find("/secret").Get.Responses.Set("200", &openapi3.ResponseRef{Value: &openapi3.Response{Description: &desc}})
+		return d
+	}
+
+	t.Run("primary_A_to_P_keeps_T_out", func(t *testing.T) {
+		primary := withPath()
+		primary.Components.SecuritySchemes["A"] = &openapi3.SecuritySchemeRef{Ref: "#/components/securitySchemes/P"}
+		primary.Components.SecuritySchemes["P"] = &openapi3.SecuritySchemeRef{
+			Value: &openapi3.SecurityScheme{Type: "http", Scheme: "bearer"},
+		}
+		primary.Components.SecuritySchemes["T"] = &openapi3.SecuritySchemeRef{
+			Value: &openapi3.SecurityScheme{Type: "http", Scheme: "basic"},
+		}
+		secondary := withPath()
+		sec := openapi3.SecurityRequirements{{"A": []string{}}}
+		secondary.Paths.Find("/secret").Get.Security = &sec
+		secondary.Components.SecuritySchemes["A"] = &openapi3.SecuritySchemeRef{Ref: "#/components/securitySchemes/T"}
+		secondary.Components.SecuritySchemes["T"] = &openapi3.SecuritySchemeRef{
+			Value: &openapi3.SecurityScheme{Type: "http", Scheme: "bearer"},
+		}
+
+		filtered, err := FilterSecondaryPaths(primary, secondary)
+		require.NoError(t, err, "compatible unresolved aliases must not expand unused T")
+		require.Contains(t, filtered.Components.SecuritySchemes, "A")
+		alias := filtered.Components.SecuritySchemes["A"]
+		require.NotNil(t, alias)
+		require.Equal(t, "#/components/securitySchemes/P", alias.Ref)
+		require.NotContains(t, filtered.Components.SecuritySchemes, "T")
+	})
+
+	t.Run("imported_X_to_A_keeps_T_out", func(t *testing.T) {
+		primary := withPath()
+		primary.Components.SecuritySchemes["A"] = &openapi3.SecuritySchemeRef{Ref: "#/components/securitySchemes/P"}
+		primary.Components.SecuritySchemes["P"] = &openapi3.SecuritySchemeRef{
+			Value: &openapi3.SecurityScheme{Type: "http", Scheme: "bearer"},
+		}
+		primary.Components.SecuritySchemes["T"] = &openapi3.SecuritySchemeRef{
+			Value: &openapi3.SecurityScheme{Type: "http", Scheme: "basic"},
+		}
+		secondary := withPath()
+		sec := openapi3.SecurityRequirements{{"X": []string{}}}
+		secondary.Paths.Find("/secret").Get.Security = &sec
+		secondary.Components.SecuritySchemes["X"] = &openapi3.SecuritySchemeRef{Ref: "#/components/securitySchemes/A"}
+		secondary.Components.SecuritySchemes["A"] = &openapi3.SecuritySchemeRef{Ref: "#/components/securitySchemes/T"}
+		secondary.Components.SecuritySchemes["T"] = &openapi3.SecuritySchemeRef{
+			Value: &openapi3.SecurityScheme{Type: "http", Scheme: "bearer"},
+		}
+
+		filtered, err := FilterSecondaryPaths(primary, secondary)
+		require.NoError(t, err, "compatible primary A must not expand secondary T through imported X")
+		require.Contains(t, filtered.Components.SecuritySchemes, "X")
+		require.Contains(t, filtered.Components.SecuritySchemes, "A")
+		alias := filtered.Components.SecuritySchemes["A"]
+		require.NotNil(t, alias)
+		require.Equal(t, "#/components/securitySchemes/P", alias.Ref)
+		require.NotContains(t, filtered.Components.SecuritySchemes, "T")
+	})
+}
+
 func newSchemeDoc(name, header, path string, reference bool) *openapi3.T {
 	doc := &openapi3.T{
 		OpenAPI: "3.0.3",

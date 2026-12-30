@@ -114,8 +114,10 @@ type Program struct {
 	// writeHeaderCycleCut is set when methodForwardsWriteHeaderAt hits a
 	// method already on the visiting stack. Nested analyses save and restore
 	// it so a sibling walk does not inherit another walk's cutoff. A top-level
-	// analysis clears it on the way out. helperWritesThroughWriter treats a
-	// cutoff as incomplete and does not cache a negative helper result.
+	// analysis clears it on the way out. helperWritesThroughWriter isolates
+	// the flag per helper invocation so an earlier sibling's cutoff does not
+	// reject an otherwise complete negative cache entry; incompleteness is
+	// still propagated to the parent.
 	writeHeaderCycleCut bool
 	// helperWriteThru caches helper functions that write through a given
 	// set of live writer/encoder parameters. Completed negatives are stored

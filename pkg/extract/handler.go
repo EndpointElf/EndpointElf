@@ -5278,6 +5278,11 @@ func (in *inspector) isLiveWriterExprAt(expr ast.Expr, seen map[types.Object]boo
 	if !ok || init == nil || init == expr {
 		return false
 	}
+	// Capture visit state before walking the latest initializer so each
+	// earlier initializer is checked with an independent copy. Resolving
+	// the latest alias (rw = out) must not make the earlier rw := out
+	// look like a cycle.
+	baseSeen := cloneObjBoolMap(seen)
 	if !in.isLiveWriterExprAt(init, seen, depth+1) {
 		return false
 	}
@@ -5294,7 +5299,7 @@ func (in *inspector) isLiveWriterExprAt(expr ast.Expr, seen map[types.Object]boo
 		if prev == nil || prev == init {
 			continue
 		}
-		branchSeen := cloneObjBoolMap(seen)
+		branchSeen := cloneObjBoolMap(baseSeen)
 		live := in.isLiveWriterExprAt(prev, branchSeen, depth+1)
 		if !in.p.exprAssignedInIf(in.pkg, prev) {
 			okSoFar = live

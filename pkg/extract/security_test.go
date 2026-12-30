@@ -1365,6 +1365,50 @@ func TestExtract_AuthReviewRound6(t *testing.T) {
 		require.Equal(t, bearerOnly, r.Security, "StatusOK variable must not use the http status-name fallback for loop entry")
 		require.False(t, hasSecurityScheme(r, "apiKeyAuth"))
 	})
+
+	t.Run("reassign_same_live_alias", func(t *testing.T) {
+		require.Contains(t, got, "GET /reassign-same-live-alias")
+		r := got["GET /reassign-same-live-alias"]
+		require.Equal(t, andKeyBearer, r.Security, "rw := out; if { rw = out } must keep apiKeyAuth")
+	})
+
+	t.Run("reassign_same_live_alias_no_branch", func(t *testing.T) {
+		require.Contains(t, got, "GET /reassign-same-live-alias-no-branch")
+		r := got["GET /reassign-same-live-alias-no-branch"]
+		require.Equal(t, andKeyBearer, r.Security, "out := w; rw := out must keep apiKeyAuth")
+	})
+
+	t.Run("holder_self_field_assign", func(t *testing.T) {
+		require.Contains(t, got, "GET /holder-self-field-assign")
+		r := got["GET /holder-self-field-assign"]
+		require.Equal(t, andKeyBearer, r.Security, "a = holder{W: a.W} must keep the live writer")
+	})
+
+	t.Run("holder_self_assign", func(t *testing.T) {
+		require.Contains(t, got, "GET /holder-self-assign")
+		r := got["GET /holder-self-assign"]
+		require.Equal(t, andKeyBearer, r.Security, "a = a must keep field provenance")
+	})
+
+	t.Run("holder_empty_replace", func(t *testing.T) {
+		require.Contains(t, got, "GET /holder-empty-replace")
+		r := got["GET /holder-empty-replace"]
+		require.Equal(t, bearerOnly, r.Security, "a = holder{} must drop a.W liveness")
+		require.False(t, hasSecurityScheme(r, "apiKeyAuth"))
+	})
+
+	t.Run("ptr_join_live_then_target_live", func(t *testing.T) {
+		require.Contains(t, got, "GET /ptr-join-live-then-target-live")
+		r := got["GET /ptr-join-live-then-target-live"]
+		require.Equal(t, andKeyBearer, r.Security, "a live write to a.W must not kill already-live p.W")
+	})
+
+	t.Run("ptr_join_live_then_target_private", func(t *testing.T) {
+		require.Contains(t, got, "GET /ptr-join-live-then-target-private")
+		r := got["GET /ptr-join-live-then-target-private"]
+		require.Equal(t, bearerOnly, r.Security, "a private write to a possible target must drop p.W")
+		require.False(t, hasSecurityScheme(r, "apiKeyAuth"))
+	})
 }
 
 func TestExtract_AuthReviewFanoutHelpers(t *testing.T) {
@@ -1377,6 +1421,22 @@ func TestExtract_AuthReviewFanoutHelpers(t *testing.T) {
 			got := indexRoutes(spec)
 			require.Contains(t, got, "GET /fanout")
 			require.False(t, hasSecurityScheme(got["GET /fanout"], "apiKeyAuth"), "Header-only helpers must not count as forwarding")
+			require.True(t, hasBearerAuth(got["GET /fanout"]))
+		})
+	}
+}
+
+func TestExtract_AuthReviewCycleFanoutHelpers(t *testing.T) {
+	for _, rel := range []string{"stdlib/authreview6cyclefan6", "stdlib/authreview6cyclefan7"} {
+		t.Run(rel, func(t *testing.T) {
+			start := time.Now()
+			spec := mustExtract(t, rel, extract.Options{Engine: "stdlib"})
+			elapsed := time.Since(start)
+			t.Logf("%s extract took %s", rel, elapsed)
+			require.Less(t, elapsed, 2*time.Second, "cycle-prefixed completed negative helper scans must be memoized")
+			got := indexRoutes(spec)
+			require.Contains(t, got, "GET /fanout")
+			require.False(t, hasSecurityScheme(got["GET /fanout"], "apiKeyAuth"), "Header-only helpers after a method cycle must not count as forwarding")
 			require.True(t, hasBearerAuth(got["GET /fanout"]))
 		})
 	}

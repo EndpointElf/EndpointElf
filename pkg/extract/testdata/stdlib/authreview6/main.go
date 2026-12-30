@@ -48,6 +48,13 @@ func main() {
 	mux.HandleFunc("GET /loop-once-recorder", loopOnceRecorderRoute)
 	mux.HandleFunc("GET /loop-field-storage", loopFieldStorageRoute)
 	mux.HandleFunc("GET /loop-status-shadow", loopStatusShadowRoute)
+	mux.HandleFunc("GET /reassign-same-live-alias", reassignSameLiveAlias)
+	mux.HandleFunc("GET /reassign-same-live-alias-no-branch", reassignSameLiveAliasNoBranch)
+	mux.HandleFunc("GET /holder-self-field-assign", holderSelfFieldAssign)
+	mux.HandleFunc("GET /holder-self-assign", holderSelfAssign)
+	mux.HandleFunc("GET /holder-empty-replace", holderEmptyReplace)
+	mux.HandleFunc("GET /ptr-join-live-then-target-live", ptrJoinLiveThenTargetLive)
+	mux.HandleFunc("GET /ptr-join-live-then-target-private", ptrJoinLiveThenTargetPrivate)
 	http.ListenAndServe(":8080", mux)
 }
 
@@ -628,5 +635,74 @@ func (c loopShadow) WriteHeader(code int) {
 
 func loopStatusShadowRoute(w http.ResponseWriter, r *http.Request) {
 	checkAPIKey(loopShadow{w}, r)
+	protected(w, r)
+}
+
+func reassignSameLiveAlias(w http.ResponseWriter, r *http.Request) {
+	out := w
+	rw := out
+	if r.URL.Query().Get("cond") != "" {
+		rw = out
+	}
+	checkAPIKey(rw, r)
+	protected(w, r)
+}
+
+func reassignSameLiveAliasNoBranch(w http.ResponseWriter, r *http.Request) {
+	out := w
+	rw := out
+	checkAPIKey(rw, r)
+	protected(w, r)
+}
+
+func holderSelfFieldAssign(w http.ResponseWriter, r *http.Request) {
+	var a holder
+	a.W = w
+	a = holder{W: a.W}
+	checkAPIKey(a.W, r)
+	protected(w, r)
+}
+
+func holderSelfAssign(w http.ResponseWriter, r *http.Request) {
+	var a holder
+	a.W = w
+	a = a
+	checkAPIKey(a.W, r)
+	protected(w, r)
+}
+
+func holderEmptyReplace(w http.ResponseWriter, r *http.Request) {
+	var a holder
+	a.W = w
+	a = holder{}
+	checkAPIKey(a.W, r)
+	protected(w, r)
+}
+
+func ptrJoinLiveThenTargetLive(w http.ResponseWriter, r *http.Request) {
+	var a, b holder
+	a.W = httptest.NewRecorder()
+	b.W = httptest.NewRecorder()
+	p := &a
+	if r.URL.Query().Get("b") != "" {
+		p = &b
+	}
+	p.W = w
+	a.W = w
+	checkAPIKey(p.W, r)
+	protected(w, r)
+}
+
+func ptrJoinLiveThenTargetPrivate(w http.ResponseWriter, r *http.Request) {
+	var a, b holder
+	a.W = httptest.NewRecorder()
+	b.W = httptest.NewRecorder()
+	p := &a
+	if r.URL.Query().Get("b") != "" {
+		p = &b
+	}
+	p.W = w
+	a.W = httptest.NewRecorder()
+	checkAPIKey(p.W, r)
 	protected(w, r)
 }

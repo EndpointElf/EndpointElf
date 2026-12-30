@@ -157,6 +157,23 @@ func TestIsLiveWriterExpr_OverwriteRecorderThenBranch(t *testing.T) {
 	require.False(t, in.isLiveWriterExpr(arg), "unconditional recorder overwrite must reset liveness, not restore true")
 }
 
+func TestIsLiveWriterExpr_ReassignSameLiveAlias(t *testing.T) {
+	p, err := LoadWithOptions([]string{filepath.Join("testdata", "stdlib", "authreview6")}, Options{Engine: "stdlib"})
+	require.NoError(t, err)
+
+	pkg, decl := findAuthReviewFunc(t, p, "reassignSameLiveAlias")
+	arg := checkAPIKeyWriterArg(t, decl)
+	h := resolvedHandler{pkg: pkg, fn: decl, body: decl.Body, name: decl.Name.Name}
+	in := p.newInspector(h, map[string]*Schema{}, newVisitSet(), 0, "")
+	require.True(t, in.isLiveWriterExpr(arg), "unconditional rw := out must stay live when a later branch assigns out again")
+
+	pkg, decl = findAuthReviewFunc(t, p, "reassignSameLiveAliasNoBranch")
+	arg = checkAPIKeyWriterArg(t, decl)
+	h = resolvedHandler{pkg: pkg, fn: decl, body: decl.Body, name: decl.Name.Name}
+	in = p.newInspector(h, map[string]*Schema{}, newVisitSet(), 0, "")
+	require.True(t, in.isLiveWriterExpr(arg), "unconditional out := w; rw := out must stay live")
+}
+
 func TestMethodForwardsWriteHeader_MethodCycleCacheOrder(t *testing.T) {
 	p, err := LoadWithOptions([]string{filepath.Join("testdata", "stdlib", "authreview6")}, Options{Engine: "stdlib"})
 	require.NoError(t, err)
@@ -297,6 +314,37 @@ func TestExtract_RecursiveWrapperTerminates(t *testing.T) {
 		require.NoError(t, err, "Extract of recursive wrapper must terminate")
 	case <-time.After(5 * time.Second):
 		t.Fatal("Extract of recursive wrapper did not terminate")
+	}
+}
+
+func TestMethodForwardsWriteHeader_CycleFanoutMemoized(t *testing.T) {
+	for _, tc := range []struct {
+		rel string
+		typ string
+	}{
+		{"authreview6cyclefan6", "fan6"},
+		{"authreview6cyclefan7", "fan7"},
+	} {
+		t.Run(tc.rel, func(t *testing.T) {
+			p, err := LoadWithOptions([]string{filepath.Join("testdata", "stdlib", tc.rel)}, Options{Engine: "stdlib"})
+			require.NoError(t, err)
+			fn := writeHeaderMethod(t, p, tc.typ)
+			p.writeHeaderFwd = nil
+			p.helperWriteThru = nil
+			start := time.Now()
+			found := p.methodForwardsWriteHeader(nil, fn)
+			elapsed := time.Since(start)
+			t.Logf("%s methodForwardsWriteHeader took %s", tc.rel, elapsed)
+			require.False(t, found, "header-only fan-out after a method cycle must not count as forwarding")
+			require.Less(t, elapsed, 2*time.Second, "cycle-prefixed completed negatives must be memoized")
+			neg := 0
+			for _, v := range p.helperWriteThru {
+				if !v.found {
+					neg++
+				}
+			}
+			require.Greater(t, neg, 0, "completed header-only helper scans must be cached as negatives")
+		})
 	}
 }
 

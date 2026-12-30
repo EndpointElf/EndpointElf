@@ -94,9 +94,12 @@ func FilterSecondaryPaths(primary, secondary *openapi3.T) (*openapi3.T, error) {
 				continue
 			}
 			// A compatible inline primary replacement does not pull secondary
-			// dependencies. An unresolved $ref alias still has to follow
-			// fragment chains so nested targets receive conflict checking.
-			if unresolvedSecuritySchemeRef(primarySchemes[name]) && unresolvedSecuritySchemeRef(secondary.Components.SecuritySchemes[name]) {
+			// dependencies. Unresolved $ref aliases that resolve to compatible
+			// values are the same: keep the primary alias and skip secondary
+			// targets. Fragment chains that do not resolve to values still
+			// have to be followed so nested targets receive conflict checking.
+			if unresolvedSecuritySchemeRef(primarySchemes[name]) && unresolvedSecuritySchemeRef(secondary.Components.SecuritySchemes[name]) &&
+				!securitySchemeResolvedValuesCompatible(primarySchemes[name], secondary.Components.SecuritySchemes[name], primarySchemes, secondary.Components.SecuritySchemes) {
 				imported[name] = struct{}{}
 			}
 		}
@@ -154,6 +157,15 @@ func securitySchemeRefsCompatible(a, b *openapi3.SecuritySchemeRef, aSchemes, bS
 		return securitySchemeValuesCompatible(av, bv)
 	}
 	return securitySchemeDefsCompatible(a, b)
+}
+
+func securitySchemeResolvedValuesCompatible(a, b *openapi3.SecuritySchemeRef, aSchemes, bSchemes openapi3.SecuritySchemes) bool {
+	av := resolvedSecuritySchemeValue(aSchemes, a)
+	bv := resolvedSecuritySchemeValue(bSchemes, b)
+	if av == nil || bv == nil {
+		return false
+	}
+	return securitySchemeValuesCompatible(av, bv)
 }
 
 func resolvedSecuritySchemeValue(schemes openapi3.SecuritySchemes, ref *openapi3.SecuritySchemeRef) *openapi3.SecurityScheme {
@@ -354,11 +366,13 @@ func followSecuritySchemeRefs(schemes openapi3.SecuritySchemes, used map[string]
 		// inline replacement does not pull unused secondary dependencies. A
 		// retained fragment pointer (container/x-auth) still has to follow
 		// nested $refs inside that fragment, even when the owner is in
-		// primary. An unresolved $ref alias (Value nil on both sides) is
-		// walked the same way so nested targets receive conflict checking.
+		// primary. An unresolved $ref alias is walked only when the two
+		// aliases do not resolve to compatible values, so fragment chains
+		// still receive conflict checking.
 		if inPrimary(owner) && len(extra) == 0 {
 			if unresolvedSecuritySchemeRef(primary[owner]) {
-				if s, ok := schemes[owner]; ok && unresolvedSecuritySchemeRef(s) {
+				if s, ok := schemes[owner]; ok && unresolvedSecuritySchemeRef(s) &&
+					!securitySchemeResolvedValuesCompatible(primary[owner], s, primary, schemes) {
 					followRef(s.Ref)
 				}
 			}
@@ -390,6 +404,9 @@ func followSecuritySchemeRefs(schemes openapi3.SecuritySchemes, used map[string]
 			continue
 		}
 		if inPrimary(name) && !unresolvedSecuritySchemeRef(s) {
+			continue
+		}
+		if inPrimary(name) && securitySchemeResolvedValuesCompatible(primary[name], s, primary, schemes) {
 			continue
 		}
 		followRef(s.Ref)
