@@ -1,8 +1,10 @@
 ---
 weight: 10
+seoTitle: gorilla/mux OpenAPI Generation Example
+description: See a gorilla/mux POST handler and the OpenAPI 3.0.3 document EndpointElf generates from it, including request and response schemas.
 ---
 
-## Example
+# Example
 
 Given a sample Go project with HTTP routes running EndpointElf will generate an OpenAPI document like the following:
 
@@ -125,7 +127,7 @@ components:
 
 EndpointElf type-checks the module and walks the AST with `go/types`. It does not send source to an AI model.
 
-Try out [EndpointElf](/docs/introduction/install/) today on your Go project!
+Try out [EndpointElf](/docs/introduction/install/) today on your Go project. The [CLI reference](/docs/usage/cli/) lists flags for output path, router, and OpenAPI version.
 
 ### **Open Source Examples**
 

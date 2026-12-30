@@ -1,6 +1,8 @@
 ---
 title: Introduction
 type: docs
+seoTitle: Generate OpenAPI Specs from Go Code
+description: Generate OpenAPI 3.0 or 3.1 specs directly from Go code. Analyze net/http, gorilla/mux, Gin, chi and httprouter routes locally with AST parsing.
 ---
 
 # EndpointElf
@@ -26,14 +28,14 @@ update the code, but that isn't how software is maintained or the simplest way.
 
 If your code uses [`gorilla/mux`](https://github.com/gorilla/mux), standard library [`net/http`](https://pkg.go.dev/net/http#hdr-Servers),
 [`ServeMux`](https://pkg.go.dev/net/http#ServeMux), [`gin`](https://github.com/gin-gonic/gin), [`chi`](https://github.com/go-chi/chi), or [`httprouter`](https://github.com/julienschmidt/httprouter) write
-your software as you would - using whatever patterns and designs you prefer. EndpointElf will extract all routes
-defined and build an OpenAPI document describing the system.
+your software as you would - using whatever patterns and designs you prefer. EndpointElf extracts HTTP routes
+defined in those styles and builds an OpenAPI document describing the system.
 
 {{< /columns >}}
 
 ## Features
 
-- **Auto Route Detection**: Capture all HTTP routes in your Go code.
+- **Auto Route Detection**: Detect HTTP routes in your Go code.
 - **Conditional Responses**: All possible responses statuses, types, headers, etc of an endpoint documented.
 - **CI/CD Ready**: Seamlessly integrate into your pipeline.
 - **Time-Saving**: Focus on development, not docs.
@@ -42,9 +44,11 @@ defined and build an OpenAPI document describing the system.
 ## How It Works
 
 - **Run**: Point EndpointElf at your Go code.
-- **Analyze**: It detects all HTTP routes.
+- **Analyze**: It detects HTTP routes.
 - **Generate**: Get an OpenAPI doc that reflects your implementation.
 
 ```shell
 endpointelf update -o api.yaml ./code/
 ```
+
+Get started with the [install guide](/docs/introduction/install/), a [gorilla/mux example](/docs/introduction/example/), and the [CLI reference](/docs/usage/cli/). See the [documentation](/docs/) for configuration, troubleshooting, and release notes.

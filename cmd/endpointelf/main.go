@@ -1,3 +1,6 @@
+// Command endpointelf generates OpenAPI or TypeSpec documents from Go HTTP source.
+//
+// Documentation: https://endpointelf.com
 package main
 
 import (

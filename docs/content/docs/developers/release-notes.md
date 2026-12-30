@@ -1,8 +1,10 @@
 ---
 weight: 80
+seoTitle: Release Notes
+description: Review EndpointElf release notes, including support for Gin, chi and httprouter, OpenAPI 3.1.1 output, TypeSpec output and merge improvements.
 ---
 
-## Release Notes
+# Release Notes
 
 ### Unreleased
 

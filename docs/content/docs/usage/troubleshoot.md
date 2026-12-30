@@ -1,11 +1,13 @@
 ---
 weight: 75
+seoTitle: Fix Missing Routes in Go OpenAPI Specs
+description: Fix missing routes, incomplete parameters or skipped directories when generating OpenAPI documents from Go code with EndpointElf.
 ---
 
-## Troubleshoot
+# Troubleshoot
 
 We appreciate you trying out EndpointElf on your projects and are working hard on improving its detection and extraction.
-Reach out to [`support@endpointelf.com`](mailto:support@endpointelf.com) anytime for help running EndpointElf.
+Reach out to [`support@endpointelf.com`](mailto:support@endpointelf.com) anytime for help running EndpointElf. The [CLI reference](/docs/usage/cli/) and [configuration](/docs/usage/configuration/) pages cover flags, `endpointelf.yaml`, and route filters.
 
 ### **Route was not extracted**
    **Cause**: EndpointElf tries several strategies to find and extract HTTP routes, but not all possible paths are covered yet.

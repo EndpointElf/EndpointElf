@@ -1,0 +1,5 @@
+{{- if .Params.seoTitle -}}
+  {{- .Params.seoTitle -}}
+{{- else -}}
+  {{- partial "docs/title" . -}}
+{{- end -}}

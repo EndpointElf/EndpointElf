@@ -1,0 +1,7 @@
+{{- $d := "" -}}
+{{- if .Description -}}
+  {{- $d = .Description | plainify | htmlUnescape -}}
+{{- else if .Site.Params.description -}}
+  {{- $d = .Site.Params.description | plainify | htmlUnescape -}}
+{{- end -}}
+{{- trim $d "\n\r\t " -}}

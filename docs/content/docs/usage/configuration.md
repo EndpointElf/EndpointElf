@@ -1,10 +1,12 @@
 ---
 weight: 40
+seoTitle: Go OpenAPI Generation Configuration
+description: "Configure EndpointElf with endpointelf.yaml: set output files, OpenAPI version, router detection, skipped directories and route filters."
 ---
 
-## Configuration
+# Configuration
 
-The config file is chosen from the `ENDPOINTELF_CONFIG` environment variable if it is set; otherwise from `-c`/`--config`; otherwise EndpointElf looks for `endpointelf.yaml` and then `endpointelf.yml` in the current directory. `ENDPOINTELF_CONFIG` therefore takes precedence over `-c`/`--config`. Values set by command-line flags override the corresponding values in the loaded config file.
+The config file is chosen from the `ENDPOINTELF_CONFIG` environment variable if it is set; otherwise from `-c`/`--config`; otherwise EndpointElf looks for `endpointelf.yaml` and then `endpointelf.yml` in the current directory. `ENDPOINTELF_CONFIG` therefore takes precedence over `-c`/`--config`. Values set by command-line flags override the corresponding values in the loaded config file. See the [CLI reference](/docs/usage/cli/) for the flag names.
 
 ```yaml
 # Existing document to merge extracted routes into

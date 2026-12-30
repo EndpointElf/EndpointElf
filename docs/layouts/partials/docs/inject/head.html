@@ -1,0 +1,67 @@
+{{- with .Params.robots -}}
+<meta name="robots" content="{{ . }}">
+{{- end -}}
+{{- if eq .Kind "404" -}}
+{{- else if .IsHome -}}
+{{- $desc := partial "docs/seo-description" . -}}
+{{- $sameAs := slice "https://github.com/EndpointElf/EndpointElf" "https://pkg.go.dev/github.com/EndpointElf/EndpointElf" -}}
+{{- $website := dict
+  "@type" "WebSite"
+  "name" "EndpointElf"
+  "alternateName" "Endpoint Elf"
+  "url" .Site.BaseURL
+  "description" $desc
+-}}
+{{- $app := dict
+  "@type" "SoftwareApplication"
+  "name" "EndpointElf"
+  "alternateName" "Endpoint Elf"
+  "url" .Site.BaseURL
+  "description" $desc
+  "applicationCategory" "DeveloperApplication"
+  "operatingSystem" "Linux, macOS, Windows"
+  "sameAs" $sameAs
+-}}
+{{- $source := dict
+  "@type" "SoftwareSourceCode"
+  "name" "EndpointElf"
+  "alternateName" "Endpoint Elf"
+  "codeRepository" "https://github.com/EndpointElf/EndpointElf"
+  "license" "GPL-3.0"
+  "programmingLanguage" "Go"
+  "sameAs" $sameAs
+  "url" .Site.BaseURL
+-}}
+{{- $ld := dict "@context" "https://schema.org" "@graph" (slice $website $app $source) -}}
+<script type="application/ld+json">{{ $ld | jsonify | safeJS }}</script>
+{{- else -}}
+{{- $desc := partial "docs/seo-description" . -}}
+{{- $headline := partial "docs/seo-page-title" . -}}
+{{- $article := dict
+  "@type" "TechArticle"
+  "headline" $headline
+  "description" $desc
+  "url" .Permalink
+  "inLanguage" "en-US"
+-}}
+{{- if .GitInfo -}}
+  {{- $article = merge $article (dict "dateModified" (.GitInfo.AuthorDate.Format "2006-01-02T15:04:05Z07:00")) -}}
+{{- else if and (or .Params.lastmod .Params.date) (not .Lastmod.IsZero) -}}
+  {{- $article = merge $article (dict "dateModified" (.Lastmod.Format "2006-01-02T15:04:05Z07:00")) -}}
+{{- end -}}
+{{- $items := slice -}}
+{{- $pos := 1 -}}
+{{- $items = $items | append (dict "@type" "ListItem" "position" $pos "name" "Home" "item" .Site.Home.Permalink) -}}
+{{- range .Ancestors.Reverse -}}
+  {{- if and (not .IsHome) .Content -}}
+    {{- $pos = add $pos 1 -}}
+    {{- $name := partial "docs/title" . -}}
+    {{- $items = $items | append (dict "@type" "ListItem" "position" $pos "name" $name "item" .Permalink) -}}
+  {{- end -}}
+{{- end -}}
+{{- $pos = add $pos 1 -}}
+{{- $items = $items | append (dict "@type" "ListItem" "position" $pos "name" $headline "item" .Permalink) -}}
+{{- $crumbs := dict "@type" "BreadcrumbList" "itemListElement" $items -}}
+{{- $ld := dict "@context" "https://schema.org" "@graph" (slice $article $crumbs) -}}
+<script type="application/ld+json">{{ $ld | jsonify | safeJS }}</script>
+{{- end -}}
