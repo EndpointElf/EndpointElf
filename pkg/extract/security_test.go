@@ -1266,6 +1266,73 @@ func TestExtract_AuthReviewRound6(t *testing.T) {
 		require.Equal(t, andKeyBearer, r.Security, "p.W must stay live when both pointer targets hold the live writer")
 	})
 
+	t.Run("ptr_join_write_through", func(t *testing.T) {
+		require.Contains(t, got, "GET /ptr-join-write-through")
+		r := got["GET /ptr-join-write-through"]
+		require.Equal(t, bearerOnly, r.Security, "write through joined pointer must invalidate a.W")
+		require.False(t, hasSecurityScheme(r, "apiKeyAuth"))
+	})
+
+	t.Run("ptr_join_target_overwrite", func(t *testing.T) {
+		require.Contains(t, got, "GET /ptr-join-target-overwrite")
+		r := got["GET /ptr-join-target-overwrite"]
+		require.Equal(t, bearerOnly, r.Security, "overwriting both joined pointer targets must drop p.W liveness")
+		require.False(t, hasSecurityScheme(r, "apiKeyAuth"))
+	})
+
+	t.Run("ptr_join_weak_live_targets", func(t *testing.T) {
+		require.Contains(t, got, "GET /ptr-join-weak-live-targets")
+		r := got["GET /ptr-join-weak-live-targets"]
+		require.Equal(t, bearerOnly, r.Security, "p.W = w through a joined pointer must not mark a.W live")
+		require.False(t, hasSecurityScheme(r, "apiKeyAuth"))
+	})
+
+	t.Run("ptr_join_weak_live_ptr", func(t *testing.T) {
+		require.Contains(t, got, "GET /ptr-join-weak-live-ptr")
+		r := got["GET /ptr-join-weak-live-ptr"]
+		require.Equal(t, andKeyBearer, r.Security, "p.W = w through a joined pointer must leave p.W live")
+	})
+
+	t.Run("ptr_join_struct_clear", func(t *testing.T) {
+		require.Contains(t, got, "GET /ptr-join-struct-clear")
+		r := got["GET /ptr-join-struct-clear"]
+		require.Equal(t, bearerOnly, r.Security, "replacing both joined struct values must drop promoted p.W")
+		require.False(t, hasSecurityScheme(r, "apiKeyAuth"))
+	})
+
+	t.Run("ptr_join_struct_recorder", func(t *testing.T) {
+		require.Contains(t, got, "GET /ptr-join-struct-recorder")
+		r := got["GET /ptr-join-struct-recorder"]
+		require.Equal(t, bearerOnly, r.Security, "replacing a joined struct with a recorder composite must drop promoted p.W")
+		require.False(t, hasSecurityScheme(r, "apiKeyAuth"))
+	})
+
+	t.Run("overwrite_recorder_then_branch", func(t *testing.T) {
+		require.Contains(t, got, "GET /overwrite-recorder-then-branch")
+		r := got["GET /overwrite-recorder-then-branch"]
+		require.Equal(t, bearerOnly, r.Security, "unconditional recorder overwrite must reset liveness before a later live branch")
+		require.False(t, hasSecurityScheme(r, "apiKeyAuth"))
+	})
+
+	t.Run("mixed_live_unsupported", func(t *testing.T) {
+		require.Contains(t, got, "GET /mixed-live-unsupported")
+		r := got["GET /mixed-live-unsupported"]
+		require.True(t, hasSecurityScheme(r, "apiKeyAuth"), "live unsupported API-key rejection must not be dropped when a sequential bearer gate exists")
+		require.True(t, hasBearerAuth(r))
+	})
+
+	t.Run("method_cycle_a", func(t *testing.T) {
+		require.Contains(t, got, "GET /method-cycle-a")
+		r := got["GET /method-cycle-a"]
+		require.Equal(t, andKeyBearer, r.Security, "A writes through its embedded writer")
+	})
+
+	t.Run("method_cycle_b", func(t *testing.T) {
+		require.Contains(t, got, "GET /method-cycle-b")
+		r := got["GET /method-cycle-b"]
+		require.Equal(t, andKeyBearer, r.Security, "B must still forward when A was scanned first")
+	})
+
 	t.Run("recursive_wrapper", func(t *testing.T) {
 		require.Contains(t, got, "GET /recursive-wrapper")
 		r := got["GET /recursive-wrapper"]
@@ -1282,6 +1349,20 @@ func TestExtract_AuthReviewRound6(t *testing.T) {
 		require.Contains(t, got, "GET /loop-once-recorder")
 		r := got["GET /loop-once-recorder"]
 		require.Equal(t, bearerOnly, r.Security, "loop that replaces the receiver with a recorder must drop apiKeyAuth")
+		require.False(t, hasSecurityScheme(r, "apiKeyAuth"))
+	})
+
+	t.Run("loop_field_storage", func(t *testing.T) {
+		require.Contains(t, got, "GET /loop-field-storage")
+		r := got["GET /loop-field-storage"]
+		require.Equal(t, bearerOnly, r.Security, "distinct struct fields must not share loop-entry proof")
+		require.False(t, hasSecurityScheme(r, "apiKeyAuth"))
+	})
+
+	t.Run("loop_status_shadow", func(t *testing.T) {
+		require.Contains(t, got, "GET /loop-status-shadow")
+		r := got["GET /loop-status-shadow"]
+		require.Equal(t, bearerOnly, r.Security, "StatusOK variable must not use the http status-name fallback for loop entry")
 		require.False(t, hasSecurityScheme(r, "apiKeyAuth"))
 	})
 }

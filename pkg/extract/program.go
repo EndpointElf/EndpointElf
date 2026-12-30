@@ -108,8 +108,15 @@ type Program struct {
 
 	// writeHeaderFwd caches whether a user WriteHeader method forwards to
 	// an embedded live writer. Only completed walks are stored; a truncated
-	// false from the depth limit is not cached.
+	// false from the depth limit is not cached. A negative that depends on
+	// a method-cycle cutoff is also left uncached.
 	writeHeaderFwd map[*types.Func]bool
+	// writeHeaderCycleCut is set when methodForwardsWriteHeaderAt hits a
+	// method already on the visiting stack. Nested analyses save and restore
+	// it so a sibling walk does not inherit another walk's cutoff. A top-level
+	// analysis clears it on the way out. helperWritesThroughWriter treats a
+	// cutoff as incomplete and does not cache a negative helper result.
+	writeHeaderCycleCut bool
 	// helperWriteThru caches helper functions that write through a given
 	// set of live writer/encoder parameters. Completed negatives are stored
 	// as found=false; truncated or cycle-cut walks are left uncached.

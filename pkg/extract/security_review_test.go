@@ -147,6 +147,81 @@ func TestIsLiveWriterExpr_OverwriteThenBranch(t *testing.T) {
 	require.True(t, in.isLiveWriterExpr(arg), "unconditional rw = w must supersede the earlier recorder assignment")
 }
 
+func TestIsLiveWriterExpr_OverwriteRecorderThenBranch(t *testing.T) {
+	p, err := LoadWithOptions([]string{filepath.Join("testdata", "stdlib", "authreview6")}, Options{Engine: "stdlib"})
+	require.NoError(t, err)
+	pkg, decl := findAuthReviewFunc(t, p, "overwriteRecorderThenBranch")
+	arg := checkAPIKeyWriterArg(t, decl)
+	h := resolvedHandler{pkg: pkg, fn: decl, body: decl.Body, name: decl.Name.Name}
+	in := p.newInspector(h, map[string]*Schema{}, newVisitSet(), 0, "")
+	require.False(t, in.isLiveWriterExpr(arg), "unconditional recorder overwrite must reset liveness, not restore true")
+}
+
+func TestMethodForwardsWriteHeader_MethodCycleCacheOrder(t *testing.T) {
+	p, err := LoadWithOptions([]string{filepath.Join("testdata", "stdlib", "authreview6")}, Options{Engine: "stdlib"})
+	require.NoError(t, err)
+	a := writeHeaderMethod(t, p, "methodCycleA")
+	b := writeHeaderMethod(t, p, "methodCycleB")
+
+	p.writeHeaderFwd = nil
+	p.helperWriteThru = nil
+	alone := p.methodForwardsWriteHeader(nil, b)
+
+	p.writeHeaderFwd = nil
+	p.helperWriteThru = nil
+	require.True(t, p.methodForwardsWriteHeader(nil, a), "A writes after forwarding to B")
+	after := p.methodForwardsWriteHeader(nil, b)
+
+	require.Equal(t, alone, after, "method-cycle B forwarding must not depend on cache warm-up order")
+	require.True(t, alone, "B forwards to A, and A writes through the embedded writer")
+}
+
+func TestHelperWriteThru_MethodCycleDoesNotPoison(t *testing.T) {
+	p, err := LoadWithOptions([]string{filepath.Join("testdata", "stdlib", "authreview6")}, Options{Engine: "stdlib"})
+	require.NoError(t, err)
+	a := writeHeaderMethod(t, p, "methodCycleA")
+	b := writeHeaderMethod(t, p, "methodCycleB")
+
+	p.writeHeaderFwd = nil
+	p.helperWriteThru = nil
+	require.True(t, p.methodForwardsWriteHeader(nil, a), "A writes after forwarding to B")
+	for _, v := range p.helperWriteThru {
+		require.True(t, v.found, "cycle-cut helper walks must not be cached as completed negatives")
+	}
+
+	p.writeHeaderFwd = nil
+	require.True(t, p.methodForwardsWriteHeader(nil, b), "cycle-cut helper walks must not be cached as completed negatives")
+}
+
+func TestExtract_MethodCycleHelperSecurityOrder(t *testing.T) {
+	alone := methodCycleBRouteSecurity(t, false)
+	after := methodCycleBRouteSecurity(t, true)
+	require.Equal(t, alone, after, "method-cycle-B security must not depend on cache warm-up order")
+	require.True(t, securityHasScheme(alone, schemeAPIKeyAuth), "B forwards to A, and A writes through the embedded writer")
+}
+
+func methodCycleBRouteSecurity(t *testing.T, warmA bool) []SecurityRequirement {
+	t.Helper()
+	p, err := LoadWithOptions([]string{filepath.Join("testdata", "stdlib", "authreview6")}, Options{Engine: "stdlib"})
+	require.NoError(t, err)
+	b := writeHeaderMethod(t, p, "methodCycleB")
+	if warmA {
+		a := writeHeaderMethod(t, p, "methodCycleA")
+		require.True(t, p.methodForwardsWriteHeader(nil, a), "A writes after forwarding to B")
+	} else {
+		require.True(t, p.methodForwardsWriteHeader(nil, b), "B forwards to A, and A writes through the embedded writer")
+	}
+	spec, err := p.Extract(Options{Engine: "stdlib"})
+	require.NoError(t, err)
+	for _, r := range spec.Routes {
+		if r.Method+" "+r.Path == "GET /method-cycle-b" {
+			return r.Security
+		}
+	}
+	t.Fatal("GET /method-cycle-b not found")
+	return nil
+}
+
 func findAuthReviewFunc(t *testing.T, p *Program, name string) (*packages.Package, *ast.FuncDecl) {
 	t.Helper()
 	for _, pkg := range p.userPackages() {

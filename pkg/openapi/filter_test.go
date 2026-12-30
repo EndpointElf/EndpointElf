@@ -632,6 +632,73 @@ func TestFilterSecondaryPaths_PrimaryContainerFragmentTargetConflict(t *testing.
 	require.Contains(t, filtered.Components.SecuritySchemes, "container")
 }
 
+func TestFilterSecondaryPaths_UnresolvedFragmentAliasTargetConflict(t *testing.T) {
+	t.Parallel()
+	desc := "OK"
+	container := func(ref string) *openapi3.SecuritySchemeRef {
+		return &openapi3.SecuritySchemeRef{Value: &openapi3.SecurityScheme{
+			Type:   "http",
+			Scheme: "bearer",
+			Extensions: map[string]any{
+				"x-auth": map[string]any{"$ref": ref},
+			},
+		}}
+	}
+	primary := &openapi3.T{
+		OpenAPI: "3.0.3",
+		Info:    &openapi3.Info{Title: "t", Version: "1"},
+		Paths:   openapi3.NewPaths(),
+		Components: &openapi3.Components{
+			SecuritySchemes: openapi3.SecuritySchemes{
+				"A":         {Ref: "#/components/securitySchemes/B"},
+				"B":         {Ref: "#/components/securitySchemes/container/x-auth"},
+				"container": container("#/components/securitySchemes/target"),
+				"target":    {Value: &openapi3.SecurityScheme{Type: "http", Scheme: "basic"}},
+			},
+		},
+	}
+	primary.Paths.Set("/secret", &openapi3.PathItem{
+		Get: &openapi3.Operation{Responses: openapi3.NewResponses()},
+	})
+	primary.Paths.Find("/secret").Get.Responses.Set("200", &openapi3.ResponseRef{Value: &openapi3.Response{Description: &desc}})
+
+	aliasSec := openapi3.SecurityRequirements{{"A": []string{}}}
+	secondary := &openapi3.T{
+		OpenAPI: "3.0.3",
+		Info:    &openapi3.Info{Title: "t", Version: "1"},
+		Paths:   openapi3.NewPaths(),
+		Components: &openapi3.Components{
+			SecuritySchemes: openapi3.SecuritySchemes{
+				"A":         {Ref: "#/components/securitySchemes/B"},
+				"B":         {Ref: "#/components/securitySchemes/container/x-auth"},
+				"container": container("#/components/securitySchemes/target"),
+				"target":    {Value: &openapi3.SecurityScheme{Type: "http", Scheme: "bearer"}},
+			},
+		},
+	}
+	secondary.Paths.Set("/secret", &openapi3.PathItem{
+		Get: &openapi3.Operation{
+			Security:  &aliasSec,
+			Responses: openapi3.NewResponses(),
+		},
+	})
+	secondary.Paths.Find("/secret").Get.Responses.Set("200", &openapi3.ResponseRef{Value: &openapi3.Response{Description: &desc}})
+
+	_, err := FilterSecondaryPaths(primary, secondary)
+	require.Error(t, err, "unresolved fragment alias chain must still conflict-check target")
+	require.Contains(t, err.Error(), "target")
+
+	primary.Components.SecuritySchemes["target"] = &openapi3.SecuritySchemeRef{
+		Value: &openapi3.SecurityScheme{Type: "http", Scheme: "bearer"},
+	}
+	filtered, err := FilterSecondaryPaths(primary, secondary)
+	require.NoError(t, err, "compatible primary target is not a conflict")
+	require.Contains(t, filtered.Components.SecuritySchemes, "A")
+	alias := filtered.Components.SecuritySchemes["A"]
+	require.NotNil(t, alias)
+	require.Equal(t, "#/components/securitySchemes/B", alias.Ref)
+}
+
 func TestFilterSecondaryPaths_CompatiblePrimaryAliasDropsUnusedTarget(t *testing.T) {
 	t.Parallel()
 	desc := "OK"

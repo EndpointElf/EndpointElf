@@ -91,6 +91,13 @@ func FilterSecondaryPaths(primary, secondary *openapi3.T) (*openapi3.T, error) {
 		for name := range retained {
 			if _, inPrimary := primarySchemes[name]; !inPrimary {
 				imported[name] = struct{}{}
+				continue
+			}
+			// A compatible inline primary replacement does not pull secondary
+			// dependencies. An unresolved $ref alias still has to follow
+			// fragment chains so nested targets receive conflict checking.
+			if unresolvedSecuritySchemeRef(primarySchemes[name]) && unresolvedSecuritySchemeRef(secondary.Components.SecuritySchemes[name]) {
+				imported[name] = struct{}{}
 			}
 		}
 		followSecuritySchemeRefs(secondary.Components.SecuritySchemes, imported, primarySchemes)
@@ -344,10 +351,17 @@ func followSecuritySchemeRefs(schemes openapi3.SecuritySchemes, used map[string]
 			}
 		}
 		// A primary-owned scheme stops alias-chain expansion so a compatible
-		// replacement does not pull unused secondary dependencies. A retained
-		// fragment pointer (container/x-auth) still has to follow nested $refs
-		// inside that fragment, even when the owner is in primary.
+		// inline replacement does not pull unused secondary dependencies. A
+		// retained fragment pointer (container/x-auth) still has to follow
+		// nested $refs inside that fragment, even when the owner is in
+		// primary. An unresolved $ref alias (Value nil on both sides) is
+		// walked the same way so nested targets receive conflict checking.
 		if inPrimary(owner) && len(extra) == 0 {
+			if unresolvedSecuritySchemeRef(primary[owner]) {
+				if s, ok := schemes[owner]; ok && unresolvedSecuritySchemeRef(s) {
+					followRef(s.Ref)
+				}
+			}
 			return
 		}
 		if len(extra) == 0 {
@@ -368,13 +382,20 @@ func followSecuritySchemeRefs(schemes openapi3.SecuritySchemes, used map[string]
 			continue
 		}
 		seenNames[name] = struct{}{}
-		if inPrimary(name) {
-			continue
-		}
 		s, ok := schemes[name]
 		if !ok || s == nil || s.Ref == "" {
 			continue
 		}
+		if inPrimary(name) && !unresolvedSecuritySchemeRef(primary[name]) {
+			continue
+		}
+		if inPrimary(name) && !unresolvedSecuritySchemeRef(s) {
+			continue
+		}
 		followRef(s.Ref)
 	}
+}
+
+func unresolvedSecuritySchemeRef(s *openapi3.SecuritySchemeRef) bool {
+	return s != nil && s.Value == nil && s.Ref != ""
 }

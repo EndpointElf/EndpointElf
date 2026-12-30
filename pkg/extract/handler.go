@@ -5294,12 +5294,13 @@ func (in *inspector) isLiveWriterExprAt(expr ast.Expr, seen map[types.Object]boo
 		if prev == nil || prev == init {
 			continue
 		}
+		branchSeen := cloneObjBoolMap(seen)
+		live := in.isLiveWriterExprAt(prev, branchSeen, depth+1)
 		if !in.p.exprAssignedInIf(in.pkg, prev) {
-			okSoFar = true
+			okSoFar = live
 			continue
 		}
-		branchSeen := cloneObjBoolMap(seen)
-		if !in.isLiveWriterExprAt(prev, branchSeen, depth+1) {
+		if !live {
 			okSoFar = false
 		}
 	}

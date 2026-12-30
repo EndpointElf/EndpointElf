@@ -33,9 +33,21 @@ func main() {
 	mux.HandleFunc("GET /inner-forward", innerForwardRoute)
 	mux.HandleFunc("GET /private-then-live", privateThenLive)
 	mux.HandleFunc("GET /ptr-branch-both-live", ptrBranchBothLive)
+	mux.HandleFunc("GET /ptr-join-write-through", ptrJoinWriteThrough)
+	mux.HandleFunc("GET /ptr-join-target-overwrite", ptrJoinTargetOverwrite)
+	mux.HandleFunc("GET /ptr-join-weak-live-targets", ptrJoinWeakLiveTargets)
+	mux.HandleFunc("GET /ptr-join-weak-live-ptr", ptrJoinWeakLivePtr)
+	mux.HandleFunc("GET /ptr-join-struct-clear", ptrJoinStructClear)
+	mux.HandleFunc("GET /ptr-join-struct-recorder", ptrJoinStructRecorder)
+	mux.HandleFunc("GET /overwrite-recorder-then-branch", overwriteRecorderThenBranch)
+	mux.HandleFunc("GET /mixed-live-unsupported", mixedLiveUnsupported)
+	mux.HandleFunc("GET /method-cycle-a", methodCycleARoute)
+	mux.HandleFunc("GET /method-cycle-b", methodCycleBRoute)
 	mux.HandleFunc("GET /recursive-wrapper", recursiveWrapperRoute)
 	mux.HandleFunc("GET /loop-never", loopNeverRoute)
 	mux.HandleFunc("GET /loop-once-recorder", loopOnceRecorderRoute)
+	mux.HandleFunc("GET /loop-field-storage", loopFieldStorageRoute)
+	mux.HandleFunc("GET /loop-status-shadow", loopStatusShadowRoute)
 	http.ListenAndServe(":8080", mux)
 }
 
@@ -401,6 +413,146 @@ func ptrBranchBothLive(w http.ResponseWriter, r *http.Request) {
 	protected(w, r)
 }
 
+func ptrJoinWriteThrough(w http.ResponseWriter, r *http.Request) {
+	var a, b holder
+	a.W = w
+	b.W = w
+	p := &a
+	if r.URL.Query().Get("b") != "" {
+		p = &b
+	}
+	p.W = httptest.NewRecorder()
+	checkAPIKey(a.W, r)
+	protected(w, r)
+}
+
+func ptrJoinTargetOverwrite(w http.ResponseWriter, r *http.Request) {
+	var a, b holder
+	a.W = w
+	b.W = w
+	p := &a
+	if r.URL.Query().Get("b") != "" {
+		p = &b
+	}
+	a.W = httptest.NewRecorder()
+	b.W = httptest.NewRecorder()
+	checkAPIKey(p.W, r)
+	protected(w, r)
+}
+
+func ptrJoinWeakLiveTargets(w http.ResponseWriter, r *http.Request) {
+	var a, b holder
+	a.W = httptest.NewRecorder()
+	b.W = httptest.NewRecorder()
+	p := &a
+	if r.URL.Query().Get("b") != "" {
+		p = &b
+	}
+	p.W = w
+	checkAPIKey(a.W, r)
+	protected(w, r)
+}
+
+func ptrJoinWeakLivePtr(w http.ResponseWriter, r *http.Request) {
+	var a, b holder
+	a.W = httptest.NewRecorder()
+	b.W = httptest.NewRecorder()
+	p := &a
+	if r.URL.Query().Get("b") != "" {
+		p = &b
+	}
+	p.W = w
+	checkAPIKey(p.W, r)
+	protected(w, r)
+}
+
+func ptrJoinStructClear(w http.ResponseWriter, r *http.Request) {
+	var a, b holder
+	a.W = w
+	b.W = w
+	p := &a
+	if r.URL.Query().Get("b") != "" {
+		p = &b
+	}
+	a = holder{}
+	b = holder{}
+	checkAPIKey(p.W, r)
+	protected(w, r)
+}
+
+func ptrJoinStructRecorder(w http.ResponseWriter, r *http.Request) {
+	var a, b holder
+	a.W = w
+	b.W = w
+	p := &a
+	if r.URL.Query().Get("b") != "" {
+		p = &b
+	}
+	a = holder{W: httptest.NewRecorder()}
+	checkAPIKey(p.W, r)
+	protected(w, r)
+}
+
+func overwriteRecorderThenBranch(w http.ResponseWriter, r *http.Request) {
+	rw := w
+	if r.URL.Query().Get("first") != "" {
+		rw = httptest.NewRecorder()
+	}
+	rw = httptest.NewRecorder()
+	if r.URL.Query().Get("second") != "" {
+		rw = w
+	}
+	checkAPIKey(rw, r)
+	protected(w, r)
+}
+
+func mixedLiveUnsupported(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("Authorization") == "" {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	out := httptest.NewRecorder()
+	if r.Header.Get("X-API-Key") == "shadow" {
+		out.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	if r.Header.Get("X-API-Key") == "" {
+		w.WriteHeader(http.StatusUnauthorized)
+	}
+	w.WriteHeader(http.StatusCreated)
+}
+
+type methodCycleA struct {
+	http.ResponseWriter
+	inner *methodCycleB
+}
+
+func (c methodCycleA) WriteHeader(code int) {
+	if c.inner != nil {
+		forwardIface(c.inner, code)
+	}
+	c.ResponseWriter.WriteHeader(code)
+}
+
+type methodCycleB struct {
+	http.ResponseWriter
+	inner *methodCycleA
+}
+
+func (c methodCycleB) WriteHeader(code int) {
+	forwardIface(c.inner, code)
+}
+
+func methodCycleARoute(w http.ResponseWriter, r *http.Request) {
+	checkAPIKey(methodCycleA{ResponseWriter: w}, r)
+	protected(w, r)
+}
+
+func methodCycleBRoute(w http.ResponseWriter, r *http.Request) {
+	checkAPIKey(methodCycleB{ResponseWriter: w, inner: &methodCycleA{ResponseWriter: w}}, r)
+	protected(w, r)
+}
+
 type recWrap struct {
 	http.ResponseWriter
 	inner *recWrap
@@ -444,5 +596,37 @@ func (c loopOnceRecorder) WriteHeader(code int) {
 
 func loopOnceRecorderRoute(w http.ResponseWriter, r *http.Request) {
 	checkAPIKey(loopOnceRecorder{w}, r)
+	protected(w, r)
+}
+
+type loopFieldState struct{ N int }
+
+type loopFields struct{ http.ResponseWriter }
+
+func (c loopFields) WriteHeader(code int) {
+	a, b := loopFieldState{}, loopFieldState{N: 1}
+	for a.N = 0; b.N > 0; b.N-- {
+		c = loopFields{httptest.NewRecorder()}
+	}
+	c.ResponseWriter.WriteHeader(code)
+}
+
+func loopFieldStorageRoute(w http.ResponseWriter, r *http.Request) {
+	checkAPIKey(loopFields{w}, r)
+	protected(w, r)
+}
+
+type loopShadow struct{ http.ResponseWriter }
+
+func (c loopShadow) WriteHeader(code int) {
+	StatusOK := 0
+	for i := 1; i > StatusOK; i-- {
+		c = loopShadow{httptest.NewRecorder()}
+	}
+	c.ResponseWriter.WriteHeader(code)
+}
+
+func loopStatusShadowRoute(w http.ResponseWriter, r *http.Request) {
+	checkAPIKey(loopShadow{w}, r)
 	protected(w, r)
 }
