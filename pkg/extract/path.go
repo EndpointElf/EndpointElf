@@ -284,9 +284,11 @@ func filterParamsToPathTemplate(params []Param, path string) []Param {
 	return out
 }
 
-// pathTemplateParamNames returns the placeholder names in an OpenAPI path
-// template. "{id:[0-9]+}" contributes "id"; "{id...}" and "{*}" are kept
-// verbatim so catch-all parameters still match.
+// pathTemplateParamNames returns the placeholder names in a router path
+// template. "{id:[0-9]+}" contributes "id" (gorilla-style regex); "{id...}"
+// and "{*}" are kept verbatim so catch-all parameters still match. Names are
+// not trimmed: httprouter "/users/: id" becomes "/users/{ id}" with a
+// parameter named " id".
 func pathTemplateParamNames(path string) map[string]struct{} {
 	out := map[string]struct{}{}
 	i := 0
@@ -299,10 +301,10 @@ func pathTemplateParamNames(path string) map[string]struct{} {
 		if end < 0 {
 			break
 		}
-		inner := strings.TrimSpace(path[i+1 : end])
+		inner := path[i+1 : end]
 		name := inner
 		if n, _, ok := strings.Cut(inner, ":"); ok {
-			name = strings.TrimSpace(n)
+			name = n
 		}
 		if name != "" {
 			out[name] = struct{}{}

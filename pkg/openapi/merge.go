@@ -82,11 +82,13 @@ func MergePreserving(base, generated *openapi3.T) *openapi3.T {
 	out.Paths = openapi3.NewPaths()
 	seenShape := map[string]bool{}
 	generatedPaths := map[string]struct{}{}
+	paramRemaps := newParamArrayRemaps()
 
 	if generated.Paths != nil {
 		for path, genItem := range generated.Paths.Map() {
 			canonical := canonicalPathKey(&out, path)
 			if canonical != path {
+				genItem = filterPathItemParamsRecording(genItem, path, canonical, paramRemaps)
 				genItem = rewritePathItemTemplateNames(genItem, path, canonical)
 				remapExplicitNamedRoutePath(&out, path, canonical)
 			}
@@ -99,6 +101,7 @@ func MergePreserving(base, generated *openapi3.T) *openapi3.T {
 				}
 			}
 			if baseItem != nil && basePath != canonical {
+				baseItem = filterPathItemParamsRecording(baseItem, basePath, canonical, paramRemaps)
 				baseItem = rewritePathItemTemplateNames(baseItem, basePath, canonical)
 			}
 			inheritDoc := len(base.Security) > 0
@@ -140,7 +143,8 @@ func MergePreserving(base, generated *openapi3.T) *openapi3.T {
 	if len(remaps) > 0 {
 		retargetLocalPathRefs(&out, remaps)
 	}
-	filterDocumentPathParams(&out, generatedPaths)
+	filterDocumentPathParams(&out, generatedPaths, paramRemaps)
+	rewriteParameterArrayPointers(&out, paramRemaps)
 	return &out
 }
 
@@ -1395,27 +1399,39 @@ func parameterByIdentity(params openapi3.Parameters, key string) *openapi3.Param
 	return nil
 }
 
-func filterDocumentPathParams(doc *openapi3.T, paths map[string]struct{}) {
+func filterDocumentPathParams(doc *openapi3.T, paths map[string]struct{}, remaps *paramArrayRemaps) {
 	if doc == nil || doc.Paths == nil || len(paths) == 0 {
 		return
 	}
 	for path := range paths {
 		item := doc.Paths.Value(path)
-		if filtered := filterPathItemParamsToTemplate(item, path); filtered != item {
+		filtered := filterPathItemParamsRecording(item, path, path, remaps)
+		if filtered != item {
 			doc.Paths.Set(path, filtered)
 		}
 	}
 }
 
+func filterPathItemParamsRecording(item *openapi3.PathItem, fromPath, storePath string, remaps *paramArrayRemaps) *openapi3.PathItem {
+	filtered, pathRemap, opRemaps := filterPathItemParamsToTemplate(item, fromPath)
+	if remaps != nil {
+		remaps.add(storePath, "", pathRemap)
+		for method, m := range opRemaps {
+			remaps.add(storePath, method, m)
+		}
+	}
+	return filtered
+}
+
 // filterPathItemParamsToTemplate drops in:path parameters whose names are not
 // placeholders in path. Query, header, and cookie parameters are unchanged.
 // The input is returned when nothing changes.
-func filterPathItemParamsToTemplate(item *openapi3.PathItem, path string) *openapi3.PathItem {
+func filterPathItemParamsToTemplate(item *openapi3.PathItem, path string) (*openapi3.PathItem, *paramIndexRemap, map[string]*paramIndexRemap) {
 	if item == nil {
-		return item
+		return item, nil, nil
 	}
 	allowed := pathTemplateParamSet(path)
-	newParams, paramsChanged := filterOpenAPIParamsToTemplate(item.Parameters, allowed)
+	newParams, pathRemap, paramsChanged := filterOpenAPIParamsToTemplate(item.Parameters, allowed)
 	var out *openapi3.PathItem
 	ensure := func() *openapi3.PathItem {
 		if out == nil {
@@ -1427,11 +1443,18 @@ func filterPathItemParamsToTemplate(item *openapi3.PathItem, path string) *opena
 	if paramsChanged {
 		ensure().Parameters = newParams
 	}
+	var opRemaps map[string]*paramIndexRemap
 	for method, op := range item.Operations() {
 		if op == nil {
 			continue
 		}
-		filtered, changed := filterOpenAPIParamsToTemplate(op.Parameters, allowed)
+		filtered, remap, changed := filterOpenAPIParamsToTemplate(op.Parameters, allowed)
+		if remap != nil {
+			if opRemaps == nil {
+				opRemaps = map[string]*paramIndexRemap{}
+			}
+			opRemaps[strings.ToLower(method)] = remap
+		}
 		if !changed {
 			continue
 		}
@@ -1440,30 +1463,379 @@ func filterPathItemParamsToTemplate(item *openapi3.PathItem, path string) *opena
 		ensure().SetOperation(method, &cp)
 	}
 	if out == nil {
+		return item, pathRemap, opRemaps
+	}
+	return out, pathRemap, opRemaps
+}
+
+func filterOpenAPIParamsToTemplate(params openapi3.Parameters, allowed map[string]struct{}) (openapi3.Parameters, *paramIndexRemap, bool) {
+	if len(params) == 0 {
+		return params, nil, false
+	}
+	out := make(openapi3.Parameters, 0, len(params))
+	oldToNew := make([]int, len(params))
+	dropped := make([]*openapi3.ParameterRef, len(params))
+	skipped := false
+	for i, p := range params {
+		if p != nil && p.Value != nil && p.Value.In == openapi3.ParameterInPath {
+			if _, ok := allowed[p.Value.Name]; !ok {
+				oldToNew[i] = -1
+				dropped[i] = p
+				skipped = true
+				continue
+			}
+		}
+		oldToNew[i] = len(out)
+		out = append(out, p)
+	}
+	if !skipped {
+		return params, nil, false
+	}
+	return out, &paramIndexRemap{oldToNew: oldToNew, dropped: dropped}, true
+}
+
+type paramArrayRemaps struct {
+	m map[string]*paramIndexRemap
+}
+
+type paramIndexRemap struct {
+	oldToNew []int
+	dropped  []*openapi3.ParameterRef
+}
+
+func newParamArrayRemaps() *paramArrayRemaps {
+	return &paramArrayRemaps{m: map[string]*paramIndexRemap{}}
+}
+
+func paramArrayRemapKey(path, method string) string {
+	return path + "\x00" + method
+}
+
+func (r *paramArrayRemaps) add(path, method string, next *paramIndexRemap) {
+	if r == nil || next == nil {
+		return
+	}
+	if r.m == nil {
+		r.m = map[string]*paramIndexRemap{}
+	}
+	key := paramArrayRemapKey(path, method)
+	if existing := r.m[key]; existing != nil {
+		existing.compose(next)
+		return
+	}
+	r.m[key] = next
+}
+
+func (r *paramArrayRemaps) lookup(path, method string) *paramIndexRemap {
+	if r == nil || len(r.m) == 0 {
+		return nil
+	}
+	return r.m[paramArrayRemapKey(path, method)]
+}
+
+func (r *paramArrayRemaps) empty() bool {
+	return r == nil || len(r.m) == 0
+}
+
+func (m *paramIndexRemap) compose(next *paramIndexRemap) {
+	if m == nil || next == nil {
+		return
+	}
+	for i, mid := range m.oldToNew {
+		if mid < 0 {
+			continue
+		}
+		if mid >= len(next.oldToNew) {
+			continue
+		}
+		if next.oldToNew[mid] < 0 {
+			m.oldToNew[i] = -1
+			if i < len(m.dropped) {
+				m.dropped[i] = next.dropped[mid]
+			}
+			continue
+		}
+		m.oldToNew[i] = next.oldToNew[mid]
+	}
+}
+
+func rewriteParameterArrayPointers(doc *openapi3.T, remaps *paramArrayRemaps) {
+	if doc == nil || remaps.empty() {
+		return
+	}
+	if doc.Paths != nil {
+		for _, path := range append([]string(nil), doc.Paths.Keys()...) {
+			item := doc.Paths.Value(path)
+			if next := rewritePathItemParameterRefs(item, remaps); next != item {
+				doc.Paths.Set(path, next)
+			}
+		}
+	}
+	if doc.Components != nil && len(doc.Components.Parameters) > 0 {
+		changed := false
+		out := make(openapi3.ParametersMap, len(doc.Components.Parameters))
+		for k, ref := range doc.Components.Parameters {
+			nr := rewriteOneParameterRef(ref, remaps)
+			out[k] = nr
+			if nr != ref {
+				changed = true
+			}
+		}
+		if changed {
+			comps := *doc.Components
+			comps.Parameters = out
+			doc.Components = &comps
+		}
+	}
+	if len(doc.Webhooks) > 0 {
+		names := make([]string, 0, len(doc.Webhooks))
+		for name := range doc.Webhooks {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		changed := false
+		out := make(map[string]*openapi3.PathItem, len(doc.Webhooks))
+		for _, name := range names {
+			item := doc.Webhooks[name]
+			next := rewritePathItemParameterRefs(item, remaps)
+			if next != item {
+				changed = true
+			}
+			out[name] = next
+		}
+		if changed {
+			doc.Webhooks = out
+		}
+	}
+	if doc.Components != nil && len(doc.Components.Callbacks) > 0 {
+		cbs, changed := rewriteCallbackMapParameterRefs(doc.Components.Callbacks, remaps)
+		if changed {
+			comps := *doc.Components
+			comps.Callbacks = cbs
+			doc.Components = &comps
+		}
+	}
+}
+
+func rewritePathItemParameterRefs(item *openapi3.PathItem, remaps *paramArrayRemaps) *openapi3.PathItem {
+	if item == nil {
+		return item
+	}
+	var out *openapi3.PathItem
+	ensure := func() *openapi3.PathItem {
+		if out == nil {
+			cp := *item
+			out = &cp
+		}
+		return out
+	}
+	if params, changed := rewriteParameterSliceRefs(item.Parameters, remaps); changed {
+		ensure().Parameters = params
+	}
+	for method, op := range item.Operations() {
+		nop := rewriteOperationParameterRefs(op, remaps)
+		if nop != op {
+			ensure().SetOperation(method, nop)
+		}
+	}
+	if out == nil {
 		return item
 	}
 	return out
 }
 
-func filterOpenAPIParamsToTemplate(params openapi3.Parameters, allowed map[string]struct{}) (openapi3.Parameters, bool) {
+func rewriteOperationParameterRefs(op *openapi3.Operation, remaps *paramArrayRemaps) *openapi3.Operation {
+	if op == nil {
+		return op
+	}
+	params, pChanged := rewriteParameterSliceRefs(op.Parameters, remaps)
+	cbs, cChanged := rewriteCallbackMapParameterRefs(op.Callbacks, remaps)
+	if !pChanged && !cChanged {
+		return op
+	}
+	cp := *op
+	if pChanged {
+		cp.Parameters = params
+	}
+	if cChanged {
+		cp.Callbacks = cbs
+	}
+	return &cp
+}
+
+func rewriteCallbackMapParameterRefs(cbs openapi3.Callbacks, remaps *paramArrayRemaps) (openapi3.Callbacks, bool) {
+	if len(cbs) == 0 {
+		return cbs, false
+	}
+	changed := false
+	var out openapi3.Callbacks
+	names := make([]string, 0, len(cbs))
+	for name := range cbs {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		ref := cbs[name]
+		nr := rewriteCallbackRefParameterRefs(ref, remaps)
+		if nr == ref {
+			continue
+		}
+		if out == nil {
+			out = make(openapi3.Callbacks, len(cbs))
+			for k, v := range cbs {
+				out[k] = v
+			}
+		}
+		out[name] = nr
+		changed = true
+	}
+	if !changed {
+		return cbs, false
+	}
+	return out, true
+}
+
+func rewriteCallbackRefParameterRefs(ref *openapi3.CallbackRef, remaps *paramArrayRemaps) *openapi3.CallbackRef {
+	if ref == nil || ref.Value == nil {
+		return ref
+	}
+	cb := rewriteCallbackParameterRefs(ref.Value, remaps)
+	if cb == ref.Value {
+		return ref
+	}
+	cp := *ref
+	cp.Value = cb
+	return &cp
+}
+
+func rewriteCallbackParameterRefs(cb *openapi3.Callback, remaps *paramArrayRemaps) *openapi3.Callback {
+	if cb == nil {
+		return cb
+	}
+	m := cb.Map()
+	changed := false
+	nextItems := make(map[string]*openapi3.PathItem, len(m))
+	for _, k := range cb.Keys() {
+		item := cb.Value(k)
+		next := rewritePathItemParameterRefs(item, remaps)
+		nextItems[k] = next
+		if next != item {
+			changed = true
+		}
+	}
+	if !changed {
+		return cb
+	}
+	out := openapi3.NewCallbackWithCapacity(len(nextItems))
+	out.Extensions = cb.Extensions
+	out.Origin = cb.Origin
+	for _, k := range cb.Keys() {
+		out.Set(k, nextItems[k])
+	}
+	return out
+}
+
+func rewriteParameterSliceRefs(params openapi3.Parameters, remaps *paramArrayRemaps) (openapi3.Parameters, bool) {
 	if len(params) == 0 {
 		return params, false
 	}
-	out := make(openapi3.Parameters, 0, len(params))
-	skipped := false
-	for _, p := range params {
-		if p != nil && p.Value != nil && p.Value.In == openapi3.ParameterInPath {
-			if _, ok := allowed[p.Value.Name]; !ok {
-				skipped = true
-				continue
-			}
+	changed := false
+	var out openapi3.Parameters
+	for i, p := range params {
+		np := rewriteOneParameterRef(p, remaps)
+		if np == p {
+			continue
 		}
-		out = append(out, p)
+		if out == nil {
+			out = append(openapi3.Parameters(nil), params...)
+		}
+		out[i] = np
+		changed = true
 	}
-	if !skipped {
+	if !changed {
 		return params, false
 	}
 	return out, true
+}
+
+func rewriteOneParameterRef(ref *openapi3.ParameterRef, remaps *paramArrayRemaps) *openapi3.ParameterRef {
+	if ref == nil || ref.Ref == "" || remaps.empty() {
+		return ref
+	}
+	path, method, index, ok := parsePathParameterArrayPointer(ref.Ref)
+	if !ok {
+		return ref
+	}
+	remap := remaps.lookup(path, method)
+	if remap == nil || index < 0 || index >= len(remap.oldToNew) {
+		return ref
+	}
+	newIdx := remap.oldToNew[index]
+	if newIdx >= 0 {
+		next := formatPathParameterArrayPointer(path, method, newIdx)
+		if next == ref.Ref {
+			return ref
+		}
+		cp := *ref
+		cp.Ref = next
+		return &cp
+	}
+	orig := remap.dropped[index]
+	if orig == nil {
+		return ref
+	}
+	return cloneParameterRef(orig)
+}
+
+func parsePathParameterArrayPointer(ref string) (path, method string, index int, ok bool) {
+	tokens, tokOK := jsonPointerTokens(ref)
+	if !tokOK {
+		return "", "", 0, false
+	}
+	if len(tokens) == 4 && tokens[0] == "paths" && tokens[2] == "parameters" {
+		idx, err := strconv.Atoi(tokens[3])
+		if err != nil || idx < 0 {
+			return "", "", 0, false
+		}
+		return tokens[1], "", idx, true
+	}
+	if len(tokens) == 5 && tokens[0] == "paths" && tokens[3] == "parameters" && jsonPointerOperationMethod(tokens[2]) {
+		idx, err := strconv.Atoi(tokens[4])
+		if err != nil || idx < 0 {
+			return "", "", 0, false
+		}
+		return tokens[1], tokens[2], idx, true
+	}
+	return "", "", 0, false
+}
+
+func formatPathParameterArrayPointer(path, method string, index int) string {
+	next := "#/paths/" + encodeURIFragmentSegment(escapeJSONPointerToken(path))
+	if method != "" {
+		next += "/" + method
+	}
+	return next + "/parameters/" + strconv.Itoa(index)
+}
+
+func jsonPointerOperationMethod(s string) bool {
+	switch s {
+	case "get", "put", "post", "delete", "options", "head", "patch", "trace":
+		return true
+	default:
+		return false
+	}
+}
+
+func cloneParameterRef(p *openapi3.ParameterRef) *openapi3.ParameterRef {
+	if p == nil {
+		return nil
+	}
+	cp := *p
+	if p.Value != nil {
+		val := *p.Value
+		cp.Value = &val
+	}
+	return &cp
 }
 
 func mergeParametersKeepExtra(base, gen openapi3.Parameters) openapi3.Parameters {

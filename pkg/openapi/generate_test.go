@@ -528,6 +528,40 @@ func TestFromSpec_DropsPathParamsMissingFromTemplate(t *testing.T) {
 	require.NoError(t, doc.Validate(context.Background()))
 }
 
+func TestFromSpec_KeepsLiteralColonInPathParamName(t *testing.T) {
+	ok := []extract.Response{{Status: http.StatusOK, Description: "OK"}}
+	doc := openapi.FromSpec(&extract.Spec{
+		Title: "users",
+		Routes: []extract.Route{
+			{
+				Method: http.MethodGet,
+				Path:   "/users/{user:name}",
+				Params: []extract.Param{
+					{
+						Name:     "user:name",
+						In:       extract.InPath,
+						Required: true,
+						Schema:   &extract.Schema{Type: "string"},
+					},
+					{
+						Name:     "user",
+						In:       extract.InPath,
+						Required: true,
+						Schema:   &extract.Schema{Type: "string"},
+					},
+				},
+				Responses: ok,
+			},
+		},
+	})
+	item := doc.Paths.Find("/users/{user:name}")
+	require.NotNil(t, item)
+	require.NotNil(t, item.Get)
+	require.Equal(t, []string{"user:name"}, pathParamNames(t, item.Get))
+	require.False(t, hasOpenAPIParam(item.Get, openapi3.ParameterInPath, "user"))
+	require.NoError(t, doc.Validate(context.Background()))
+}
+
 func TestFromSpec_FiltersForeignPathParamBeforeCanonicalRename(t *testing.T) {
 	ok := []extract.Response{{Status: http.StatusOK, Description: "OK"}}
 	doc := openapi.FromSpec(&extract.Spec{

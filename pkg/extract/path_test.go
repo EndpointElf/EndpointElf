@@ -179,6 +179,14 @@ func TestFilterParamsToPathTemplate(t *testing.T) {
 	got = filterParamsToPathTemplate([]Param{owner, repo}, "/users/{id:[0-9]+}")
 	require.Empty(t, got)
 
+	idParam := Param{Name: "id", In: InPath, Required: true, Schema: &Schema{Type: "string"}}
+	got = filterParamsToPathTemplate([]Param{idParam, repo}, "/users/{id:[0-9]+}")
+	require.Equal(t, []Param{idParam}, got)
+
+	space := Param{Name: " id", In: InPath, Required: true, Schema: &Schema{Type: "string"}}
+	got = filterParamsToPathTemplate([]Param{space, repo}, "/users/{ id}")
+	require.Equal(t, []Param{space}, got)
+
 	unchanged := []Param{owner, format}
 	got = filterParamsToPathTemplate(unchanged, "/badges/{owner}")
 	require.Equal(t, unchanged, got)

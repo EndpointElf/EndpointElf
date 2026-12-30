@@ -430,6 +430,9 @@ func templatedPathShape(path string) string {
 	return b.String()
 }
 
+// pathTemplateNames returns the complete literal placeholder names in an
+// OpenAPI path template. "{user:name}" contributes "user:name"; router
+// regex splitting belongs in extract.pathTemplateParamNames.
 func pathTemplateNames(path string) []string {
 	var names []string
 	i := 0
@@ -442,12 +445,10 @@ func pathTemplateNames(path string) []string {
 		if end < 0 {
 			break
 		}
-		inner := path[i+1 : i+end]
-		name := inner
-		if colon := strings.IndexByte(inner, ':'); colon >= 0 {
-			name = inner[:colon]
+		name := path[i+1 : i+end]
+		if name != "" {
+			names = append(names, name)
 		}
-		names = append(names, name)
 		i += end + 1
 	}
 	return names
