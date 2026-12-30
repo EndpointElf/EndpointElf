@@ -41,6 +41,7 @@ changelog:
       - "^Merge branch"
 
 release:
+  prerelease: auto
   github:
     owner: EndpointElf
     name: EndpointElf
