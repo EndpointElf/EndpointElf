@@ -6,7 +6,7 @@ description: Install EndpointElf with go install and generate your first OpenAPI
 
 # Install
 
-### Install with Go
+## Install with Go
 
 Requires a Go toolchain. `go install` is the recommended method.
 
@@ -14,7 +14,7 @@ Requires a Go toolchain. `go install` is the recommended method.
 go install github.com/EndpointElf/EndpointElf/cmd/endpointelf@latest
 ```
 
-### Download a release binary
+## Download a release binary
 
 {{< hint info >}}
 `go install` is the recommended install method. Pre-built zip archives are published on [GitHub Releases](https://github.com/EndpointElf/EndpointElf/releases) when a version is tagged. Use `go install` if you prefer to build from source or if your platform is not listed.

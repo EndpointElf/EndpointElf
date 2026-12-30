@@ -1,7 +1,7 @@
 ---
 weight: 20
 seoTitle: Bring Your Own Model
-description: EndpointElf analyzes Go source locally with go/packages and go/types. The Go toolchain may download missing modules from the module cache.
+description: EndpointElf analyzes Go source locally with go/packages and go/types. The Go toolchain may download, over the network, modules that are missing from the module cache.
 ---
 
 # Bring Your Own Model

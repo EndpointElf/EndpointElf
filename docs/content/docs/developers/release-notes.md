@@ -6,7 +6,7 @@ description: Review EndpointElf release notes, including support for Gin, chi an
 
 # Release Notes
 
-### Unreleased
+## Unreleased
 
 ADDITIONS
 
@@ -18,7 +18,7 @@ ADDITIONS
 - go-kit response types (#41).
 - Wrapper helper routes (#54).
 
-### Earlier pre-rewrite builds
+## Earlier pre-rewrite builds
 
 Earlier pre-rewrite beta builds (v0.3.x) existed before the project was re-imported under GNU GPL v3 on 2026-12-18. Those builds are not the current CLI. The current CLI analyzes source locally on your machine with AST parsing; dependency resolution may use the network (the Go toolchain can download modules that are missing from the module cache). Development of the offline AST CLI resumed 2026-12-18.
 

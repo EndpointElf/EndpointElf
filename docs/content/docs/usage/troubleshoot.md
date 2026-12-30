@@ -9,7 +9,7 @@ description: Fix missing routes, incomplete parameters or skipped directories wh
 We appreciate you trying out EndpointElf on your projects and are working hard on improving its detection and extraction.
 Reach out to [`support@endpointelf.com`](mailto:support@endpointelf.com) anytime for help running EndpointElf. The [CLI reference](/docs/usage/cli/) and [configuration](/docs/usage/configuration/) pages cover flags, `endpointelf.yaml`, and route filters.
 
-### **Route was not extracted**
+## **Route was not extracted**
    **Cause**: EndpointElf tries several strategies to find and extract HTTP routes, but not all possible paths are covered yet.
 
    **Solution**:
@@ -23,7 +23,7 @@ Currently EndpointElf supports Go standard library [`net/http`](https://pkg.go.d
 
 -------
 
-### **Part of my route was missed or incorrect** (e.g., Query Parameters, Path Variables)
+## **Part of my route was missed or incorrect** (e.g., Query Parameters, Path Variables)
    **Cause**: If route parameters aren't explicitly documented or are built dynamically, EndpointElf may miss or misinterpret them. EndpointElf may miss some code patterns.
 
    **Solution**:
@@ -38,7 +38,7 @@ coding style it may be harder for EndpointElf to find routes.
 
 -------
 
-### **The OpenAPI document was invalid, incorrect, or missing details**
+## **The OpenAPI document was invalid, incorrect, or missing details**
    **Cause**: Sometimes, EndpointElf may misinterpret data types if they are defined indirectly or via complex structures in Go.
 
    **Solution**:
@@ -47,7 +47,7 @@ coding style it may be harder for EndpointElf to find routes.
 
 -------
 
-### **EndpointElf ignores certain files or directories**
+## **EndpointElf ignores certain files or directories**
    **Cause**: EndpointElf skips some directories by default while walking source: `e2e/`, `test/`, `tests/`, `testing/`, `testutil/`, `testutils/`, `testhelper/`, `testhelpers/`, `examples/`, and `example/`, plus `vendor/` and hidden or underscore-prefixed directories. Packages named `testutil`, `testutils`, `testhelper`, `testhelpers`, or `testing`, `*_test` packages, and packages imported only by `_test.go` files are also skipped.
 
    **Solution**:

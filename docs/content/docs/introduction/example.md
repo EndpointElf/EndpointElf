@@ -129,6 +129,6 @@ EndpointElf type-checks the module and walks the AST with `go/types`. It does no
 
 Try out [EndpointElf](/docs/introduction/install/) today on your Go project. The [CLI reference](/docs/usage/cli/) lists flags for output path, router, and OpenAPI version.
 
-### **Open Source Examples**
+## **Open Source Examples**
 
 We have a [repository of generated specifications](https://github.com/EndpointElf/examples) from open-source HTTP servers.

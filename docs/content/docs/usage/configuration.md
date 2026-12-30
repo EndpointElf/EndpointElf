@@ -56,7 +56,7 @@ TypeSpec is selected automatically. TypeSpec's default `outputPath` is `main.tsp
 The generated file uses `@typespec/http`; compile with `tsp compile main.tsp`
 after installing `@typespec/compiler` and `@typespec/http`.
 
-### Route filters
+## Route filters
 
 `includeRoutes` and `excludeRoutes` select operations by URL path (and optional
 HTTP method) after extraction. Filtering runs before the operation limit, so
@@ -96,7 +96,7 @@ unfiltered base (`baseDocument`) separate from the filtered output
 (`outputPath`) so hand-edited base-only operations are not overwritten by a
 later run that reads the filtered file as the base.
 
-### License
+## License
 
 ```yaml
 license:

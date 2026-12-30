@@ -44,9 +44,13 @@ If the output file already exists it is used as the base document so hand-edited
 `info`, `summary`, `description`, and `tags` are kept.
 
 When filtering routes, keep the unfiltered base file separate from the filtered
-output. Otherwise filtered-out hand-edited operations are lost: if `-o` already
-exists and `--base` is omitted, `update` loads that file as the implicit base
-and overwrites it.
+output. Create that base first with `endpointelf update -o openapi.yaml ./cmd/api`,
+or pass an existing unfiltered document as `--base`; the base file must exist
+before the filtered command.
+
+If the base and filtered output are the same file, filtered-out hand-edited operations are
+lost: if `-o` already exists and `--base` is omitted, `update` loads that file
+as the implicit base and overwrites it.
 
 Output is OpenAPI 3.0.3 by default. Pass `--openapi-version 3.1.1` (or `3.1`) to emit
 OpenAPI 3.1.1. Re-running `update` on a 3.1 document keeps 3.1.1 unless you explicitly

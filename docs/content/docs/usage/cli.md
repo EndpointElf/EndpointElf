@@ -17,7 +17,7 @@ endpointelf update [options] <source-dir> [source-dir...]
 
 If no source directory is given, the current directory is used.
 
-### Global flags
+## Global flags
 
 | Flag | Description |
 | --- | --- |
@@ -27,7 +27,7 @@ If no source directory is given, the current directory is used.
 
 Example: `endpointelf --verbose update ./cmd/api`
 
-### Flags
+## Flags
 
 Update flags belong after `update`. Flags placed before `update` (for example `endpointelf -output api.yaml update`) fail with `flag provided but not defined`.
 
@@ -74,7 +74,7 @@ you want to merge.
 The generated TypeSpec uses `@typespec/http`. After installing
 `@typespec/compiler` and `@typespec/http`, compile with `tsp compile main.tsp`.
 
-### Examples
+## Examples
 
 ```
 endpointelf update ./cmd/api
