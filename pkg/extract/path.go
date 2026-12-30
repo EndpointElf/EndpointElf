@@ -260,6 +260,60 @@ func joinPaths(prefix, path string) string {
 	return prefix + path
 }
 
+// filterParamsToPathTemplate drops in:path parameters whose names are not
+// placeholders in path. Query, header, and other locations are unchanged.
+func filterParamsToPathTemplate(params []Param, path string) []Param {
+	if len(params) == 0 {
+		return params
+	}
+	allowed := pathTemplateParamNames(path)
+	out := make([]Param, 0, len(params))
+	skipped := false
+	for _, p := range params {
+		if p.In == InPath {
+			if _, ok := allowed[p.Name]; !ok {
+				skipped = true
+				continue
+			}
+		}
+		out = append(out, p)
+	}
+	if !skipped {
+		return params
+	}
+	return out
+}
+
+// pathTemplateParamNames returns the placeholder names in a router path
+// template. "{id:[0-9]+}" contributes "id" (gorilla-style regex); "{id...}"
+// and "{*}" are kept verbatim so catch-all parameters still match. Names are
+// not trimmed: httprouter "/users/: id" becomes "/users/{ id}" with a
+// parameter named " id".
+func pathTemplateParamNames(path string) map[string]struct{} {
+	out := map[string]struct{}{}
+	i := 0
+	for i < len(path) {
+		if path[i] != '{' {
+			i++
+			continue
+		}
+		end := scanParamEnd(path, i)
+		if end < 0 {
+			break
+		}
+		inner := path[i+1 : end]
+		name := inner
+		if n, _, ok := strings.Cut(inner, ":"); ok {
+			name = n
+		}
+		if name != "" {
+			out[name] = struct{}{}
+		}
+		i = end + 1
+	}
+	return out
+}
+
 func mergeParams(dst, src []Param) []Param {
 	if len(src) == 0 {
 		return dst

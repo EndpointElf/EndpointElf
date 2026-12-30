@@ -205,7 +205,7 @@ func addRoute(doc *openapi3.T, route extract.Route) {
 		}
 	}
 
-	for _, p := range rewritePathParamNames(route.Params, path, canonical) {
+	for _, p := range rewritePathParamNames(filterParamsToPathTemplate(route.Params, path), path, canonical) {
 		op.Parameters = append(op.Parameters, paramRef(p))
 	}
 	if route.RequestBody != nil {
@@ -430,6 +430,9 @@ func templatedPathShape(path string) string {
 	return b.String()
 }
 
+// pathTemplateNames returns the complete literal placeholder names in an
+// OpenAPI path template. "{user:name}" contributes "user:name"; router
+// regex splitting belongs in extract.pathTemplateParamNames.
 func pathTemplateNames(path string) []string {
 	var names []string
 	i := 0
@@ -442,12 +445,10 @@ func pathTemplateNames(path string) []string {
 		if end < 0 {
 			break
 		}
-		inner := path[i+1 : i+end]
-		name := inner
-		if colon := strings.IndexByte(inner, ':'); colon >= 0 {
-			name = inner[:colon]
+		name := path[i+1 : i+end]
+		if name != "" {
+			names = append(names, name)
 		}
-		names = append(names, name)
 		i += end + 1
 	}
 	return names
@@ -472,6 +473,41 @@ func pathParamNameMapping(fromPath, toPath string) map[string]string {
 		return nil
 	}
 	return mapping
+}
+
+// filterParamsToPathTemplate drops in:path parameters whose names are not
+// placeholders in path. Query, header, and cookie parameters are unchanged.
+func filterParamsToPathTemplate(params []extract.Param, path string) []extract.Param {
+	if len(params) == 0 {
+		return params
+	}
+	allowed := pathTemplateParamSet(path)
+	out := make([]extract.Param, 0, len(params))
+	skipped := false
+	for _, p := range params {
+		if p.In == extract.InPath || p.In == openapi3.ParameterInPath {
+			if _, ok := allowed[p.Name]; !ok {
+				skipped = true
+				continue
+			}
+		}
+		out = append(out, p)
+	}
+	if !skipped {
+		return params
+	}
+	return out
+}
+
+func pathTemplateParamSet(path string) map[string]struct{} {
+	names := pathTemplateNames(path)
+	out := make(map[string]struct{}, len(names))
+	for _, name := range names {
+		if name != "" {
+			out[name] = struct{}{}
+		}
+	}
+	return out
 }
 
 func rewritePathParamNames(params []extract.Param, fromPath, toPath string) []extract.Param {

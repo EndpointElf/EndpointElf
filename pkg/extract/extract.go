@@ -117,6 +117,7 @@ func dedupRoutes(routes []Route, schemas map[string]*Schema) ([]Route, []string)
 			r.Path = "/"
 		}
 		r.Method = strings.ToUpper(r.Method)
+		r.Params = filterParamsToPathTemplate(r.Params, r.Path)
 		k := key{r.Method, r.Path}
 		if i, ok := seen[k]; ok {
 			merged, warn := mergeRoute(out[i], r, schemas)

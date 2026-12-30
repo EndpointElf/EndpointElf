@@ -1,0 +1,90 @@
+openapi: 3.0.3
+info:
+  title: issue133
+  version: 1.0.0
+paths:
+  "/badges/{owner}":
+    get:
+      operationId: getBadgesOwner
+      parameters:
+        - name: owner
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: format
+          in: query
+          schema:
+            type: string
+        - name: X-Request-Id
+          in: header
+          schema:
+            type: string
+      responses:
+        "200":
+          description: OK
+        "400":
+          description: Bad Request
+  "/badges/{owner}/stars":
+    post:
+      operationId: postBadgesOwnerStars
+      parameters:
+        - name: owner
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "204":
+          description: No Content
+  "/badges/{owner}/{repo_name}":
+    get:
+      operationId: getBadgesOwnerReponame
+      parameters:
+        - name: owner
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: repo_name
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: format
+          in: query
+          schema:
+            type: string
+        - name: X-Request-Id
+          in: header
+          schema:
+            type: string
+      responses:
+        "200":
+          description: OK
+        "400":
+          description: Bad Request
+  "/files/{*}":
+    get:
+      operationId: getFiles
+      parameters:
+        - name: "*"
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: OK
+  "/users/{id}":
+    get:
+      operationId: getUsersId
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: OK

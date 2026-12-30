@@ -465,6 +465,162 @@ func TestFromSpec_MergesEquivalentPathTemplates(t *testing.T) {
 	t.Run("reversed order", func(t *testing.T) { assertMerged(t, reversed) })
 }
 
+func TestFromSpec_DropsPathParamsMissingFromTemplate(t *testing.T) {
+	stringParam := func(name string) extract.Param {
+		return extract.Param{
+			Name:     name,
+			In:       extract.InPath,
+			Required: true,
+			Schema:   &extract.Schema{Type: "string"},
+		}
+	}
+	ok := []extract.Response{{Status: http.StatusOK, Description: "OK"}}
+	doc := openapi.FromSpec(&extract.Spec{
+		Title: "badges",
+		Routes: []extract.Route{
+			{
+				Method: http.MethodGet,
+				Path:   "/badges/{owner}",
+				Params: []extract.Param{
+					stringParam("owner"),
+					stringParam("repo_name"),
+					{Name: "format", In: extract.InQuery, Schema: &extract.Schema{Type: "string"}},
+					{Name: "X-Request-Id", In: extract.InHeader, Schema: &extract.Schema{Type: "string"}},
+				},
+				Responses: ok,
+			},
+			{
+				Method: http.MethodGet,
+				Path:   "/badges/{owner}/{repo_name}",
+				Params: []extract.Param{
+					stringParam("owner"),
+					stringParam("repo_name"),
+					{Name: "format", In: extract.InQuery, Schema: &extract.Schema{Type: "string"}},
+				},
+				Responses: ok,
+			},
+			{
+				Method:    http.MethodGet,
+				Path:      "/files/{filepath}",
+				Params:    []extract.Param{stringParam("filepath"), stringParam("id")},
+				Responses: ok,
+			},
+		},
+	})
+
+	owner := doc.Paths.Find("/badges/{owner}")
+	require.NotNil(t, owner)
+	require.NotNil(t, owner.Get)
+	require.Equal(t, []string{"owner"}, pathParamNames(t, owner.Get))
+	require.True(t, hasOpenAPIParam(owner.Get, openapi3.ParameterInQuery, "format"))
+	require.True(t, hasOpenAPIParam(owner.Get, openapi3.ParameterInHeader, "X-Request-Id"))
+	require.False(t, hasOpenAPIParam(owner.Get, openapi3.ParameterInPath, "repo_name"))
+
+	both := doc.Paths.Find("/badges/{owner}/{repo_name}")
+	require.NotNil(t, both)
+	require.Equal(t, []string{"owner", "repo_name"}, pathParamNames(t, both.Get))
+
+	files := doc.Paths.Find("/files/{filepath}")
+	require.NotNil(t, files)
+	require.Equal(t, []string{"filepath"}, pathParamNames(t, files.Get))
+	require.False(t, hasOpenAPIParam(files.Get, openapi3.ParameterInPath, "id"))
+
+	require.NoError(t, doc.Validate(context.Background()))
+}
+
+func TestFromSpec_KeepsLiteralColonInPathParamName(t *testing.T) {
+	ok := []extract.Response{{Status: http.StatusOK, Description: "OK"}}
+	doc := openapi.FromSpec(&extract.Spec{
+		Title: "users",
+		Routes: []extract.Route{
+			{
+				Method: http.MethodGet,
+				Path:   "/users/{user:name}",
+				Params: []extract.Param{
+					{
+						Name:     "user:name",
+						In:       extract.InPath,
+						Required: true,
+						Schema:   &extract.Schema{Type: "string"},
+					},
+					{
+						Name:     "user",
+						In:       extract.InPath,
+						Required: true,
+						Schema:   &extract.Schema{Type: "string"},
+					},
+				},
+				Responses: ok,
+			},
+		},
+	})
+	item := doc.Paths.Find("/users/{user:name}")
+	require.NotNil(t, item)
+	require.NotNil(t, item.Get)
+	require.Equal(t, []string{"user:name"}, pathParamNames(t, item.Get))
+	require.False(t, hasOpenAPIParam(item.Get, openapi3.ParameterInPath, "user"))
+	require.NoError(t, doc.Validate(context.Background()))
+}
+
+func TestFromSpec_FiltersForeignPathParamBeforeCanonicalRename(t *testing.T) {
+	ok := []extract.Response{{Status: http.StatusOK, Description: "OK"}}
+	doc := openapi.FromSpec(&extract.Spec{
+		Title: "files",
+		Routes: []extract.Route{
+			{
+				Method: http.MethodPost,
+				Path:   "/files/{fileID}",
+				Params: []extract.Param{{
+					Name:     "fileID",
+					In:       extract.InPath,
+					Required: true,
+					Schema:   &extract.Schema{Type: "string"},
+				}},
+				Responses: ok,
+			},
+			{
+				Method: http.MethodGet,
+				Path:   "/files/{id}",
+				Params: []extract.Param{
+					{
+						Name:     "fileID",
+						In:       extract.InPath,
+						Required: true,
+						Schema:   &extract.Schema{Type: "string", Pattern: "^(?:drop)$"},
+					},
+					{
+						Name:     "id",
+						In:       extract.InPath,
+						Required: true,
+						Schema:   &extract.Schema{Type: "string", Pattern: "^(?:keep)$"},
+					},
+				},
+				Responses: ok,
+			},
+		},
+	})
+
+	files := doc.Paths.Find("/files/{fileID}")
+	require.NotNil(t, files)
+	require.NotNil(t, files.Get)
+	require.Equal(t, []string{"fileID"}, pathParamNames(t, files.Get))
+	require.Len(t, files.Get.Parameters, 1)
+	require.Equal(t, "^(?:keep)$", files.Get.Parameters[0].Value.Schema.Value.Pattern)
+	require.NoError(t, doc.Validate(context.Background()))
+}
+
+func hasOpenAPIParam(op *openapi3.Operation, in, name string) bool {
+	if op == nil {
+		return false
+	}
+	for _, p := range op.Parameters {
+		if p != nil && p.Value != nil && p.Value.In == in && p.Value.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
 func pathParamNames(t *testing.T, op *openapi3.Operation) []string {
 	t.Helper()
 	require.NotNil(t, op)

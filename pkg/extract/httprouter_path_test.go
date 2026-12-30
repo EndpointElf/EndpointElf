@@ -12,6 +12,7 @@ func TestHttpRouterOpenAPIPath(t *testing.T) {
 		{"/users/:id/files/*filepath", "/users/{id}/files/{filepath}", []string{"id", "filepath"}},
 		{"/users/{id}/files/{filepath}", "/users/{id}/files/{filepath}", []string{"id", "filepath"}},
 		{"/users/:user-id", "/users/{user-id}", []string{"user-id"}},
+		{"/users/: id", "/users/{ id}", []string{" id"}},
 		{"/v:version", "/v{version}", []string{"version"}},
 		{"/:id...", "/{id...}", []string{"id..."}},
 		{"/:$", "/{$}", []string{"$"}},
@@ -51,5 +52,21 @@ func TestHttpRouterOpenAPIPath(t *testing.T) {
 				t.Fatalf("%s: double-convert param[%d]=%q want %q", tc.in, i, againParams[i].Name, params[i].Name)
 			}
 		}
+	}
+}
+
+func TestHttpRouterOpenAPIPath_LeadingSpaceParamSurvivesFilter(t *testing.T) {
+	t.Parallel()
+	path, params := httpRouterOpenAPIPath("/users/: id")
+	if path != "/users/{ id}" {
+		t.Fatalf("path=%q", path)
+	}
+	if len(params) != 1 || params[0].Name != " id" {
+		t.Fatalf("params=%v", params)
+	}
+	foreign := Param{Name: "repo_name", In: InPath, Required: true, Schema: &Schema{Type: "string"}}
+	got := filterParamsToPathTemplate(append(append([]Param(nil), params...), foreign), path)
+	if len(got) != 1 || got[0].Name != " id" {
+		t.Fatalf("filtered=%v", got)
 	}
 }

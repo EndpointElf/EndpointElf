@@ -1,9 +1,12 @@
 package typespec
 
 import (
+	"net/http"
 	"strings"
 	"testing"
 
+	"github.com/EndpointElf/EndpointElf/pkg/extract"
+	"github.com/EndpointElf/EndpointElf/pkg/openapi"
 	"github.com/getkin/kin-openapi/openapi3"
 	"github.com/stretchr/testify/require"
 )
@@ -421,6 +424,66 @@ func TestOperations_MatchingPathAndExtraBecomesQuery(t *testing.T) {
 	require.Contains(t, text, "@path id: string")
 	require.Contains(t, text, "@query userId: int32")
 	require.NotContains(t, text, "@path userId")
+}
+
+func TestOperations_SharedHandlerOmitsForeignPathParams(t *testing.T) {
+	t.Parallel()
+	stringParam := func(name string) extract.Param {
+		return extract.Param{
+			Name:     name,
+			In:       extract.InPath,
+			Required: true,
+			Schema:   &extract.Schema{Type: "string"},
+		}
+	}
+	ok := []extract.Response{{Status: http.StatusOK, Description: "OK"}}
+	doc := openapi.FromSpec(&extract.Spec{
+		Title: "API",
+		Routes: []extract.Route{
+			{
+				Method: http.MethodGet,
+				Path:   "/badges/{owner}",
+				Params: []extract.Param{
+					stringParam("owner"),
+					stringParam("repo_name"),
+					{Name: "format", In: extract.InQuery, Schema: &extract.Schema{Type: "string"}},
+					{Name: "X-Request-Id", In: extract.InHeader, Schema: &extract.Schema{Type: "string"}},
+				},
+				Responses: ok,
+			},
+			{
+				Method: http.MethodGet,
+				Path:   "/badges/{owner}/{repo_name}",
+				Params: []extract.Param{
+					stringParam("owner"),
+					stringParam("repo_name"),
+				},
+				Responses: ok,
+			},
+		},
+	})
+	got, err := Marshal(doc)
+	require.NoError(t, err)
+	text := string(got)
+	ownerText := typespecOpDecl(t, text, "getBadgesOwner")
+	repoText := typespecOpDecl(t, text, "getBadgesOwnerReponame")
+	require.Contains(t, ownerText, "@path owner: string")
+	require.NotContains(t, ownerText, "@path repo_name")
+	require.NotContains(t, ownerText, "@query repo_name")
+	require.Contains(t, ownerText, "@query format?: string")
+	require.Contains(t, ownerText, `@header("X-Request-Id") `+"`X-Request-Id`?: string")
+	require.Contains(t, repoText, "@path owner: string")
+	require.Contains(t, repoText, "@path repo_name: string")
+}
+
+func typespecOpDecl(t *testing.T, text, name string) string {
+	t.Helper()
+	marker := "op " + name + "("
+	start := strings.Index(text, marker)
+	require.GreaterOrEqual(t, start, 0, "missing %s", name)
+	end := strings.Index(text[start:], ";\n")
+	require.GreaterOrEqual(t, end, 0, "unterminated %s", name)
+	return text[start : start+end]
 }
 
 func TestOperations_OperationLevelParamOverrideWins(t *testing.T) {
