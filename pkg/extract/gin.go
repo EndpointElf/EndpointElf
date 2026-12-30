@@ -644,11 +644,10 @@ func (in *inspector) handleGinCall(call *ast.CallExpr, sc staticCall) bool {
 		in.applyGinBind(sc, kind)
 		return true
 	case "ShouldBind", "Bind":
-		// Bind/ShouldBind content-negotiate; GET uses form binding.
-		// Do not emit a hardcoded application/json body.
-		if sc.Name == "Bind" {
-			in.addResponse(http.StatusBadRequest, nil)
-		}
+		// Bind/ShouldBind call binding.Default: GET (and HEAD, which has no
+		// body) bind query/form fields; other methods content-negotiate a
+		// request body. Bind aborts with 400 on failure; ShouldBind does not.
+		in.applyGinBind(sc, ginNegotiateBindKind(in))
 		return true
 	case "Header":
 		if len(sc.Args) >= 2 {
@@ -886,8 +885,35 @@ func ginBindingContentType(kind string) string {
 		return "text/plain"
 	case "MsgPack":
 		return "application/msgpack"
+	case "BSON":
+		return "application/bson"
 	default:
 		return ""
+	}
+}
+
+// ginNegotiateBodyKinds is github.com/gin-gonic/gin/binding.Default for
+// non-GET methods, excluding binary engines that do not map to JSON Schema.
+// JSON is first so it stays the primary content type after mergeRequestBody.
+var ginNegotiateBodyKinds = []string{"JSON", "XML", "FormMultipart", "Form", "YAML", "TOML"}
+
+func ginNegotiateBindKind(in *inspector) string {
+	if in == nil {
+		return "Negotiate"
+	}
+	method, ok := in.effectiveMethod()
+	if ok && ginBindMethodUsesQuery(method) {
+		return "Query"
+	}
+	return "Negotiate"
+}
+
+func ginBindMethodUsesQuery(method string) bool {
+	switch strings.ToUpper(strings.TrimSpace(method)) {
+	case http.MethodGet, http.MethodHead:
+		return true
+	default:
+		return false
 	}
 }
 
@@ -895,7 +921,7 @@ func isGinBindingName(name string) bool {
 	switch name {
 	case "JSON", "XML", "YAML", "TOML", "ProtoBuf", "ProtoJSON",
 		"Form", "FormPost", "FormMultipart", "Plain",
-		"Query", "Header", "Uri", "MsgPack":
+		"Query", "Header", "Uri", "MsgPack", "BSON":
 		return true
 	default:
 		return false
@@ -954,6 +980,8 @@ func (in *inspector) applyGinBind(sc staticCall, kind string) {
 		in.addGinBindParams(t, InHeader, []string{"header"})
 	case "Uri":
 		in.addGinBindParams(t, InPath, []string{"uri"})
+	case "Negotiate":
+		in.addGinNegotiateRequestBody(t)
 	case "":
 		return
 	default:
@@ -962,6 +990,23 @@ func (in *inspector) applyGinBind(sc staticCall, kind string) {
 			return
 		}
 		in.setGinRequestBody(&Body{
+			ContentType: ct,
+			Schema:      in.p.schemaOfTag(t, in.schemas, ginSchemaTag(kind)),
+			Required:    true,
+		})
+	}
+}
+
+func (in *inspector) addGinNegotiateRequestBody(t types.Type) {
+	if t == nil {
+		return
+	}
+	for _, kind := range ginNegotiateBodyKinds {
+		ct := ginBindingContentType(kind)
+		if ct == "" {
+			continue
+		}
+		in.reqBody = mergeRequestBody(in.reqBody, &Body{
 			ContentType: ct,
 			Schema:      in.p.schemaOfTag(t, in.schemas, ginSchemaTag(kind)),
 			Required:    true,
