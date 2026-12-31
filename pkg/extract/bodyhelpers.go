@@ -4,6 +4,7 @@ import (
 	"go/ast"
 	"go/token"
 	"go/types"
+	"reflect"
 	"strconv"
 	"strings"
 )
@@ -23,16 +24,19 @@ const (
 )
 
 type bodyHelperResult struct {
-	returnKinds    []bodyKind
-	reqBody        *Body
-	bodyJSONValid  bool
-	bodyJSONParser bool
-	bodyRawReader  bool
-	bodyRawParser  bool
-	bodyDecoded    bool
-	params         []Param
-	onPathHeaders  []string
-	unknownStatus  bool
+	returnKinds       []bodyKind
+	returnDirect      []bool
+	reqBody           *Body
+	bodyJSONValid     bool
+	bodyJSONParser    bool
+	bodyRawReader     bool
+	bodyRawParser     bool
+	bodyDecoded       bool
+	bodyDecodeDirect  bool
+	bodyDecodeTargets []types.Type
+	params            []Param
+	onPathHeaders     []string
+	unknownStatus     bool
 }
 
 func (in *inspector) bodyFromUnmarshal(call *ast.CallExpr, sc staticCall) *Body {
@@ -43,7 +47,48 @@ func (in *inspector) bodyFromUnmarshal(call *ast.CallExpr, sc staticCall) *Body 
 	if !in.isBodyBytesExpr(call.Args[0]) {
 		return nil
 	}
-	return &Body{ContentType: ct, Schema: in.schemaOfBodyTarget(call.Args[1], codecTag(ct)), Required: true}
+	in.noteDirectBodyDecode(call.Args[0], call.Args[1])
+	required := !in.discardedCallError(call)
+	return &Body{
+		ContentType: ct,
+		Schema:      in.schemaOfBodyTarget(call.Args[1], codecTag(ct)),
+		Required:    required,
+		discarded:   !required,
+	}
+}
+
+func (in *inspector) discardedCallError(call *ast.CallExpr) bool {
+	return call != nil && in.discardedResultCalls[call]
+}
+
+func (in *inspector) discardedErrorResult(call *ast.CallExpr) bool {
+	if call == nil {
+		return false
+	}
+	if in.discardedErrorCalls[call] {
+		return true
+	}
+	// An expression-statement or all-`_` assignment only marks a helper
+	// best-effort when the signature actually returns an error. A void
+	// helper such as mustValidate(b) may check its decode internally.
+	return in.discardedResultCalls[call] && in.callHasErrorResult(call)
+}
+
+func (in *inspector) callHasErrorResult(call *ast.CallExpr) bool {
+	if call == nil || in.p == nil || in.pkg == nil {
+		return false
+	}
+	sig := signatureOf(in.p.typeOf(in.pkg, call.Fun))
+	if sig == nil || sig.Results() == nil {
+		return false
+	}
+	results := sig.Results()
+	for i := 0; i < results.Len(); i++ {
+		if isErrorType(results.At(i).Type()) {
+			return true
+		}
+	}
+	return false
 }
 
 // unmarshalCodecContentType resolves the codec package for json.Unmarshal /
@@ -152,9 +197,28 @@ func (in *inspector) observeBodyUseDepth(call *ast.CallExpr, sc staticCall, dept
 		}
 	case sc.Name == "NewReader" || sc.Name == "NewBuffer" || sc.Name == "NewBufferString":
 		in.observeReaderCtor(call, sc, pkgPath)
+	case sc.Name == "Peek" && in.callHasBodyContentArg(call, 0):
+		// Peeking the request body consumes it even when the bytes are
+		// later treated as text. Keep a JSON object if nothing more
+		// specific is decoded.
+		in.bodyJSONParser = true
 	case strings.Contains(strings.ToUpper(sc.Name), "JSON") && pkgPath != pkgEncodingJSON && pkgPath != pkgEncodingXML:
 		if in.callReferencesBodyBytes(call) {
 			in.bodyJSONParser = true
+		}
+		if in.callHasDirectBodySource(call) {
+			if in.inspectableBodyHelper(call, sc) {
+				// Provenance comes from inspecting the helper. Promoting
+				// the return type here would outrank a discarded decode.
+				break
+			}
+			if body := in.bodyFromCallResult(call); body != nil {
+				if in.jsonCallAllowsEmpty(sc, call) {
+					body.Required = false
+				}
+				in.reqBody = mergeRequestBody(in.reqBody, body)
+				in.bodyDecoded = true
+			}
 		}
 	}
 	in.observeBodyUseReceivers(call.Fun, depth)
@@ -235,7 +299,14 @@ func (in *inspector) followBodyHelper(call *ast.CallExpr, sc staticCall) {
 		child.bodyHelperFn = h.fn
 		in.seedBodyTracking(child, h, sc.Args, offset)
 		child.walkBlock(h.body)
+		// A helper that peeks/rebuilds the original body as a reader (Peek)
+		// still consumed the request body even when it does not JSON-decode it.
+		if child.reqBody == nil && child.bodyInputDirect && child.returnsBodyReader() {
+			child.bodyJSONParser = true
+		}
 		child.finalizeRawBody()
+		child.applyReturnedBodySchema()
+		child.markPeekRequestBody()
 		res := child.captureBodyHelperResult(h)
 		delete(in.bodyInProgress, key)
 		in.bodyHelperCache[key] = res
@@ -255,6 +326,21 @@ func (in *inspector) skipBodyHelperPkg(sc staticCall) bool {
 func (in *inspector) callPassesBodySource(sc staticCall) bool {
 	for _, a := range sc.Args {
 		if in.isTrackedRequest(a) || in.isBodyReaderExpr(a) || in.isBodyBytesExpr(a) {
+			return true
+		}
+	}
+	return false
+}
+
+func (in *inspector) inspectableBodyHelper(call *ast.CallExpr, sc staticCall) bool {
+	if in.bodyDepth >= maxBodyHelperDepth {
+		return false
+	}
+	if in.skipBodyHelperPkg(sc) || !in.callPassesBodySource(sc) {
+		return false
+	}
+	for _, h := range in.calleeTargets(call, sc) {
+		if h.body != nil {
 			return true
 		}
 	}
@@ -300,11 +386,19 @@ func (in *inspector) seedBodyTracking(child *inspector, h resolvedHandler, args 
 				child.bodyReaderVars = map[types.Object]bool{}
 			}
 			child.bodyReaderVars[obj] = true
+			if in.isDirectBodyReaderExpr(arg) {
+				child.markDirectBodyVar(obj)
+				child.bodyInputDirect = true
+			}
 		case in.isBodyBytesExpr(arg):
 			if child.bodyBytesVars == nil {
 				child.bodyBytesVars = map[types.Object]bool{}
 			}
 			child.bodyBytesVars[obj] = true
+			if in.isDirectBodyBytesExpr(arg) {
+				child.markDirectBodyVar(obj)
+				child.bodyInputDirect = true
+			}
 		}
 		in.bindEmptyInterfaceParam(child, obj, arg)
 	}
@@ -353,8 +447,14 @@ func (in *inspector) bodyHelperVisitKey(h resolvedHandler, call *ast.CallExpr, a
 			b.WriteByte('R')
 		case arg != nil && in.isBodyReaderExpr(arg):
 			b.WriteByte('B')
+			if in.isDirectBodyReaderExpr(arg) {
+				b.WriteByte('+')
+			}
 		case arg != nil && in.isBodyBytesExpr(arg):
 			b.WriteByte('Y')
+			if in.isDirectBodyBytesExpr(arg) {
+				b.WriteByte('+')
+			}
 		default:
 			b.WriteByte('-')
 		}
@@ -393,17 +493,28 @@ func (in *inspector) captureBodyHelperResult(h resolvedHandler) bodyHelperResult
 	if onPath != nil {
 		onPath = append([]string(nil), onPath...)
 	}
+	direct := in.bodyReturnDirect
+	if direct != nil {
+		direct = append([]bool(nil), direct...)
+	}
+	targets := in.bodyDecodeTargets
+	if targets != nil {
+		targets = append([]types.Type(nil), targets...)
+	}
 	return bodyHelperResult{
-		returnKinds:    kinds,
-		reqBody:        cloneRequestBody(in.reqBody),
-		bodyJSONValid:  in.bodyJSONValid,
-		bodyJSONParser: in.bodyJSONParser,
-		bodyRawReader:  in.bodyRawReader,
-		bodyRawParser:  in.bodyRawParser,
-		bodyDecoded:    in.bodyDecoded,
-		params:         params,
-		onPathHeaders:  onPath,
-		unknownStatus:  in.unknownStatus,
+		returnKinds:       kinds,
+		returnDirect:      direct,
+		reqBody:           cloneRequestBody(in.reqBody),
+		bodyJSONValid:     in.bodyJSONValid,
+		bodyJSONParser:    in.bodyJSONParser,
+		bodyRawReader:     in.bodyRawReader,
+		bodyRawParser:     in.bodyRawParser,
+		bodyDecoded:       in.bodyDecoded,
+		bodyDecodeDirect:  in.bodyDecodeDirect,
+		bodyDecodeTargets: targets,
+		params:            params,
+		onPathHeaders:     onPath,
+		unknownStatus:     in.unknownStatus,
 	}
 }
 
@@ -413,13 +524,41 @@ func (in *inspector) applyBodyHelperResult(call *ast.CallExpr, res bodyHelperRes
 			in.helperReturnKinds = map[token.Pos][]bodyKind{}
 		}
 		in.helperReturnKinds[call.Pos()] = res.returnKinds
+		if in.helperReturnDirect == nil {
+			in.helperReturnDirect = map[token.Pos][]bool{}
+		}
+		in.helperReturnDirect[call.Pos()] = res.returnDirect
 	}
-	in.reqBody = mergeRequestBody(in.reqBody, res.reqBody)
+	body := res.reqBody
+	if call != nil && body != nil {
+		switch {
+		case in.discardedErrorResult(call):
+			body = cloneRequestBody(body)
+			markBodyDiscarded(body)
+		case in.callAllowsEmptyBody(call):
+			body = cloneRequestBody(body)
+			markBodyOptional(body)
+		}
+		// A helper that returns its own decode target may promote that type
+		// over internal Unmarshal targets. That promotion must not replace a
+		// checked payload the caller already decoded.
+		if body.fromResult && checkedPayloadForContent(in.reqBody, body.ContentType) {
+			body = cloneRequestBody(body)
+			body.fromResult = false
+		}
+	}
+	in.reqBody = mergeRequestBody(in.reqBody, body)
 	in.bodyJSONValid = in.bodyJSONValid || res.bodyJSONValid
 	in.bodyJSONParser = in.bodyJSONParser || res.bodyJSONParser
 	in.bodyRawReader = in.bodyRawReader || res.bodyRawReader
 	in.bodyRawParser = in.bodyRawParser || res.bodyRawParser
 	in.bodyDecoded = in.bodyDecoded || res.bodyDecoded
+	if res.bodyDecodeDirect {
+		in.bodyDecodeDirect = true
+		if len(res.bodyDecodeTargets) > 0 {
+			in.bodyDecodeTargets = append(in.bodyDecodeTargets, res.bodyDecodeTargets...)
+		}
+	}
 	// Documented helper params stay, but unused nested-closure headers
 	// must not be promoted to request-path provenance.
 	in.params = mergeParams(in.params, res.params)
@@ -442,14 +581,109 @@ func (in *inspector) recordBodyReturn(ret *ast.ReturnStmt) {
 		results = namedResultIdents(in.bodyHelperFn)
 	}
 	for i, r := range results {
+		if isNilIdent(r) {
+			continue
+		}
 		k := in.exprBodyKind(r)
+		if k == bodyKindNone {
+			k = in.resultTypeBodyKind(r)
+		}
 		for len(in.bodyReturnKinds) <= i {
 			in.bodyReturnKinds = append(in.bodyReturnKinds, bodyKindNone)
+			in.bodyReturnDirect = append(in.bodyReturnDirect, false)
 		}
 		if k != bodyKindNone {
+			direct := in.isDirectBodyBytesExpr(r) || in.isDirectBodyReaderExpr(r)
+			if in.bodyReturnKinds[i] != bodyKindNone {
+				in.bodyReturnDirect[i] = in.bodyReturnDirect[i] && direct
+			} else {
+				in.bodyReturnDirect[i] = direct
+			}
 			in.bodyReturnKinds[i] = k
 		}
 	}
+}
+
+func (in *inspector) resultTypeBodyKind(expr ast.Expr) bodyKind {
+	if expr == nil || (!in.bodyInputDirect && !in.hasTrackedBodyBytes() && !in.hasTrackedBodyReader()) {
+		return bodyKindNone
+	}
+	t := in.p.typeOf(in.pkg, expr)
+	if isReaderLikeType(t) || typeHasReadMethod(t) {
+		return bodyKindReader
+	}
+	if isBodyBytesType(t) {
+		return bodyKindBytes
+	}
+	return bodyKindNone
+}
+
+func typeHasReadMethod(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	t = types.Unalias(t)
+	if checkReadMethodSet(t) {
+		return true
+	}
+	if _, ok := t.Underlying().(*types.Pointer); ok {
+		return false
+	}
+	return checkReadMethodSet(types.NewPointer(t))
+}
+
+func checkReadMethodSet(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	ms := types.NewMethodSet(t)
+	for i := 0; i < ms.Len(); i++ {
+		fn, ok := ms.At(i).Obj().(*types.Func)
+		if ok && isIOReadMethod(fn) {
+			return true
+		}
+	}
+	return false
+}
+
+func isIOReadMethod(fn *types.Func) bool {
+	if fn == nil || fn.Name() != "Read" {
+		return false
+	}
+	sig, ok := fn.Type().(*types.Signature)
+	if !ok {
+		return false
+	}
+	params, results := sig.Params(), sig.Results()
+	if params == nil || results == nil || params.Len() != 1 || results.Len() != 2 {
+		return false
+	}
+	if !isBodyBytesType(params.At(0).Type()) {
+		return false
+	}
+	n, ok := results.At(0).Type().Underlying().(*types.Basic)
+	if !ok || n.Kind() != types.Int {
+		return false
+	}
+	return isErrorType(results.At(1).Type())
+}
+
+func (in *inspector) returnsBodyReader() bool {
+	for _, k := range in.bodyReturnKinds {
+		if k == bodyKindReader {
+			return true
+		}
+	}
+	return false
+}
+
+func (in *inspector) hasTrackedBodyReader() bool {
+	for _, v := range in.bodyReaderVars {
+		if v {
+			return true
+		}
+	}
+	return false
 }
 
 func namedResultIdents(fn ast.Node) []ast.Expr {
@@ -506,9 +740,10 @@ func (in *inspector) recordBodyTracking(lhs, rhs []ast.Expr) {
 		return
 	}
 	type pending struct {
-		obj  types.Object
-		kind bodyKind
-		idx  int
+		obj    types.Object
+		kind   bodyKind
+		idx    int
+		direct bool
 	}
 	updates := make([]pending, 0, len(lhs))
 	kinds := in.rhsBodyKinds(lhs, rhs)
@@ -536,12 +771,55 @@ func (in *inspector) recordBodyTracking(lhs, rhs []ast.Expr) {
 			rebinds = append(rebinds, rb)
 		}
 	}
+	// Direct flags must be computed before applyBodyTrack clears markers.
+	// Otherwise b = []byte(string(b)) loses provenance, and b, c = c, b
+	// can mark the wrapped value direct from an earlier target's write.
+	for i := range updates {
+		u := &updates[i]
+		var rhsExpr ast.Expr
+		switch {
+		case len(rhs) == len(lhs) && u.idx < len(rhs):
+			rhsExpr = rhs[u.idx]
+		case len(rhs) == 1:
+			rhsExpr = rhs[0]
+		}
+		switch u.kind {
+		case bodyKindNone:
+			u.direct = false
+		case bodyKindBytes:
+			u.direct = in.rhsDirectAt(lhs, rhs, u.idx, bodyKindBytes, rhsExpr)
+		case bodyKindReader:
+			u.direct = in.rhsDirectAt(lhs, rhs, u.idx, bodyKindReader, rhsExpr)
+		}
+	}
 	for _, u := range updates {
 		in.applyBodyTrack(u.obj, u.kind)
+		if u.direct {
+			in.markDirectBodyVar(u.obj)
+		}
 	}
 	for _, rb := range rebinds {
 		in.applyParamRebind(rb)
 	}
+}
+
+func (in *inspector) rhsDirectAt(lhs, rhs []ast.Expr, idx int, want bodyKind, rhsExpr ast.Expr) bool {
+	if len(rhs) == 1 && len(lhs) > 1 {
+		if call, ok := unparen(rhs[0]).(*ast.CallExpr); ok {
+			if kinds, ok := in.helperReturnKinds[call.Pos()]; ok {
+				return in.helperResultIsDirectAt(call, kinds, want, idx)
+			}
+		}
+	}
+	switch want {
+	case bodyKindNone:
+		return false
+	case bodyKindBytes:
+		return in.isDirectBodyBytesExpr(rhsExpr)
+	case bodyKindReader:
+		return in.isDirectBodyReaderExpr(rhsExpr)
+	}
+	return false
 }
 
 type paramRebind struct {
@@ -641,6 +919,9 @@ func (in *inspector) applyBodyTrack(obj types.Object, kind bodyKind) {
 	if in.bodyBytesVars != nil {
 		delete(in.bodyBytesVars, obj)
 	}
+	if in.bodyDirectVars != nil {
+		delete(in.bodyDirectVars, obj)
+	}
 	switch kind {
 	case bodyKindNone:
 		return
@@ -700,7 +981,7 @@ func (in *inspector) isBodyReaderExprDepth(expr ast.Expr, depth int) bool {
 		arg := call.Args[0]
 		return in.isBodyReaderExprDepth(arg, depth+1) || in.isBodyBytesExprDepth(arg, depth+1)
 	}
-	return in.exprTypeIsReader(call) && in.callHasBodySourceArg(call, depth)
+	return in.exprTypeIsReader(call) && in.callHasBodyContentArg(call, depth)
 }
 
 func (in *inspector) isBodyBytesExprDepth(expr ast.Expr, depth int) bool {
@@ -710,6 +991,11 @@ func (in *inspector) isBodyBytesExprDepth(expr ast.Expr, depth int) bool {
 	expr = unparen(expr)
 	if in.trackedObj(expr, in.bodyBytesVars) {
 		return true
+	}
+	if sel, ok := expr.(*ast.SelectorExpr); ok {
+		// PeekedBytes (and similar []byte fields) of a peeked body reader
+		// are still the request body.
+		return in.exprTypeIsBytes(sel) && in.isBodyReaderExprDepth(sel.X, depth+1)
 	}
 	call, ok := expr.(*ast.CallExpr)
 	if !ok {
@@ -725,7 +1011,7 @@ func (in *inspector) isBodyBytesExprDepth(expr ast.Expr, depth int) bool {
 	if isBytesOrStringConv(call.Fun) && len(call.Args) > 0 {
 		return in.isBodyBytesExprDepth(call.Args[0], depth+1)
 	}
-	return in.exprTypeIsBytes(call) && in.callHasBodySourceArg(call, depth)
+	return in.exprTypeIsBytes(call) && in.callHasBodyContentArg(call, depth)
 }
 
 func (in *inspector) callHasBodySourceArg(call *ast.CallExpr, depth int) bool {
@@ -735,6 +1021,144 @@ func (in *inspector) callHasBodySourceArg(call *ast.CallExpr, depth int) bool {
 		}
 	}
 	return false
+}
+
+func (in *inspector) callHasBodyContentArg(call *ast.CallExpr, depth int) bool {
+	if call == nil {
+		return false
+	}
+	for _, a := range call.Args {
+		if in.isBodyReaderExprDepth(a, depth+1) || in.isBodyBytesExprDepth(a, depth+1) {
+			return true
+		}
+	}
+	return false
+}
+
+func (in *inspector) callHasDirectBodySource(call *ast.CallExpr) bool {
+	if call == nil {
+		return false
+	}
+	for _, a := range call.Args {
+		if in.isDirectBodyBytesExpr(a) || in.isDirectBodyReaderExpr(a) {
+			return true
+		}
+	}
+	return false
+}
+
+func (in *inspector) markDirectBodyVar(obj types.Object) {
+	if obj == nil {
+		return
+	}
+	if in.bodyDirectVars == nil {
+		in.bodyDirectVars = map[types.Object]bool{}
+	}
+	in.bodyDirectVars[obj] = true
+}
+
+func (in *inspector) noteDirectBodyDecode(src, target ast.Expr) {
+	if !in.isDirectBodyBytesExpr(src) && !in.isDirectBodyReaderExpr(src) {
+		return
+	}
+	in.bodyDecodeDirect = true
+	t := stripLeadingPointers(substType(in.concreteArgType(target), in.subst))
+	if t == nil || isEmptyInterface(t) {
+		return
+	}
+	in.bodyDecodeTargets = append(in.bodyDecodeTargets, t)
+}
+
+func (in *inspector) decoderInput(call *ast.CallExpr) ast.Expr {
+	if call == nil {
+		return nil
+	}
+	sel, ok := unparen(call.Fun).(*ast.SelectorExpr)
+	if !ok {
+		return nil
+	}
+	inner, ok := unparen(sel.X).(*ast.CallExpr)
+	if !ok || len(inner.Args) < 1 {
+		return nil
+	}
+	return inner.Args[0]
+}
+
+// isDirectBodyBytesExpr reports whether expr is the request body bytes (or a
+// lossless []byte/string conversion of them). fmt.Sprintf wrappers and other
+// constructed documents do not qualify, even when they embed the body.
+func (in *inspector) isDirectBodyBytesExpr(expr ast.Expr) bool {
+	return in.isDirectBodyBytesExprDepth(expr, 0)
+}
+
+func (in *inspector) isDirectBodyBytesExprDepth(expr ast.Expr, depth int) bool {
+	if expr == nil || depth > 8 {
+		return false
+	}
+	expr = unparen(expr)
+	if in.trackedObj(expr, in.bodyDirectVars) {
+		return true
+	}
+	if sel, ok := expr.(*ast.SelectorExpr); ok {
+		return in.exprTypeIsBytes(sel) && in.isDirectBodyReaderExprDepth(sel.X, depth+1)
+	}
+	call, ok := expr.(*ast.CallExpr)
+	if !ok {
+		return false
+	}
+	if kinds, ok := in.helperReturnKinds[call.Pos()]; ok {
+		return in.helperResultIsDirect(call, kinds, bodyKindBytes)
+	}
+	sc := in.p.resolveCall(in.pkg, call)
+	if in.isReadAllCall(sc, call) && len(call.Args) > 0 && in.isDirectBodyReaderExprDepth(call.Args[0], depth+1) {
+		return true
+	}
+	if isBytesOrStringConv(call.Fun) && len(call.Args) > 0 {
+		return in.isDirectBodyBytesExprDepth(call.Args[0], depth+1)
+	}
+	return false
+}
+
+func (in *inspector) isDirectBodyReaderExpr(expr ast.Expr) bool {
+	return in.isDirectBodyReaderExprDepth(expr, 0)
+}
+
+func (in *inspector) isDirectBodyReaderExprDepth(expr ast.Expr, depth int) bool {
+	if expr == nil || depth > 8 {
+		return false
+	}
+	expr = unparen(expr)
+	if in.isRequestBodyExpr(expr) {
+		return true
+	}
+	if in.trackedObj(expr, in.bodyDirectVars) {
+		return true
+	}
+	call, ok := expr.(*ast.CallExpr)
+	if !ok {
+		return false
+	}
+	if kinds, ok := in.helperReturnKinds[call.Pos()]; ok {
+		return in.helperResultIsDirect(call, kinds, bodyKindReader)
+	}
+	sc := in.p.resolveCall(in.pkg, call)
+	if in.isReaderCtorCall(sc, call) && len(call.Args) > 0 {
+		arg := call.Args[0]
+		return in.isDirectBodyReaderExprDepth(arg, depth+1) || in.isDirectBodyBytesExprDepth(arg, depth+1)
+	}
+	return false
+}
+
+func (in *inspector) helperResultIsDirect(call *ast.CallExpr, kinds []bodyKind, want bodyKind) bool {
+	return in.helperResultIsDirectAt(call, kinds, want, 0)
+}
+
+func (in *inspector) helperResultIsDirectAt(call *ast.CallExpr, kinds []bodyKind, want bodyKind, idx int) bool {
+	if call == nil || in.helperReturnDirect == nil || idx < 0 || idx >= len(kinds) || kinds[idx] != want {
+		return false
+	}
+	dirs := in.helperReturnDirect[call.Pos()]
+	return idx < len(dirs) && dirs[idx]
 }
 
 func (in *inspector) trackedObj(expr ast.Expr, m map[types.Object]bool) bool {
@@ -935,17 +1359,415 @@ func (in *inspector) finalizeRawBody() {
 
 func (in *inspector) ensureJSONAndTextBody() {
 	jsonSch := &Schema{Type: "object"}
-	if s := schemaForContentType(in.reqBody, "application/json"); s != nil {
+	if s := schemaForContentType(in.reqBody, "application/json"); s != nil && !contentTypeIsPeek(in.reqBody, "application/json") {
 		jsonSch = s
 	}
 	textSch := &Schema{Type: "string"}
-	if s := schemaForContentType(in.reqBody, "text/plain"); s != nil {
+	if s := schemaForContentType(in.reqBody, "text/plain"); s != nil && !contentTypeIsPeek(in.reqBody, "text/plain") {
 		textSch = s
 	}
 	// Merge into the accumulated body so other media types already found
-	// (for example application/xml) are kept.
+	// (for example application/xml) are kept. Dual JSON+text is a defining
+	// payload, so it outranks a preliminary metadata unmarshal.
 	in.reqBody = mergeRequestBody(in.reqBody, &Body{ContentType: "application/json", Schema: jsonSch, Required: true})
 	in.reqBody = mergeRequestBody(in.reqBody, &Body{ContentType: "text/plain", Schema: textSch, Required: true})
+}
+
+func (in *inspector) markPeekRequestBody() {
+	if in.reqBody == nil || !in.returnsOriginalBody() {
+		return
+	}
+	markBodyPeek(in.reqBody)
+}
+
+func (in *inspector) returnsOriginalBody() bool {
+	n := len(in.bodyReturnDirect)
+	for i, k := range in.bodyReturnKinds {
+		if k != bodyKindBytes && k != bodyKindReader {
+			continue
+		}
+		if i < n && in.bodyReturnDirect[i] {
+			return true
+		}
+	}
+	return false
+}
+
+func markBodyPeek(body *Body) {
+	if body == nil {
+		return
+	}
+	body.peek = true
+	for _, alt := range body.Alternates {
+		markBodyPeek(alt)
+	}
+}
+
+func markBodyOptional(body *Body) {
+	if body == nil {
+		return
+	}
+	body.Required = false
+	for _, alt := range body.Alternates {
+		markBodyOptional(alt)
+	}
+}
+
+func markBodyDiscarded(body *Body) {
+	if body == nil {
+		return
+	}
+	body.Required = false
+	body.discarded = true
+	body.fromResult = false
+	for _, alt := range body.Alternates {
+		markBodyDiscarded(alt)
+	}
+}
+
+func (in *inspector) jsonCallAllowsEmpty(sc staticCall, call *ast.CallExpr) bool {
+	if call == nil || in.pkg == nil || in.pkg.TypesInfo == nil {
+		return false
+	}
+	if !strings.Contains(strings.ToUpper(sc.Name), "JSON") {
+		return false
+	}
+	sig := signatureOf(in.p.typeOf(in.pkg, call.Fun))
+	if sig == nil {
+		return false
+	}
+	// call.Fun's type already includes the receiver for method expressions,
+	// so index arguments directly against this signature.
+	params := sig.Params()
+	if params == nil {
+		return false
+	}
+	for i := 0; i < params.Len(); i++ {
+		p := params.At(i)
+		if p == nil || !boolParamAllowsEmpty(p.Name()) {
+			continue
+		}
+		basic, ok := p.Type().Underlying().(*types.Basic)
+		if !ok || basic.Kind() != types.Bool {
+			continue
+		}
+		if i >= len(call.Args) {
+			continue
+		}
+		v, ok := in.p.exprBoolConst(in.pkg, call.Args[i])
+		if ok && v {
+			return true
+		}
+	}
+	return false
+}
+
+// boolParamAllowsEmpty reports whether a boolean parameter name is an
+// affirmative allow-empty option (allowEmpty). Names that merely contain
+// "empty", including rejectEmpty, do not qualify.
+func boolParamAllowsEmpty(name string) bool {
+	n := strings.ToLower(strings.ReplaceAll(name, "_", ""))
+	if !strings.Contains(n, "empty") {
+		return false
+	}
+	for _, neg := range []string{"reject", "disallow", "forbid", "deny", "nonempty", "notempty", "noempty"} {
+		if strings.Contains(n, neg) {
+			return false
+		}
+	}
+	for _, pos := range []string{"allowempty", "acceptempty", "permitempty", "ignoreempty"} {
+		if strings.Contains(n, pos) {
+			return true
+		}
+	}
+	return false
+}
+
+func contentTypeIsPeek(body *Body, ct string) bool {
+	if body == nil {
+		return false
+	}
+	want := bodyContentType(ct)
+	if bodyContentType(body.ContentType) == want {
+		return body.peek
+	}
+	for _, alt := range body.Alternates {
+		if alt != nil && bodyContentType(alt.ContentType) == want {
+			return alt.peek
+		}
+	}
+	return false
+}
+
+func (in *inspector) applyReturnedBodySchema() {
+	if in.returnsOriginalBody() {
+		return
+	}
+	// Only when this helper's JSON input is the request body itself. A
+	// FileFromJSON call on fmt.Sprintf-wrapped bytes is parsing a shim, not
+	// the request document. Helpers that merely take *http.Request and
+	// return a domain object are also skipped.
+	if !in.bodyInputDirect {
+		return
+	}
+	// Entry-time directness is not enough: the helper may replace its
+	// parameter with wrapped bytes and decode those. Promote the return
+	// type only when a defining JSON decode used the original document.
+	if !in.bodyDecodeDirect {
+		return
+	}
+	// Only JSON parser helpers (FileFromJSON, Unmarshal into a wrapper, …)
+	// contribute their return type. A raw-text constructor such as NewReader
+	// often returns a scanner/reader struct; that is not the request payload.
+	if !in.bodyDecoded && !in.bodyJSONParser && !in.bodyJSONValid {
+		return
+	}
+	t := valueResultType(funcSignature(in.pkg, in.bodyHelperFn))
+	if t == nil {
+		return
+	}
+	if !in.shouldPromoteReturnedSchema(t) {
+		return
+	}
+	if body := in.bodyFromResultType(t, "application/json"); body != nil {
+		if in.reqBody != nil && !in.reqBody.Required {
+			body.Required = false
+		}
+		// A helper that only discarded Unmarshal errors is still best-effort.
+		// Its return type must not outrank a checked payload decode.
+		if in.reqBody != nil && (in.reqBody.peek || in.reqBody.discarded) {
+			body.peek = in.reqBody.peek
+			body.discarded = in.reqBody.discarded
+			body.fromResult = false
+		}
+		in.reqBody = mergeRequestBody(in.reqBody, body)
+		in.bodyDecoded = true
+	}
+}
+
+func (in *inspector) bodyFromCallResult(call *ast.CallExpr) *Body {
+	if call == nil {
+		return nil
+	}
+	var body *Body
+	sig := signatureOf(in.p.typeOf(in.pkg, call.Fun))
+	if sig == nil {
+		body = in.bodyFromResultType(firstNonErrorType(in.p.typeOf(in.pkg, call)), "application/json")
+	} else {
+		body = in.bodyFromResultType(valueResultType(sig), "application/json")
+	}
+	if body != nil && in.discardedErrorResult(call) {
+		markBodyDiscarded(body)
+	}
+	return body
+}
+
+func (in *inspector) callAllowsEmptyBody(call *ast.CallExpr) bool {
+	if call == nil || !in.callHasDirectBodySource(call) {
+		return false
+	}
+	sc := in.p.resolveCall(in.pkg, call)
+	return in.jsonCallAllowsEmpty(sc, call)
+}
+
+func (in *inspector) shouldPromoteReturnedSchema(t types.Type) bool {
+	if in.resultMatchesDirectDecode(t) {
+		return true
+	}
+	// A dedicated JSON/XML parser may assemble the returned document from
+	// several decoded sections (file, header, control) without ever
+	// unmarshaling into the result type itself. A business helper that
+	// converts one decoded request into a different value is not promoted.
+	if distinctDecodeTargetCount(in.bodyDecodeTargets) < 2 {
+		return false
+	}
+	if !jsonParserFuncName(bodyHelperFuncName(in.bodyHelperFn)) {
+		return false
+	}
+	want := stripLeadingPointers(substType(t, in.subst))
+	return isJSONDocumentType(want)
+}
+
+func (in *inspector) resultMatchesDirectDecode(t types.Type) bool {
+	t = stripLeadingPointers(substType(t, in.subst))
+	if t == nil {
+		return false
+	}
+	t = types.Unalias(t)
+	for _, got := range in.bodyDecodeTargets {
+		got = stripLeadingPointers(substType(got, in.subst))
+		if got == nil {
+			continue
+		}
+		if types.Identical(t, types.Unalias(got)) {
+			return true
+		}
+	}
+	return false
+}
+
+func bodyHelperFuncName(fn ast.Node) string {
+	fd, ok := fn.(*ast.FuncDecl)
+	if !ok || fd == nil || fd.Name == nil {
+		return ""
+	}
+	return fd.Name.Name
+}
+
+func jsonParserFuncName(name string) bool {
+	n := strings.ToUpper(strings.ReplaceAll(name, "_", ""))
+	for _, p := range []string{"FROMJSON", "FROMXML", "PARSEJSON", "PARSEXML", "READJSON", "READXML"} {
+		if strings.Contains(n, p) {
+			return true
+		}
+	}
+	return false
+}
+
+func distinctDecodeTargetCount(ts []types.Type) int {
+	n := 0
+	for i, t := range ts {
+		t = stripLeadingPointers(t)
+		if t == nil {
+			continue
+		}
+		t = types.Unalias(t)
+		dup := false
+		for j := 0; j < i; j++ {
+			u := stripLeadingPointers(ts[j])
+			if u == nil {
+				continue
+			}
+			if types.Identical(t, types.Unalias(u)) {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			n++
+		}
+	}
+	return n
+}
+
+func (in *inspector) bodyFromResultType(t types.Type, ct string) *Body {
+	t = stripLeadingPointers(t)
+	if t == nil || !isJSONDocumentType(t) {
+		return nil
+	}
+	if ct == "" {
+		ct = "application/json"
+	}
+	return &Body{
+		ContentType: ct,
+		Schema:      in.p.schemaOfTag(substType(t, in.subst), in.schemas, codecTag(ct)),
+		Required:    true,
+		fromResult:  true,
+	}
+}
+
+func valueResultType(sig *types.Signature) types.Type {
+	if sig == nil {
+		return nil
+	}
+	results := sig.Results()
+	if results == nil {
+		return nil
+	}
+	var found types.Type
+	for i := 0; i < results.Len(); i++ {
+		t := results.At(i).Type()
+		if isErrorType(t) {
+			continue
+		}
+		if isBodyBytesType(t) || isReaderLikeType(t) {
+			return nil
+		}
+		if isEmptyInterface(t) {
+			continue
+		}
+		if found == nil && isJSONDocumentType(t) {
+			found = t
+		}
+	}
+	return found
+}
+
+func firstNonErrorType(t types.Type) types.Type {
+	if t == nil {
+		return nil
+	}
+	if tup, ok := t.(*types.Tuple); ok {
+		for i := 0; i < tup.Len(); i++ {
+			rt := tup.At(i).Type()
+			if isErrorType(rt) || isEmptyInterface(rt) || isBodyBytesType(rt) || isReaderLikeType(rt) {
+				continue
+			}
+			if isJSONDocumentType(rt) {
+				return rt
+			}
+		}
+		return nil
+	}
+	if isErrorType(t) || isEmptyInterface(t) || isBodyBytesType(t) || isReaderLikeType(t) {
+		return nil
+	}
+	if isJSONDocumentType(t) {
+		return t
+	}
+	return nil
+}
+
+func isJSONDocumentType(t types.Type) bool {
+	t = stripLeadingPointers(t)
+	if t == nil {
+		return false
+	}
+	t = types.Unalias(t)
+	if isErrorType(t) || isEmptyInterface(t) || isBodyBytesType(t) || isReaderLikeType(t) {
+		return false
+	}
+	switch u := t.Underlying().(type) {
+	case *types.Map, *types.Slice, *types.Array:
+		return true
+	case *types.Struct:
+		// os.File and internal result structs have no json tags; they are
+		// not request documents even though they are structs.
+		return structHasCodecTag(u, "json") || structHasCodecTag(u, "xml")
+	}
+	return false
+}
+
+func structHasCodecTag(st *types.Struct, key string) bool {
+	if st == nil || key == "" {
+		return false
+	}
+	return structHasCodecTagDepth(st, key, 0)
+}
+
+func structHasCodecTagDepth(st *types.Struct, key string, depth int) bool {
+	if st == nil || depth > 8 {
+		return false
+	}
+	for i := 0; i < st.NumFields(); i++ {
+		tag := reflect.StructTag(st.Tag(i)).Get(key)
+		if tag != "" && tag != "-" {
+			return true
+		}
+		f := st.Field(i)
+		if f == nil || !f.Anonymous() {
+			continue
+		}
+		emb := stripLeadingPointers(f.Type())
+		if emb == nil {
+			continue
+		}
+		embSt, ok := emb.Underlying().(*types.Struct)
+		if ok && structHasCodecTagDepth(embSt, key, depth+1) {
+			return true
+		}
+	}
+	return false
 }
 
 func (in *inspector) hasTrackedBodyBytes() bool {
@@ -1004,39 +1826,121 @@ func mergeRequestBodyPart(dst, part *Body) {
 	}
 	ct := bodyContentType(part.ContentType)
 	if bodyContentType(dst.ContentType) == ct {
-		dst.Schema = preferConcreteSchema(dst.Schema, part.Schema)
-		if part.Required {
-			dst.Required = true
-		}
-		if dst.Example == nil {
-			dst.Example = part.Example
-		}
+		mergeSameContentBody(dst, part)
 		return
 	}
 	for i, alt := range dst.Alternates {
 		if alt == nil || bodyContentType(alt.ContentType) != ct {
 			continue
 		}
-		dst.Alternates[i].Schema = preferConcreteSchema(alt.Schema, part.Schema)
-		if part.Required {
-			dst.Alternates[i].Required = true
-		}
-		if dst.Alternates[i].Example == nil {
-			dst.Alternates[i].Example = part.Example
-		}
+		mergeSameContentBody(dst.Alternates[i], part)
+		liftBodyRequired(dst, dst.Alternates[i])
 		return
 	}
 	cp := cloneRequestBody(part)
 	cp.ContentType = ct
 	cp.Alternates = nil
 	dst.Alternates = append(dst.Alternates, cp)
+	liftBodyRequired(dst, cp)
+}
+
+func liftBodyRequired(dst, part *Body) {
+	if dst != nil && part != nil && part.Required {
+		dst.Required = true
+	}
+}
+
+func checkedPayloadForContent(body *Body, ct string) bool {
+	if body == nil {
+		return false
+	}
+	ct = bodyContentType(ct)
+	if bodyContentType(body.ContentType) == ct {
+		return isCheckedPayload(body)
+	}
+	for _, alt := range body.Alternates {
+		if alt != nil && bodyContentType(alt.ContentType) == ct {
+			return isCheckedPayload(alt)
+		}
+	}
+	return false
+}
+
+func isCheckedPayload(b *Body) bool {
+	return b != nil && b.Required && !b.peek && !b.discarded
+}
+
+func mergeSameContentBody(dst, part *Body) {
+	if dst == nil || part == nil {
+		return
+	}
+	dstRank, partRank := bodyRank(dst), bodyRank(part)
+	switch {
+	case partRank > dstRank:
+		assignBodySchema(dst, part)
+	case partRank < dstRank:
+		if dst.Example == nil {
+			dst.Example = part.Example
+		}
+	default:
+		// Sequential best-effort decodes of the same bytes: the later
+		// concrete type is the payload. Parser return types last-win so a
+		// FileFromJSON helper replaces an internal metadata wrapper.
+		// Error-checked payload decodes keep first-wins so a library
+		// parser's last Decode cannot replace the first.
+		lastWins := dst.peek && part.peek || (!dst.Required && !part.Required) || (dst.fromResult && part.fromResult)
+		dst.Schema = preferConcreteSchemaLast(dst.Schema, part.Schema, lastWins)
+		if part.Required {
+			dst.Required = true
+		}
+		if dst.Example == nil {
+			dst.Example = part.Example
+		}
+		dst.peek = dst.peek && part.peek
+		dst.discarded = dst.discarded && part.discarded
+		dst.fromResult = dst.fromResult && part.fromResult
+	}
+}
+
+func bodyRank(b *Body) int {
+	if b == nil {
+		return -1
+	}
+	if b.fromResult {
+		return 2
+	}
+	if b.peek || b.discarded {
+		return 0
+	}
+	return 1
+}
+
+func assignBodySchema(dst, part *Body) {
+	if dst == nil || part == nil {
+		return
+	}
+	dst.Schema = part.Schema
+	dst.Required = part.Required
+	dst.peek = part.peek
+	dst.discarded = part.discarded
+	dst.fromResult = part.fromResult
+	if part.Example != nil {
+		dst.Example = part.Example
+	}
 }
 
 func preferConcreteSchema(dst, src *Schema) *Schema {
+	return preferConcreteSchemaLast(dst, src, false)
+}
+
+func preferConcreteSchemaLast(dst, src *Schema, lastWins bool) *Schema {
 	if isGenericObjectSchema(dst) && !isGenericObjectSchema(src) {
 		return src
 	}
 	if dst == nil {
+		return src
+	}
+	if lastWins && !isGenericObjectSchema(src) {
 		return src
 	}
 	return dst

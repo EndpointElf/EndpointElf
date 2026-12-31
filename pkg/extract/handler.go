@@ -330,6 +330,8 @@ func (p *Program) inspectResolvedBoundIn(h resolvedHandler, schemas map[string]*
 	in.restoreMethodKnow(incoming)
 	in.walkBlock(h.body)
 	in.finalizeRawBody()
+	in.applyReturnedBodySchema()
+	in.markPeekRequestBody()
 	info.params = in.params
 	info.body = in.reqBody
 	info.responses = in.responses
@@ -480,6 +482,7 @@ func (p *Program) newInspector(h resolvedHandler, schemas map[string]*Schema, vi
 		queryVisited:       map[string]bool{},
 		bodyReaderVars:     map[types.Object]bool{},
 		bodyBytesVars:      map[types.Object]bool{},
+		bodyDirectVars:     map[types.Object]bool{},
 		paramTypes:         map[types.Object]types.Type{},
 		bodyInProgress:     map[string]bool{},
 		bodyHelperCache:    map[string]bodyHelperResult{},
@@ -493,6 +496,7 @@ func (p *Program) newInspector(h resolvedHandler, schemas map[string]*Schema, vi
 		open:               true,
 		ginRelated:         cName != "",
 		skipAdoptReturns:   h.skipAdoptReturns,
+		bodyHelperFn:       h.fn,
 	}
 }
 
@@ -690,24 +694,39 @@ type inspector struct {
 	ctorDepth        int
 	queryStringArgs  map[types.Object]string
 
-	bodyReaderVars    map[types.Object]bool
-	bodyBytesVars     map[types.Object]bool
-	paramTypes        map[types.Object]types.Type
-	bodyInProgress    map[string]bool
-	bodyHelperCache   map[string]bodyHelperResult
-	bodyDepth         int
-	helperReturnKinds map[token.Pos][]bodyKind
+	bodyReaderVars map[types.Object]bool
+	bodyBytesVars  map[types.Object]bool
+	// bodyDirectVars are request-body bytes/readers that still represent the
+	// original document (ReadAll, lossless conversions). Derived values such
+	// as fmt.Sprintf wrappers are tracked in bodyBytesVars only.
+	bodyDirectVars map[types.Object]bool
+	// bodyInputDirect is true when a body-helper parameter is the original
+	// request document, so the helper's return type may describe the body.
+	bodyInputDirect    bool
+	paramTypes         map[types.Object]types.Type
+	bodyInProgress     map[string]bool
+	bodyHelperCache    map[string]bodyHelperResult
+	bodyDepth          int
+	helperReturnKinds  map[token.Pos][]bodyKind
+	helperReturnDirect map[token.Pos][]bool
 	// bodyHelperFn is the function a body-helper child is inspecting, used to
 	// resolve named results of bare returns. bodyReturnKinds records the body
-	// kind of each result at each ReturnStmt.
-	bodyHelperFn    ast.Node
-	bodyReturnKinds []bodyKind
+	// kind of each result at each ReturnStmt. bodyReturnDirect is true when
+	// that result is still the original request document.
+	bodyHelperFn     ast.Node
+	bodyReturnKinds  []bodyKind
+	bodyReturnDirect []bool
 
 	bodyJSONValid  bool
 	bodyJSONParser bool
 	bodyRawReader  bool
 	bodyRawParser  bool
 	bodyDecoded    bool
+	// bodyDecodeDirect is true when a JSON/XML Unmarshal or Decode in this
+	// helper used the original request document rather than wrapped bytes.
+	bodyDecodeDirect bool
+	// bodyDecodeTargets are the types decoded from those original bytes.
+	bodyDecodeTargets []types.Type
 	// argTypes/argInts/argStrs/argBindKinds map callee parameters to
 	// concrete values from the call site, so helpers like
 	// bind(ctx, &req) and successOrAbort(ctx, 404, err) resolve the
@@ -731,6 +750,10 @@ type inspector struct {
 	// returned is true when the current path has returned.
 	returned             bool
 	discardedResultCalls map[*ast.CallExpr]bool
+	// discardedErrorCalls are calls whose error result is assigned to `_`
+	// while other results are kept (`opts, _ := parse(b)`). Distinct from
+	// discardedResultCalls, which also suppresses handler-return adoption.
+	discardedErrorCalls map[*ast.CallExpr]bool
 	// fallOpen is true when some path completed without writing (Gin 200).
 	fallOpen bool
 	// wroteDefinite is true when some path executed a definite write/abort.
@@ -826,6 +849,46 @@ func (in *inspector) markDiscardedCall(expr ast.Expr) {
 	in.discardedResultCalls[call] = true
 }
 
+func (in *inspector) markDiscardedErrorCall(call *ast.CallExpr) {
+	if call == nil {
+		return
+	}
+	if in.discardedErrorCalls == nil {
+		in.discardedErrorCalls = map[*ast.CallExpr]bool{}
+	}
+	in.discardedErrorCalls[call] = true
+}
+
+// markDiscardedErrorAssign records calls whose error result is assigned to `_`
+// while other results are kept, such as opts, _ := OptionsFromJSON(b).
+func (in *inspector) markDiscardedErrorAssign(s *ast.AssignStmt) {
+	if s == nil || len(s.Rhs) != 1 {
+		return
+	}
+	call, ok := unparen(s.Rhs[0]).(*ast.CallExpr)
+	if !ok {
+		return
+	}
+	sig := signatureOf(in.p.typeOf(in.pkg, call.Fun))
+	if sig == nil || sig.Results() == nil {
+		return
+	}
+	results := sig.Results()
+	if results.Len() != len(s.Lhs) {
+		return
+	}
+	for i := 0; i < results.Len(); i++ {
+		if !isErrorType(results.At(i).Type()) {
+			continue
+		}
+		ident, ok := unparen(s.Lhs[i]).(*ast.Ident)
+		if ok && ident.Name == "_" {
+			in.markDiscardedErrorCall(call)
+			return
+		}
+	}
+}
+
 func assignDiscardsResults(s *ast.AssignStmt) bool {
 	if s == nil || len(s.Lhs) == 0 {
 		return false
@@ -873,6 +936,7 @@ func (in *inspector) walkStmt(stmt ast.Stmt) {
 				in.markDiscardedCall(rhs)
 			}
 		}
+		in.markDiscardedErrorAssign(s)
 		for _, rhs := range s.Rhs {
 			in.walkExpr(rhs)
 		}
@@ -2560,7 +2624,18 @@ func (in *inspector) handleCall(call *ast.CallExpr) {
 	// json.NewDecoder(r.Body).Decode(&x)
 	if sc.Name == "Decode" && len(sc.Args) >= 1 {
 		if ct, sch := in.decodeSchema(call); ct != "" {
-			in.reqBody = mergeRequestBody(in.reqBody, &Body{ContentType: ct, Schema: sch, Required: true})
+			required := !in.discardedCallError(call)
+			var target ast.Expr
+			if len(call.Args) > 0 {
+				target = call.Args[0]
+			}
+			in.noteDirectBodyDecode(in.decoderInput(call), target)
+			in.reqBody = mergeRequestBody(in.reqBody, &Body{
+				ContentType: ct,
+				Schema:      sch,
+				Required:    required,
+				discarded:   !required,
+			})
 			in.bodyDecoded = true
 		}
 		return
@@ -3486,6 +3561,7 @@ type objTrack struct {
 	listAlias      stringListStores
 	bodyReader     map[types.Object]bool
 	bodyBytes      map[types.Object]bool
+	bodyDirect     map[types.Object]bool
 	statusBinds    map[types.Object]int
 	bufferEncodes  map[types.Object][]*bufferEncode
 	encoderBufVars map[types.Object]bool
@@ -3539,6 +3615,7 @@ func (in *inspector) snapshotTrack() objTrack {
 		listAlias:      cloneStringListAliases(in.stringListStores),
 		bodyReader:     cloneObjBoolMap(in.bodyReaderVars),
 		bodyBytes:      cloneObjBoolMap(in.bodyBytesVars),
+		bodyDirect:     cloneObjBoolMap(in.bodyDirectVars),
 		statusBinds:    cloneStatusBinds(in.statusBinds),
 		bufferEncodes:  cloneBufferEncodeMap(in.bufferEncodeBodies),
 		encoderBufVars: cloneObjBoolMap(in.encoderBufVars),
@@ -3767,6 +3844,7 @@ func (in *inspector) restoreTrack(t objTrack) {
 	in.stringListStores = cloneStringListAliases(t.listAlias)
 	in.bodyReaderVars = cloneObjBoolMap(t.bodyReader)
 	in.bodyBytesVars = cloneObjBoolMap(t.bodyBytes)
+	in.bodyDirectVars = cloneObjBoolMap(t.bodyDirect)
 	in.restoreStatusBinds(t.statusBinds)
 	in.bufferEncodeBodies = cloneBufferEncodeMap(t.bufferEncodes)
 	in.encoderBufVars = cloneObjBoolMap(t.encoderBufVars)
@@ -3787,6 +3865,7 @@ func unionTrack(a, b objTrack) objTrack {
 		rangeList:      joinStringListMap(a.rangeList, b.rangeList),
 		bodyReader:     unionObjBoolMap(a.bodyReader, b.bodyReader),
 		bodyBytes:      unionObjBoolMap(a.bodyBytes, b.bodyBytes),
+		bodyDirect:     intersectObjBoolMap(a.bodyDirect, b.bodyDirect),
 		statusBinds:    joinStatusBinds(a.statusBinds, b.statusBinds),
 		bufferEncodes:  joinBufferEncodeMap(a.bufferEncodes, b.bufferEncodes),
 		encoderBufVars: unionObjBoolMap(a.encoderBufVars, b.encoderBufVars),
@@ -3911,6 +3990,7 @@ func joinTrack(a, b objTrack) objTrack {
 		rangeList:      joinStringListMap(a.rangeList, b.rangeList),
 		bodyReader:     unionObjBoolMap(a.bodyReader, b.bodyReader),
 		bodyBytes:      unionObjBoolMap(a.bodyBytes, b.bodyBytes),
+		bodyDirect:     intersectObjBoolMap(a.bodyDirect, b.bodyDirect),
 		statusBinds:    joinStatusBinds(a.statusBinds, b.statusBinds),
 		bufferEncodes:  joinBufferEncodeMap(a.bufferEncodes, b.bufferEncodes),
 		encoderBufVars: joinEncoderBufVars(a.encoderBufVars, b.encoderBufVars),
@@ -6353,6 +6433,7 @@ func (in *inspector) newQueryChild(h resolvedHandler) *inspector {
 		queryVisited:       in.queryVisited,
 		bodyReaderVars:     map[types.Object]bool{},
 		bodyBytesVars:      map[types.Object]bool{},
+		bodyDirectVars:     map[types.Object]bool{},
 		paramTypes:         map[types.Object]types.Type{},
 		bodyInProgress:     map[string]bool{},
 		bodyHelperCache:    map[string]bodyHelperResult{},

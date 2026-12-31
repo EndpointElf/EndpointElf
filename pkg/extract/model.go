@@ -83,6 +83,19 @@ type Body struct {
 	// Alternates are additional content types for the same payload, such as
 	// text/plain alongside application/json when a handler accepts both.
 	Alternates []*Body
+	// peek is true when a helper still returns the original body bytes
+	// for a later payload parse. Peek schemas lose to a later defining
+	// decode of the same content type.
+	peek bool
+	// discarded is true when this schema came from an Unmarshal/Decode
+	// whose error was ignored. A later error-checked decode of the same
+	// body outranks it. Unlike peek, discarded does not hide the schema
+	// from dual JSON+text reconstruction.
+	discarded bool
+	// fromResult is true when the schema came from a parser helper's
+	// returned value type (FileFromJSON → File). That outranks internal
+	// Unmarshal/Decode targets such as a nested metadata wrapper.
+	fromResult bool
 }
 
 // Response is one status code the handler can produce.
