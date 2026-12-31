@@ -2,6 +2,8 @@ package extract
 
 import (
 	"go/ast"
+	"go/token"
+	"go/types"
 	"net/http"
 	"testing"
 
@@ -448,4 +450,60 @@ func TestFieldNameForSchemaTagYAMLTOMLBSON(t *testing.T) {
 	name, _, skip = fieldNameForSchemaTag(`json:"-"`, "Secret", "toml")
 	require.Equal(t, "Secret", name)
 	require.False(t, skip)
+
+	name, opts, skip := fieldNameForSchemaTag(`yaml:",inline"`, "Embedded", "yaml")
+	require.Equal(t, "embedded", name, "inline still uses the lowercase YAML default")
+	require.True(t, opts.inline)
+	require.False(t, skip)
+	name, opts, skip = fieldNameForSchemaTag(`bson:",inline"`, "Embedded", "bson")
+	require.Equal(t, "embedded", name, "inline still uses the lowercase BSON default")
+	require.True(t, opts.inline)
+	require.False(t, skip)
+	name, opts, skip = fieldNameForSchemaTag("", "Embedded", "yaml")
+	require.Equal(t, "embedded", name)
+	require.False(t, opts.inline)
+	require.False(t, skip)
+	name, opts, skip = fieldNameForSchemaTag("", "Embedded", "bson")
+	require.Equal(t, "embedded", name)
+	require.False(t, opts.inline)
+	require.False(t, skip)
+}
+
+func TestSchemaStructYAMLBSONInlineFlattens(t *testing.T) {
+	t.Parallel()
+	stamp := types.NewNamed(types.NewTypeName(token.NoPos, nil, "Stamp", nil), types.NewStruct([]*types.Var{
+		types.NewField(token.NoPos, nil, "Code", types.Typ[types.String], false),
+	}, []string{`json:"code" yaml:"code" bson:"code"`}), nil)
+	envelope := types.NewStruct([]*types.Var{
+		types.NewField(token.NoPos, nil, "Stamp", stamp, true),
+	}, []string{`yaml:",inline" bson:",inline"`})
+	parcel := types.NewStruct([]*types.Var{
+		types.NewField(token.NoPos, nil, "Stamp", stamp, true),
+	}, []string{""})
+
+	p := &Program{}
+	for _, tag := range []string{"yaml", "bson"} {
+		inline := p.schemaStruct(envelope, "Envelope", map[string]*Schema{}, map[string]bool{}, tag)
+		require.True(t, schemaHasProp(inline, "code"), "%s inline must flatten Stamp.Code", tag)
+		require.False(t, schemaHasProp(inline, "stamp"), "%s inline must not nest under stamp", tag)
+		require.False(t, schemaHasProp(inline, "Stamp"), "%s inline must not nest under Stamp", tag)
+		require.Contains(t, inline.Required, "code", "%s inline required fields stay at the top level", tag)
+
+		nested := p.schemaStruct(parcel, "Parcel", map[string]*Schema{}, map[string]bool{}, tag)
+		require.True(t, schemaHasProp(nested, "stamp"), "%s without inline nests under the lowercase name", tag)
+		require.False(t, schemaHasProp(nested, "code"), "%s without inline must not flatten", tag)
+		require.False(t, schemaHasProp(nested, "Stamp"))
+	}
+}
+
+func schemaHasProp(s *Schema, name string) bool {
+	if s == nil {
+		return false
+	}
+	for _, p := range s.Properties {
+		if p.Name == name {
+			return true
+		}
+	}
+	return false
 }
