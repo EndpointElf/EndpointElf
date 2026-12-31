@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"net/http"
+	"time"
 )
 
 type Book struct {
@@ -14,6 +15,14 @@ func main() {
 	http.HandleFunc("GET /book", getBook)
 	http.HandleFunc("GET /mixed", mixed)
 	http.HandleFunc("GET /buffer", buffered)
+	http.HandleFunc("GET /shadow", shadow)
+	http.HandleFunc("GET /write", written)
+	http.HandleFunc("GET /escape", escaped)
+	http.HandleFunc("GET /branch", branch)
+	http.HandleFunc("GET /collision", collision)
+	http.HandleFunc("GET /nil", nilValues)
+	http.HandleFunc("GET /custom", custom)
+	http.HandleFunc("GET /wire", wire)
 	http.ListenAndServe(":8080", nil)
 }
 
@@ -28,7 +37,7 @@ func getBook(w http.ResponseWriter, r *http.Request) {
 
 func mixed(w http.ResponseWriter, r *http.Request) {
 	const key = "ok"
-	b, _ := json.Marshal(map[string]any{key: true, "data": nil, "method": r.Method, r.URL.Path: 1})
+	b, _ := json.Marshal(map[string]any{key: true, "data": nil, "method": r.Method})
 	w.Write(b)
 }
 
@@ -36,4 +45,65 @@ func buffered(w http.ResponseWriter, r *http.Request) {
 	var buf bytes.Buffer
 	json.NewEncoder(&buf).Encode(map[string]string{"message": "hi"})
 	w.Write(buf.Bytes())
+}
+
+func shadow(w http.ResponseWriter, r *http.Request) {
+	body := map[string]any{"count": 3}
+	{
+		body := map[string]any{"count": "inner"}
+		_ = body
+	}
+	json.NewEncoder(w).Encode(body)
+}
+
+func written(w http.ResponseWriter, r *http.Request) {
+	body := map[string]any{"count": 3}
+	body["count"] = "new"
+	json.NewEncoder(w).Encode(body)
+}
+
+func overwrite(body map[string]any) { body["count"] = "new" }
+
+func escaped(w http.ResponseWriter, r *http.Request) {
+	body := map[string]any{"count": 3}
+	overwrite(body)
+	b, _ := json.Marshal(body)
+	w.Write(b)
+}
+
+func branch(w http.ResponseWriter, r *http.Request) {
+	body := map[string]any{"count": 3}
+	if r.Method == "GET" {
+		body = map[string]any{"count": "new"}
+	}
+	var buf bytes.Buffer
+	json.NewEncoder(&buf).Encode(body)
+	w.Write(buf.Bytes())
+}
+
+func collision(w http.ResponseWriter, r *http.Request) {
+	json.NewEncoder(w).Encode(map[string]any{"count": 3, r.Header.Get("Key"): "new"})
+}
+
+func nilValues(w http.ResponseWriter, r *http.Request) {
+	var tags []string
+	var book *Book
+	var err error
+	json.NewEncoder(w).Encode(map[string]any{"tags": tags, "book": book, "err": err})
+}
+
+type Label struct{}
+
+func (Label) MarshalText() ([]byte, error) { return []byte("label"), nil }
+
+type Payload map[string]any
+
+func (Payload) MarshalJSON() ([]byte, error) { return []byte(`{"count":"wire"}`), nil }
+
+func custom(w http.ResponseWriter, r *http.Request) {
+	json.NewEncoder(w).Encode(Payload{"count": 3})
+}
+
+func wire(w http.ResponseWriter, r *http.Request) {
+	json.NewEncoder(w).Encode(map[string]any{"label": Label{}, "time": time.Now()})
 }

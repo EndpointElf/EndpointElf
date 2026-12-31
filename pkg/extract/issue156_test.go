@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/EndpointElf/EndpointElf/pkg/extract"
+	"github.com/getkin/kin-openapi/openapi3"
 	"github.com/stretchr/testify/require"
 )
 
@@ -46,4 +47,35 @@ func TestExtract_StdlibIssue156MapProperties(t *testing.T) {
 	require.Equal(t, "message", buffer.Schema.Properties[0].Name)
 	require.Equal(t, "string", buffer.Schema.Additional.Type)
 	assertOpenAPIValid(t, spec)
+}
+
+func TestExtract_StdlibIssue156WireValues(t *testing.T) {
+	spec := mustExtract(t, "stdlib/issue156", extract.Options{Engine: "stdlib"})
+	doc, err := openapi3.NewLoader().LoadFromData([]byte(marshalSpecYAML(t, spec)))
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		path  string
+		value map[string]any
+	}{
+		{"/shadow", map[string]any{"count": 3}},
+		{"/write", map[string]any{"count": "new"}},
+		{"/escape", map[string]any{"count": "new"}},
+		{"/branch", map[string]any{"count": 3}},
+		{"/collision", map[string]any{"count": "new"}},
+		{"/nil", map[string]any{"tags": nil, "err": nil, "book": nil}},
+		{"/custom", map[string]any{"count": "wire"}},
+		{"/wire", map[string]any{"label": "label", "time": "2026-01-01T00:00:00Z"}},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			resp := doc.Paths.Find(tc.path).Get.Responses.Status(http.StatusOK)
+			schema := resp.Value.Content.Get("application/json").Schema.Value
+			require.NoError(t, schema.VisitJSON(tc.value))
+			if tc.path == "/shadow" {
+				require.Error(t, schema.VisitJSON(map[string]any{"count": "inner"}))
+			}
+			if tc.path == "/wire" {
+				require.Equal(t, "date-time", schema.Properties["time"].Value.Format)
+			}
+		})
+	}
 }

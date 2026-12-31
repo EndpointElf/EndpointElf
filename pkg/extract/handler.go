@@ -4241,8 +4241,17 @@ func (in *inspector) encodedSchema(t types.Type, arg ast.Expr, ct string, exampl
 		return s
 	}
 	lit, ok := unparen(arg).(*ast.CompositeLit)
-	if !ok || in.pkg == nil || in.pkg.TypesInfo == nil {
+	if !ok || in.pkg == nil || in.pkg.TypesInfo == nil || jsonTypeHasValueMarshaler(t) {
 		return s
+	}
+	// A runtime key can collide with a literal key. Keep the names but
+	// don't narrow their types if an entry can replace them.
+	dynamic := false
+	for _, elt := range lit.Elts {
+		if kv, ok := elt.(*ast.KeyValueExpr); ok && in.pkg.TypesInfo.Types[kv.Key].Value == nil {
+			dynamic = true
+			break
+		}
 	}
 	fields, _ := example.(map[string]any)
 	for _, elt := range lit.Elts {
@@ -4256,11 +4265,11 @@ func (in *inspector) encodedSchema(t types.Type, arg ast.Expr, ct string, exampl
 		}
 		name := constant.StringVal(key)
 		value := s.Additional
-		if vt := in.p.typeOf(in.pkg, kv.Value); vt != nil && !isNilValue(in.pkg, kv.Value) {
+		if !dynamic && !isNilValue(in.pkg, kv.Value) {
 			// An embedded field may be omitted by encoding/json even when
 			// its inferred component requires it. Keep the map value schema
 			// in that case rather than discarding the whole example.
-			prop := in.schemaOfType(vt)
+			prop := in.mapValueSchema(kv.Value)
 			if ex, exists := fields[name]; prop != nil && (!exists || exampleMatchesRec(ex, prop, in.schemas, 1)) {
 				value = prop
 			}
@@ -4268,6 +4277,32 @@ func (in *inspector) encodedSchema(t types.Type, arg ast.Expr, ct string, exampl
 		s.Properties = append(s.Properties, Prop{Name: name, Schema: value})
 	}
 	return s
+}
+
+func (in *inspector) mapValueSchema(expr ast.Expr) *Schema {
+	t := substType(in.p.typeOf(in.pkg, expr), in.subst)
+	if t == nil {
+		return nil
+	}
+	// A nil slice, map or pointer can encode as null. OpenAPI 3.0 also
+	// drops nullable next to a $ref, so don't rely on the pointer schema.
+	switch jsonUnderlying(t).(type) {
+	case *types.Interface:
+		return nil
+	case *types.Pointer, *types.Map, *types.Slice:
+		if !jsonExprProvenNonNil(in.pkg, expr, t) {
+			return nil
+		}
+	}
+	if jsonTypeHasValueMarshaler(t) {
+		// The wire format of a custom marshaler need not resemble its Go
+		// fields. Only use a known representation such as time.Time.
+		if named, ok := types.Unalias(t).(*types.Named); ok && named.Obj().Pkg() != nil {
+			return wellKnownSchema(named.Obj().Pkg().Path(), named.Obj().Name())
+		}
+		return nil
+	}
+	return in.p.schemaOf(t, in.schemas)
 }
 
 func (in *inspector) bodyFromEncode(call *ast.CallExpr, sc staticCall) *Body {
@@ -4932,6 +4967,21 @@ func (in *inspector) resolveValue(expr ast.Expr) ast.Expr {
 	ident, ok := expr.(*ast.Ident)
 	if !ok || in.valueVars == nil {
 		return expr
+	}
+	// A local map's literal is reliable only until the map is used: even a
+	// call that just takes it by value can mutate it. Use the declaration's
+	// object, not its name, so an inner block cannot shadow the encoded map.
+	if obj := in.identObject(ident); obj != nil && isMapType(obj.Type()) {
+		init, ok := in.p.varInitRecordAt(obj, ident.Pos())
+		if !ok || init.pos != obj.Pos() || isPackageLevel(obj) {
+			return expr
+		}
+		for use, other := range in.pkg.TypesInfo.Uses {
+			if other == obj && use.Pos() < ident.Pos() {
+				return expr
+			}
+		}
+		return init.expr
 	}
 	if alt, ok := in.valueVars[ident.Name]; ok && alt != nil {
 		return alt
