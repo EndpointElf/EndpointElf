@@ -2579,6 +2579,7 @@ func (in *inspector) handleCall(call *ast.CallExpr) {
 				ContentType: ct,
 				Schema:      sch,
 				Required:    required,
+				discarded:   !required,
 			})
 			in.bodyDecoded = true
 		}
@@ -2672,7 +2673,7 @@ func (in *inspector) handleCall(call *ast.CallExpr) {
 	in.followDepParams(call, sc)
 	in.observeBodyUse(call, sc)
 	in.followBodyHelper(call, sc)
-	if in.jsonCallAllowsEmpty(sc, call) {
+	if in.jsonCallAllowsEmpty(sc, call) && in.callPassesBodySource(sc) {
 		markBodyOptional(in.reqBody)
 	}
 }
@@ -3508,6 +3509,7 @@ type objTrack struct {
 	listAlias      stringListStores
 	bodyReader     map[types.Object]bool
 	bodyBytes      map[types.Object]bool
+	bodyDirect     map[types.Object]bool
 	statusBinds    map[types.Object]int
 	bufferEncodes  map[types.Object][]*bufferEncode
 	encoderBufVars map[types.Object]bool
@@ -3561,6 +3563,7 @@ func (in *inspector) snapshotTrack() objTrack {
 		listAlias:      cloneStringListAliases(in.stringListStores),
 		bodyReader:     cloneObjBoolMap(in.bodyReaderVars),
 		bodyBytes:      cloneObjBoolMap(in.bodyBytesVars),
+		bodyDirect:     cloneObjBoolMap(in.bodyDirectVars),
 		statusBinds:    cloneStatusBinds(in.statusBinds),
 		bufferEncodes:  cloneBufferEncodeMap(in.bufferEncodeBodies),
 		encoderBufVars: cloneObjBoolMap(in.encoderBufVars),
@@ -3789,6 +3792,7 @@ func (in *inspector) restoreTrack(t objTrack) {
 	in.stringListStores = cloneStringListAliases(t.listAlias)
 	in.bodyReaderVars = cloneObjBoolMap(t.bodyReader)
 	in.bodyBytesVars = cloneObjBoolMap(t.bodyBytes)
+	in.bodyDirectVars = cloneObjBoolMap(t.bodyDirect)
 	in.restoreStatusBinds(t.statusBinds)
 	in.bufferEncodeBodies = cloneBufferEncodeMap(t.bufferEncodes)
 	in.encoderBufVars = cloneObjBoolMap(t.encoderBufVars)
@@ -3809,6 +3813,7 @@ func unionTrack(a, b objTrack) objTrack {
 		rangeList:      joinStringListMap(a.rangeList, b.rangeList),
 		bodyReader:     unionObjBoolMap(a.bodyReader, b.bodyReader),
 		bodyBytes:      unionObjBoolMap(a.bodyBytes, b.bodyBytes),
+		bodyDirect:     intersectObjBoolMap(a.bodyDirect, b.bodyDirect),
 		statusBinds:    joinStatusBinds(a.statusBinds, b.statusBinds),
 		bufferEncodes:  joinBufferEncodeMap(a.bufferEncodes, b.bufferEncodes),
 		encoderBufVars: unionObjBoolMap(a.encoderBufVars, b.encoderBufVars),
@@ -3933,6 +3938,7 @@ func joinTrack(a, b objTrack) objTrack {
 		rangeList:      joinStringListMap(a.rangeList, b.rangeList),
 		bodyReader:     unionObjBoolMap(a.bodyReader, b.bodyReader),
 		bodyBytes:      unionObjBoolMap(a.bodyBytes, b.bodyBytes),
+		bodyDirect:     intersectObjBoolMap(a.bodyDirect, b.bodyDirect),
 		statusBinds:    joinStatusBinds(a.statusBinds, b.statusBinds),
 		bufferEncodes:  joinBufferEncodeMap(a.bufferEncodes, b.bufferEncodes),
 		encoderBufVars: joinEncoderBufVars(a.encoderBufVars, b.encoderBufVars),

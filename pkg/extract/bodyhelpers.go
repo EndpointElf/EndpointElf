@@ -50,6 +50,7 @@ func (in *inspector) bodyFromUnmarshal(call *ast.CallExpr, sc staticCall) *Body 
 		ContentType: ct,
 		Schema:      in.schemaOfBodyTarget(call.Args[1], codecTag(ct)),
 		Required:    required,
+		discarded:   !required,
 	}
 }
 
@@ -393,8 +394,14 @@ func (in *inspector) bodyHelperVisitKey(h resolvedHandler, call *ast.CallExpr, a
 			b.WriteByte('R')
 		case arg != nil && in.isBodyReaderExpr(arg):
 			b.WriteByte('B')
+			if in.isDirectBodyReaderExpr(arg) {
+				b.WriteByte('+')
+			}
 		case arg != nil && in.isBodyBytesExpr(arg):
 			b.WriteByte('Y')
+			if in.isDirectBodyBytesExpr(arg) {
+				b.WriteByte('+')
+			}
 		default:
 			b.WriteByte('-')
 		}
@@ -501,12 +508,10 @@ func (in *inspector) recordBodyReturn(ret *ast.ReturnStmt) {
 		}
 		if k != bodyKindNone {
 			in.bodyReturnKinds[i] = k
-			direct := in.isDirectBodyBytesExpr(r) || in.isDirectBodyReaderExpr(r)
-			// Peek returns a constructed reader of the original document.
-			if !direct && in.bodyInputDirect && k == bodyKindReader {
-				direct = true
-			}
-			in.bodyReturnDirect[i] = direct
+			// A returned reader is original content only with evidence
+			// (r.Body, ReadAll, or a ctor over those bytes). Receiving the
+			// original document does not make a constructed wrapper direct.
+			in.bodyReturnDirect[i] = in.isDirectBodyBytesExpr(r) || in.isDirectBodyReaderExpr(r)
 		}
 	}
 }
@@ -647,9 +652,10 @@ func (in *inspector) recordBodyTracking(lhs, rhs []ast.Expr) {
 		return
 	}
 	type pending struct {
-		obj  types.Object
-		kind bodyKind
-		idx  int
+		obj    types.Object
+		kind   bodyKind
+		idx    int
+		direct bool
 	}
 	updates := make([]pending, 0, len(lhs))
 	kinds := in.rhsBodyKinds(lhs, rhs)
@@ -677,8 +683,11 @@ func (in *inspector) recordBodyTracking(lhs, rhs []ast.Expr) {
 			rebinds = append(rebinds, rb)
 		}
 	}
-	for _, u := range updates {
-		in.applyBodyTrack(u.obj, u.kind)
+	// Direct flags must be computed before applyBodyTrack clears markers.
+	// Otherwise b = []byte(string(b)) loses provenance, and b, c = c, b
+	// can mark the wrapped value direct from an earlier target's write.
+	for i := range updates {
+		u := &updates[i]
 		var rhsExpr ast.Expr
 		switch {
 		case len(rhs) == len(lhs) && u.idx < len(rhs):
@@ -686,16 +695,18 @@ func (in *inspector) recordBodyTracking(lhs, rhs []ast.Expr) {
 		case len(rhs) == 1:
 			rhsExpr = rhs[0]
 		}
-		direct := false
 		switch u.kind {
 		case bodyKindNone:
-			direct = false
+			u.direct = false
 		case bodyKindBytes:
-			direct = in.isDirectBodyBytesExpr(rhsExpr)
+			u.direct = in.isDirectBodyBytesExpr(rhsExpr)
 		case bodyKindReader:
-			direct = in.isDirectBodyReaderExpr(rhsExpr)
+			u.direct = in.isDirectBodyReaderExpr(rhsExpr)
 		}
-		if direct {
+	}
+	for _, u := range updates {
+		in.applyBodyTrack(u.obj, u.kind)
+		if u.direct {
 			in.markDirectBodyVar(u.obj)
 		}
 	}
@@ -1232,8 +1243,12 @@ func (in *inspector) markPeekRequestBody() {
 }
 
 func (in *inspector) returnsOriginalBody() bool {
-	for _, k := range in.bodyReturnKinds {
-		if k == bodyKindBytes || k == bodyKindReader {
+	n := len(in.bodyReturnDirect)
+	for i, k := range in.bodyReturnKinds {
+		if k != bodyKindBytes && k != bodyKindReader {
+			continue
+		}
+		if i < n && in.bodyReturnDirect[i] {
 			return true
 		}
 	}
@@ -1271,7 +1286,8 @@ func (in *inspector) jsonCallAllowsEmpty(sc staticCall, call *ast.CallExpr) bool
 	if sig == nil {
 		return false
 	}
-	offset := in.methodExprArgOffset(call)
+	// call.Fun's type already includes the receiver for method expressions,
+	// so index arguments directly against this signature.
 	params := sig.Params()
 	if params == nil {
 		return false
@@ -1285,11 +1301,10 @@ func (in *inspector) jsonCallAllowsEmpty(sc staticCall, call *ast.CallExpr) bool
 		if !ok || basic.Kind() != types.Bool {
 			continue
 		}
-		argIdx := i + offset
-		if argIdx < 0 || argIdx >= len(call.Args) {
+		if i >= len(call.Args) {
 			continue
 		}
-		v, ok := in.p.exprBoolConst(in.pkg, call.Args[argIdx])
+		v, ok := in.p.exprBoolConst(in.pkg, call.Args[i])
 		if ok && v {
 			return true
 		}
@@ -1337,6 +1352,13 @@ func (in *inspector) applyReturnedBodySchema() {
 	if body := in.bodyFromResultType(t, "application/json"); body != nil {
 		if in.reqBody != nil && !in.reqBody.Required {
 			body.Required = false
+		}
+		// A helper that only discarded Unmarshal errors is still best-effort.
+		// Its return type must not outrank a checked payload decode.
+		if in.reqBody != nil && (in.reqBody.peek || in.reqBody.discarded) {
+			body.peek = in.reqBody.peek
+			body.discarded = in.reqBody.discarded
+			body.fromResult = false
 		}
 		in.reqBody = mergeRequestBody(in.reqBody, body)
 		in.bodyDecoded = true
@@ -1573,6 +1595,7 @@ func mergeSameContentBody(dst, part *Body) {
 			dst.Example = part.Example
 		}
 		dst.peek = dst.peek && part.peek
+		dst.discarded = dst.discarded && part.discarded
 		dst.fromResult = dst.fromResult && part.fromResult
 	}
 }
@@ -1584,7 +1607,7 @@ func bodyRank(b *Body) int {
 	if b.fromResult {
 		return 2
 	}
-	if b.peek {
+	if b.peek || b.discarded {
 		return 0
 	}
 	return 1
@@ -1597,6 +1620,7 @@ func assignBodySchema(dst, part *Body) {
 	dst.Schema = part.Schema
 	dst.Required = part.Required
 	dst.peek = part.peek
+	dst.discarded = part.discarded
 	dst.fromResult = part.fromResult
 	if part.Example != nil {
 		dst.Example = part.Example

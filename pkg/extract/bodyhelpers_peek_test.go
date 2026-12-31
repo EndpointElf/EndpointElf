@@ -211,18 +211,68 @@ func TestDiscardedCallErrorAndReturnsOriginalBody(t *testing.T) {
 	in.bodyReturnKinds = []bodyKind{bodyKindNone}
 	require.False(t, in.returnsOriginalBody())
 	in.bodyReturnKinds = []bodyKind{bodyKindBytes}
+	require.False(t, in.returnsOriginalBody(), "a byte-like return is not original content without a direct flag")
+	in.bodyReturnDirect = []bool{false}
+	require.False(t, in.returnsOriginalBody())
+	in.bodyReturnDirect = []bool{true}
 	require.True(t, in.returnsOriginalBody())
 	in.bodyReturnKinds = []bodyKind{bodyKindNone, bodyKindReader}
+	in.bodyReturnDirect = []bool{false, true}
 	require.True(t, in.returnsOriginalBody())
+	in.bodyReturnDirect = []bool{false, false}
+	require.False(t, in.returnsOriginalBody())
 
+	in.bodyReturnKinds = []bodyKind{bodyKindBytes}
+	in.bodyReturnDirect = []bool{true}
 	in.reqBody = &Body{ContentType: "application/json", Schema: &Schema{Ref: "Options"}}
 	in.markPeekRequestBody()
 	require.True(t, in.reqBody.peek)
 
 	in.bodyReturnKinds = nil
+	in.bodyReturnDirect = nil
 	in.reqBody = &Body{ContentType: "application/json", Schema: &Schema{Ref: "Widget"}}
 	in.markPeekRequestBody()
 	require.False(t, in.reqBody.peek)
+}
+
+func TestMergeRequestBody_IgnoredThenCheckedUsesChecked(t *testing.T) {
+	ignored := &Body{
+		ContentType: "application/json",
+		Schema:      &Schema{Ref: "Options"},
+		Required:    false,
+		discarded:   true,
+	}
+	checked := &Body{
+		ContentType: "application/json",
+		Schema:      &Schema{Ref: "Widget"},
+		Required:    true,
+	}
+	got := mergeRequestBody(ignored, checked)
+	require.Equal(t, "Widget", got.Schema.Ref)
+	require.True(t, got.Required)
+	require.False(t, got.discarded)
+}
+
+func TestSnapshotRestoreJoinBodyDirect(t *testing.T) {
+	obj := types.NewVar(0, nil, "b", types.NewSlice(types.Typ[types.Byte]))
+	other := types.NewVar(0, nil, "c", types.NewSlice(types.Typ[types.Byte]))
+	in := &inspector{
+		bodyBytesVars:  map[types.Object]bool{obj: true},
+		bodyDirectVars: map[types.Object]bool{obj: true},
+	}
+	snap := in.snapshotTrack()
+	in.bodyDirectVars[other] = true
+	delete(in.bodyDirectVars, obj)
+	in.restoreTrack(snap)
+	require.True(t, in.bodyDirectVars[obj])
+	require.False(t, in.bodyDirectVars[other])
+
+	direct := objTrack{bodyDirect: map[types.Object]bool{obj: true}}
+	wrapped := objTrack{bodyDirect: map[types.Object]bool{}}
+	joined := joinTrack(direct, wrapped)
+	require.False(t, joined.bodyDirect[obj], "a direct marker in one arm must not leak into the other")
+	both := joinTrack(direct, objTrack{bodyDirect: map[types.Object]bool{obj: true}})
+	require.True(t, both.bodyDirect[obj])
 }
 
 func TestMergeRequestBody_FromResultOutranksInternalDecode(t *testing.T) {
@@ -267,6 +317,7 @@ func TestMergeRequestBody_FromResultLastWins(t *testing.T) {
 func TestBodyRankAndAssign(t *testing.T) {
 	require.Equal(t, -1, bodyRank(nil))
 	require.Equal(t, 0, bodyRank(&Body{peek: true}))
+	require.Equal(t, 0, bodyRank(&Body{discarded: true}))
 	require.Equal(t, 1, bodyRank(&Body{}))
 	require.Equal(t, 2, bodyRank(&Body{fromResult: true, peek: true}))
 	assignBodySchema(nil, &Body{Schema: &Schema{Ref: "File"}})
