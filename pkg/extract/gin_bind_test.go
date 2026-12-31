@@ -496,6 +496,20 @@ func TestSchemaStructYAMLBSONInlineFlattens(t *testing.T) {
 	}
 }
 
+func TestSchemaStructTOMLInlineStaysNested(t *testing.T) {
+	t.Parallel()
+	stamp := types.NewNamed(types.NewTypeName(token.NoPos, nil, "Stamp", nil), types.NewStruct([]*types.Var{
+		types.NewField(token.NoPos, nil, "Code", types.Typ[types.String], false),
+	}, []string{`toml:"code"`}), nil)
+	wrap := types.NewStruct([]*types.Var{
+		types.NewField(token.NoPos, nil, "Stamp", stamp, true),
+	}, []string{`toml:"stamp,inline"`})
+	sch := (&Program{}).schemaStruct(wrap, "Wrapper", map[string]*Schema{}, map[string]bool{}, "toml")
+	require.True(t, schemaHasProp(sch, "stamp"), "toml inline keeps the explicit stamp name")
+	require.False(t, schemaHasProp(sch, "code"), "toml inline must not promote Stamp fields")
+	require.False(t, schemaHasProp(sch, "Stamp"))
+}
+
 func schemaHasProp(s *Schema, name string) bool {
 	if s == nil {
 		return false

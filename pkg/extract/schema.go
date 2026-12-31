@@ -179,9 +179,13 @@ func (p *Program) schemaStruct(st *types.Struct, name string, schemas map[string
 		if skip || jsonName == "-" {
 			continue
 		}
-		// YAML/BSON `,inline` still uses the lowercase fallback name, so
-		// jsonName != field.Name(). Flatten when the decoder inlines.
-		flattenEmbedded := field.Embedded() && (jsonName == field.Name() || opts.inline) && isStructLike(field.Type())
+		flattenEmbedded := field.Embedded() && jsonName == field.Name() && isStructLike(field.Type())
+		if (tagKey == "yaml" || tagKey == "bson") && opts.inline {
+			// YAML/BSON `,inline` still uses the lowercase fallback name, so
+			// jsonName != field.Name(). TOML's inline option is table
+			// formatting, not field promotion.
+			flattenEmbedded = field.Embedded() && isStructLike(field.Type())
+		}
 		if tagKey == "" || tagKey == "json" {
 			// encoding/json nests an embedded struct that has an explicit tag
 			// name, even when that name equals the Go field name.
