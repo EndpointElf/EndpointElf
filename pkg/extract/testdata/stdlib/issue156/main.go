@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"net/http"
+	"net/url"
 	"time"
 )
 
@@ -23,6 +24,10 @@ func main() {
 	http.HandleFunc("GET /nil", nilValues)
 	http.HandleFunc("GET /custom", custom)
 	http.HandleFunc("GET /wire", wire)
+	http.HandleFunc("GET /number", number)
+	http.HandleFunc("GET /url", link)
+	http.HandleFunc("GET /loop", loop)
+	http.HandleFunc("GET /closure", closure)
 	http.ListenAndServe(":8080", nil)
 }
 
@@ -106,4 +111,31 @@ func custom(w http.ResponseWriter, r *http.Request) {
 
 func wire(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(map[string]any{"label": Label{}, "time": time.Now()})
+}
+
+func number(w http.ResponseWriter, r *http.Request) {
+	n := json.Number(r.Header.Get("N"))
+	json.NewEncoder(w).Encode(map[string]any{"n": n})
+}
+
+func link(w http.ResponseWriter, r *http.Request) {
+	u := url.URL{Scheme: "https", Host: "example.org"}
+	json.NewEncoder(w).Encode(map[string]any{"url": u})
+}
+
+func loop(w http.ResponseWriter, r *http.Request) {
+	body := map[string]any{"count": 3}
+	for i := 0; i < 2; i++ {
+		if i == 1 {
+			json.NewEncoder(w).Encode(body)
+		}
+		body["count"] = "new"
+	}
+}
+
+func closure(w http.ResponseWriter, r *http.Request) {
+	body := map[string]any{"count": 3}
+	send := func() { json.NewEncoder(w).Encode(body) }
+	body["count"] = "new"
+	send()
 }

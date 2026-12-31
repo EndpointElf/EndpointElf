@@ -4294,6 +4294,17 @@ func (in *inspector) mapValueSchema(expr ast.Expr) *Schema {
 			return nil
 		}
 	}
+	// These general-purpose schemas don't describe encoding/json's wire
+	// types: Number is a number, RawMessage can be any JSON, and URL is
+	// an object rather than a URI string.
+	base, _ := unwrapUnnamedPointers(t)
+	if named, ok := base.(*types.Named); ok && named.Obj().Pkg() != nil {
+		obj := named.Obj()
+		switch obj.Pkg().Path() + "." + obj.Name() {
+		case "encoding/json.Number", "encoding/json.RawMessage", "net/url.URL":
+			return nil
+		}
+	}
 	if jsonTypeHasValueMarshaler(t) {
 		// The wire format of a custom marshaler need not resemble its Go
 		// fields. Only use a known representation such as time.Time.
@@ -4968,16 +4979,16 @@ func (in *inspector) resolveValue(expr ast.Expr) ast.Expr {
 	if !ok || in.valueVars == nil {
 		return expr
 	}
-	// A local map's literal is reliable only until the map is used: even a
-	// call that just takes it by value can mutate it. Use the declaration's
-	// object, not its name, so an inner block cannot shadow the encoded map.
+	// Only trust a single-use local map. A later use in source order may
+	// mutate it before encoding in a loop or closure. Compare objects so
+	// an inner block cannot shadow the encoded map.
 	if obj := in.identObject(ident); obj != nil && isMapType(obj.Type()) {
 		init, ok := in.p.varInitRecordAt(obj, ident.Pos())
 		if !ok || init.pos != obj.Pos() || isPackageLevel(obj) {
 			return expr
 		}
 		for use, other := range in.pkg.TypesInfo.Uses {
-			if other == obj && use.Pos() < ident.Pos() {
+			if other == obj && use != ident {
 				return expr
 			}
 		}
