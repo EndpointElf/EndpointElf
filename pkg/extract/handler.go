@@ -2,6 +2,7 @@ package extract
 
 import (
 	"go/ast"
+	"go/constant"
 	"go/token"
 	"go/types"
 	"net/http"
@@ -780,6 +781,7 @@ type inspector struct {
 type bufferEncode struct {
 	ct          string
 	argType     types.Type
+	arg         ast.Expr
 	example     any
 	statuses    []int
 	uncommitted bool
@@ -4230,6 +4232,44 @@ func (in *inspector) recordMuxVarsAssign(stmt *ast.AssignStmt) {
 	}
 }
 
+// Keep the map's additionalProperties for unknown keys, but describe the
+// entries whose names are known at compile time. Examples alone cannot tell
+// us the component type of a struct or the type of a nonconstant value.
+func (in *inspector) encodedSchema(t types.Type, arg ast.Expr, ct string, example any) *Schema {
+	s := in.schemaOfType(t)
+	if ct != "application/json" || s == nil || s.Additional == nil {
+		return s
+	}
+	lit, ok := unparen(arg).(*ast.CompositeLit)
+	if !ok || in.pkg == nil || in.pkg.TypesInfo == nil {
+		return s
+	}
+	fields, _ := example.(map[string]any)
+	for _, elt := range lit.Elts {
+		kv, ok := elt.(*ast.KeyValueExpr)
+		if !ok {
+			continue
+		}
+		key := in.pkg.TypesInfo.Types[kv.Key].Value
+		if key == nil || key.Kind() != constant.String {
+			continue
+		}
+		name := constant.StringVal(key)
+		value := s.Additional
+		if vt := in.p.typeOf(in.pkg, kv.Value); vt != nil && !isNilValue(in.pkg, kv.Value) {
+			// An embedded field may be omitted by encoding/json even when
+			// its inferred component requires it. Keep the map value schema
+			// in that case rather than discarding the whole example.
+			prop := in.schemaOfType(vt)
+			if ex, exists := fields[name]; prop != nil && (!exists || exampleMatchesRec(ex, prop, in.schemas, 1)) {
+				value = prop
+			}
+		}
+		s.Properties = append(s.Properties, Prop{Name: name, Schema: value})
+	}
+	return s
+}
+
 func (in *inspector) bodyFromEncode(call *ast.CallExpr, sc staticCall) *Body {
 	ct := ""
 	if sc.PkgPath == pkgEncodingJSON {
@@ -4258,11 +4298,11 @@ func (in *inspector) bodyFromEncode(call *ast.CallExpr, sc staticCall) *Body {
 		return nil
 	}
 	arg := in.resolveValue(call.Args[0])
-	tag := tagForContentType(ct)
+	example := in.p.exampleFromExprTag(in.pkg, arg, tagForContentType(ct))
 	body := in.finishBody(&Body{
 		ContentType: in.preferredContentType(ct),
-		Schema:      in.schemaOfType(in.p.typeOf(in.pkg, call.Args[0])),
-		Example:     in.p.exampleFromExprTag(in.pkg, arg, tag),
+		Schema:      in.encodedSchema(in.p.typeOf(in.pkg, call.Args[0]), arg, ct, example),
+		Example:     example,
 	})
 	// Mixed writer + buffer destinations: the writer arm is a response, but
 	// encoderBufVars is false so the buffer dest would otherwise lose the
@@ -4478,6 +4518,7 @@ func (in *inspector) recordBufferEncode(sc staticCall, call *ast.CallExpr, ct st
 	be := &bufferEncode{
 		ct:          ct,
 		argType:     in.p.typeOf(in.pkg, call.Args[0]),
+		arg:         arg,
 		example:     in.p.exampleFromExprTag(in.pkg, arg, tag),
 		statuses:    statuses,
 		uncommitted: len(statuses) == 0,
@@ -4746,7 +4787,7 @@ func (in *inspector) bodyFromBufferWrite(expr ast.Expr) *Body {
 	}
 	return in.finishBody(&Body{
 		ContentType: in.preferredContentType(be.ct),
-		Schema:      in.schemaOfType(be.argType),
+		Schema:      in.encodedSchema(be.argType, be.arg, be.ct, be.example),
 		Example:     be.example,
 	})
 }
@@ -4766,7 +4807,7 @@ func (in *inspector) emitBufferWrite(expr ast.Expr) bool {
 		}
 		body := in.finishBody(&Body{
 			ContentType: in.preferredContentType(be.ct),
-			Schema:      in.schemaOfType(be.argType),
+			Schema:      in.encodedSchema(be.argType, be.arg, be.ct, be.example),
 			Example:     be.example,
 		})
 		if len(be.statuses) > 0 {
@@ -4915,11 +4956,12 @@ func (in *inspector) bodyFromMarshal(call *ast.CallExpr, sc staticCall) *Body {
 	if ct == "" || len(call.Args) == 0 {
 		return nil
 	}
-	arg := call.Args[0]
+	arg := in.resolveValue(call.Args[0])
+	example := in.p.exampleFromExprTag(in.pkg, arg, tagForContentType(ct))
 	return in.finishBody(&Body{
 		ContentType: ct,
-		Schema:      in.schemaOfType(in.p.typeOf(in.pkg, arg)),
-		Example:     in.p.exampleFromExprTag(in.pkg, in.resolveValue(arg), tagForContentType(ct)),
+		Schema:      in.encodedSchema(in.p.typeOf(in.pkg, call.Args[0]), arg, ct, example),
+		Example:     example,
 	})
 }
 
