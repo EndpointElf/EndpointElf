@@ -40,6 +40,11 @@ examples:
 clean:
 	@rm -rf ./bin/ ./dist/ ./tmp/ coverage.txt misspell* staticcheck lint-project.sh
 
+# ENDPOINTELF_LICENSE_PUBLIC_KEY is one or more Ed25519 public keys (standard
+# or URL base64, padded or raw). Separate keys with commas and no spaces
+# (go -ldflags -X values cannot contain spaces). Example: KEY1,KEY2
+# require-license-public-key rejects missing keys, whitespace, empty entries,
+# and entries that are not 32-byte public keys.
 LICENSE_PUBLIC_KEY_LDFLAGS :=
 ifneq ($(ENDPOINTELF_LICENSE_PUBLIC_KEY),)
 LICENSE_PUBLIC_KEY_LDFLAGS := -X github.com/EndpointElf/EndpointElf/internal/license.DefaultPublicKeyBase64=$(ENDPOINTELF_LICENSE_PUBLIC_KEY)
@@ -47,7 +52,7 @@ endif
 
 .PHONY: require-license-public-key
 require-license-public-key:
-	@if [ -z "$$ENDPOINTELF_LICENSE_PUBLIC_KEY" ]; then echo "ERROR: ENDPOINTELF_LICENSE_PUBLIC_KEY is unset; refusing to build without a verifying public key." >&2; exit 1; fi
+	@go run ./internal/license/require
 
 .PHONY: dist
 dist: clean

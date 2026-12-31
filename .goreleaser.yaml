@@ -20,6 +20,9 @@ builds:
     goarch:
       - amd64
       - arm64
+    # ENDPOINTELF_LICENSE_PUBLIC_KEY is one or more Ed25519 public keys
+    # (standard or URL base64, padded or raw), comma-separated with no spaces
+    # between entries (go -ldflags -X values cannot contain spaces).
     ldflags:
       - -X github.com/EndpointElf/EndpointElf.GitTag={{ if .IsSnapshot }}{{ .Version }}{{ else }}{{ .Tag }}{{ end }}
       - -X github.com/EndpointElf/EndpointElf/internal/license.DefaultPublicKeyBase64={{ .Env.ENDPOINTELF_LICENSE_PUBLIC_KEY }}

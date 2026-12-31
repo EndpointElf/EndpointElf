@@ -111,6 +111,14 @@ go test ./...
 go run ./cmd/endpointelf update -o /tmp/api.yaml ./pkg/extract/testdata/gorilla/multifile
 ```
 
+Release builds embed one or more license verifying public keys with
+`ENDPOINTELF_LICENSE_PUBLIC_KEY`. Separate keys with commas and no spaces
+(`go -ldflags` `-X` values cannot contain spaces), for example `KEY1,KEY2`.
+Each entry may be standard or URL base64, padded or raw.
+`make require-license-public-key` fails if the variable is unset, empty, contains
+whitespace, has empty list entries, or contains an entry that is not a 32-byte
+Ed25519 public key.
+
 End-to-end golden files live under `pkg/openapi/testdata/e2e/`. Normal
 `go test ./...` fails with a diff when generated OpenAPI drifts. After an
 intentional extractor or generator change, rewrite the golden specs with:

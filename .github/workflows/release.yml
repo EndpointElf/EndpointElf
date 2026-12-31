@@ -26,11 +26,7 @@ jobs:
       - name: Require ENDPOINTELF_LICENSE_PUBLIC_KEY
         env:
           ENDPOINTELF_LICENSE_PUBLIC_KEY: ${{ secrets.ENDPOINTELF_LICENSE_PUBLIC_KEY }}
-        run: |
-          if [ -z "${ENDPOINTELF_LICENSE_PUBLIC_KEY}" ]; then
-            echo "::error::ENDPOINTELF_LICENSE_PUBLIC_KEY is unset. Release binaries must embed the license verifying public key via ldflags. Add the ENDPOINTELF_LICENSE_PUBLIC_KEY repository secret and re-run this workflow."
-            exit 1
-          fi
+        run: make require-license-public-key
 
       - name: Run GoReleaser
         uses: goreleaser/goreleaser-action@v6
