@@ -1,0 +1,153 @@
+openapi: 3.0.3
+info:
+  title: shouldbind
+  version: 1.0.0
+paths:
+  /bind:
+    post:
+      operationId: postBind
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/Note"
+          application/toml:
+            schema:
+              type: object
+              properties:
+                Text:
+                  type: string
+              required:
+                - Text
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              properties:
+                text:
+                  type: string
+              required:
+                - text
+          application/xml:
+            schema:
+              type: object
+              properties:
+                Text:
+                  type: string
+              required:
+                - Text
+          application/yaml:
+            schema:
+              type: object
+              properties:
+                text:
+                  type: string
+              required:
+                - text
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                text:
+                  type: string
+              required:
+                - text
+      responses:
+        "200":
+          description: OK
+          headers:
+            Content-Type:
+              description: application/json
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Note"
+        "400":
+          description: Bad Request
+  /should:
+    post:
+      operationId: postShould
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/Note"
+          application/toml:
+            schema:
+              type: object
+              properties:
+                Text:
+                  type: string
+              required:
+                - Text
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              properties:
+                text:
+                  type: string
+              required:
+                - text
+          application/xml:
+            schema:
+              type: object
+              properties:
+                Text:
+                  type: string
+              required:
+                - Text
+          application/yaml:
+            schema:
+              type: object
+              properties:
+                text:
+                  type: string
+              required:
+                - text
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                text:
+                  type: string
+              required:
+                - text
+      responses:
+        "202":
+          description: Accepted
+          headers:
+            Content-Type:
+              description: application/json
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Note"
+        "400":
+          description: Bad Request
+          headers:
+            Content-Type:
+              description: application/json
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties:
+                  nullable: true
+              example:
+                error: invalid
+components:
+  schemas:
+    Note:
+      type: object
+      properties:
+        text:
+          type: string
+      required:
+        - text

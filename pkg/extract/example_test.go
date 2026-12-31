@@ -54,6 +54,22 @@ func TestFieldNameForSchemaTagXML(t *testing.T) {
 	name, _, skip = fieldNameForSchemaTag(`json:"json_name"`, "Name", "json")
 	require.Equal(t, "json_name", name)
 	require.False(t, skip)
+
+	name, _, skip = fieldNameForSchemaTag(`json:"json_name" yaml:"yaml_name"`, "Name", "yaml")
+	require.Equal(t, "yaml_name", name)
+	require.False(t, skip)
+
+	name, _, skip = fieldNameForSchemaTag(`json:"json_name"`, "Name", "yaml")
+	require.Equal(t, "json_name", name)
+	require.False(t, skip)
+
+	name, _, skip = fieldNameForSchemaTag(`json:"json_name" toml:"toml_name"`, "Name", "toml")
+	require.Equal(t, "toml_name", name)
+	require.False(t, skip)
+
+	name, _, skip = fieldNameForSchemaTag(`json:"json_name"`, "Name", "toml")
+	require.Equal(t, "Name", name)
+	require.False(t, skip)
 }
 
 func TestFieldNameForExampleTag(t *testing.T) {

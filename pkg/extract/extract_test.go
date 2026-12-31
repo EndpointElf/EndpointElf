@@ -1179,12 +1179,26 @@ func TestExtract_GinBindings(t *testing.T) {
 		require.Equal(t, "application/json", got[key].RequestBody.ContentType, key)
 		require.True(t, hasStatus(got[key], http.StatusBadRequest), key)
 	}
-	require.Nil(t, got["POST /bind"].RequestBody)
-	require.Nil(t, got["POST /should-bind"].RequestBody)
+	requireNegotiateBody(t, got["POST /bind"].RequestBody)
+	requireNegotiateBody(t, got["POST /should-bind"].RequestBody)
 	require.True(t, hasStatus(got["POST /bind"], http.StatusBadRequest))
 	require.True(t, hasStatus(got["POST /should-bind"], http.StatusBadRequest))
 	require.True(t, hasStatus(got["POST /bind-json"], http.StatusCreated))
 	require.True(t, hasStatus(got["POST /should-bind"], http.StatusAccepted))
+	bindCreated := responseByStatus(got["POST /bind"], http.StatusCreated)
+	require.NotNil(t, bindCreated)
+	require.NotNil(t, bindCreated.Body)
+	require.Equal(t, "application/json", bindCreated.Body.ContentType)
+	require.Equal(t, "Item", bindCreated.Body.Schema.Ref)
+	bindBad := responseByStatus(got["POST /bind"], http.StatusBadRequest)
+	require.NotNil(t, bindBad)
+	require.NotNil(t, bindBad.Body)
+	require.Equal(t, "application/json", bindBad.Body.ContentType)
+	require.NotEqual(t, "CreateItem", schemaRef(bindBad.Body))
+	shouldAccepted := responseByStatus(got["POST /should-bind"], http.StatusAccepted)
+	require.NotNil(t, shouldAccepted)
+	require.NotNil(t, shouldAccepted.Body)
+	require.Equal(t, "Item", shouldAccepted.Body.Schema.Ref)
 	require.Contains(t, spec.Schemas, "CreateItem")
 	require.Contains(t, spec.Schemas, "Item")
 
@@ -1597,12 +1611,16 @@ func TestExtract_GinReviewFixes(t *testing.T) {
 
 	bindGet := got["GET /bind-get"]
 	require.Nil(t, bindGet.RequestBody)
+	require.True(t, hasParam(bindGet, extract.InQuery, "name"))
 	require.True(t, hasStatus(bindGet, http.StatusBadRequest))
 	require.True(t, hasStatus(bindGet, http.StatusOK))
 
 	bindPost := got["POST /bind-post"]
-	require.Nil(t, bindPost.RequestBody)
+	requireNegotiateBody(t, bindPost.RequestBody)
 	require.True(t, hasStatus(bindPost, http.StatusBadRequest))
+	bindPostOK := responseByStatus(bindPost, http.StatusOK)
+	require.NotNil(t, bindPostOK)
+	require.Nil(t, bindPostOK.Body, "Bind must not attach the dest type to the success response")
 
 	bindJSON := got["POST /bindjson-silent"]
 	require.NotNil(t, bindJSON.RequestBody)
@@ -1851,6 +1869,13 @@ func hasProp(s *extract.Schema, name string) bool {
 		}
 	}
 	return false
+}
+
+func schemaRef(body *extract.Body) string {
+	if body == nil || body.Schema == nil {
+		return ""
+	}
+	return body.Schema.Ref
 }
 
 func bodySchema(spec *extract.Spec, body *extract.Body) *extract.Schema {

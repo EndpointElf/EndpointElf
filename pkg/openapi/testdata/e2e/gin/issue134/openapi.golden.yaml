@@ -1,0 +1,118 @@
+openapi: 3.0.3
+info:
+  title: issue134
+  version: 1.0.0
+paths:
+  /bind:
+    post:
+      operationId: postBind
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/Agent"
+          application/toml:
+            schema:
+              type: object
+              properties:
+                Name:
+                  type: string
+              required:
+                - Name
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              properties:
+                name:
+                  type: string
+              required:
+                - name
+          application/xml:
+            schema:
+              type: object
+              properties:
+                Name:
+                  type: string
+              required:
+                - Name
+          application/yaml:
+            schema:
+              type: object
+              properties:
+                name:
+                  type: string
+              required:
+                - name
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                name:
+                  type: string
+              required:
+                - name
+      responses:
+        "200":
+          description: OK
+          headers:
+            Content-Type:
+              description: application/json
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Agent"
+        "400":
+          description: Bad Request
+          headers:
+            Content-Type:
+              description: text/plain
+              schema:
+                type: string
+          content:
+            text/plain:
+              schema:
+                type: string
+  /json:
+    post:
+      operationId: postJson
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/Agent"
+      responses:
+        "200":
+          description: OK
+          headers:
+            Content-Type:
+              description: application/json
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Agent"
+        "400":
+          description: Bad Request
+          headers:
+            Content-Type:
+              description: text/plain
+              schema:
+                type: string
+          content:
+            text/plain:
+              schema:
+                type: string
+components:
+  schemas:
+    Agent:
+      type: object
+      properties:
+        name:
+          type: string
+      required:
+        - name
