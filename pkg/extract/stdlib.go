@@ -2447,19 +2447,24 @@ func (p *Program) compositeLitElem(pkg *packages.Package, lit *ast.CompositeLit,
 	if lit == nil || idx < 0 {
 		return nil
 	}
-	unkeyed := 0
+	next := 0
 	for _, elt := range lit.Elts {
 		kv, ok := elt.(*ast.KeyValueExpr)
 		if !ok {
-			if unkeyed == idx {
+			if next == idx {
 				return elt
 			}
-			unkeyed++
+			next++
 			continue
 		}
-		if n, ok := p.intValue(pkg, kv.Key); ok && n == idx {
+		n, ok := p.intValue(pkg, kv.Key)
+		if !ok {
+			continue
+		}
+		if n == idx {
 			return kv.Value
 		}
+		next = n + 1
 	}
 	return nil
 }

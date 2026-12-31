@@ -101,11 +101,26 @@ func TestExtract_Issue155SliceAndMapHandlerLookup(t *testing.T) {
 	tsp := typespecFromSpec(t, spec)
 	require.Contains(t, tsp, "model Note")
 	for _, path := range []string{"/wrapped", "/mapped", "/indexed", "/keyed", "/direct"} {
-		require.Contains(t, tsp, `@route("`+path+`")`, path)
+		block := typespecRouteSection(tsp, path)
+		require.NotEmpty(t, block, "TypeSpec operation for %s", path)
+		require.GreaterOrEqual(t, strings.Count(block, "@body body: Note"), 2,
+			"%s must keep Note on request and response", path)
+		require.Contains(t, block, "@statusCode statusCode: 400", path)
 	}
-	require.GreaterOrEqual(t, strings.Count(tsp, "@body body: Note"), 2,
-		"TypeSpec must preserve Note on request and response")
-	require.Contains(t, tsp, "@statusCode statusCode: 400")
+}
+
+func typespecRouteSection(tsp, path string) string {
+	marker := `@route("` + path + `")`
+	start := strings.Index(tsp, marker)
+	if start < 0 {
+		return ""
+	}
+	rest := tsp[start:]
+	rel := strings.Index(rest[len(marker):], `@route("`)
+	if rel < 0 {
+		return rest
+	}
+	return rest[:len(marker)+rel]
 }
 
 func typespecFromSpec(t *testing.T, spec *extract.Spec) string {
