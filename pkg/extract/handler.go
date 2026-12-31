@@ -2,6 +2,7 @@ package extract
 
 import (
 	"go/ast"
+	"go/constant"
 	"go/token"
 	"go/types"
 	"net/http"
@@ -7111,18 +7112,22 @@ func (p *Program) resolveHandler(pkg *packages.Package, expr ast.Expr, depth int
 		return p.resolveCallHandler(pkg, e, depth)
 	case *ast.IndexExpr, *ast.IndexListExpr:
 		base := unwrapGenericInstantiation(pkg, e)
-		if base == ast.Expr(e) {
-			return nil
-		}
-		hs := p.resolveHandler(pkg, base, depth)
-		if sub := substForInstantiation(pkg, e); sub != nil {
-			for i := range hs {
-				if hs[i].subst == nil {
-					hs[i].subst = sub
+		if base != ast.Expr(e) {
+			hs := p.resolveHandler(pkg, base, depth)
+			if sub := substForInstantiation(pkg, e); sub != nil {
+				for i := range hs {
+					if hs[i].subst == nil {
+						hs[i].subst = sub
+					}
 				}
 			}
+			return hs
 		}
-		return hs
+		idx, ok := e.(*ast.IndexExpr)
+		if !ok {
+			return nil
+		}
+		return p.resolveIndexedHandler(pkg, idx, depth)
 	case *ast.UnaryExpr:
 		return p.resolveHandler(pkg, e.X, depth+1)
 	case *ast.ParenExpr:
@@ -7131,6 +7136,487 @@ func (p *Program) resolveHandler(pkg *packages.Package, expr ast.Expr, depth int
 		return p.resolveTypeHandler(pkg, p.typeOf(pkg, e), depth)
 	}
 	return nil
+}
+
+// resolveIndexedHandler follows hs[i] / m[key] to handlers stored in a
+// slice, array, or map composite literal. Runtime indexes are not generic
+// instantiations; unwrapGenericInstantiation leaves them intact.
+func (p *Program) resolveIndexedHandler(pkg *packages.Package, idx *ast.IndexExpr, depth int) []resolvedHandler {
+	if idx == nil {
+		return nil
+	}
+	lit := p.collectionLitOf(pkg, idx.X, 0)
+	if lit == nil {
+		return nil
+	}
+	var out []resolvedHandler
+	seen := map[string]bool{}
+	for _, elt := range p.collectionIndexValues(pkg, lit, idx.Index) {
+		out = appendUniqueResolvedHandlers(out, seen, p.resolveHandler(pkg, elt, depth+1))
+	}
+	return out
+}
+
+// resolveCollectionIndexInits follows a local variable assigned from a
+// slice/map index (chosen := selected[0]). When that variable is also
+// assigned a non-index handler, those assignments are resolved too so
+// the indexed subset is not treated as the complete result. Variables
+// with no index initializer are left to uniqueLocalFuncLit / type lookup.
+func (p *Program) resolveCollectionIndexInits(pkg *packages.Package, obj types.Object, depth int) []resolvedHandler {
+	if obj == nil || p.varInits == nil {
+		return nil
+	}
+	inits := p.varInits[obj]
+	hasIndex := false
+	hasOther := false
+	for _, init := range inits {
+		if _, ok := unparen(init.expr).(*ast.IndexExpr); ok {
+			hasIndex = true
+		} else {
+			hasOther = true
+		}
+	}
+	if !hasIndex {
+		return nil
+	}
+	var out []resolvedHandler
+	seen := map[string]bool{}
+	for _, init := range inits {
+		if !hasOther {
+			if _, ok := unparen(init.expr).(*ast.IndexExpr); !ok {
+				continue
+			}
+		}
+		out = appendUniqueResolvedHandlers(out, seen, p.resolveHandler(pkg, init.expr, depth+1))
+	}
+	return out
+}
+
+// appendUniqueResolvedHandlers keeps handlers with the same body but
+// different generic substitutions, matching inspectVisitKey.
+func appendUniqueResolvedHandlers(dst []resolvedHandler, seen map[string]bool, hs []resolvedHandler) []resolvedHandler {
+	for _, h := range hs {
+		if h.body == nil {
+			continue
+		}
+		key := strconv.Itoa(int(h.body.Pos())) + inspectKeySuffix(h)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		dst = append(dst, h)
+	}
+	return dst
+}
+
+func (p *Program) collectionLitOf(pkg *packages.Package, expr ast.Expr, depth int) *ast.CompositeLit {
+	if expr == nil {
+		return nil
+	}
+	return p.collectionLitAt(pkg, expr, expr.Pos(), depth)
+}
+
+func (p *Program) collectionLitAt(pkg *packages.Package, expr ast.Expr, use token.Pos, depth int) *ast.CompositeLit {
+	if pkg == nil || expr == nil || depth > maxHandlerDepth {
+		return nil
+	}
+	expr = unparen(expr)
+	if lit := compositeLitOf(expr); lit != nil && p.isSliceArrayOrMapLit(pkg, lit) {
+		return lit
+	}
+	if idx, ok := expr.(*ast.IndexExpr); ok {
+		outer := p.collectionLitAt(pkg, idx.X, use, depth+1)
+		if outer == nil {
+			return nil
+		}
+		elt, ok := p.collectionIndexValue(pkg, outer, idx.Index)
+		if !ok {
+			return nil
+		}
+		return p.collectionLitAt(pkg, elt, use, depth+1)
+	}
+	id, ok := expr.(*ast.Ident)
+	if !ok {
+		return nil
+	}
+	obj := p.objectOf(pkg, id)
+	if obj == nil || p.varInits == nil {
+		return nil
+	}
+	at := id.Pos()
+	if p.aggregateMutated(obj, at) {
+		// Element writes after the last full assignment make the
+		// initializer stale. Leave unresolved rather than report a
+		// handler that is no longer at this index or key.
+		return nil
+	}
+	// Slice and map aliases share backing storage. Check mutations
+	// through the original indexed use; copied arrays keep the
+	// captured initializer.
+	if isRefCollectionType(obj.Type()) && p.aggregateMutated(obj, use) {
+		return nil
+	}
+	in, ok := p.uniqueReachingCollectionInit(obj, at)
+	if !ok {
+		return nil
+	}
+	if len(p.varInits[obj]) > 1 && compositeLitOf(in.expr) == nil {
+		// Reassigned to append, an alias, or another non-literal.
+		// Do not fall back to an earlier composite literal.
+		return nil
+	}
+	return p.collectionLitAt(pkg, in.expr, use, depth+1)
+}
+
+// uniqueReachingCollectionInit is the single initializer of obj that still
+// holds at the use. A later assignment that dominates the use kills earlier
+// inits (straight-line hs = []T{b}). Multiple reaching assignments, including
+// conditional reassignment, are left unresolved. Self-referential RHS
+// (hs = []T{hs[0]}) is skipped so the assignment sees the preceding value.
+func (p *Program) uniqueReachingCollectionInit(obj types.Object, at token.Pos) (varInit, bool) {
+	inits := p.reachingCollectionInits(obj, at)
+	if len(inits) != 1 {
+		return varInit{}, false
+	}
+	return inits[0], true
+}
+
+func (p *Program) ambiguousCollectionIdent(pkg *packages.Package, expr ast.Expr) bool {
+	id, ok := unparen(expr).(*ast.Ident)
+	if !ok {
+		return false
+	}
+	obj := p.objectOf(pkg, id)
+	if obj == nil {
+		return false
+	}
+	return len(p.reachingCollectionInits(obj, id.Pos())) > 1
+}
+
+// reachingCollectionInits is every initializer of obj that may still hold
+// at the use. A later assignment that dominates the use kills earlier
+// inits. Conditional assignments do not, so both branch literals remain.
+func (p *Program) reachingCollectionInits(obj types.Object, at token.Pos) []varInit {
+	if obj == nil || p.varInits == nil {
+		return nil
+	}
+	inits := p.varInits[obj]
+	var candidates []varInit
+	for _, in := range inits {
+		if at.IsValid() && in.pos >= at {
+			continue
+		}
+		if in.expr != nil && exprContainsPos(in.expr, at) {
+			continue
+		}
+		candidates = append(candidates, in)
+	}
+	if len(candidates) == 0 && isPackageLevel(obj) {
+		for _, in := range inits {
+			if in.expr != nil && exprContainsPos(in.expr, at) {
+				continue
+			}
+			candidates = append(candidates, in)
+		}
+	}
+	if len(candidates) == 0 {
+		return nil
+	}
+	killer := -1
+	for i, in := range candidates {
+		if p.assignDominatesUse(in.pos, at) {
+			killer = i
+		}
+	}
+	if killer >= 0 {
+		return candidates[killer:]
+	}
+	return candidates
+}
+
+// assignDominatesUse reports whether the assignment at initPos is a
+// direct statement of a block, case, or comm clause that also contains
+// usePos, so every path to the use sees that assignment.
+func (p *Program) assignDominatesUse(initPos, usePos token.Pos) bool {
+	if p == nil || !initPos.IsValid() || !usePos.IsValid() || initPos >= usePos {
+		return false
+	}
+	for _, pkg := range p.pkgs {
+		for _, file := range pkg.Syntax {
+			if file == nil || initPos < file.Pos() || initPos >= file.End() {
+				continue
+			}
+			return stmtListAssignDominates(file, initPos, usePos)
+		}
+	}
+	return false
+}
+
+func stmtListAssignDominates(root ast.Node, initPos, usePos token.Pos) bool {
+	found := false
+	ast.Inspect(root, func(n ast.Node) bool {
+		if found || n == nil {
+			return false
+		}
+		var stmts []ast.Stmt
+		switch s := n.(type) {
+		case *ast.BlockStmt:
+			stmts = s.List
+		case *ast.CaseClause:
+			stmts = s.Body
+		case *ast.CommClause:
+			stmts = s.Body
+		default:
+			return true
+		}
+		if !nodeContainsPos(n, usePos) {
+			return true
+		}
+		for _, stmt := range stmts {
+			if stmt == nil {
+				continue
+			}
+			if stmtContainsAssignPos(stmt, initPos) && stmt.End() <= usePos {
+				found = true
+				return false
+			}
+		}
+		return true
+	})
+	return found
+}
+
+func stmtContainsAssignPos(stmt ast.Stmt, pos token.Pos) bool {
+	switch s := stmt.(type) {
+	case *ast.AssignStmt, *ast.DeclStmt:
+		return s.Pos() <= pos && pos < s.End()
+	}
+	return false
+}
+
+func exprContainsPos(expr ast.Expr, pos token.Pos) bool {
+	return expr != nil && pos.IsValid() && expr.Pos() <= pos && pos < expr.End()
+}
+
+func (p *Program) isSliceArrayOrMapLit(pkg *packages.Package, lit *ast.CompositeLit) bool {
+	if lit == nil {
+		return false
+	}
+	switch unparen(lit.Type).(type) {
+	case *ast.ArrayType, *ast.MapType:
+		return true
+	}
+	t := p.typeOf(pkg, lit)
+	if t == nil {
+		return false
+	}
+	switch types.Unalias(t).Underlying().(type) {
+	case *types.Slice, *types.Array, *types.Map:
+		return true
+	}
+	return false
+}
+
+func (p *Program) isMapLit(pkg *packages.Package, lit *ast.CompositeLit) bool {
+	if lit == nil {
+		return false
+	}
+	if _, ok := unparen(lit.Type).(*ast.MapType); ok {
+		return true
+	}
+	t := p.typeOf(pkg, lit)
+	if t == nil {
+		return false
+	}
+	_, ok := types.Unalias(t).Underlying().(*types.Map)
+	return ok
+}
+
+func isRefCollectionType(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	switch types.Unalias(t).Underlying().(type) {
+	case *types.Slice, *types.Map:
+		return true
+	}
+	return false
+}
+
+func (p *Program) collectionIndexValues(pkg *packages.Package, lit *ast.CompositeLit, index ast.Expr) []ast.Expr {
+	if elt, ok := p.collectionIndexValue(pkg, lit, index); ok {
+		return []ast.Expr{elt}
+	}
+	if p.collectionIndexProvenMissing(pkg, lit, index) {
+		// Known index or key is absent from this literal. Do not
+		// resolve to unrelated entries.
+		return nil
+	}
+	return compositeLitValues(lit)
+}
+
+func (p *Program) collectionIndexProvenMissing(pkg *packages.Package, lit *ast.CompositeLit, index ast.Expr) bool {
+	if !p.collectionIndexLookupKnown(pkg, lit, index) {
+		return false
+	}
+	return !p.collectionLitHasUnresolvedIndex(pkg, lit)
+}
+
+func (p *Program) collectionIndexLookupKnown(pkg *packages.Package, lit *ast.CompositeLit, index ast.Expr) bool {
+	if p.isMapLit(pkg, lit) {
+		return p.mapKeyEvalKnown(pkg, index)
+	}
+	n, ok := p.intValue(pkg, index)
+	return ok && n >= 0
+}
+
+func (p *Program) mapKeyEvalKnown(pkg *packages.Package, index ast.Expr) bool {
+	if index == nil {
+		return false
+	}
+	index = unparen(index)
+	if pkg != nil && pkg.TypesInfo != nil {
+		if tv, ok := pkg.TypesInfo.Types[index]; ok && tv.Value != nil {
+			return true
+		}
+	}
+	if _, ok := p.provenStringValue(pkg, index); ok {
+		return true
+	}
+	_, ok := p.intValue(pkg, index)
+	return ok
+}
+
+func (p *Program) collectionLitHasUnresolvedIndex(pkg *packages.Package, lit *ast.CompositeLit) bool {
+	if lit == nil {
+		return false
+	}
+	isMap := p.isMapLit(pkg, lit)
+	for _, elt := range lit.Elts {
+		kv, ok := elt.(*ast.KeyValueExpr)
+		if !ok {
+			continue
+		}
+		if isMap {
+			if !p.mapKeyEvalKnown(pkg, kv.Key) {
+				return true
+			}
+			continue
+		}
+		if _, ok := p.intValue(pkg, kv.Key); !ok {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *Program) collectionIndexValue(pkg *packages.Package, lit *ast.CompositeLit, index ast.Expr) (ast.Expr, bool) {
+	if lit == nil || index == nil {
+		return nil, false
+	}
+	if p.isMapLit(pkg, lit) {
+		return p.mapLitElem(pkg, lit, index)
+	}
+	if n, ok := p.intValue(pkg, index); ok && n >= 0 {
+		elt := p.compositeLitElem(pkg, lit, n)
+		return elt, elt != nil
+	}
+	return nil, false
+}
+
+func (p *Program) mapLitElem(pkg *packages.Package, lit *ast.CompositeLit, index ast.Expr) (ast.Expr, bool) {
+	if lit == nil || index == nil {
+		return nil, false
+	}
+	keyType := p.mapLitKeyType(pkg, lit)
+	for _, elt := range lit.Elts {
+		kv, ok := elt.(*ast.KeyValueExpr)
+		if !ok {
+			continue
+		}
+		if p.collectionKeysEqual(pkg, keyType, kv.Key, index) {
+			return kv.Value, true
+		}
+	}
+	return nil, false
+}
+
+func (p *Program) mapLitKeyType(pkg *packages.Package, lit *ast.CompositeLit) types.Type {
+	if lit == nil {
+		return nil
+	}
+	if t := p.typeOf(pkg, lit); t != nil {
+		if m, ok := types.Unalias(t).Underlying().(*types.Map); ok {
+			return m.Key()
+		}
+	}
+	mt, ok := unparen(lit.Type).(*ast.MapType)
+	if !ok {
+		return nil
+	}
+	return p.typeOf(pkg, mt.Key)
+}
+
+func (p *Program) collectionKeysEqual(pkg *packages.Package, mapKey types.Type, a, b ast.Expr) bool {
+	a, b = unparen(a), unparen(b)
+	if a == nil || b == nil {
+		return false
+	}
+	if pkg != nil && pkg.TypesInfo != nil {
+		ta, oka := pkg.TypesInfo.Types[a]
+		tb, okb := pkg.TypesInfo.Types[b]
+		if oka && okb && ta.Value != nil && tb.Value != nil {
+			if ta.Value.Kind() != tb.Value.Kind() {
+				return false
+			}
+			if isInterfaceType(mapKey) {
+				if ta.Type == nil || tb.Type == nil {
+					return false
+				}
+				if !types.Identical(types.Default(ta.Type), types.Default(tb.Type)) {
+					return false
+				}
+			}
+			return constant.Compare(ta.Value, token.EQL, tb.Value)
+		}
+	}
+	if sa, ok := p.provenStringValue(pkg, a); ok {
+		sb, ok := p.provenStringValue(pkg, b)
+		return ok && sa == sb
+	}
+	if ia, ok := p.intValue(pkg, a); ok {
+		ib, ok := p.intValue(pkg, b)
+		return ok && ia == ib
+	}
+	return false
+}
+
+// provenStringValue is stringValue when the reaching value is unique.
+// Multiple assignments keep the key unresolved so every possible entry
+// is retained.
+func (p *Program) provenStringValue(pkg *packages.Package, expr ast.Expr) (string, bool) {
+	expr = unparen(expr)
+	if id, ok := expr.(*ast.Ident); ok {
+		if obj := p.objectOf(pkg, id); obj != nil && len(p.varInits[obj]) > 1 {
+			return "", false
+		}
+	}
+	return p.stringValue(pkg, expr)
+}
+
+func compositeLitValues(lit *ast.CompositeLit) []ast.Expr {
+	if lit == nil {
+		return nil
+	}
+	var out []ast.Expr
+	for _, elt := range lit.Elts {
+		if kv, ok := elt.(*ast.KeyValueExpr); ok {
+			out = append(out, kv.Value)
+			continue
+		}
+		out = append(out, elt)
+	}
+	return out
 }
 
 func (p *Program) resolveSelectorHandler(pkg *packages.Package, sel *ast.SelectorExpr, depth int) []resolvedHandler {
@@ -7355,6 +7841,9 @@ func (p *Program) resolveObjHandler(pkg *packages.Package, obj types.Object, nam
 		}
 		if lit := p.uniqueLocalFuncLit(pkg, obj); lit != nil {
 			return p.resolveHandler(pkg, lit, depth+1)
+		}
+		if hs := p.resolveCollectionIndexInits(pkg, obj, depth); len(hs) > 0 {
+			return hs
 		}
 		return p.resolveTypeHandler(pkg, obj.Type(), depth)
 	}
@@ -7723,6 +8212,31 @@ func (p *Program) handlerParamAliases(pkg *packages.Package, fn ast.Node, param 
 					aliases[obj] = true
 					changed = true
 				}
+			case *ast.DeclStmt:
+				gd, ok := s.Decl.(*ast.GenDecl)
+				if !ok || gd.Tok != token.VAR {
+					return true
+				}
+				for _, spec := range gd.Specs {
+					vs, ok := spec.(*ast.ValueSpec)
+					if !ok {
+						continue
+					}
+					for i, name := range vs.Names {
+						if i >= len(vs.Values) {
+							continue
+						}
+						if !p.exprIsHandlerAlias(pkg, unparen(vs.Values[i]), aliases) {
+							continue
+						}
+						obj := p.objectOf(pkg, name)
+						if obj == nil || aliases[obj] {
+							continue
+						}
+						aliases[obj] = true
+						changed = true
+					}
+				}
 			case *ast.RangeStmt:
 				if !p.exprIsHandlerAlias(pkg, s.X, aliases) {
 					return true
@@ -7745,6 +8259,10 @@ func (p *Program) handlerParamAliases(pkg *packages.Package, fn ast.Node, param 
 }
 
 func (p *Program) exprIsHandlerAlias(pkg *packages.Package, expr ast.Expr, aliases map[types.Object]bool) bool {
+	return p.exprIsHandlerAliasSeen(pkg, expr, aliases, nil)
+}
+
+func (p *Program) exprIsHandlerAliasSeen(pkg *packages.Package, expr ast.Expr, aliases map[types.Object]bool, seen map[ast.Expr]bool) bool {
 	if expr == nil || len(aliases) == 0 {
 		return false
 	}
@@ -7752,15 +8270,51 @@ func (p *Program) exprIsHandlerAlias(pkg *packages.Package, expr ast.Expr, alias
 	if star, ok := expr.(*ast.StarExpr); ok {
 		expr = unparen(star.X)
 	}
+	if seen[expr] {
+		return false
+	}
+	if seen == nil {
+		seen = map[ast.Expr]bool{}
+	}
+	seen[expr] = true
 	switch e := expr.(type) {
 	case *ast.Ident:
 		return aliases[p.objectOf(pkg, e)]
 	case *ast.IndexExpr:
-		return p.exprIsHandlerAlias(pkg, e.X, aliases)
+		if lit := p.collectionLitOf(pkg, e.X, 0); lit != nil {
+			if elt, ok := p.collectionIndexValue(pkg, lit, e.Index); ok {
+				return p.exprIsHandlerAliasSeen(pkg, elt, aliases, seen)
+			}
+			if p.collectionIndexProvenMissing(pkg, lit, e.Index) {
+				// Known index or key is absent from this literal.
+				// selected[1] of {h, fallback} must not count as using h.
+				return false
+			}
+		} else if p.ambiguousCollectionIdent(pkg, e.X) {
+			// Multiple reaching collection assignments. Do not treat the
+			// collection variable as using the wrapper argument.
+			return false
+		}
+		return p.exprIsHandlerAliasSeen(pkg, e.X, aliases, seen)
 	case *ast.IndexListExpr:
-		return p.exprIsHandlerAlias(pkg, e.X, aliases)
+		return p.exprIsHandlerAliasSeen(pkg, e.X, aliases, seen)
 	case *ast.SelectorExpr:
 		return p.selectorIsHandlerServeHTTP(pkg, e, aliases)
+	case *ast.CompositeLit:
+		// selected := []http.HandlerFunc{h} / map[string]http.HandlerFunc{"v1": h}
+		// Nested composites may omit the inner type: [][]T{{h}}.
+		if e.Type != nil && !p.isSliceArrayOrMapLit(pkg, e) {
+			return false
+		}
+		for _, elt := range e.Elts {
+			val := elt
+			if kv, ok := elt.(*ast.KeyValueExpr); ok {
+				val = kv.Value
+			}
+			if p.exprIsHandlerAliasSeen(pkg, val, aliases, seen) {
+				return true
+			}
+		}
 	}
 	return false
 }
