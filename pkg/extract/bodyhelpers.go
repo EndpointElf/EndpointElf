@@ -45,6 +45,7 @@ func (in *inspector) bodyFromUnmarshal(call *ast.CallExpr, sc staticCall) *Body 
 	if !in.isBodyBytesExpr(call.Args[0]) {
 		return nil
 	}
+	in.noteDirectBodyDecode(call.Args[0])
 	required := !in.discardedCallError(call)
 	return &Body{
 		ContentType: ct,
@@ -62,7 +63,30 @@ func (in *inspector) discardedErrorResult(call *ast.CallExpr) bool {
 	if call == nil {
 		return false
 	}
-	return in.discardedResultCalls[call] || in.discardedErrorCalls[call]
+	if in.discardedErrorCalls[call] {
+		return true
+	}
+	// An expression-statement or all-`_` assignment only marks a helper
+	// best-effort when the signature actually returns an error. A void
+	// helper such as mustValidate(b) may check its decode internally.
+	return in.discardedResultCalls[call] && in.callHasErrorResult(call)
+}
+
+func (in *inspector) callHasErrorResult(call *ast.CallExpr) bool {
+	if call == nil || in.p == nil || in.pkg == nil {
+		return false
+	}
+	sig := signatureOf(in.p.typeOf(in.pkg, call.Fun))
+	if sig == nil || sig.Results() == nil {
+		return false
+	}
+	results := sig.Results()
+	for i := 0; i < results.Len(); i++ {
+		if isErrorType(results.At(i).Type()) {
+			return true
+		}
+	}
+	return false
 }
 
 // unmarshalCodecContentType resolves the codec package for json.Unmarshal /
@@ -1012,6 +1036,27 @@ func (in *inspector) markDirectBodyVar(obj types.Object) {
 	in.bodyDirectVars[obj] = true
 }
 
+func (in *inspector) noteDirectBodyDecode(expr ast.Expr) {
+	if in.isDirectBodyBytesExpr(expr) || in.isDirectBodyReaderExpr(expr) {
+		in.bodyDecodeDirect = true
+	}
+}
+
+func (in *inspector) decoderInput(call *ast.CallExpr) ast.Expr {
+	if call == nil {
+		return nil
+	}
+	sel, ok := unparen(call.Fun).(*ast.SelectorExpr)
+	if !ok {
+		return nil
+	}
+	inner, ok := unparen(sel.X).(*ast.CallExpr)
+	if !ok || len(inner.Args) < 1 {
+		return nil
+	}
+	return inner.Args[0]
+}
+
 // isDirectBodyBytesExpr reports whether expr is the request body bytes (or a
 // lossless []byte/string conversion of them). fmt.Sprintf wrappers and other
 // constructed documents do not qualify, even when they embed the body.
@@ -1372,7 +1417,7 @@ func (in *inspector) jsonCallAllowsEmpty(sc staticCall, call *ast.CallExpr) bool
 	}
 	for i := 0; i < params.Len(); i++ {
 		p := params.At(i)
-		if p == nil || !strings.Contains(strings.ToLower(p.Name()), "empty") {
+		if p == nil || !boolParamAllowsEmpty(p.Name()) {
 			continue
 		}
 		basic, ok := p.Type().Underlying().(*types.Basic)
@@ -1384,6 +1429,27 @@ func (in *inspector) jsonCallAllowsEmpty(sc staticCall, call *ast.CallExpr) bool
 		}
 		v, ok := in.p.exprBoolConst(in.pkg, call.Args[i])
 		if ok && v {
+			return true
+		}
+	}
+	return false
+}
+
+// boolParamAllowsEmpty reports whether a boolean parameter name is an
+// affirmative allow-empty option (allowEmpty). Names that merely contain
+// "empty", including rejectEmpty, do not qualify.
+func boolParamAllowsEmpty(name string) bool {
+	n := strings.ToLower(strings.ReplaceAll(name, "_", ""))
+	if !strings.Contains(n, "empty") {
+		return false
+	}
+	for _, neg := range []string{"reject", "disallow", "forbid", "deny", "nonempty", "notempty", "noempty"} {
+		if strings.Contains(n, neg) {
+			return false
+		}
+	}
+	for _, pos := range []string{"allowempty", "acceptempty", "permitempty", "ignoreempty"} {
+		if strings.Contains(n, pos) {
 			return true
 		}
 	}
@@ -1415,6 +1481,12 @@ func (in *inspector) applyReturnedBodySchema() {
 	// the request document. Helpers that merely take *http.Request and
 	// return a domain object are also skipped.
 	if !in.bodyInputDirect {
+		return
+	}
+	// Entry-time directness is not enough: the helper may replace its
+	// parameter with wrapped bytes and decode those. Promote the return
+	// type only when a defining JSON decode used the original document.
+	if !in.bodyDecodeDirect {
 		return
 	}
 	// Only JSON parser helpers (FileFromJSON, Unmarshal into a wrapper, …)

@@ -186,6 +186,21 @@ func TestMarkBodyOptionalAndJSONCallAllowsEmpty(t *testing.T) {
 	require.False(t, in.jsonCallAllowsEmpty(staticCall{Name: "Peek"}, &ast.CallExpr{Fun: ast.NewIdent("Peek")}))
 }
 
+func TestBoolParamAllowsEmpty(t *testing.T) {
+	require.True(t, boolParamAllowsEmpty("allowEmpty"))
+	require.True(t, boolParamAllowsEmpty("allow_empty"))
+	require.True(t, boolParamAllowsEmpty("acceptEmpty"))
+	require.True(t, boolParamAllowsEmpty("permitEmpty"))
+	require.True(t, boolParamAllowsEmpty("ignoreEmpty"))
+	require.False(t, boolParamAllowsEmpty("rejectEmpty"))
+	require.False(t, boolParamAllowsEmpty("disallowEmpty"))
+	require.False(t, boolParamAllowsEmpty("forbidEmpty"))
+	require.False(t, boolParamAllowsEmpty("omitEmpty"))
+	require.False(t, boolParamAllowsEmpty("empty"))
+	require.False(t, boolParamAllowsEmpty("validate"))
+	require.False(t, boolParamAllowsEmpty(""))
+}
+
 func TestMarkBodyDiscarded(t *testing.T) {
 	markBodyDiscarded(nil)
 	src := &Body{
@@ -232,7 +247,8 @@ func TestDiscardedCallErrorAndReturnsOriginalBody(t *testing.T) {
 	require.False(t, in.discardedCallError(call))
 	in.discardedResultCalls = map[*ast.CallExpr]bool{call: true}
 	require.True(t, in.discardedCallError(call))
-	require.True(t, in.discardedErrorResult(call))
+	require.False(t, in.discardedErrorResult(call),
+		"all-results discard without an error result is not a discarded decode")
 	in.discardedResultCalls = nil
 	require.False(t, in.discardedErrorResult(call))
 	in.discardedErrorCalls = map[*ast.CallExpr]bool{call: true}

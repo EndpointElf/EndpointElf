@@ -722,6 +722,9 @@ type inspector struct {
 	bodyRawReader  bool
 	bodyRawParser  bool
 	bodyDecoded    bool
+	// bodyDecodeDirect is true when a JSON/XML Unmarshal or Decode in this
+	// helper used the original request document rather than wrapped bytes.
+	bodyDecodeDirect bool
 	// argTypes/argInts/argStrs/argBindKinds map callee parameters to
 	// concrete values from the call site, so helpers like
 	// bind(ctx, &req) and successOrAbort(ctx, 404, err) resolve the
@@ -2620,6 +2623,7 @@ func (in *inspector) handleCall(call *ast.CallExpr) {
 	if sc.Name == "Decode" && len(sc.Args) >= 1 {
 		if ct, sch := in.decodeSchema(call); ct != "" {
 			required := !in.discardedCallError(call)
+			in.noteDirectBodyDecode(in.decoderInput(call))
 			in.reqBody = mergeRequestBody(in.reqBody, &Body{
 				ContentType: ct,
 				Schema:      sch,
