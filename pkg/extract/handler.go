@@ -7111,18 +7111,22 @@ func (p *Program) resolveHandler(pkg *packages.Package, expr ast.Expr, depth int
 		return p.resolveCallHandler(pkg, e, depth)
 	case *ast.IndexExpr, *ast.IndexListExpr:
 		base := unwrapGenericInstantiation(pkg, e)
-		if base == ast.Expr(e) {
-			return nil
-		}
-		hs := p.resolveHandler(pkg, base, depth)
-		if sub := substForInstantiation(pkg, e); sub != nil {
-			for i := range hs {
-				if hs[i].subst == nil {
-					hs[i].subst = sub
+		if base != ast.Expr(e) {
+			hs := p.resolveHandler(pkg, base, depth)
+			if sub := substForInstantiation(pkg, e); sub != nil {
+				for i := range hs {
+					if hs[i].subst == nil {
+						hs[i].subst = sub
+					}
 				}
 			}
+			return hs
 		}
-		return hs
+		idx, ok := e.(*ast.IndexExpr)
+		if !ok {
+			return nil
+		}
+		return p.resolveIndexedHandler(pkg, idx, depth)
 	case *ast.UnaryExpr:
 		return p.resolveHandler(pkg, e.X, depth+1)
 	case *ast.ParenExpr:
@@ -7131,6 +7135,137 @@ func (p *Program) resolveHandler(pkg *packages.Package, expr ast.Expr, depth int
 		return p.resolveTypeHandler(pkg, p.typeOf(pkg, e), depth)
 	}
 	return nil
+}
+
+// resolveIndexedHandler follows hs[i] / m[key] to handlers stored in a
+// slice, array, or map composite literal. Runtime indexes are not generic
+// instantiations; unwrapGenericInstantiation leaves them intact.
+func (p *Program) resolveIndexedHandler(pkg *packages.Package, idx *ast.IndexExpr, depth int) []resolvedHandler {
+	if idx == nil {
+		return nil
+	}
+	lit := p.collectionLitOf(pkg, idx.X, 0)
+	if lit == nil {
+		return nil
+	}
+	var out []resolvedHandler
+	seen := map[token.Pos]bool{}
+	for _, elt := range p.collectionIndexValues(pkg, lit, idx.Index) {
+		for _, h := range p.resolveHandler(pkg, elt, depth+1) {
+			if h.body == nil || seen[h.body.Pos()] {
+				continue
+			}
+			seen[h.body.Pos()] = true
+			out = append(out, h)
+		}
+	}
+	return out
+}
+
+// resolveCollectionIndexInits follows a local variable assigned from a
+// slice/map index (chosen := selected[0]). Reassigned non-index handlers
+// stay conservative via uniqueLocalFuncLit.
+func (p *Program) resolveCollectionIndexInits(pkg *packages.Package, obj types.Object, depth int) []resolvedHandler {
+	if obj == nil || p.varInits == nil {
+		return nil
+	}
+	var out []resolvedHandler
+	seen := map[token.Pos]bool{}
+	for _, init := range p.varInits[obj] {
+		if _, ok := unparen(init.expr).(*ast.IndexExpr); !ok {
+			continue
+		}
+		for _, h := range p.resolveHandler(pkg, init.expr, depth+1) {
+			if h.body == nil || seen[h.body.Pos()] {
+				continue
+			}
+			seen[h.body.Pos()] = true
+			out = append(out, h)
+		}
+	}
+	return out
+}
+
+func (p *Program) collectionLitOf(pkg *packages.Package, expr ast.Expr, depth int) *ast.CompositeLit {
+	if pkg == nil || expr == nil || depth > maxHandlerDepth {
+		return nil
+	}
+	expr = unparen(expr)
+	if lit := compositeLitOf(expr); lit != nil && p.isSliceArrayOrMapLit(pkg, lit) {
+		return lit
+	}
+	id, ok := expr.(*ast.Ident)
+	if !ok {
+		return nil
+	}
+	obj := p.objectOf(pkg, id)
+	if obj == nil || p.varInits == nil {
+		return nil
+	}
+	for _, init := range p.varInits[obj] {
+		if lit := p.collectionLitOf(pkg, init.expr, depth+1); lit != nil {
+			return lit
+		}
+	}
+	return nil
+}
+
+func (p *Program) isSliceArrayOrMapLit(pkg *packages.Package, lit *ast.CompositeLit) bool {
+	if lit == nil {
+		return false
+	}
+	switch unparen(lit.Type).(type) {
+	case *ast.ArrayType, *ast.MapType:
+		return true
+	}
+	t := p.typeOf(pkg, lit)
+	if t == nil {
+		return false
+	}
+	switch types.Unalias(t).Underlying().(type) {
+	case *types.Slice, *types.Array, *types.Map:
+		return true
+	}
+	return false
+}
+
+func (p *Program) collectionIndexValues(pkg *packages.Package, lit *ast.CompositeLit, index ast.Expr) []ast.Expr {
+	all := compositeLitValues(lit)
+	if len(all) == 0 {
+		return nil
+	}
+	if n, ok := p.intValue(pkg, index); ok && n >= 0 {
+		if elt := p.compositeLitElem(pkg, lit, n); elt != nil {
+			return []ast.Expr{elt}
+		}
+	}
+	if key, ok := p.stringValue(pkg, index); ok {
+		for _, elt := range lit.Elts {
+			kv, ok := elt.(*ast.KeyValueExpr)
+			if !ok {
+				continue
+			}
+			if k, ok := p.stringValue(pkg, kv.Key); ok && k == key {
+				return []ast.Expr{kv.Value}
+			}
+		}
+	}
+	return all
+}
+
+func compositeLitValues(lit *ast.CompositeLit) []ast.Expr {
+	if lit == nil {
+		return nil
+	}
+	var out []ast.Expr
+	for _, elt := range lit.Elts {
+		if kv, ok := elt.(*ast.KeyValueExpr); ok {
+			out = append(out, kv.Value)
+			continue
+		}
+		out = append(out, elt)
+	}
+	return out
 }
 
 func (p *Program) resolveSelectorHandler(pkg *packages.Package, sel *ast.SelectorExpr, depth int) []resolvedHandler {
@@ -7355,6 +7490,9 @@ func (p *Program) resolveObjHandler(pkg *packages.Package, obj types.Object, nam
 		}
 		if lit := p.uniqueLocalFuncLit(pkg, obj); lit != nil {
 			return p.resolveHandler(pkg, lit, depth+1)
+		}
+		if hs := p.resolveCollectionIndexInits(pkg, obj, depth); len(hs) > 0 {
+			return hs
 		}
 		return p.resolveTypeHandler(pkg, obj.Type(), depth)
 	}
@@ -7723,6 +7861,31 @@ func (p *Program) handlerParamAliases(pkg *packages.Package, fn ast.Node, param 
 					aliases[obj] = true
 					changed = true
 				}
+			case *ast.DeclStmt:
+				gd, ok := s.Decl.(*ast.GenDecl)
+				if !ok || gd.Tok != token.VAR {
+					return true
+				}
+				for _, spec := range gd.Specs {
+					vs, ok := spec.(*ast.ValueSpec)
+					if !ok {
+						continue
+					}
+					for i, name := range vs.Names {
+						if i >= len(vs.Values) {
+							continue
+						}
+						if !p.exprIsHandlerAlias(pkg, unparen(vs.Values[i]), aliases) {
+							continue
+						}
+						obj := p.objectOf(pkg, name)
+						if obj == nil || aliases[obj] {
+							continue
+						}
+						aliases[obj] = true
+						changed = true
+					}
+				}
 			case *ast.RangeStmt:
 				if !p.exprIsHandlerAlias(pkg, s.X, aliases) {
 					return true
@@ -7761,6 +7924,20 @@ func (p *Program) exprIsHandlerAlias(pkg *packages.Package, expr ast.Expr, alias
 		return p.exprIsHandlerAlias(pkg, e.X, aliases)
 	case *ast.SelectorExpr:
 		return p.selectorIsHandlerServeHTTP(pkg, e, aliases)
+	case *ast.CompositeLit:
+		// selected := []http.HandlerFunc{h} / map[string]http.HandlerFunc{"v1": h}
+		if !p.isSliceArrayOrMapLit(pkg, e) {
+			return false
+		}
+		for _, elt := range e.Elts {
+			val := elt
+			if kv, ok := elt.(*ast.KeyValueExpr); ok {
+				val = kv.Value
+			}
+			if p.exprIsHandlerAlias(pkg, val, aliases) {
+				return true
+			}
+		}
 	}
 	return false
 }
