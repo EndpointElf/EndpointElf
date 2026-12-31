@@ -40,6 +40,9 @@ examples:
 clean:
 	@rm -rf ./bin/ ./dist/ ./tmp/ coverage.txt misspell* staticcheck lint-project.sh
 
+# ENDPOINTELF_LICENSE_PUBLIC_KEY is one or more standard-base64 Ed25519
+# public keys. Separate keys with commas and no spaces (go -ldflags -X values
+# cannot contain spaces). Example: KEY1,KEY2
 LICENSE_PUBLIC_KEY_LDFLAGS :=
 ifneq ($(ENDPOINTELF_LICENSE_PUBLIC_KEY),)
 LICENSE_PUBLIC_KEY_LDFLAGS := -X github.com/EndpointElf/EndpointElf/internal/license.DefaultPublicKeyBase64=$(ENDPOINTELF_LICENSE_PUBLIC_KEY)
@@ -47,7 +50,8 @@ endif
 
 .PHONY: require-license-public-key
 require-license-public-key:
-	@if [ -z "$$ENDPOINTELF_LICENSE_PUBLIC_KEY" ]; then echo "ERROR: ENDPOINTELF_LICENSE_PUBLIC_KEY is unset; refusing to build without a verifying public key." >&2; exit 1; fi
+	@stripped=$$(printf '%s' "$$ENDPOINTELF_LICENSE_PUBLIC_KEY" | tr -d '[:space:],'); \
+	if [ -z "$$stripped" ]; then echo "ERROR: ENDPOINTELF_LICENSE_PUBLIC_KEY is unset or empty; refusing to build without a verifying public key." >&2; exit 1; fi
 
 .PHONY: dist
 dist: clean

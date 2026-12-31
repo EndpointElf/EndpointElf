@@ -27,8 +27,9 @@ jobs:
         env:
           ENDPOINTELF_LICENSE_PUBLIC_KEY: ${{ secrets.ENDPOINTELF_LICENSE_PUBLIC_KEY }}
         run: |
-          if [ -z "${ENDPOINTELF_LICENSE_PUBLIC_KEY}" ]; then
-            echo "::error::ENDPOINTELF_LICENSE_PUBLIC_KEY is unset. Release binaries must embed the license verifying public key via ldflags. Add the ENDPOINTELF_LICENSE_PUBLIC_KEY repository secret and re-run this workflow."
+          stripped=$(printf '%s' "${ENDPOINTELF_LICENSE_PUBLIC_KEY}" | tr -d '[:space:],')
+          if [ -z "${stripped}" ]; then
+            echo "::error::ENDPOINTELF_LICENSE_PUBLIC_KEY is unset or empty. Release binaries must embed the license verifying public key(s) via ldflags. Use a comma-separated list with no spaces between entries. Add the ENDPOINTELF_LICENSE_PUBLIC_KEY repository secret and re-run this workflow."
             exit 1
           fi
 
