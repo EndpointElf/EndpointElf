@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // DefaultFreeMaxOperations is the number of OpenAPI operations a process may
@@ -182,11 +183,10 @@ func verifySignature(pubs []ed25519.PublicKey, payloadJSON, msg, sig []byte) err
 		Kid string `json:"kid"`
 	}
 	_ = json.Unmarshal(payloadJSON, &meta)
-	kid := strings.TrimSpace(meta.Kid)
-	if kid != "" {
-		pub, ok := publicKeyByID(pubs, kid)
+	if meta.Kid != "" {
+		pub, ok := publicKeyByID(pubs, meta.Kid)
 		if !ok {
-			return fmt.Errorf("unknown license key id %q", kid)
+			return fmt.Errorf("unknown license key id %q", meta.Kid)
 		}
 		if !ed25519.Verify(pub, msg, sig) {
 			return fmt.Errorf("invalid license signature")
@@ -208,6 +208,18 @@ func publicKeyByID(pubs []ed25519.PublicKey, kid string) (ed25519.PublicKey, boo
 		}
 	}
 	return nil, false
+}
+
+// CheckReleasePublicKeys validates s as a release-time DefaultPublicKeyBase64
+// value: a non-empty comma-separated list of 32-byte Ed25519 public keys with
+// no whitespace. Each entry is decoded with the same encodings as
+// parsePublicKey. The returned error does not include s.
+func CheckReleasePublicKeys(s string) error {
+	if strings.ContainsFunc(s, unicode.IsSpace) {
+		return fmt.Errorf("invalid license public key list: whitespace is not allowed")
+	}
+	_, err := parsePublicKeys(s)
+	return err
 }
 
 func parsePublicKeys(s string) ([]ed25519.PublicKey, error) {

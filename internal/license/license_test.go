@@ -6,6 +6,9 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -327,6 +330,19 @@ func TestResolve_KeyID(t *testing.T) {
 	_, err = Resolve(noFallback, now)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "signature")
+
+	// A non-empty kid, including surrounding whitespace, must not fall back.
+	paddedKid, err := Sign(Payload{Plan: "pro", MaxOperations: 0, KeyID: KeyID(pub1) + " "}, priv1)
+	require.NoError(t, err)
+	_, err = Resolve(paddedKid, now)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "unknown license key id")
+
+	spaceKid, err := Sign(Payload{Plan: "pro", MaxOperations: 0, KeyID: " "}, priv1)
+	require.NoError(t, err)
+	_, err = Resolve(spaceKid, now)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "unknown license key id")
 }
 
 func TestResolve_InvalidConfiguredPublicKeys(t *testing.T) {
@@ -378,6 +394,103 @@ func TestResolve_CommaListTrimsEntries(t *testing.T) {
 	require.True(t, st.Licensed)
 }
 
+func TestCheckReleasePublicKeys(t *testing.T) {
+	pub1, _ := mustKey(t)
+	pub2, _ := mustKey(t)
+	k1 := base64.StdEncoding.EncodeToString(pub1)
+	k2 := base64.StdEncoding.EncodeToString(pub2)
+
+	require.NoError(t, CheckReleasePublicKeys(k1))
+	require.NoError(t, CheckReleasePublicKeys(k1+","+k2))
+
+	for _, encoded := range []string{
+		base64.StdEncoding.EncodeToString(pub1),
+		base64.RawStdEncoding.EncodeToString(pub1),
+		base64.URLEncoding.EncodeToString(pub1),
+		base64.RawURLEncoding.EncodeToString(pub1),
+	} {
+		require.NoError(t, CheckReleasePublicKeys(encoded), "encoding %q", encoded)
+	}
+	require.NoError(t, CheckReleasePublicKeys(
+		base64.StdEncoding.EncodeToString(pub1)+","+base64.RawURLEncoding.EncodeToString(pub2),
+	))
+
+	for _, tc := range []struct {
+		name string
+		val  string
+	}{
+		{name: "empty", val: ""},
+		{name: "whitespace", val: "   "},
+		{name: "tab", val: "\t"},
+		{name: "trailing comma", val: k1 + ","},
+		{name: "leading comma", val: "," + k1},
+		{name: "double comma", val: k1 + ",," + k2},
+		{name: "invalid entry", val: k1 + ",not-a-key"},
+		{name: "space between keys", val: k1 + " " + k2},
+		{name: "comma and space", val: k1 + ", " + k2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := CheckReleasePublicKeys(tc.val)
+			require.Error(t, err)
+			require.NotContains(t, err.Error(), k1)
+			require.NotContains(t, err.Error(), k2)
+			if tc.val != "" && strings.TrimSpace(tc.val) != "" && !strings.Contains(tc.val, ",") {
+				require.NotContains(t, err.Error(), tc.val)
+			}
+		})
+	}
+}
+
+func TestRequireLicensePublicKeyMake(t *testing.T) {
+	if _, err := exec.LookPath("make"); err != nil {
+		t.Skip("make not available")
+	}
+	root := findRepoRoot(t)
+	pub1, _ := mustKey(t)
+	pub2, _ := mustKey(t)
+	k1 := base64.StdEncoding.EncodeToString(pub1)
+	k2 := base64.StdEncoding.EncodeToString(pub2)
+
+	pass := []struct {
+		name string
+		val  string
+	}{
+		{name: "valid single key", val: k1},
+		{name: "valid two-key list", val: k1 + "," + k2},
+		{name: "url encoding", val: base64.RawURLEncoding.EncodeToString(pub1)},
+	}
+	for _, tc := range pass {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := runRequireLicensePublicKey(t, root, tc.val, false)
+			require.NoError(t, err, "output: %s", out)
+			assertNoKeyLeak(t, out, k1, k2, tc.val)
+		})
+	}
+
+	fail := []struct {
+		name  string
+		val   string
+		unset bool
+	}{
+		{name: "empty", val: ""},
+		{name: "unset", unset: true},
+		{name: "whitespace", val: "   "},
+		{name: "trailing comma", val: k1 + ","},
+		{name: "double comma", val: k1 + ",," + k2},
+		{name: "invalid entry", val: k1 + ",not-a-key"},
+		{name: "space between keys", val: k1 + " " + k2},
+		{name: "comma and space", val: k1 + ", " + k2},
+	}
+	for _, tc := range fail {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := runRequireLicensePublicKey(t, root, tc.val, tc.unset)
+			require.Error(t, err, "output: %s", out)
+			require.Contains(t, out, "ENDPOINTELF_LICENSE_PUBLIC_KEY")
+			assertNoKeyLeak(t, out, k1, k2, tc.val)
+		})
+	}
+}
+
 func TestSign_InvalidPrivateKey(t *testing.T) {
 	_, err := Sign(Payload{}, ed25519.PrivateKey(nil))
 	require.Error(t, err)
@@ -405,4 +518,55 @@ func withDefaultKeys(t *testing.T, pubs ...ed25519.PublicKey) {
 	prev := DefaultPublicKeyBase64
 	DefaultPublicKeyBase64 = strings.Join(parts, ",")
 	t.Cleanup(func() { DefaultPublicKeyBase64 = prev })
+}
+
+func findRepoRoot(t *testing.T) string {
+	t.Helper()
+	wd, err := os.Getwd()
+	require.NoError(t, err)
+	dir := wd
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "makefile")); err == nil {
+			return dir
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			t.Fatal("makefile not found")
+		}
+		dir = parent
+	}
+}
+
+func runRequireLicensePublicKey(t *testing.T, root, key string, unset bool) (string, error) {
+	t.Helper()
+	cmd := exec.Command("make", "require-license-public-key")
+	cmd.Dir = root
+	cmd.Env = envWithoutLicensePublicKey()
+	if !unset {
+		cmd.Env = append(cmd.Env, "ENDPOINTELF_LICENSE_PUBLIC_KEY="+key)
+	}
+	out, err := cmd.CombinedOutput()
+	return string(out), err
+}
+
+func envWithoutLicensePublicKey() []string {
+	env := os.Environ()
+	out := make([]string, 0, len(env)+1)
+	for _, e := range env {
+		if strings.HasPrefix(e, "ENDPOINTELF_LICENSE_PUBLIC_KEY=") {
+			continue
+		}
+		out = append(out, e)
+	}
+	return out
+}
+
+func assertNoKeyLeak(t *testing.T, output string, secrets ...string) {
+	t.Helper()
+	for _, secret := range secrets {
+		if secret == "" || strings.TrimSpace(secret) == "" {
+			continue
+		}
+		require.NotContains(t, output, secret)
+	}
 }
