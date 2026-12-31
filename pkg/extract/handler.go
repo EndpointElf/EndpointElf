@@ -330,6 +330,8 @@ func (p *Program) inspectResolvedBoundIn(h resolvedHandler, schemas map[string]*
 	in.restoreMethodKnow(incoming)
 	in.walkBlock(h.body)
 	in.finalizeRawBody()
+	in.applyReturnedBodySchema()
+	in.markPeekRequestBody()
 	info.params = in.params
 	info.body = in.reqBody
 	info.responses = in.responses
@@ -480,6 +482,7 @@ func (p *Program) newInspector(h resolvedHandler, schemas map[string]*Schema, vi
 		queryVisited:       map[string]bool{},
 		bodyReaderVars:     map[types.Object]bool{},
 		bodyBytesVars:      map[types.Object]bool{},
+		bodyDirectVars:     map[types.Object]bool{},
 		paramTypes:         map[types.Object]types.Type{},
 		bodyInProgress:     map[string]bool{},
 		bodyHelperCache:    map[string]bodyHelperResult{},
@@ -493,6 +496,7 @@ func (p *Program) newInspector(h resolvedHandler, schemas map[string]*Schema, vi
 		open:               true,
 		ginRelated:         cName != "",
 		skipAdoptReturns:   h.skipAdoptReturns,
+		bodyHelperFn:       h.fn,
 	}
 }
 
@@ -690,18 +694,28 @@ type inspector struct {
 	ctorDepth        int
 	queryStringArgs  map[types.Object]string
 
-	bodyReaderVars    map[types.Object]bool
-	bodyBytesVars     map[types.Object]bool
-	paramTypes        map[types.Object]types.Type
-	bodyInProgress    map[string]bool
-	bodyHelperCache   map[string]bodyHelperResult
-	bodyDepth         int
-	helperReturnKinds map[token.Pos][]bodyKind
+	bodyReaderVars map[types.Object]bool
+	bodyBytesVars  map[types.Object]bool
+	// bodyDirectVars are request-body bytes/readers that still represent the
+	// original document (ReadAll, lossless conversions). Derived values such
+	// as fmt.Sprintf wrappers are tracked in bodyBytesVars only.
+	bodyDirectVars map[types.Object]bool
+	// bodyInputDirect is true when a body-helper parameter is the original
+	// request document, so the helper's return type may describe the body.
+	bodyInputDirect    bool
+	paramTypes         map[types.Object]types.Type
+	bodyInProgress     map[string]bool
+	bodyHelperCache    map[string]bodyHelperResult
+	bodyDepth          int
+	helperReturnKinds  map[token.Pos][]bodyKind
+	helperReturnDirect map[token.Pos][]bool
 	// bodyHelperFn is the function a body-helper child is inspecting, used to
 	// resolve named results of bare returns. bodyReturnKinds records the body
-	// kind of each result at each ReturnStmt.
-	bodyHelperFn    ast.Node
-	bodyReturnKinds []bodyKind
+	// kind of each result at each ReturnStmt. bodyReturnDirect is true when
+	// that result is still the original request document.
+	bodyHelperFn     ast.Node
+	bodyReturnKinds  []bodyKind
+	bodyReturnDirect []bool
 
 	bodyJSONValid  bool
 	bodyJSONParser bool
@@ -2560,7 +2574,12 @@ func (in *inspector) handleCall(call *ast.CallExpr) {
 	// json.NewDecoder(r.Body).Decode(&x)
 	if sc.Name == "Decode" && len(sc.Args) >= 1 {
 		if ct, sch := in.decodeSchema(call); ct != "" {
-			in.reqBody = mergeRequestBody(in.reqBody, &Body{ContentType: ct, Schema: sch, Required: true})
+			required := !in.discardedCallError(call)
+			in.reqBody = mergeRequestBody(in.reqBody, &Body{
+				ContentType: ct,
+				Schema:      sch,
+				Required:    required,
+			})
 			in.bodyDecoded = true
 		}
 		return
@@ -2653,6 +2672,9 @@ func (in *inspector) handleCall(call *ast.CallExpr) {
 	in.followDepParams(call, sc)
 	in.observeBodyUse(call, sc)
 	in.followBodyHelper(call, sc)
+	if in.jsonCallAllowsEmpty(sc, call) {
+		markBodyOptional(in.reqBody)
+	}
 }
 
 // substForTarget returns the substitution for inspecting h at call. An invoked
@@ -6353,6 +6375,7 @@ func (in *inspector) newQueryChild(h resolvedHandler) *inspector {
 		queryVisited:       in.queryVisited,
 		bodyReaderVars:     map[types.Object]bool{},
 		bodyBytesVars:      map[types.Object]bool{},
+		bodyDirectVars:     map[types.Object]bool{},
 		paramTypes:         map[types.Object]types.Type{},
 		bodyInProgress:     map[string]bool{},
 		bodyHelperCache:    map[string]bodyHelperResult{},
