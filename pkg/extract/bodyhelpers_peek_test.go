@@ -456,3 +456,112 @@ func TestMergeSameContentBody_Examples(t *testing.T) {
 	mergeSameContentBody(nil, keep)
 	mergeSameContentBody(keep, nil)
 }
+
+func TestMergeRequestBody_RequiredAlternateLiftsOperation(t *testing.T) {
+	jsonDiscarded := &Body{
+		ContentType: "application/json",
+		Schema:      &Schema{Ref: "Options"},
+		Required:    false,
+		discarded:   true,
+	}
+	xmlRequired := &Body{
+		ContentType: "application/xml",
+		Schema:      &Schema{Ref: "Widget"},
+		Required:    true,
+	}
+	got := mergeRequestBody(cloneRequestBody(jsonDiscarded), xmlRequired)
+	require.Equal(t, "application/json", got.ContentType)
+	require.True(t, got.Required, "a required XML decode must keep the operation required")
+	require.Equal(t, "Options", got.Schema.Ref)
+	require.Len(t, got.Alternates, 1)
+	require.Equal(t, "Widget", got.Alternates[0].Schema.Ref)
+	require.True(t, got.Alternates[0].Required)
+
+	reverse := mergeRequestBody(cloneRequestBody(xmlRequired), jsonDiscarded)
+	require.True(t, reverse.Required)
+	require.Equal(t, "application/xml", reverse.ContentType)
+}
+
+func TestResultMatchesDirectDecode(t *testing.T) {
+	widget := types.NewNamed(types.NewTypeName(0, nil, "Widget", nil), types.NewStruct(nil, nil), nil)
+	receipt := types.NewNamed(types.NewTypeName(0, nil, "Receipt", nil), types.NewStruct(nil, nil), nil)
+	in := &inspector{}
+	require.False(t, in.resultMatchesDirectDecode(nil))
+	require.False(t, in.resultMatchesDirectDecode(widget))
+	in.bodyDecodeTargets = []types.Type{widget}
+	require.True(t, in.resultMatchesDirectDecode(widget))
+	require.True(t, in.resultMatchesDirectDecode(types.NewPointer(widget)))
+	require.False(t, in.resultMatchesDirectDecode(receipt))
+}
+
+func TestCaptureAndApplyBodyDecodeDirect(t *testing.T) {
+	widget := types.NewNamed(types.NewTypeName(0, nil, "Widget", nil), types.NewStruct(nil, nil), nil)
+	child := &inspector{
+		bodyDecoded:       true,
+		bodyDecodeDirect:  true,
+		bodyDecodeTargets: []types.Type{widget},
+	}
+	res := child.captureBodyHelperResult(resolvedHandler{})
+	require.True(t, res.bodyDecodeDirect)
+	require.Len(t, res.bodyDecodeTargets, 1)
+
+	parent := &inspector{}
+	parent.applyBodyHelperResult(nil, res)
+	require.True(t, parent.bodyDecodeDirect)
+	require.True(t, parent.resultMatchesDirectDecode(widget))
+
+	wrapped := &inspector{}
+	wrapped.applyBodyHelperResult(nil, bodyHelperResult{bodyDecoded: true})
+	require.False(t, wrapped.bodyDecodeDirect)
+}
+
+func TestJSONParserFuncNameAndDistinctDecodeTargets(t *testing.T) {
+	require.True(t, jsonParserFuncName("FileFromJSONWith"))
+	require.True(t, jsonParserFuncName("FileFromJSON"))
+	require.True(t, jsonParserFuncName("ReadJSONFile"))
+	require.True(t, jsonParserFuncName("parseJSON"))
+	require.False(t, jsonParserFuncName("createWidget"))
+	require.False(t, jsonParserFuncName("parseMeta"))
+	require.False(t, jsonParserFuncName(""))
+	require.Equal(t, "FileFromJSONWith", bodyHelperFuncName(&ast.FuncDecl{Name: ast.NewIdent("FileFromJSONWith")}))
+	require.Equal(t, "", bodyHelperFuncName(nil))
+
+	widget := types.NewNamed(types.NewTypeName(0, nil, "Widget", nil), types.NewStruct(nil, nil), nil)
+	file := types.NewNamed(types.NewTypeName(0, nil, "file", nil), types.NewStruct(nil, nil), nil)
+	header := types.NewNamed(types.NewTypeName(0, nil, "fileHeader", nil), types.NewStruct(nil, nil), nil)
+	require.Equal(t, 0, distinctDecodeTargetCount(nil))
+	require.Equal(t, 1, distinctDecodeTargetCount([]types.Type{widget, types.NewPointer(widget)}))
+	require.Equal(t, 3, distinctDecodeTargetCount([]types.Type{widget, file, header}))
+
+	in := &inspector{
+		bodyHelperFn:      &ast.FuncDecl{Name: ast.NewIdent("FileFromJSONWith")},
+		bodyDecodeTargets: []types.Type{file, header},
+	}
+	idField := types.NewVar(0, nil, "ID", types.Typ[types.String])
+	result := types.NewNamed(types.NewTypeName(0, nil, "File", nil), types.NewStruct([]*types.Var{idField}, []string{`json:"id"`}), nil)
+	require.True(t, in.shouldPromoteReturnedSchema(result))
+	in.bodyHelperFn = &ast.FuncDecl{Name: ast.NewIdent("createWidget")}
+	require.False(t, in.shouldPromoteReturnedSchema(result))
+	in.bodyHelperFn = &ast.FuncDecl{Name: ast.NewIdent("FileFromJSONWith")}
+	in.bodyDecodeTargets = []types.Type{widget}
+	require.False(t, in.shouldPromoteReturnedSchema(result))
+}
+
+func TestCheckedPayloadForContent(t *testing.T) {
+	require.False(t, checkedPayloadForContent(nil, "application/json"))
+	require.False(t, isCheckedPayload(nil))
+	require.False(t, isCheckedPayload(&Body{Required: true, peek: true}))
+	require.False(t, isCheckedPayload(&Body{Required: true, discarded: true}))
+	require.True(t, isCheckedPayload(&Body{Required: true}))
+	body := &Body{
+		ContentType: "application/json",
+		Required:    true,
+		Alternates: []*Body{{
+			ContentType: "application/xml",
+			Required:    true,
+		}},
+	}
+	require.True(t, checkedPayloadForContent(body, "application/json"))
+	require.True(t, checkedPayloadForContent(body, "application/xml"))
+	require.False(t, checkedPayloadForContent(body, "text/plain"))
+}

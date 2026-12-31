@@ -24,17 +24,19 @@ const (
 )
 
 type bodyHelperResult struct {
-	returnKinds    []bodyKind
-	returnDirect   []bool
-	reqBody        *Body
-	bodyJSONValid  bool
-	bodyJSONParser bool
-	bodyRawReader  bool
-	bodyRawParser  bool
-	bodyDecoded    bool
-	params         []Param
-	onPathHeaders  []string
-	unknownStatus  bool
+	returnKinds       []bodyKind
+	returnDirect      []bool
+	reqBody           *Body
+	bodyJSONValid     bool
+	bodyJSONParser    bool
+	bodyRawReader     bool
+	bodyRawParser     bool
+	bodyDecoded       bool
+	bodyDecodeDirect  bool
+	bodyDecodeTargets []types.Type
+	params            []Param
+	onPathHeaders     []string
+	unknownStatus     bool
 }
 
 func (in *inspector) bodyFromUnmarshal(call *ast.CallExpr, sc staticCall) *Body {
@@ -45,7 +47,7 @@ func (in *inspector) bodyFromUnmarshal(call *ast.CallExpr, sc staticCall) *Body 
 	if !in.isBodyBytesExpr(call.Args[0]) {
 		return nil
 	}
-	in.noteDirectBodyDecode(call.Args[0])
+	in.noteDirectBodyDecode(call.Args[0], call.Args[1])
 	required := !in.discardedCallError(call)
 	return &Body{
 		ContentType: ct,
@@ -495,18 +497,24 @@ func (in *inspector) captureBodyHelperResult(h resolvedHandler) bodyHelperResult
 	if direct != nil {
 		direct = append([]bool(nil), direct...)
 	}
+	targets := in.bodyDecodeTargets
+	if targets != nil {
+		targets = append([]types.Type(nil), targets...)
+	}
 	return bodyHelperResult{
-		returnKinds:    kinds,
-		returnDirect:   direct,
-		reqBody:        cloneRequestBody(in.reqBody),
-		bodyJSONValid:  in.bodyJSONValid,
-		bodyJSONParser: in.bodyJSONParser,
-		bodyRawReader:  in.bodyRawReader,
-		bodyRawParser:  in.bodyRawParser,
-		bodyDecoded:    in.bodyDecoded,
-		params:         params,
-		onPathHeaders:  onPath,
-		unknownStatus:  in.unknownStatus,
+		returnKinds:       kinds,
+		returnDirect:      direct,
+		reqBody:           cloneRequestBody(in.reqBody),
+		bodyJSONValid:     in.bodyJSONValid,
+		bodyJSONParser:    in.bodyJSONParser,
+		bodyRawReader:     in.bodyRawReader,
+		bodyRawParser:     in.bodyRawParser,
+		bodyDecoded:       in.bodyDecoded,
+		bodyDecodeDirect:  in.bodyDecodeDirect,
+		bodyDecodeTargets: targets,
+		params:            params,
+		onPathHeaders:     onPath,
+		unknownStatus:     in.unknownStatus,
 	}
 }
 
@@ -531,6 +539,13 @@ func (in *inspector) applyBodyHelperResult(call *ast.CallExpr, res bodyHelperRes
 			body = cloneRequestBody(body)
 			markBodyOptional(body)
 		}
+		// A helper that returns its own decode target may promote that type
+		// over internal Unmarshal targets. That promotion must not replace a
+		// checked payload the caller already decoded.
+		if body.fromResult && checkedPayloadForContent(in.reqBody, body.ContentType) {
+			body = cloneRequestBody(body)
+			body.fromResult = false
+		}
 	}
 	in.reqBody = mergeRequestBody(in.reqBody, body)
 	in.bodyJSONValid = in.bodyJSONValid || res.bodyJSONValid
@@ -538,6 +553,12 @@ func (in *inspector) applyBodyHelperResult(call *ast.CallExpr, res bodyHelperRes
 	in.bodyRawReader = in.bodyRawReader || res.bodyRawReader
 	in.bodyRawParser = in.bodyRawParser || res.bodyRawParser
 	in.bodyDecoded = in.bodyDecoded || res.bodyDecoded
+	if res.bodyDecodeDirect {
+		in.bodyDecodeDirect = true
+		if len(res.bodyDecodeTargets) > 0 {
+			in.bodyDecodeTargets = append(in.bodyDecodeTargets, res.bodyDecodeTargets...)
+		}
+	}
 	// Documented helper params stay, but unused nested-closure headers
 	// must not be promoted to request-path provenance.
 	in.params = mergeParams(in.params, res.params)
@@ -1036,10 +1057,16 @@ func (in *inspector) markDirectBodyVar(obj types.Object) {
 	in.bodyDirectVars[obj] = true
 }
 
-func (in *inspector) noteDirectBodyDecode(expr ast.Expr) {
-	if in.isDirectBodyBytesExpr(expr) || in.isDirectBodyReaderExpr(expr) {
-		in.bodyDecodeDirect = true
+func (in *inspector) noteDirectBodyDecode(src, target ast.Expr) {
+	if !in.isDirectBodyBytesExpr(src) && !in.isDirectBodyReaderExpr(src) {
+		return
 	}
+	in.bodyDecodeDirect = true
+	t := stripLeadingPointers(substType(in.concreteArgType(target), in.subst))
+	if t == nil || isEmptyInterface(t) {
+		return
+	}
+	in.bodyDecodeTargets = append(in.bodyDecodeTargets, t)
 }
 
 func (in *inspector) decoderInput(call *ast.CallExpr) ast.Expr {
@@ -1499,6 +1526,9 @@ func (in *inspector) applyReturnedBodySchema() {
 	if t == nil {
 		return
 	}
+	if !in.shouldPromoteReturnedSchema(t) {
+		return
+	}
 	if body := in.bodyFromResultType(t, "application/json"); body != nil {
 		if in.reqBody != nil && !in.reqBody.Required {
 			body.Required = false
@@ -1538,6 +1568,86 @@ func (in *inspector) callAllowsEmptyBody(call *ast.CallExpr) bool {
 	}
 	sc := in.p.resolveCall(in.pkg, call)
 	return in.jsonCallAllowsEmpty(sc, call)
+}
+
+func (in *inspector) shouldPromoteReturnedSchema(t types.Type) bool {
+	if in.resultMatchesDirectDecode(t) {
+		return true
+	}
+	// A dedicated JSON/XML parser may assemble the returned document from
+	// several decoded sections (file, header, control) without ever
+	// unmarshaling into the result type itself. A business helper that
+	// converts one decoded request into a different value is not promoted.
+	if distinctDecodeTargetCount(in.bodyDecodeTargets) < 2 {
+		return false
+	}
+	if !jsonParserFuncName(bodyHelperFuncName(in.bodyHelperFn)) {
+		return false
+	}
+	want := stripLeadingPointers(substType(t, in.subst))
+	return isJSONDocumentType(want)
+}
+
+func (in *inspector) resultMatchesDirectDecode(t types.Type) bool {
+	t = stripLeadingPointers(substType(t, in.subst))
+	if t == nil {
+		return false
+	}
+	t = types.Unalias(t)
+	for _, got := range in.bodyDecodeTargets {
+		got = stripLeadingPointers(substType(got, in.subst))
+		if got == nil {
+			continue
+		}
+		if types.Identical(t, types.Unalias(got)) {
+			return true
+		}
+	}
+	return false
+}
+
+func bodyHelperFuncName(fn ast.Node) string {
+	fd, ok := fn.(*ast.FuncDecl)
+	if !ok || fd == nil || fd.Name == nil {
+		return ""
+	}
+	return fd.Name.Name
+}
+
+func jsonParserFuncName(name string) bool {
+	n := strings.ToUpper(strings.ReplaceAll(name, "_", ""))
+	for _, p := range []string{"FROMJSON", "FROMXML", "PARSEJSON", "PARSEXML", "READJSON", "READXML"} {
+		if strings.Contains(n, p) {
+			return true
+		}
+	}
+	return false
+}
+
+func distinctDecodeTargetCount(ts []types.Type) int {
+	n := 0
+	for i, t := range ts {
+		t = stripLeadingPointers(t)
+		if t == nil {
+			continue
+		}
+		t = types.Unalias(t)
+		dup := false
+		for j := 0; j < i; j++ {
+			u := stripLeadingPointers(ts[j])
+			if u == nil {
+				continue
+			}
+			if types.Identical(t, types.Unalias(u)) {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			n++
+		}
+	}
+	return n
 }
 
 func (in *inspector) bodyFromResultType(t types.Type, ct string) *Body {
@@ -1724,12 +1834,40 @@ func mergeRequestBodyPart(dst, part *Body) {
 			continue
 		}
 		mergeSameContentBody(dst.Alternates[i], part)
+		liftBodyRequired(dst, dst.Alternates[i])
 		return
 	}
 	cp := cloneRequestBody(part)
 	cp.ContentType = ct
 	cp.Alternates = nil
 	dst.Alternates = append(dst.Alternates, cp)
+	liftBodyRequired(dst, cp)
+}
+
+func liftBodyRequired(dst, part *Body) {
+	if dst != nil && part != nil && part.Required {
+		dst.Required = true
+	}
+}
+
+func checkedPayloadForContent(body *Body, ct string) bool {
+	if body == nil {
+		return false
+	}
+	ct = bodyContentType(ct)
+	if bodyContentType(body.ContentType) == ct {
+		return isCheckedPayload(body)
+	}
+	for _, alt := range body.Alternates {
+		if alt != nil && bodyContentType(alt.ContentType) == ct {
+			return isCheckedPayload(alt)
+		}
+	}
+	return false
+}
+
+func isCheckedPayload(b *Body) bool {
+	return b != nil && b.Required && !b.peek && !b.discarded
 }
 
 func mergeSameContentBody(dst, part *Body) {
