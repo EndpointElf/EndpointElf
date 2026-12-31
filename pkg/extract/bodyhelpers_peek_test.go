@@ -186,6 +186,27 @@ func TestMarkBodyOptionalAndJSONCallAllowsEmpty(t *testing.T) {
 	require.False(t, in.jsonCallAllowsEmpty(staticCall{Name: "Peek"}, &ast.CallExpr{Fun: ast.NewIdent("Peek")}))
 }
 
+func TestMarkBodyDiscarded(t *testing.T) {
+	markBodyDiscarded(nil)
+	src := &Body{
+		Required:   true,
+		fromResult: true,
+		Alternates: []*Body{{
+			Required:   true,
+			fromResult: true,
+		}},
+	}
+	got := cloneRequestBody(src)
+	markBodyDiscarded(got)
+	require.False(t, got.Required)
+	require.True(t, got.discarded)
+	require.False(t, got.fromResult)
+	require.False(t, got.Alternates[0].Required)
+	require.True(t, got.Alternates[0].discarded)
+	require.True(t, src.Required, "cached helper body must stay intact")
+	require.True(t, src.fromResult)
+}
+
 func TestHelperResultIsDirect(t *testing.T) {
 	in := &inspector{}
 	require.False(t, in.helperResultIsDirect(nil, []bodyKind{bodyKindBytes}, bodyKindBytes))
@@ -197,6 +218,11 @@ func TestHelperResultIsDirect(t *testing.T) {
 	require.True(t, in.helperResultIsDirect(call, []bodyKind{bodyKindBytes}, bodyKindBytes))
 	in.helperReturnDirect[call.Pos()] = []bool{false}
 	require.False(t, in.helperResultIsDirect(call, []bodyKind{bodyKindBytes}, bodyKindBytes))
+	in.helperReturnDirect[call.Pos()] = []bool{true, false}
+	require.True(t, in.helperResultIsDirectAt(call, []bodyKind{bodyKindBytes, bodyKindBytes}, bodyKindBytes, 0))
+	require.False(t, in.helperResultIsDirectAt(call, []bodyKind{bodyKindBytes, bodyKindBytes}, bodyKindBytes, 1),
+		"tuple result 1 must not reuse result 0's direct flag")
+	require.False(t, in.helperResultIsDirectAt(call, []bodyKind{bodyKindBytes, bodyKindBytes}, bodyKindBytes, 2))
 }
 
 func TestDiscardedCallErrorAndReturnsOriginalBody(t *testing.T) {
@@ -206,6 +232,12 @@ func TestDiscardedCallErrorAndReturnsOriginalBody(t *testing.T) {
 	require.False(t, in.discardedCallError(call))
 	in.discardedResultCalls = map[*ast.CallExpr]bool{call: true}
 	require.True(t, in.discardedCallError(call))
+	require.True(t, in.discardedErrorResult(call))
+	in.discardedResultCalls = nil
+	require.False(t, in.discardedErrorResult(call))
+	in.discardedErrorCalls = map[*ast.CallExpr]bool{call: true}
+	require.True(t, in.discardedErrorResult(call))
+	require.False(t, in.discardedCallError(call), "error-blank assignment is not an all-results discard")
 
 	require.False(t, in.returnsOriginalBody())
 	in.bodyReturnKinds = []bodyKind{bodyKindNone}

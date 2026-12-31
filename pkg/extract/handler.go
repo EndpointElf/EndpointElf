@@ -745,6 +745,10 @@ type inspector struct {
 	// returned is true when the current path has returned.
 	returned             bool
 	discardedResultCalls map[*ast.CallExpr]bool
+	// discardedErrorCalls are calls whose error result is assigned to `_`
+	// while other results are kept (`opts, _ := parse(b)`). Distinct from
+	// discardedResultCalls, which also suppresses handler-return adoption.
+	discardedErrorCalls map[*ast.CallExpr]bool
 	// fallOpen is true when some path completed without writing (Gin 200).
 	fallOpen bool
 	// wroteDefinite is true when some path executed a definite write/abort.
@@ -840,6 +844,46 @@ func (in *inspector) markDiscardedCall(expr ast.Expr) {
 	in.discardedResultCalls[call] = true
 }
 
+func (in *inspector) markDiscardedErrorCall(call *ast.CallExpr) {
+	if call == nil {
+		return
+	}
+	if in.discardedErrorCalls == nil {
+		in.discardedErrorCalls = map[*ast.CallExpr]bool{}
+	}
+	in.discardedErrorCalls[call] = true
+}
+
+// markDiscardedErrorAssign records calls whose error result is assigned to `_`
+// while other results are kept, such as opts, _ := OptionsFromJSON(b).
+func (in *inspector) markDiscardedErrorAssign(s *ast.AssignStmt) {
+	if s == nil || len(s.Rhs) != 1 {
+		return
+	}
+	call, ok := unparen(s.Rhs[0]).(*ast.CallExpr)
+	if !ok {
+		return
+	}
+	sig := signatureOf(in.p.typeOf(in.pkg, call.Fun))
+	if sig == nil || sig.Results() == nil {
+		return
+	}
+	results := sig.Results()
+	if results.Len() != len(s.Lhs) {
+		return
+	}
+	for i := 0; i < results.Len(); i++ {
+		if !isErrorType(results.At(i).Type()) {
+			continue
+		}
+		ident, ok := unparen(s.Lhs[i]).(*ast.Ident)
+		if ok && ident.Name == "_" {
+			in.markDiscardedErrorCall(call)
+			return
+		}
+	}
+}
+
 func assignDiscardsResults(s *ast.AssignStmt) bool {
 	if s == nil || len(s.Lhs) == 0 {
 		return false
@@ -887,6 +931,7 @@ func (in *inspector) walkStmt(stmt ast.Stmt) {
 				in.markDiscardedCall(rhs)
 			}
 		}
+		in.markDiscardedErrorAssign(s)
 		for _, rhs := range s.Rhs {
 			in.walkExpr(rhs)
 		}
@@ -2673,9 +2718,6 @@ func (in *inspector) handleCall(call *ast.CallExpr) {
 	in.followDepParams(call, sc)
 	in.observeBodyUse(call, sc)
 	in.followBodyHelper(call, sc)
-	if in.jsonCallAllowsEmpty(sc, call) && in.callPassesBodySource(sc) {
-		markBodyOptional(in.reqBody)
-	}
 }
 
 // substForTarget returns the substitution for inspecting h at call. An invoked
