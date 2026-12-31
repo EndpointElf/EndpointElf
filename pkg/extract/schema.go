@@ -180,6 +180,12 @@ func (p *Program) schemaStruct(st *types.Struct, name string, schemas map[string
 			continue
 		}
 		flattenEmbedded := field.Embedded() && jsonName == field.Name() && isStructLike(field.Type())
+		if (tagKey == "yaml" || tagKey == "bson") && opts.inline {
+			// YAML/BSON `,inline` still uses the lowercase fallback name, so
+			// jsonName != field.Name(). TOML's inline option is table
+			// formatting, not field promotion.
+			flattenEmbedded = field.Embedded() && isStructLike(field.Type())
+		}
 		if tagKey == "" || tagKey == "json" {
 			// encoding/json nests an embedded struct that has an explicit tag
 			// name, even when that name equals the Go field name.
@@ -282,6 +288,7 @@ func isStructLike(t types.Type) bool {
 type jsonOpts struct {
 	omitempty bool
 	omitzero  bool
+	inline    bool
 }
 
 func parseFieldTag(tag, fieldName, prefer string) (string, jsonOpts) {
@@ -323,6 +330,8 @@ func lookupStructTag(tag, key string) (string, jsonOpts, bool) {
 			opts.omitempty = true
 		case "omitzero":
 			opts.omitzero = true
+		case "inline":
+			opts.inline = true
 		}
 	}
 	return name, opts, true
