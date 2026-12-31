@@ -124,6 +124,7 @@ func main() {
 }
 `)
 	got := indexRoutes(spec)
+	require.Contains(t, got, "GET /")
 	r := got["GET /"]
 	require.False(t, hasStatus(r, http.StatusCreated), "must not keep stale a (201) after element write")
 }
@@ -137,6 +138,7 @@ func main() {
 }
 `)
 	got := indexRoutes(spec)
+	require.Contains(t, got, "GET /")
 	r := got["GET /"]
 	require.False(t, hasStatus(r, http.StatusCreated), "known missing index must not fall back to a (201)")
 }
@@ -150,6 +152,7 @@ func main() {
 }
 `)
 	got := indexRoutes(spec)
+	require.Contains(t, got, "GET /")
 	r := got["GET /"]
 	require.False(t, hasStatus(r, http.StatusCreated), "known missing key must not fall back to a (201)")
 }

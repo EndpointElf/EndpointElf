@@ -7256,7 +7256,7 @@ func (p *Program) collectionLitAt(pkg *packages.Package, expr ast.Expr, use toke
 	if isRefCollectionType(obj.Type()) && p.aggregateMutated(obj, use) {
 		return nil
 	}
-	in, ok := p.collectionInitAt(obj, at)
+	in, ok := p.uniqueReachingCollectionInit(obj, at)
 	if !ok {
 		return nil
 	}
@@ -7268,22 +7268,130 @@ func (p *Program) collectionLitAt(pkg *packages.Package, expr ast.Expr, use toke
 	return p.collectionLitAt(pkg, in.expr, use, depth+1)
 }
 
-// collectionInitAt is varInitRecordAt, skipping initializers whose
-// expression still contains the use. An assignment's RHS must see the
-// preceding value, not the assignment itself (hs = []T{hs[0]}).
-func (p *Program) collectionInitAt(obj types.Object, at token.Pos) (varInit, bool) {
-	skip := map[ast.Expr]bool{}
-	for {
-		in, ok := p.varInitRecordAtSkipping(obj, at, skip)
-		if !ok {
-			return varInit{}, false
-		}
-		if in.expr != nil && exprContainsPos(in.expr, at) {
-			skip[in.expr] = true
+// uniqueReachingCollectionInit is the single initializer of obj that still
+// holds at the use. A later assignment that dominates the use kills earlier
+// inits (straight-line hs = []T{b}). Multiple reaching assignments, including
+// conditional reassignment, are left unresolved. Self-referential RHS
+// (hs = []T{hs[0]}) is skipped so the assignment sees the preceding value.
+func (p *Program) uniqueReachingCollectionInit(obj types.Object, at token.Pos) (varInit, bool) {
+	inits := p.reachingCollectionInits(obj, at)
+	if len(inits) != 1 {
+		return varInit{}, false
+	}
+	return inits[0], true
+}
+
+func (p *Program) ambiguousCollectionIdent(pkg *packages.Package, expr ast.Expr) bool {
+	id, ok := unparen(expr).(*ast.Ident)
+	if !ok {
+		return false
+	}
+	obj := p.objectOf(pkg, id)
+	if obj == nil {
+		return false
+	}
+	return len(p.reachingCollectionInits(obj, id.Pos())) > 1
+}
+
+// reachingCollectionInits is every initializer of obj that may still hold
+// at the use. A later assignment that dominates the use kills earlier
+// inits. Conditional assignments do not, so both branch literals remain.
+func (p *Program) reachingCollectionInits(obj types.Object, at token.Pos) []varInit {
+	if obj == nil || p.varInits == nil {
+		return nil
+	}
+	inits := p.varInits[obj]
+	var candidates []varInit
+	for _, in := range inits {
+		if at.IsValid() && in.pos >= at {
 			continue
 		}
-		return in, true
+		if in.expr != nil && exprContainsPos(in.expr, at) {
+			continue
+		}
+		candidates = append(candidates, in)
 	}
+	if len(candidates) == 0 && isPackageLevel(obj) {
+		for _, in := range inits {
+			if in.expr != nil && exprContainsPos(in.expr, at) {
+				continue
+			}
+			candidates = append(candidates, in)
+		}
+	}
+	if len(candidates) == 0 {
+		return nil
+	}
+	killer := -1
+	for i, in := range candidates {
+		if p.assignDominatesUse(in.pos, at) {
+			killer = i
+		}
+	}
+	if killer >= 0 {
+		return candidates[killer:]
+	}
+	return candidates
+}
+
+// assignDominatesUse reports whether the assignment at initPos is a
+// direct statement of a block, case, or comm clause that also contains
+// usePos, so every path to the use sees that assignment.
+func (p *Program) assignDominatesUse(initPos, usePos token.Pos) bool {
+	if p == nil || !initPos.IsValid() || !usePos.IsValid() || initPos >= usePos {
+		return false
+	}
+	for _, pkg := range p.pkgs {
+		for _, file := range pkg.Syntax {
+			if file == nil || initPos < file.Pos() || initPos >= file.End() {
+				continue
+			}
+			return stmtListAssignDominates(file, initPos, usePos)
+		}
+	}
+	return false
+}
+
+func stmtListAssignDominates(root ast.Node, initPos, usePos token.Pos) bool {
+	found := false
+	ast.Inspect(root, func(n ast.Node) bool {
+		if found || n == nil {
+			return false
+		}
+		var stmts []ast.Stmt
+		switch s := n.(type) {
+		case *ast.BlockStmt:
+			stmts = s.List
+		case *ast.CaseClause:
+			stmts = s.Body
+		case *ast.CommClause:
+			stmts = s.Body
+		default:
+			return true
+		}
+		if !nodeContainsPos(n, usePos) {
+			return true
+		}
+		for _, stmt := range stmts {
+			if stmt == nil {
+				continue
+			}
+			if stmtContainsAssignPos(stmt, initPos) && stmt.End() <= usePos {
+				found = true
+				return false
+			}
+		}
+		return true
+	})
+	return found
+}
+
+func stmtContainsAssignPos(stmt ast.Stmt, pos token.Pos) bool {
+	switch s := stmt.(type) {
+	case *ast.AssignStmt, *ast.DeclStmt:
+		return s.Pos() <= pos && pos < s.End()
+	}
+	return false
 }
 
 func exprContainsPos(expr ast.Expr, pos token.Pos) bool {
@@ -7420,19 +7528,36 @@ func (p *Program) mapLitElem(pkg *packages.Package, lit *ast.CompositeLit, index
 	if lit == nil || index == nil {
 		return nil, false
 	}
+	keyType := p.mapLitKeyType(pkg, lit)
 	for _, elt := range lit.Elts {
 		kv, ok := elt.(*ast.KeyValueExpr)
 		if !ok {
 			continue
 		}
-		if p.collectionKeysEqual(pkg, kv.Key, index) {
+		if p.collectionKeysEqual(pkg, keyType, kv.Key, index) {
 			return kv.Value, true
 		}
 	}
 	return nil, false
 }
 
-func (p *Program) collectionKeysEqual(pkg *packages.Package, a, b ast.Expr) bool {
+func (p *Program) mapLitKeyType(pkg *packages.Package, lit *ast.CompositeLit) types.Type {
+	if lit == nil {
+		return nil
+	}
+	if t := p.typeOf(pkg, lit); t != nil {
+		if m, ok := types.Unalias(t).Underlying().(*types.Map); ok {
+			return m.Key()
+		}
+	}
+	mt, ok := unparen(lit.Type).(*ast.MapType)
+	if !ok {
+		return nil
+	}
+	return p.typeOf(pkg, mt.Key)
+}
+
+func (p *Program) collectionKeysEqual(pkg *packages.Package, mapKey types.Type, a, b ast.Expr) bool {
 	a, b = unparen(a), unparen(b)
 	if a == nil || b == nil {
 		return false
@@ -7441,6 +7566,17 @@ func (p *Program) collectionKeysEqual(pkg *packages.Package, a, b ast.Expr) bool
 		ta, oka := pkg.TypesInfo.Types[a]
 		tb, okb := pkg.TypesInfo.Types[b]
 		if oka && okb && ta.Value != nil && tb.Value != nil {
+			if ta.Value.Kind() != tb.Value.Kind() {
+				return false
+			}
+			if isInterfaceType(mapKey) {
+				if ta.Type == nil || tb.Type == nil {
+					return false
+				}
+				if !types.Identical(types.Default(ta.Type), types.Default(tb.Type)) {
+					return false
+				}
+			}
 			return constant.Compare(ta.Value, token.EQL, tb.Value)
 		}
 	}
@@ -8154,6 +8290,10 @@ func (p *Program) exprIsHandlerAliasSeen(pkg *packages.Package, expr ast.Expr, a
 				// selected[1] of {h, fallback} must not count as using h.
 				return false
 			}
+		} else if p.ambiguousCollectionIdent(pkg, e.X) {
+			// Multiple reaching collection assignments. Do not treat the
+			// collection variable as using the wrapper argument.
+			return false
 		}
 		return p.exprIsHandlerAliasSeen(pkg, e.X, aliases, seen)
 	case *ast.IndexListExpr:

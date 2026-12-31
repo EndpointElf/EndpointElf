@@ -34,6 +34,7 @@ func main() {
 }
 `)
 	got := indexRoutes(spec)
+	require.Contains(t, got, "GET /")
 	r := got["GET /"]
 	require.False(t, hasStatus(r, http.StatusCreated), "shared slice write must not keep stale a (201)")
 }

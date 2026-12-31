@@ -2,6 +2,7 @@ package extract_test
 
 import (
 	"net/http"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -103,8 +104,11 @@ func TestExtract_Issue155SliceAndMapHandlerLookup(t *testing.T) {
 	for _, path := range []string{"/wrapped", "/mapped", "/indexed", "/keyed", "/direct"} {
 		block := typespecRouteSection(tsp, path)
 		require.NotEmpty(t, block, "TypeSpec operation for %s", path)
-		require.GreaterOrEqual(t, strings.Count(block, "@body body: Note"), 2,
-			"%s must keep Note on request and response", path)
+		params, results := typespecOpParamsAndResults(block)
+		require.Contains(t, params, "@body body: Note", "%s request body", path)
+		okBody := typespecStatusSection(results, http.StatusOK)
+		require.NotEmpty(t, okBody, "%s 200 response", path)
+		require.Contains(t, okBody, "@body body: Note", "%s 200 body", path)
 		require.Contains(t, block, "@statusCode statusCode: 400", path)
 	}
 }
@@ -117,6 +121,28 @@ func typespecRouteSection(tsp, path string) string {
 	}
 	rest := tsp[start:]
 	rel := strings.Index(rest[len(marker):], `@route("`)
+	if rel < 0 {
+		return rest
+	}
+	return rest[:len(marker)+rel]
+}
+
+func typespecOpParamsAndResults(block string) (params, results string) {
+	i := strings.Index(block, "):")
+	if i < 0 {
+		return block, ""
+	}
+	return block[:i], block[i:]
+}
+
+func typespecStatusSection(results string, status int) string {
+	marker := "@statusCode statusCode: " + strconv.Itoa(status) + ";"
+	start := strings.Index(results, marker)
+	if start < 0 {
+		return ""
+	}
+	rest := results[start:]
+	rel := strings.Index(rest[len(marker):], "@statusCode")
 	if rel < 0 {
 		return rest
 	}
