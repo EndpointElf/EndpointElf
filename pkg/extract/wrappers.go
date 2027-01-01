@@ -60,20 +60,21 @@ type wrapperNested struct {
 
 // wrapperHit is one resolved registration produced from a wrapper call site.
 type wrapperHit struct {
-	pkg        *packages.Package
-	handlerPkg *packages.Package
-	file       *ast.File
-	call       *ast.CallExpr
-	kind       objKind
-	muxKey     string
-	recv       ast.Expr
-	pattern    string
-	methods    []string
-	handler    ast.Expr
-	chiName    string
-	mountChild string
-	mountStrip string
-	handlers   []ast.Expr
+	pkg            *packages.Package
+	handlerPkg     *packages.Package
+	file           *ast.File
+	call           *ast.CallExpr
+	kind           objKind
+	muxKey         string
+	recv           ast.Expr
+	pattern        string
+	methods        []string
+	handler        ast.Expr
+	chiName        string
+	mountChild     string
+	mountStrip     string
+	handlers       []ast.Expr
+	childRouterIDs []string
 }
 
 func (h wrapperHit) inspectPkg() *packages.Package {
@@ -1699,12 +1700,24 @@ func (p *Program) expandReg(w *routeWrapper, reg wrapperReg, site wrapperHit, bi
 	if mountChild == "" {
 		mountChild, mountStrip = p.mountedServeMux(handlerPkg, handler)
 	}
+	childRecv := p.substMuxExpr(w.pkg, reg.muxExpr, bind)
 	recv, extraPrefix := p.boundMuxRecv(w.pkg, reg.muxExpr, bind, env)
 	if recv == nil && w.recvIsMux && w.recvName != "" {
 		recv = bind.muxEnv[w.recvName]
 	}
 	if recv == nil && w.muxParam >= 0 && w.muxParam < len(w.paramNames) {
 		recv = bind.muxEnv[w.paramNames[w.muxParam]]
+	}
+	var childRouterIDs []string
+	if childRecv != nil && recv != nil && childRecv != recv {
+		seen := map[string]bool{}
+		for _, ref := range p.routerRefsOf(w.pkg, childRecv) {
+			if ref.routerID == "" || seen[ref.routerID] {
+				continue
+			}
+			seen[ref.routerID] = true
+			childRouterIDs = append(childRouterIDs, ref.routerID)
+		}
 	}
 
 	methods := p.methodsForReg(w.pkg, reg, pattern, bind, env)
@@ -1736,20 +1749,21 @@ func (p *Program) expandReg(w *routeWrapper, reg wrapperReg, site wrapperHit, bi
 	}
 
 	return []wrapperHit{{
-		pkg:        site.pkg,
-		handlerPkg: handlerPkg,
-		file:       site.file,
-		call:       site.call,
-		kind:       reg.kind,
-		muxKey:     muxKey,
-		recv:       recv,
-		pattern:    pattern,
-		methods:    methods,
-		handler:    handler,
-		chiName:    reg.chiName,
-		handlers:   handlers,
-		mountChild: mountChild,
-		mountStrip: mountStrip,
+		pkg:            site.pkg,
+		handlerPkg:     handlerPkg,
+		file:           site.file,
+		call:           site.call,
+		kind:           reg.kind,
+		muxKey:         muxKey,
+		recv:           recv,
+		pattern:        pattern,
+		methods:        methods,
+		handler:        handler,
+		chiName:        reg.chiName,
+		handlers:       handlers,
+		mountChild:     mountChild,
+		mountStrip:     mountStrip,
+		childRouterIDs: childRouterIDs,
 	}}
 }
 
@@ -2278,12 +2292,20 @@ func (p *Program) routesFromWrapperHit(hit wrapperHit, schemas map[string]*Schem
 				if framework == FrameworkGin && hit.call != nil {
 					mwPos = hit.call.Pos()
 				}
+				childIDs := hit.childRouterIDs
 				if framework == FrameworkGin && len(hit.handlers) > 0 {
 					mwInfo := p.inspectRouterMiddlewareAt(ref.routerID, schemas, mwPos, method, methodKnow{})
+					if len(childIDs) > 0 {
+						childInfo := p.inspectRouterOwnUses(childIDs, schemas, mwPos, method, mwInfo.methodOut)
+						mwInfo = overlayHandlerInfo(mwInfo, childInfo, schemas)
+					}
 					scoped := p.applyGinHandlersFilter(inspectPkg, hit.handlers, schemas, method, mwInfo.methodOut)
 					return overlayHandlerInfo(mwInfo, scoped, schemas)
 				}
 				if framework == FrameworkGorilla || framework == FrameworkGin {
+					if len(childIDs) > 0 {
+						info = p.overlayRouterOwnUses(childIDs, info, schemas, mwPos, method)
+					}
 					return p.applyRouterMiddlewareAt(ref.routerID, info, schemas, mwPos, method)
 				}
 				if framework == FrameworkChi && len(site.mwIDs) > 0 {

@@ -22,6 +22,20 @@ func end(c *gin.Context) {
 	c.JSON(http.StatusCreated, Widget{Name: "a"})
 }
 
+func childMW(c *gin.Context) {
+	if c.GetHeader("X-Child") == "" {
+		c.AbortWithStatus(http.StatusUnauthorized)
+		return
+	}
+	c.Next()
+}
+
+func namedChildMW(m *gin.RouterGroup, p string) {
+	inner := m.Group("/namedmw")
+	inner.Use(childMW)
+	inner.GET(p, end)
+}
+
 func main() {
 	r := gin.New()
 	add := func(p string, m gin.HandlerFunc, h gin.HandlerFunc) {
@@ -58,6 +72,14 @@ func main() {
 		add("/z")
 	}
 	outerG(ga)
+	namedChildMW(ga, "/x")
+	addGMW := func(m *gin.RouterGroup, p string) {
+		inner := m.Group("/closuremw")
+		inner.Use(childMW)
+		inner.GET(p, end)
+	}
+	addGMW(ga, "/y")
+	addGMW(gb, "/y")
 
 	_ = r.Run()
 }

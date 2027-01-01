@@ -41,6 +41,22 @@ func namedSub(m *mux.Router, p string) {
 	sub.HandleFunc(p, h).Methods("GET")
 }
 
+func childMW(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Child") == "" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func namedChildMW(m *mux.Router, p string) {
+	sub := m.PathPrefix("/namedmw").Subrouter()
+	sub.Use(childMW)
+	sub.HandleFunc(p, h).Methods("GET")
+}
+
 func main() {
 	r := mux.NewRouter()
 	a := r.PathPrefix("/a").Subrouter()
@@ -64,6 +80,14 @@ func main() {
 	addSub(b, "/y")
 	namedSub(a, "/n")
 	namedSub(b, "/n")
+	namedChildMW(a, "/x")
+	addMW := func(m *mux.Router, p string) {
+		sub := m.PathPrefix("/closuremw").Subrouter()
+		sub.Use(childMW)
+		sub.HandleFunc(p, h).Methods("GET")
+	}
+	addMW(a, "/y")
+	addMW(b, "/y")
 	outerCap := func(m *mux.Router) {
 		add := func(p string) {
 			sub := m.PathPrefix("/cap").Subrouter()

@@ -603,6 +603,29 @@ func (p *Program) applyRouterMiddlewareAt(routerID string, info handlerInfo, sch
 	return overlayHandlerInfo(mwInfo, info, schemas)
 }
 
+func (p *Program) overlayRouterOwnUses(ids []string, info handlerInfo, schemas map[string]*Schema, routePos token.Pos, filterMethod string) handlerInfo {
+	mwInfo := p.inspectRouterOwnUses(ids, schemas, routePos, filterMethod, methodKnow{})
+	return overlayHandlerInfo(mwInfo, info, schemas)
+}
+
+func (p *Program) inspectRouterOwnUses(ids []string, schemas map[string]*Schema, routePos token.Pos, filterMethod string, incoming methodKnow) handlerInfo {
+	if p.routerUses == nil || len(ids) == 0 {
+		var empty handlerInfo
+		empty.methodOut = incoming
+		return empty
+	}
+	var chain []gorillaMW
+	seen := map[string]bool{}
+	for _, id := range ids {
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		chain = append(chain, p.routerUses[id]...)
+	}
+	return p.inspectMiddlewareChain(chain, schemas, routePos, filterMethod, incoming)
+}
+
 func (p *Program) routerMiddlewareChain(routerID string) []gorillaMW {
 	if routerID == "" || p.routerUses == nil {
 		return nil
