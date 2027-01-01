@@ -113,9 +113,18 @@ type Program struct {
 	// against a variable so JSON examples can refuse stale aggregate
 	// contents after a mutation.
 	varMuts map[types.Object][]varMut
+	// ifaceAddrTaken records &x of local interface variables for io.Copy
+	// source analysis. It is separate from varMuts so example and route
+	// mutation results stay unchanged.
+	ifaceAddrTaken map[types.Object][]varMut
 	// funcRanges maps function bodies so mutation checks can tell same-
 	// function writes from writes in other functions.
 	funcRanges []funcRange
+	// loopRanges records for and range body spans so io.Copy source
+	// analysis can treat address-taking after a use as reachable through
+	// a loop backedge when the initializer is outside that body. Lookups
+	// filter by enclosing function.
+	loopRanges []loopRange
 	// ctorDeclPkgs caches same-module imported packages loaded on demand so
 	// query-wrapper constructor bodies can be inspected. findFuncDecl, pkgOf,
 	// and route detection still use p.pkgs (analyzed roots) only.
@@ -220,6 +229,10 @@ type varMut struct {
 }
 
 type funcRange struct {
+	start, end, fn token.Pos
+}
+
+type loopRange struct {
 	start, end, fn token.Pos
 }
 
@@ -355,6 +368,7 @@ func LoadWithOptions(paths []string, opts Options) (*Program, error) {
 		flagDefaults:        make(map[types.Object]string),
 		varInits:            make(map[types.Object][]varInit),
 		varMuts:             make(map[types.Object][]varMut),
+		ifaceAddrTaken:      make(map[types.Object][]varMut),
 		ctorDeclPkgs:        make(map[string]*packages.Package),
 		ctorLoadFailed:      make(map[string]bool),
 		ctorDeclCache:       make(map[*types.Func]ctorDeclHit),

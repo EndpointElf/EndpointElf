@@ -74,6 +74,9 @@ func (p *Program) indexStringSources() {
 	if p.varMuts == nil {
 		p.varMuts = make(map[types.Object][]varMut)
 	}
+	if p.ifaceAddrTaken == nil {
+		p.ifaceAddrTaken = make(map[types.Object][]varMut)
+	}
 	for _, pkg := range p.pkgs {
 		for _, file := range pkg.Syntax {
 			ast.Inspect(file, func(n ast.Node) bool {
@@ -84,6 +87,22 @@ func (p *Program) indexStringSources() {
 					}
 				case *ast.FuncLit:
 					p.funcRanges = append(p.funcRanges, funcRange{start: stmt.Pos(), end: stmt.End(), fn: stmt.Pos()})
+				case *ast.ForStmt:
+					if stmt.Body != nil {
+						p.loopRanges = append(p.loopRanges, loopRange{
+							start: stmt.Body.Pos(),
+							end:   stmt.Body.End(),
+							fn:    p.enclosingFunc(stmt.Pos()),
+						})
+					}
+				case *ast.RangeStmt:
+					if stmt.Body != nil {
+						p.loopRanges = append(p.loopRanges, loopRange{
+							start: stmt.Body.Pos(),
+							end:   stmt.Body.End(),
+							fn:    p.enclosingFunc(stmt.Pos()),
+						})
+					}
 				case *ast.AssignStmt:
 					p.indexStringAssign(pkg, stmt)
 					p.indexAggregateAssign(pkg, stmt)
@@ -94,6 +113,9 @@ func (p *Program) indexStringSources() {
 				}
 				if call, ok := n.(*ast.CallExpr); ok {
 					p.indexCallAddrMutations(pkg, call)
+				}
+				if unary, ok := n.(*ast.UnaryExpr); ok && unary.Op == token.AND {
+					p.indexIfaceAddrTaken(pkg, unary)
 				}
 				return true
 			})
@@ -371,6 +393,34 @@ func (p *Program) indexAddrMutations(pkg *packages.Package, expr ast.Expr, fn to
 			}
 		}
 	}
+}
+
+// indexIfaceAddrTaken records &x of a local interface variable. io.Copy
+// source analysis uses this instead of varMuts so taking the address of
+// an io.Reader does not change JSON examples or route-table mutations.
+func (p *Program) indexIfaceAddrTaken(pkg *packages.Package, unary *ast.UnaryExpr) {
+	if unary == nil || pkg == nil || pkg.TypesInfo == nil || p.ifaceAddrTaken == nil {
+		return
+	}
+	id, ok := unparen(unary.X).(*ast.Ident)
+	if !ok {
+		return
+	}
+	obj := pkg.TypesInfo.ObjectOf(id)
+	if obj == nil {
+		return
+	}
+	v, ok := obj.(*types.Var)
+	if !ok || v.IsField() || isPackageLevel(obj) {
+		return
+	}
+	if !types.IsInterface(types.Unalias(obj.Type())) {
+		return
+	}
+	p.ifaceAddrTaken[obj] = append(p.ifaceAddrTaken[obj], varMut{
+		pos: unary.Pos(),
+		fn:  p.enclosingFunc(unary.Pos()),
+	})
 }
 
 func (p *Program) recordAggregateMutation(pkg *packages.Package, expr ast.Expr, pos token.Pos, fn token.Pos) {
