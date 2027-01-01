@@ -42,6 +42,10 @@ type Route struct {
 	// MethodDefaulted is true when the source did not specify an HTTP method
 	// and the extractor assumed GET.
 	MethodDefaulted bool
+	// fromChiWrap is set on routes emitted by chi field-wrapper traversal.
+	// Legacy generic-wrapper hits stay false so unprefixed duplicates can
+	// be dropped without removing valid dual-mount chiwrap routes.
+	fromChiWrap bool
 }
 
 // SecurityScheme is a framework-neutral OpenAPI security scheme.

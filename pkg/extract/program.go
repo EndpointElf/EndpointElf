@@ -125,6 +125,23 @@ type Program struct {
 	ctorLoadFailed map[string]bool
 	// ctorDeclCache caches findQueryCtorDecl results, including misses.
 	ctorDeclCache map[*types.Func]ctorDeclHit
+	// funcDeclByObj maps TypesInfo.Defs objects of function declarations to
+	// the first matching *ast.FuncDecl in p.pkgs file order. Built once.
+	funcDeclByObj map[types.Object]funcDeclHit
+	// funcDeclByPos maps declaration-name positions for the same decls.
+	funcDeclByPos map[token.Pos]funcDeclHit
+	// handlerInspectCache memoizes inspectHandlerRawFilterIn within one
+	// Extract. Reset each Extract because results embed Schema pointers
+	// owned by that call's schemas map.
+	handlerInspectCache map[handlerInspectKey]handlerInfo
+	// queryHelperCache memoizes followQueryHelper across handlers in one
+	// Extract. Reset each Extract because results embed Param schema
+	// pointers owned by that call's schemas map.
+	queryHelperCache map[string]queryHelperResult
+	// chiHandlerInitCache memoizes chiHandlerInitExpr lookups within one
+	// Extract. Reset each Extract because misses search userPackages and
+	// therefore depend on the current package filters.
+	chiHandlerInitCache map[types.Object]chiHandlerInitHit
 	// importMeta indexes the initial load's import graph for module-path checks.
 	importMeta map[string]*packages.Package
 	// rootModules is the set of module paths of analyzed root packages.
@@ -171,6 +188,24 @@ type Program struct {
 	wrapperLit       map[*ast.FuncLit]*routeWrapper
 	wrapperHitsCache []wrapperHit
 	wrapperHitsDone  bool
+
+	// chiWraps are user structs that hold a chi router field and forward
+	// registration through their own methods. Rebuilt each Extract.
+	chiWraps           map[types.Object]*chiWrap
+	chiWrapMeth        map[types.Object]*chiWrapReg
+	chiWrapGroup       map[types.Object]*chiWrapGroup
+	chiWrapMount       map[types.Object]*chiWrapMount
+	chiWrapMountedFns  map[types.Object]bool
+	chiWrapNonMountFns map[types.Object]bool
+	chiWrapArgBinds    []chiWrapArgBind
+	chiWrapsDone       bool
+}
+
+// chiWrapArgBind maps a helper's parameters to call-site strings and handlers
+// while chiwrap walks that helper's body.
+type chiWrapArgBind struct {
+	str      map[string]string
+	handlers map[types.Object]ast.Expr
 }
 
 type varInit struct {
@@ -357,6 +392,7 @@ func LoadWithOptions(paths []string, opts Options) (*Program, error) {
 
 	p.indexStringSources()
 	p.indexObjects()
+	p.indexFuncDecls()
 	p.ctorLoadReady = true
 	return p, nil
 }
@@ -639,6 +675,69 @@ type ctorDeclHit struct {
 	pkg  *packages.Package
 	decl *ast.FuncDecl
 	ok   bool
+}
+
+type funcDeclHit struct {
+	pkg  *packages.Package
+	decl *ast.FuncDecl
+}
+
+type chiHandlerInitHit struct {
+	expr ast.Expr
+	pkg  *packages.Package
+	ok   bool
+}
+
+func (p *Program) indexFuncDecls() {
+	p.funcDeclByObj = make(map[types.Object]funcDeclHit)
+	p.funcDeclByPos = make(map[token.Pos]funcDeclHit)
+	for _, pkg := range p.pkgs {
+		if pkg == nil || pkg.TypesInfo == nil {
+			continue
+		}
+		for _, file := range pkg.Syntax {
+			if file == nil {
+				continue
+			}
+			for _, decl := range file.Decls {
+				fd, ok := decl.(*ast.FuncDecl)
+				if !ok || fd.Name == nil {
+					continue
+				}
+				hit := funcDeclHit{pkg: pkg, decl: fd}
+				if obj := pkg.TypesInfo.Defs[fd.Name]; obj != nil {
+					if _, exists := p.funcDeclByObj[obj]; !exists {
+						p.funcDeclByObj[obj] = hit
+					}
+				}
+				if pos := fd.Name.Pos(); pos.IsValid() {
+					if _, exists := p.funcDeclByPos[pos]; !exists {
+						p.funcDeclByPos[pos] = hit
+					}
+				}
+			}
+		}
+	}
+}
+
+func (p *Program) ensureFuncDeclIndex() {
+	if p == nil {
+		return
+	}
+	if p.funcDeclByObj != nil && p.funcDeclByPos != nil {
+		return
+	}
+	p.indexFuncDecls()
+}
+
+func funcDeclPkgOK(pkg *packages.Package, fn *types.Func) bool {
+	if pkg == nil || fn == nil {
+		return false
+	}
+	if fn.Pkg() == nil {
+		return true
+	}
+	return pkg.Types == fn.Pkg() || pkg.PkgPath == fn.Pkg().Path()
 }
 
 func (p *Program) indexCtorImports(roots []*packages.Package) {

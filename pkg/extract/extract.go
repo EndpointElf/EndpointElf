@@ -41,6 +41,17 @@ func (p *Program) Extract(opts Options) (*Spec, error) {
 	p.wrapperLit = nil
 	p.wrapperHitsCache = nil
 	p.wrapperHitsDone = false
+	p.chiWraps = nil
+	p.chiWrapMeth = nil
+	p.chiWrapGroup = nil
+	p.chiWrapMount = nil
+	p.chiWrapMountedFns = nil
+	p.chiWrapNonMountFns = nil
+	p.chiWrapArgBinds = nil
+	p.chiWrapsDone = false
+	p.handlerInspectCache = nil
+	p.queryHelperCache = nil
+	p.chiHandlerInitCache = nil
 
 	schemas := make(map[string]*Schema)
 	var routes []Route
@@ -231,6 +242,7 @@ func mergeRoute(a, b Route, schemas map[string]*Schema) (Route, string) {
 	a.Security = mergeSecurity(a.Security, b.Security)
 	a.matcherHeaders = mergeHeaderNames(a.matcherHeaders, b.matcherHeaders)
 	a.MethodDefaulted = a.MethodDefaulted && b.MethodDefaulted
+	a.fromChiWrap = a.fromChiWrap || b.fromChiWrap
 	return a, warn
 }
 

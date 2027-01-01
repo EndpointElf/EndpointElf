@@ -1669,6 +1669,10 @@ func (p *Program) expandReg(w *routeWrapper, reg wrapperReg, site wrapperHit, bi
 	}
 	pattern, ok := p.resolveRegPattern(w.pkg, reg, env)
 	if !ok {
+		p.ensureChiWraps()
+		if w.fn != nil && p.chiWrapMeth[w.fn] != nil {
+			return nil
+		}
 		pathArg := p.callSitePathArg(site, w)
 		if pathArg == nil {
 			pathArg = reg.pathExpr
@@ -2249,7 +2253,13 @@ func (p *Program) routesFromWrapperHit(hit wrapperHit, schemas map[string]*Schem
 
 	recv := hit.recv
 	var routes []Route
-	for _, ref := range p.routerRefsOf(hit.pkg, recv) {
+	refs := p.routerRefsOf(hit.pkg, recv)
+	if framework == FrameworkChi && p.chiRecvIsWrapMux(hit.pkg, recv) {
+		if wrapRefs := p.chiWrapInnerMuxStates(hit.pkg, recv, map[types.Object]bool{}, 0); len(wrapRefs) > 0 {
+			refs = wrapRefs
+		}
+	}
+	for _, ref := range refs {
 		if ref.unresolved {
 			continue
 		}
