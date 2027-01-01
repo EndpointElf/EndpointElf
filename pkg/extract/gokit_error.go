@@ -1131,8 +1131,32 @@ func (p *Program) walkStatusFunc(pkg *packages.Package, fn ast.Node, body *ast.B
 			col.namedErrs = append(col.namedErrs, obj)
 		}
 	}
+	if len(col.namedErrs) > 0 && bodyHasDefer(body) {
+		col.addErr(false)
+	}
 	p.walkStatusStmts(pkg, body.List, facts, depth, seen, col, switchBreak{})
 	return col.result()
+}
+
+func bodyHasDefer(body *ast.BlockStmt) bool {
+	if body == nil {
+		return false
+	}
+	found := false
+	ast.Inspect(body, func(n ast.Node) bool {
+		if found || n == nil {
+			return false
+		}
+		if _, isLit := n.(*ast.FuncLit); isLit {
+			return false
+		}
+		if _, ok := n.(*ast.DeferStmt); ok {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
 }
 
 type statusCollector struct {

@@ -45,6 +45,11 @@ func main() {
 	mux.Handle("GET /factory-reassign", handleFactoryReassign(create))
 	mux.Handle("GET /assign-err", handleAssignErr(alwaysOK))
 	mux.Handle("GET /env-prefix", wrapEnv("x"))
+	mux.Handle("GET /named-defer", handleNamedErr(namedDefer))
+	mux.Handle("GET /addr-err", handleAddrErr(alwaysOK))
+	mux.Handle("GET /branch-prefix", wrapBranch("x", ""))
+	mux.Handle("GET /swap-prefix", wrapSwap("", "x"))
+	mux.Handle("GET /append-prefix", wrapAppend("pre"))
 	_ = http.ListenAndServe(":8080", mux)
 }
 
@@ -231,6 +236,67 @@ func wrapEnv(prefix string) http.Handler {
 	})
 }
 
+func handleAddrErr(fn handleFunc) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		status, err := fn(w, r)
+		if r.URL.Query().Get("bad") != "" {
+			setErr(&err)
+		}
+		if err != nil {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		if status != 0 {
+			w.WriteHeader(status)
+		}
+	})
+}
+
+func setErr(err *error) {
+	*err = errMissing
+}
+
+func wrapBranch(prefix, other string) http.Handler {
+	if os.Getenv("FLAG") == "1" {
+		prefix = other
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusNoContent)
+		})
+	}
+	if prefix == "" {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusNoContent)
+		})
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusAccepted)
+	})
+}
+
+func wrapSwap(a, b string) http.Handler {
+	a, b = b, a
+	if a == b {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusNoContent)
+		})
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusAccepted)
+	})
+}
+
+func wrapAppend(prefix string) http.Handler {
+	prefix += "/"
+	if prefix == "/" {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusNoContent)
+		})
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusAccepted)
+	})
+}
+
 func create(w http.ResponseWriter, r *http.Request) (int, error) {
 	if r.URL.Query().Get("name") == "" {
 		return http.StatusBadRequest, nil
@@ -330,6 +396,13 @@ func namedBare(w http.ResponseWriter, r *http.Request) (code int, err error) {
 	}
 	err = errMissing
 	return
+}
+
+func namedDefer(w http.ResponseWriter, r *http.Request) (code int, err error) {
+	defer func() {
+		err = errMissing
+	}()
+	return http.StatusNoContent, nil
 }
 
 func alwaysOK(w http.ResponseWriter, r *http.Request) (int, error) {

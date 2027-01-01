@@ -211,7 +211,7 @@ func (in *inspector) invalidateStatusExpr(expr ast.Expr) {
 // invalidateAddrTaken drops binds for identifiers whose address is taken in
 // expr. Arbitrary sub-expressions (nested calls, composite literals) are
 // scanned without handleCall so Write/Set/etc. early returns still see &code.
-// FuncLit bodies are left to walkExpr.
+// Nested FuncLits are scanned for assignments to captured error variables.
 func (in *inspector) invalidateAddrTaken(expr ast.Expr) {
 	if expr == nil {
 		return
@@ -219,11 +219,47 @@ func (in *inspector) invalidateAddrTaken(expr ast.Expr) {
 	ast.Inspect(expr, func(n ast.Node) bool {
 		switch e := n.(type) {
 		case *ast.FuncLit:
+			in.invalidateCapturedErrNil(e)
 			return false
 		case *ast.UnaryExpr:
 			if e.Op == token.AND {
 				in.invalidateStatusExpr(e.X)
+				in.invalidateErrNilExpr(e.X)
 			}
+		}
+		return true
+	})
+}
+
+func (in *inspector) invalidateErrNilExpr(expr ast.Expr) {
+	if in.errAlwaysNil == nil || in.pkg == nil || in.pkg.TypesInfo == nil || expr == nil {
+		return
+	}
+	ident, ok := unparen(expr).(*ast.Ident)
+	if !ok {
+		return
+	}
+	obj := in.pkg.TypesInfo.ObjectOf(ident)
+	if obj == nil {
+		return
+	}
+	delete(in.errAlwaysNil, obj)
+}
+
+func (in *inspector) invalidateCapturedErrNil(lit *ast.FuncLit) {
+	if lit == nil || lit.Body == nil {
+		return
+	}
+	ast.Inspect(lit.Body, func(n ast.Node) bool {
+		if n == nil {
+			return false
+		}
+		as, ok := n.(*ast.AssignStmt)
+		if !ok {
+			return true
+		}
+		for _, lhs := range as.Lhs {
+			in.invalidateErrNilExpr(lhs)
 		}
 		return true
 	})

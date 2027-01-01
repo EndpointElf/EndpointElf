@@ -9102,26 +9102,27 @@ func (p *Program) callFactoryStrMap(pkg *packages.Package, call *ast.CallExpr) m
 }
 
 func (p *Program) factoryStringOf(pkg *packages.Package, expr ast.Expr) (string, bool) {
-	if s, ok := p.stringValue(pkg, expr); ok {
-		return s, true
-	}
-	if pkg == nil || pkg.TypesInfo == nil || expr == nil {
+	if pkg == nil || expr == nil {
 		return "", false
 	}
-	id, ok := unparen(expr).(*ast.Ident)
-	if !ok {
-		return "", false
-	}
-	obj := pkg.TypesInfo.ObjectOf(id)
-	if obj == nil {
-		return "", false
-	}
-	for i := len(p.factoryStrStack) - 1; i >= 0; i-- {
-		if s, ok := p.factoryStrStack[i][obj]; ok {
-			return s, true
+	expr = unparen(expr)
+	if id, ok := expr.(*ast.Ident); ok && pkg.TypesInfo != nil {
+		obj := pkg.TypesInfo.ObjectOf(id)
+		if obj != nil {
+			for i := len(p.factoryStrStack) - 1; i >= 0; i-- {
+				if s, ok := p.factoryStrStack[i][obj]; ok {
+					return s, true
+				}
+			}
+			if _, isConst := obj.(*types.Const); isConst {
+				return p.stringValue(pkg, expr)
+			}
+			if len(p.factoryStrStack) > 0 {
+				return "", false
+			}
 		}
 	}
-	return "", false
+	return p.stringValue(pkg, expr)
 }
 
 func (p *Program) factoryCond(pkg *packages.Package, expr ast.Expr) tribool {
@@ -9212,7 +9213,19 @@ func (p *Program) applyFactoryStrAssign(pkg *packages.Package, as *ast.AssignStm
 	if len(cur) == 0 {
 		return
 	}
+	if as.Tok != token.ASSIGN && as.Tok != token.DEFINE {
+		for _, lhs := range as.Lhs {
+			p.deleteFactoryStr(pkg, cur, lhs)
+		}
+		return
+	}
 	tuple := len(as.Rhs) == 1 && len(as.Lhs) > 1
+	type pendingStr struct {
+		obj types.Object
+		s   string
+		ok  bool
+	}
+	var pending []pendingStr
 	for i, lhs := range as.Lhs {
 		id, ok := unparen(lhs).(*ast.Ident)
 		if !ok {
@@ -9225,20 +9238,64 @@ func (p *Program) applyFactoryStrAssign(pkg *packages.Package, as *ast.AssignStm
 		if _, tracked := cur[obj]; !tracked {
 			continue
 		}
-		if tuple {
-			delete(cur, obj)
+		if tuple || i >= len(as.Rhs) {
+			pending = append(pending, pendingStr{obj: obj})
 			continue
 		}
-		if i >= len(as.Rhs) {
-			delete(cur, obj)
-			continue
-		}
-		if s, ok := p.factoryStringOf(pkg, as.Rhs[i]); ok {
-			cur[obj] = s
+		s, ok := p.factoryStringOf(pkg, as.Rhs[i])
+		pending = append(pending, pendingStr{obj: obj, s: s, ok: ok})
+	}
+	for _, item := range pending {
+		if item.ok {
+			cur[item.obj] = item.s
 		} else {
-			delete(cur, obj)
+			delete(cur, item.obj)
 		}
 	}
+}
+
+func (p *Program) deleteFactoryStr(pkg *packages.Package, cur map[types.Object]string, lhs ast.Expr) {
+	if cur == nil || pkg == nil || pkg.TypesInfo == nil {
+		return
+	}
+	id, ok := unparen(lhs).(*ast.Ident)
+	if !ok {
+		return
+	}
+	obj := pkg.TypesInfo.ObjectOf(id)
+	if obj != nil {
+		delete(cur, obj)
+	}
+}
+
+func (p *Program) snapshotFactoryStrs() map[types.Object]string {
+	if len(p.factoryStrStack) == 0 {
+		return nil
+	}
+	return cloneObjStrMap(p.factoryStrStack[len(p.factoryStrStack)-1])
+}
+
+func (p *Program) restoreFactoryStrs(m map[types.Object]string) {
+	if len(p.factoryStrStack) == 0 {
+		return
+	}
+	p.factoryStrStack[len(p.factoryStrStack)-1] = cloneObjStrMap(m)
+}
+
+func joinFactoryStrMaps(a, b map[types.Object]string) map[types.Object]string {
+	if len(a) == 0 || len(b) == 0 {
+		return nil
+	}
+	out := map[types.Object]string{}
+	for k, va := range a {
+		if vb, ok := b[k]; ok && va == vb {
+			out[k] = va
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func (p *Program) walkFactoryIf(pkg *packages.Package, s *ast.IfStmt, depth int, resultIdx int, out *[]resolvedHandler) bool {
@@ -9247,9 +9304,6 @@ func (p *Program) walkFactoryIf(pkg *packages.Package, s *ast.IfStmt, depth int,
 	}
 	if s.Init != nil {
 		p.walkFactoryStmt(pkg, s.Init, depth, resultIdx, out)
-		thenRet := p.walkFactoryStmts(pkg, blockStmts(s.Body), depth, resultIdx, out)
-		elseRet := p.walkFactoryStmt(pkg, s.Else, depth, resultIdx, out)
-		return thenRet && elseRet
 	}
 	reach := p.factoryCond(pkg, s.Cond)
 	if reach == triTrue {
@@ -9258,9 +9312,26 @@ func (p *Program) walkFactoryIf(pkg *packages.Package, s *ast.IfStmt, depth int,
 	if reach == triFalse {
 		return p.walkFactoryStmt(pkg, s.Else, depth, resultIdx, out)
 	}
+	snap := p.snapshotFactoryStrs()
 	thenRet := p.walkFactoryStmts(pkg, blockStmts(s.Body), depth, resultIdx, out)
+	thenStrs := p.snapshotFactoryStrs()
+	p.restoreFactoryStrs(snap)
 	elseRet := p.walkFactoryStmt(pkg, s.Else, depth, resultIdx, out)
-	return thenRet && elseRet
+	elseStrs := p.snapshotFactoryStrs()
+	if thenRet && elseRet {
+		p.restoreFactoryStrs(snap)
+		return true
+	}
+	if thenRet {
+		p.restoreFactoryStrs(elseStrs)
+		return false
+	}
+	if elseRet {
+		p.restoreFactoryStrs(thenStrs)
+		return false
+	}
+	p.restoreFactoryStrs(joinFactoryStrMaps(thenStrs, elseStrs))
+	return false
 }
 
 func blockStmts(b *ast.BlockStmt) []ast.Stmt {

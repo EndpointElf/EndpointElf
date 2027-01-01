@@ -126,7 +126,9 @@ func TestExtract_StdlibIssue136ReturnedStatus(t *testing.T) {
 	require.Equal(t, "bad", responseExample(cont, http.StatusBadRequest), "400 keeps the error body")
 	require.False(t, responseHasJSON(cont, http.StatusBadRequest), "returning 400 branch must not keep the success JSON")
 
-	factoryReassign := got["GET /factory-reassign"]
+	factoryReassign, ok := got["GET /factory-reassign"]
+	require.True(t, ok, "GET /factory-reassign must be extracted")
+	require.NotEmpty(t, factoryReassign.Responses)
 	require.False(t, hasStatus(factoryReassign, http.StatusCreated), "factory reassignment must not keep the original 201")
 
 	assignErr := got["GET /assign-err"]
@@ -136,6 +138,26 @@ func TestExtract_StdlibIssue136ReturnedStatus(t *testing.T) {
 	envPrefix := got["GET /env-prefix"]
 	require.True(t, hasStatus(envPrefix, http.StatusNoContent), "unresolved prefix reassignment keeps the empty-prefix arm")
 	require.True(t, hasStatus(envPrefix, http.StatusAccepted), "unresolved prefix reassignment keeps the non-empty arm")
+
+	namedDefer := got["GET /named-defer"]
+	require.True(t, hasStatus(namedDefer, http.StatusNoContent), "success path still writes 204")
+	require.True(t, hasStatus(namedDefer, http.StatusBadGateway), "deferred write to named err is not treated as always-nil")
+
+	addrErr := got["GET /addr-err"]
+	require.True(t, hasStatus(addrErr, http.StatusNoContent), "success path still writes 204")
+	require.True(t, hasStatus(addrErr, http.StatusBadGateway), "address-taken err must not skip the error branch")
+
+	branchPrefix := got["GET /branch-prefix"]
+	require.True(t, hasStatus(branchPrefix, http.StatusNoContent), "unknown returning branch still writes 204")
+	require.True(t, hasStatus(branchPrefix, http.StatusAccepted), "returning branch must not change continuation prefix")
+
+	swapPrefix := got["GET /swap-prefix"]
+	require.True(t, hasStatus(swapPrefix, http.StatusAccepted), "a,b=b,a must use pre-assignment RHS values")
+	require.False(t, hasStatus(swapPrefix, http.StatusNoContent), "swapped values are not equal")
+
+	appendPrefix := got["GET /append-prefix"]
+	require.True(t, hasStatus(appendPrefix, http.StatusAccepted), "compound assign keeps the non-empty arm")
+	require.True(t, hasStatus(appendPrefix, http.StatusNoContent), "compound assign invalidates rather than storing the RHS")
 }
 
 func responseHasJSON(r extract.Route, code int) bool {
