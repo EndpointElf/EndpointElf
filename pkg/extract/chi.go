@@ -55,6 +55,7 @@ func (p *Program) detectChi(schemas map[string]*Schema) []Route {
 	}
 	routes = append(routes, p.wrapperChiRoutes(schemas, byChild)...)
 	routes = append(routes, p.chiWrapRoutes(schemas, byChild)...)
+	routes = p.dropChiWrapUnprefixed(routes)
 	engine := strings.ToLower(strings.TrimSpace(p.opts.Engine))
 	if engine == "chi" {
 		routes = append(routes, p.stdlibRoutesOnChiMounts(schemas, byChild)...)
@@ -877,6 +878,27 @@ func (p *Program) chiHandlerInitExpr(pkg *packages.Package, expr ast.Expr) (ast.
 	if obj == nil || !obj.Pos().IsValid() {
 		return nil, nil
 	}
+	if p.chiHandlerInitCache != nil {
+		if hit, ok := p.chiHandlerInitCache[obj]; ok {
+			if !hit.ok {
+				return nil, nil
+			}
+			return hit.expr, hit.pkg
+		}
+	}
+	found, usePkg := p.lookupChiHandlerInitExpr(pkg, obj)
+	if p.chiHandlerInitCache == nil {
+		p.chiHandlerInitCache = map[types.Object]chiHandlerInitHit{}
+	}
+	if found == nil {
+		p.chiHandlerInitCache[obj] = chiHandlerInitHit{}
+		return nil, nil
+	}
+	p.chiHandlerInitCache[obj] = chiHandlerInitHit{expr: found, pkg: usePkg, ok: true}
+	return found, usePkg
+}
+
+func (p *Program) lookupChiHandlerInitExpr(pkg *packages.Package, obj types.Object) (ast.Expr, *packages.Package) {
 	file := p.fileContaining(pkg, obj.Pos())
 	usePkg := pkg
 	if file == nil {

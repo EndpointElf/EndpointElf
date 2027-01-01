@@ -23,8 +23,11 @@ type chiWrapReg struct {
 	wrap         *chiWrap
 	pathIdx      int
 	methodIdx    int // -1 when methods are fixed
+	handlerIdx   int // -1 when the handler is not a method parameter
 	fixedMethods []string
 	chiName      string
+	pathExpr     ast.Expr // inner chi path expression (may be "/api"+p)
+	handlerExpr  ast.Expr // inner chi handler when it is not a parameter
 }
 
 // chiWrapGroup is a wrapper method that appends a prefix, calls a callback,
@@ -52,6 +55,7 @@ func (p *Program) ensureChiWraps() {
 	p.chiWrapGroup = make(map[types.Object]*chiWrapGroup)
 	p.chiWrapMount = make(map[types.Object]*chiWrapMount)
 	p.chiWrapMountedFns = make(map[types.Object]bool)
+	p.chiWrapNonMountFns = make(map[types.Object]bool)
 
 	type pending struct {
 		pkg  *packages.Package
@@ -190,6 +194,9 @@ func (p *Program) isChiWrapInnerReg(pkg *packages.Package, call *ast.CallExpr) b
 		return false
 	}
 	p.ensureChiWraps()
+	if len(p.chiWrapMeth) == 0 && len(p.chiWrapMount) == 0 {
+		return false
+	}
 	file := p.fileContaining(pkg, call.Pos())
 	decl := enclosingFuncDecl(file, call.Pos())
 	if decl == nil || decl.Name == nil || pkg.TypesInfo == nil {
@@ -207,9 +214,6 @@ func (p *Program) classifyChiWrapReg(pkg *packages.Package, decl *ast.FuncDecl, 
 	params := wrapMethodParams(fn)
 	var found *chiWrapReg
 	p.inspectSkipLits(decl.Body, func(n ast.Node) bool {
-		if found != nil {
-			return false
-		}
 		call, ok := n.(*ast.CallExpr)
 		if !ok {
 			return true
@@ -221,8 +225,7 @@ func (p *Program) classifyChiWrapReg(pkg *packages.Package, decl *ast.FuncDecl, 
 				return true
 			}
 			if reg := p.chiWrapDelegate(pkg, call, fn, wrap, inner, params); reg != nil {
-				found = reg
-				return false
+				found = mergeChiWrapReg(found, reg)
 			}
 			return true
 		}
@@ -233,12 +236,37 @@ func (p *Program) classifyChiWrapReg(pkg *packages.Package, decl *ast.FuncDecl, 
 			return true
 		}
 		if reg := p.chiWrapFromChiCall(pkg, sc, fn, wrap, params); reg != nil {
-			found = reg
-			return false
+			found = mergeChiWrapReg(found, reg)
 		}
 		return true
 	})
 	return found
+}
+
+func mergeChiWrapReg(dst, src *chiWrapReg) *chiWrapReg {
+	if dst == nil {
+		return src
+	}
+	if src == nil {
+		return dst
+	}
+	if dst.pathIdx != src.pathIdx {
+		return dst
+	}
+	dst.fixedMethods = sortMethods(append(append([]string(nil), dst.fixedMethods...), src.fixedMethods...))
+	if dst.methodIdx < 0 {
+		dst.methodIdx = src.methodIdx
+	}
+	if dst.pathExpr == nil {
+		dst.pathExpr = src.pathExpr
+	}
+	if dst.handlerIdx < 0 {
+		dst.handlerIdx = src.handlerIdx
+	}
+	if dst.handlerExpr == nil {
+		dst.handlerExpr = src.handlerExpr
+	}
+	return dst
 }
 
 func (p *Program) exprIsWrapFieldOrChain(pkg *packages.Package, expr ast.Expr, recv types.Object, field *types.Var) bool {
@@ -315,9 +343,13 @@ func (p *Program) indexChiWrapMountUses() {
 	if p.chiWrapMountedFns == nil {
 		p.chiWrapMountedFns = make(map[types.Object]bool)
 	}
+	if p.chiWrapNonMountFns == nil {
+		p.chiWrapNonMountFns = make(map[types.Object]bool)
+	}
 	if len(p.chiWrapMount) == 0 {
 		return
 	}
+	mountedCalls := map[*ast.CallExpr]bool{}
 	for _, pkg := range p.userPackages() {
 		if pkg == nil || pkg.TypesInfo == nil {
 			continue
@@ -333,14 +365,36 @@ func (p *Program) indexChiWrapMountUses() {
 				if mt == nil || mt.subIdx < 0 || mt.subIdx >= len(call.Args) {
 					return true
 				}
-				p.markChiWrapMountedExpr(pkg, call.Args[mt.subIdx], 0)
+				p.markChiWrapMountedExpr(pkg, call.Args[mt.subIdx], mountedCalls, 0)
+				return true
+			})
+		}
+	}
+	for _, pkg := range p.userPackages() {
+		if pkg == nil || pkg.TypesInfo == nil {
+			continue
+		}
+		for _, file := range pkg.Syntax {
+			ast.Inspect(file, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				if mountedCalls[call] {
+					return true
+				}
+				fn := p.calleeFunc(pkg, call)
+				if fn == nil || !p.funcReturnsChiWrap(fn) {
+					return true
+				}
+				p.chiWrapNonMountFns[fn] = true
 				return true
 			})
 		}
 	}
 }
 
-func (p *Program) markChiWrapMountedExpr(pkg *packages.Package, expr ast.Expr, depth int) {
+func (p *Program) markChiWrapMountedExpr(pkg *packages.Package, expr ast.Expr, mountedCalls map[*ast.CallExpr]bool, depth int) {
 	if pkg == nil || expr == nil || depth > maxWrapperDepth {
 		return
 	}
@@ -350,6 +404,9 @@ func (p *Program) markChiWrapMountedExpr(pkg *packages.Package, expr ast.Expr, d
 	}
 	switch e := expr.(type) {
 	case *ast.CallExpr:
+		if mountedCalls != nil {
+			mountedCalls[e] = true
+		}
 		if fn := p.calleeFunc(pkg, e); fn != nil {
 			p.chiWrapMountedFns[fn] = true
 		}
@@ -361,7 +418,7 @@ func (p *Program) markChiWrapMountedExpr(pkg *packages.Package, expr ast.Expr, d
 		if initPkg == nil {
 			initPkg = pkg
 		}
-		p.markChiWrapMountedExpr(initPkg, init, depth+1)
+		p.markChiWrapMountedExpr(initPkg, init, mountedCalls, depth+1)
 	}
 }
 
@@ -381,15 +438,20 @@ func wrapMethodParams(fn *types.Func) []*types.Var {
 }
 
 func (p *Program) chiWrapFromChiCall(pkg *packages.Package, sc staticCall, fn *types.Func, wrap *chiWrap, params []*types.Var) *chiWrapReg {
-	reg := &chiWrapReg{fn: fn, wrap: wrap, pathIdx: -1, methodIdx: -1, chiName: sc.Name}
+	reg := &chiWrapReg{fn: fn, wrap: wrap, pathIdx: -1, methodIdx: -1, handlerIdx: -1, chiName: sc.Name}
+	var handler ast.Expr
 	switch sc.Name {
 	case "Get", "Post", "Put", "Patch", "Delete", "Head", "Options", "Connect", "Trace":
 		if len(sc.Args) < 1 {
 			return nil
 		}
+		reg.pathExpr = sc.Args[0]
 		reg.pathIdx = p.paramIndexUsedIn(pkg, sc.Args[0], params, -1)
 		if m := chiMethodFromName(sc.Name); m != "" {
 			reg.fixedMethods = []string{m}
+		}
+		if len(sc.Args) > 1 {
+			handler = sc.Args[1]
 		}
 	case "Method", "MethodFunc":
 		if len(sc.Args) < 3 {
@@ -400,30 +462,47 @@ func (p *Program) chiWrapFromChiCall(pkg *packages.Package, sc staticCall, fn *t
 		} else {
 			reg.methodIdx = p.paramIndexOfExpr(pkg, sc.Args[0], params)
 		}
+		reg.pathExpr = sc.Args[1]
 		reg.pathIdx = p.paramIndexUsedIn(pkg, sc.Args[1], params, reg.methodIdx)
+		handler = sc.Args[2]
 	case "Handle", "HandleFunc":
 		if len(sc.Args) < 2 {
 			return nil
 		}
+		reg.pathExpr = sc.Args[0]
 		reg.pathIdx = p.paramIndexUsedIn(pkg, sc.Args[0], params, -1)
+		handler = sc.Args[1]
 	default:
 		return nil
 	}
 	if reg.pathIdx < 0 {
 		return nil
 	}
+	p.chiWrapCaptureHandler(reg, pkg, handler, params)
 	if len(reg.fixedMethods) == 0 && reg.methodIdx < 0 && sc.Name != "Handle" && sc.Name != "HandleFunc" {
 		return nil
 	}
 	return reg
 }
 
+func (p *Program) chiWrapCaptureHandler(reg *chiWrapReg, pkg *packages.Package, expr ast.Expr, params []*types.Var) {
+	if reg == nil || expr == nil {
+		return
+	}
+	if idx := p.paramIndexOfExpr(pkg, unparen(expr), params); idx >= 0 && idx != reg.pathIdx && idx != reg.methodIdx {
+		reg.handlerIdx = idx
+		return
+	}
+	reg.handlerExpr = expr
+}
+
 func (p *Program) chiWrapDelegate(pkg *packages.Package, call *ast.CallExpr, fn *types.Func, wrap *chiWrap, inner *chiWrapReg, params []*types.Var) *chiWrapReg {
 	if inner == nil || call == nil {
 		return nil
 	}
-	reg := &chiWrapReg{fn: fn, wrap: wrap, pathIdx: -1, methodIdx: -1, chiName: inner.chiName}
+	reg := &chiWrapReg{fn: fn, wrap: wrap, pathIdx: -1, methodIdx: -1, handlerIdx: -1, chiName: inner.chiName, pathExpr: inner.pathExpr, handlerExpr: inner.handlerExpr}
 	if inner.pathIdx >= 0 && inner.pathIdx < len(call.Args) {
+		reg.pathExpr = call.Args[inner.pathIdx]
 		reg.pathIdx = p.paramIndexUsedIn(pkg, call.Args[inner.pathIdx], params, -1)
 	}
 	if inner.methodIdx >= 0 && inner.methodIdx < len(call.Args) {
@@ -435,6 +514,11 @@ func (p *Program) chiWrapDelegate(pkg *packages.Package, call *ast.CallExpr, fn 
 		}
 	} else if len(inner.fixedMethods) > 0 {
 		reg.fixedMethods = append([]string(nil), inner.fixedMethods...)
+	}
+	if inner.handlerIdx >= 0 && inner.handlerIdx < len(call.Args) {
+		p.chiWrapCaptureHandler(reg, pkg, call.Args[inner.handlerIdx], params)
+	} else if inner.handlerExpr != nil {
+		reg.handlerExpr = inner.handlerExpr
 	}
 	if reg.pathIdx < 0 {
 		return nil
@@ -611,7 +695,7 @@ func (p *Program) chiWrapRoutes(schemas map[string]*Schema, byChild map[string][
 				if p.chiWrapMeth[obj] != nil || p.chiWrapGroup[obj] != nil || p.chiWrapMount[obj] != nil {
 					continue
 				}
-				if p.chiWrapMountedFns[obj] {
+				if p.chiWrapMountedFns[obj] && !p.chiWrapNonMountFns[obj] {
 					continue
 				}
 				bound := p.chiWrapOwnedInFunc(pkg, fd)
@@ -704,7 +788,7 @@ func (p *Program) chiWrapSkipInBody(pkg *packages.Package, body ast.Node, bound 
 
 func (p *Program) chiWrapMountTargets(pkg *packages.Package, body ast.Node) map[types.Object]bool {
 	out := map[types.Object]bool{}
-	if pkg == nil || body == nil {
+	if pkg == nil || body == nil || len(p.chiWrapMount) == 0 {
 		return out
 	}
 	ast.Inspect(body, func(n ast.Node) bool {
@@ -785,7 +869,14 @@ func (p *Program) walkChiWrapGroup(pkg *packages.Package, file *ast.File, call *
 		p.warnUnresolvedPath(call.Pos(), call.Args[g.pathIdx])
 		return nil
 	}
-	return p.walkChiWrapCallback(pkg, file, call.Args[g.fnIdx], joinPaths(prefix, seg), bound, schemas, byChild, visiting, depth)
+	recvBound := map[types.Object]bool{}
+	sc := p.resolveCall(pkg, call)
+	if obj := p.objectOf(pkg, unparen(sc.RecvExpr)); obj != nil {
+		recvBound[obj] = true
+	} else {
+		recvBound = bound
+	}
+	return p.walkChiWrapCallback(pkg, file, call.Args[g.fnIdx], joinPaths(prefix, seg), recvBound, schemas, byChild, visiting, depth)
 }
 
 func (p *Program) walkChiWrapCallback(pkg *packages.Package, file *ast.File, expr ast.Expr, prefix string, bound map[types.Object]bool, schemas map[string]*Schema, byChild map[string][]chiMount, visiting map[string]bool, depth int) []Route {
@@ -851,7 +942,44 @@ func (p *Program) walkChiWrapHelper(pkg *packages.Package, call *ast.CallExpr, f
 	if !passed {
 		return nil
 	}
+	bind := p.chiWrapBindHelperArgs(pkg, call, fn)
+	p.chiWrapArgBinds = append(p.chiWrapArgBinds, bind)
+	defer func() {
+		p.chiWrapArgBinds = p.chiWrapArgBinds[:len(p.chiWrapArgBinds)-1]
+	}()
 	return p.walkChiWrapFn(pkg, fn, prefix, bound, schemas, byChild, visiting, depth)
+}
+
+func (p *Program) chiWrapBindHelperArgs(pkg *packages.Package, call *ast.CallExpr, fn *types.Func) chiWrapArgBind {
+	bind := chiWrapArgBind{
+		str:      map[string]string{},
+		handlers: map[types.Object]ast.Expr{},
+	}
+	if pkg == nil || call == nil || fn == nil {
+		return bind
+	}
+	params := wrapMethodParams(fn)
+	file := p.fileContaining(pkg, call.Pos())
+	env := localEnvAround(pkg, file, call.Pos())
+	p.mergeChiWrapArgEnv(env)
+	for i, param := range params {
+		if param == nil || i >= len(call.Args) {
+			continue
+		}
+		arg := call.Args[i]
+		if isStringType(param.Type()) {
+			if s, ok := p.stringValueOwned(pkg, arg, env); ok {
+				if name := param.Name(); name != "" && name != "_" {
+					bind.str[name] = s
+				}
+			}
+			continue
+		}
+		if isHandlerLikeType(param.Type()) {
+			bind.handlers[param] = p.chiWrapSubstHandler(pkg, peelAppendLast(pkg, arg))
+		}
+	}
+	return bind
 }
 
 func (p *Program) walkChiWrapMount(pkg *packages.Package, file *ast.File, call *ast.CallExpr, mt *chiWrapMount, prefix string, bound map[types.Object]bool, schemas map[string]*Schema, byChild map[string][]chiMount, visiting map[string]bool, depth int) []Route {
@@ -973,8 +1101,7 @@ func (p *Program) emitChiWrapReg(pkg *packages.Package, file *ast.File, call *as
 	if reg == nil || call == nil || reg.pathIdx < 0 || reg.pathIdx >= len(call.Args) {
 		return nil
 	}
-	env := localEnvAround(pkg, file, call.Pos())
-	relPath, ok := p.stringValueOwned(pkg, call.Args[reg.pathIdx], env)
+	relPath, ok := p.chiWrapRelPath(pkg, file, call, reg)
 	if !ok {
 		p.warnUnresolvedPath(call.Pos(), call.Args[reg.pathIdx])
 		return nil
@@ -1023,7 +1150,7 @@ func (p *Program) emitChiWrapReg(pkg *packages.Package, file *ast.File, call *as
 				scoped = p.applyChiMiddleware(site.mwIDs, scoped, schemas, method)
 			}
 			params := mergeParams(pathParams, scoped.params)
-			routes = append(routes, finishRoute(Route{
+			rt := finishRoute(Route{
 				Method:      method,
 				Path:        path,
 				Summary:     summary,
@@ -1032,15 +1159,53 @@ func (p *Program) emitChiWrapReg(pkg *packages.Package, file *ast.File, call *as
 				RequestBody: scoped.body,
 				Responses:   append([]Response(nil), scoped.responses...),
 				Source:      src,
-			}, scoped))
+			}, scoped)
+			rt.fromChiWrap = true
+			routes = append(routes, rt)
 		}
 	}
 	return routes
 }
 
+func (p *Program) chiWrapRelPath(pkg *packages.Package, file *ast.File, call *ast.CallExpr, reg *chiWrapReg) (string, bool) {
+	if reg == nil || call == nil || reg.pathIdx < 0 || reg.pathIdx >= len(call.Args) {
+		return "", false
+	}
+	env := localEnvAround(pkg, file, call.Pos())
+	p.mergeChiWrapArgEnv(env)
+	argPath, argOK := p.stringValueOwned(pkg, call.Args[reg.pathIdx], env)
+	if argOK {
+		params := wrapMethodParams(reg.fn)
+		if reg.pathIdx < len(params) && params[reg.pathIdx] != nil {
+			if name := params[reg.pathIdx].Name(); name != "" && name != "_" {
+				env[name] = argPath
+			}
+		}
+	}
+	if reg.pathExpr != nil {
+		wrapPkg, _ := p.findFuncDecl(reg.fn)
+		if wrapPkg == nil {
+			wrapPkg = pkg
+		}
+		if s, ok := p.stringValueEnv(wrapPkg, reg.pathExpr, env); ok {
+			return s, true
+		}
+	}
+	if argOK {
+		return argPath, true
+	}
+	return "", false
+}
+
 func (p *Program) chiWrapHandlerArg(pkg *packages.Package, call *ast.CallExpr, reg *chiWrapReg) ast.Expr {
 	if call == nil || reg == nil {
 		return nil
+	}
+	if reg.handlerIdx >= 0 && reg.handlerIdx < len(call.Args) {
+		return p.chiWrapSubstHandler(pkg, peelAppendLast(pkg, call.Args[reg.handlerIdx]))
+	}
+	if p.chiWrapFixedHandler(pkg, reg.handlerExpr) {
+		return reg.handlerExpr
 	}
 	start := 0
 	if reg.pathIdx+1 > start {
@@ -1052,7 +1217,46 @@ func (p *Program) chiWrapHandlerArg(pkg *packages.Package, call *ast.CallExpr, r
 	if start >= len(call.Args) {
 		return nil
 	}
-	return peelAppendLast(pkg, call.Args[len(call.Args)-1])
+	return p.chiWrapSubstHandler(pkg, peelAppendLast(pkg, call.Args[len(call.Args)-1]))
+}
+
+func (p *Program) mergeChiWrapArgEnv(env map[string]string) {
+	if env == nil {
+		return
+	}
+	for _, b := range p.chiWrapArgBinds {
+		for k, v := range b.str {
+			env[k] = v
+		}
+	}
+}
+
+func (p *Program) chiWrapSubstHandler(pkg *packages.Package, expr ast.Expr) ast.Expr {
+	if expr == nil {
+		return nil
+	}
+	obj := p.objectOf(pkg, unparen(expr))
+	if obj == nil {
+		return expr
+	}
+	for i := len(p.chiWrapArgBinds) - 1; i >= 0; i-- {
+		if next, ok := p.chiWrapArgBinds[i].handlers[obj]; ok && next != nil {
+			return next
+		}
+	}
+	return expr
+}
+
+func (p *Program) chiWrapFixedHandler(pkg *packages.Package, expr ast.Expr) bool {
+	if expr == nil {
+		return false
+	}
+	obj := p.objectOf(pkg, unparen(expr))
+	if obj == nil {
+		return false
+	}
+	_, ok := obj.(*types.Func)
+	return ok && isPackageLevel(obj)
 }
 
 func peelAppendLast(pkg *packages.Package, expr ast.Expr) ast.Expr {
@@ -1120,7 +1324,122 @@ func (p *Program) chiWrapSites(pkg *packages.Package, recv ast.Expr, byChild map
 	if len(sites) == 0 {
 		return []chiSite{{}}
 	}
+	return chiCollapseAmbiguousSites(sites)
+}
+
+func chiCollapseAmbiguousSites(sites []chiSite) []chiSite {
+	if len(sites) <= 1 {
+		return sites
+	}
+	seen := map[string]bool{}
+	n := 0
+	for _, s := range sites {
+		if seen[s.prefix] {
+			continue
+		}
+		seen[s.prefix] = true
+		n++
+		if n > 1 {
+			return []chiSite{{}}
+		}
+	}
 	return sites
+}
+
+func (p *Program) chiRecvIsWrapMux(pkg *packages.Package, recv ast.Expr) bool {
+	if recv == nil {
+		return false
+	}
+	recv = unparen(recv)
+	if p.chiWrapOf(p.typeOf(pkg, recv)) != nil {
+		return true
+	}
+	if sel, ok := recv.(*ast.SelectorExpr); ok && p.chiWrapFieldSel(pkg, sel) {
+		return true
+	}
+	return false
+}
+
+func (p *Program) dropChiWrapUnprefixed(routes []Route) []Route {
+	if len(routes) < 2 {
+		return routes
+	}
+	type srcKey struct {
+		method string
+		file   string
+		line   int
+	}
+	newByMethodPath := map[string]bool{}
+	var legacy []int
+	for i, r := range routes {
+		if r.Framework != FrameworkChi {
+			continue
+		}
+		if r.fromChiWrap {
+			newByMethodPath[r.Method+" "+r.Path] = true
+			continue
+		}
+		legacy = append(legacy, i)
+	}
+	if len(legacy) == 0 {
+		return routes
+	}
+	drop := make([]bool, len(routes))
+	for _, i := range legacy {
+		L := routes[i]
+		if newByMethodPath[L.Method+" "+L.Path] {
+			continue
+		}
+		if L.Source.File == "" || L.Source.Line == 0 {
+			continue
+		}
+		lk := srcKey{L.Method, L.Source.File, L.Source.Line}
+		for _, N := range routes {
+			if !N.fromChiWrap || N.Method != L.Method {
+				continue
+			}
+			if N.Source.File != lk.file || N.Source.Line != lk.line {
+				continue
+			}
+			if chiPathPrefixedBy(N.Path, L.Path) {
+				drop[i] = true
+				break
+			}
+		}
+	}
+	out := routes[:0]
+	for i, r := range routes {
+		if drop[i] {
+			continue
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
+func chiPathPrefixedBy(long, short string) bool {
+	lp := chiPathSegments(long)
+	sp := chiPathSegments(short)
+	if len(sp) == 0 {
+		return len(lp) > 0
+	}
+	if len(lp) <= len(sp) {
+		return false
+	}
+	for i := 0; i < len(sp); i++ {
+		if lp[len(lp)-len(sp)+i] != sp[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func chiPathSegments(path string) []string {
+	path = strings.Trim(path, "/")
+	if path == "" {
+		return nil
+	}
+	return strings.Split(path, "/")
 }
 
 func (p *Program) chiWrapInnerMuxStates(pkg *packages.Package, expr ast.Expr, seen map[types.Object]bool, depth int) []objectState {

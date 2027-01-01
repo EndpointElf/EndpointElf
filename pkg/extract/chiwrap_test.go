@@ -101,3 +101,63 @@ func TestExtract_ChiWrapChain(t *testing.T) {
 		})
 	}
 }
+
+func TestExtract_ChiWrapMix(t *testing.T) {
+	for _, engine := range []string{"auto", "chi"} {
+		t.Run(engine, func(t *testing.T) {
+			spec := mustExtract(t, "chi/wrapmix", extract.Options{Engine: engine})
+			got := indexRoutes(spec)
+
+			require.Contains(t, got, "GET /pair")
+			require.Contains(t, got, "POST /pair")
+			require.Contains(t, got, "GET /plain")
+			require.Contains(t, got, "GET /svc/shifted")
+			require.Contains(t, got, "GET /tail")
+			require.Contains(t, got, "GET /swap")
+			require.Contains(t, got, "GET /peer")
+			require.Contains(t, got, "GET /via")
+			require.Contains(t, got, "GET /kit")
+			require.Contains(t, got, "GET /nested/kit")
+			require.Contains(t, got, "GET /left")
+			require.Contains(t, got, "GET /right")
+
+			require.NotContains(t, got, "GET /shifted")
+			require.NotContains(t, got, "GET /bucket/peer")
+			require.NotContains(t, got, "GET /one/left")
+			require.NotContains(t, got, "GET /one/right")
+			require.NotContains(t, got, "GET /two/left")
+			require.NotContains(t, got, "GET /two/right")
+			require.NotContains(t, got, "GET /one/pair")
+			require.NotContains(t, got, "GET /two/pair")
+
+			require.True(t, hasStatus(got["GET /pair"], http.StatusNoContent))
+			require.True(t, hasStatus(got["POST /pair"], http.StatusNoContent))
+			require.True(t, hasStatus(got["GET /swap"], http.StatusCreated))
+			require.False(t, hasStatus(got["GET /swap"], http.StatusNoContent))
+			require.True(t, hasStatus(got["GET /kit"], http.StatusNoContent))
+			require.True(t, hasStatus(got["GET /nested/kit"], http.StatusNoContent))
+
+			joined := strings.Join(spec.Warnings, "\n")
+			require.NotContains(t, joined, "could not resolve route path")
+			assertRouteOrder(t, spec)
+		})
+	}
+}
+
+func TestExtract_ChiWrapDualMountHelper(t *testing.T) {
+	for _, engine := range []string{"auto", "chi"} {
+		t.Run(engine, func(t *testing.T) {
+			spec := mustExtract(t, "chi/wrapdual", extract.Options{Engine: engine})
+			got := indexRoutes(spec)
+
+			require.Contains(t, got, "GET /item")
+			require.Contains(t, got, "GET /staff/item")
+			require.True(t, hasStatus(got["GET /item"], http.StatusNoContent))
+			require.True(t, hasStatus(got["GET /staff/item"], http.StatusNoContent))
+
+			joined := strings.Join(spec.Warnings, "\n")
+			require.NotContains(t, joined, "could not resolve route path")
+			assertRouteOrder(t, spec)
+		})
+	}
+}

@@ -17,13 +17,25 @@ func New() *Board { return &Board{mux: chi.NewRouter()} }
 
 func passthrough(next http.Handler) http.Handler { return next }
 
+func lastHandler(handlers ...any) http.HandlerFunc {
+	h := handlers[len(handlers)-1]
+	switch v := h.(type) {
+	case http.HandlerFunc:
+		return v
+	case func(http.ResponseWriter, *http.Request):
+		return v
+	default:
+		panic("unsupported handler")
+	}
+}
+
 func (b *Board) join(pattern string) string {
 	return b.prefix + pattern
 }
 
 func (b *Board) Methods(method, pattern string, handlers ...any) {
 	full := b.join(pattern)
-	h := handlers[len(handlers)-1].(http.HandlerFunc)
+	h := lastHandler(handlers...)
 	if strings.Contains(method, ",") {
 		for _, m := range strings.Split(method, ",") {
 			b.mux.With(passthrough).Method(strings.TrimSpace(m), full, h)

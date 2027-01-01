@@ -138,7 +138,83 @@ func (p *Program) inspectHandlerRawFilter(pkg *packages.Package, expr ast.Expr, 
 	return p.inspectHandlerRawFilterIn(pkg, expr, schemas, filterMethod, methodKnow{})
 }
 
+type handlerInspectKey struct {
+	obj     types.Object
+	pos     token.Pos
+	filter  string
+	known   bool
+	value   string
+	invalid bool
+}
+
+func (p *Program) handlerInspectCacheKey(pkg *packages.Package, expr ast.Expr, filterMethod string, incoming methodKnow) (handlerInspectKey, bool) {
+	var zero handlerInspectKey
+	if p == nil || expr == nil {
+		return zero, false
+	}
+	if len(p.statusBindStack) > 0 || len(p.factoryStrStack) > 0 {
+		return zero, false
+	}
+	expr = unparen(expr)
+	if lit, ok := expr.(*ast.FuncLit); ok {
+		if !lit.Pos().IsValid() {
+			return zero, false
+		}
+		return handlerInspectKey{
+			pos:     lit.Pos(),
+			filter:  filterMethod,
+			known:   incoming.known,
+			value:   incoming.value,
+			invalid: incoming.invalid,
+		}, true
+	}
+	if pkg == nil {
+		return zero, false
+	}
+	obj := p.objectOf(pkg, expr)
+	if obj == nil {
+		return zero, false
+	}
+	key := handlerInspectKey{
+		obj:     obj,
+		filter:  filterMethod,
+		known:   incoming.known,
+		value:   incoming.value,
+		invalid: incoming.invalid,
+	}
+	if _, isVar := obj.(*types.Var); isVar && len(p.varInits[obj]) > 1 {
+		if !expr.Pos().IsValid() {
+			return zero, false
+		}
+		key.obj = nil
+		key.pos = expr.Pos()
+	}
+	return key, true
+}
+
 func (p *Program) inspectHandlerRawFilterIn(pkg *packages.Package, expr ast.Expr, schemas map[string]*Schema, filterMethod string, incoming methodKnow) handlerInfo {
+	if key, ok := p.handlerInspectCacheKey(pkg, expr, filterMethod, incoming); ok {
+		if p.handlerInspectCache != nil {
+			if cached, hit := p.handlerInspectCache[key]; hit {
+				return cached
+			}
+		}
+	}
+	info := p.inspectHandlerRawFilterInUncached(pkg, expr, schemas, filterMethod, incoming)
+	if key, ok := p.handlerInspectCacheKey(pkg, expr, filterMethod, incoming); ok {
+		if p.handlerInspectCache == nil {
+			p.handlerInspectCache = map[handlerInspectKey]handlerInfo{}
+		}
+		p.handlerInspectCache[key] = info
+	}
+	return info
+}
+
+func (p *Program) sharedHelperCacheOK() bool {
+	return p != nil && len(p.factoryStrStack) == 0
+}
+
+func (p *Program) inspectHandlerRawFilterInUncached(pkg *packages.Package, expr ast.Expr, schemas map[string]*Schema, filterMethod string, incoming methodKnow) handlerInfo {
 	var info handlerInfo
 	info.methodOut = incoming
 	visited := newVisitSet()
@@ -7616,6 +7692,12 @@ func (in *inspector) isTrackedURL(expr ast.Expr) bool {
 	return obj != nil && in.urlVars[obj]
 }
 
+type queryHelperResult struct {
+	params         []Param
+	onPathHeaders  []string
+	onPathAuthGate bool
+}
+
 func (in *inspector) followQueryHelper(call *ast.CallExpr, sc staticCall) {
 	if in.queryDepth >= maxQueryHelperDepth {
 		return
@@ -7635,13 +7717,34 @@ func (in *inspector) followQueryHelper(call *ast.CallExpr, sc staticCall) {
 			continue
 		}
 		in.queryVisited[key] = true
+		if in.p != nil && in.p.sharedHelperCacheOK() && in.p.queryHelperCache != nil {
+			if cached, ok := in.p.queryHelperCache[key]; ok {
+				in.applyQueryHelperResult(cached)
+				continue
+			}
+		}
 		child := in.newQueryChild(h)
 		in.seedQueryTracking(child, h, call, sc)
 		child.walkBlock(h.body)
-		in.params = mergeParams(in.params, child.params)
-		in.onPathHeaders = mergeHeaderNames(in.onPathHeaders, child.onPathHeaders)
-		in.onPathAuthGate = in.onPathAuthGate || child.onPathAuthGate
+		res := queryHelperResult{
+			params:         append([]Param(nil), child.params...),
+			onPathHeaders:  append([]string(nil), child.onPathHeaders...),
+			onPathAuthGate: child.onPathAuthGate,
+		}
+		if in.p != nil && in.p.sharedHelperCacheOK() {
+			if in.p.queryHelperCache == nil {
+				in.p.queryHelperCache = map[string]queryHelperResult{}
+			}
+			in.p.queryHelperCache[key] = res
+		}
+		in.applyQueryHelperResult(res)
 	}
+}
+
+func (in *inspector) applyQueryHelperResult(res queryHelperResult) {
+	in.params = mergeParams(in.params, res.params)
+	in.onPathHeaders = mergeHeaderNames(in.onPathHeaders, res.onPathHeaders)
+	in.onPathAuthGate = in.onPathAuthGate || res.onPathAuthGate
 }
 
 func (in *inspector) methodExprArgOffset(call *ast.CallExpr) int {
@@ -10632,37 +10735,21 @@ func (p *Program) resolveTypeHandler(pkg *packages.Package, t types.Type, depth 
 }
 
 func (p *Program) findFuncDecl(fn *types.Func) (*packages.Package, *ast.FuncDecl) {
-	if fn == nil {
+	if p == nil || fn == nil {
 		return nil, nil
 	}
-	var candidates []*packages.Package
-	if fn.Pkg() != nil {
-		for _, pkg := range p.pkgs {
-			if pkg.Types == fn.Pkg() || pkg.PkgPath == fn.Pkg().Path() {
-				candidates = append(candidates, pkg)
-			}
-		}
-	} else {
-		candidates = p.pkgs
+	p.ensureFuncDeclIndex()
+	if hit, ok := p.funcDeclByObj[fn]; ok && funcDeclPkgOK(hit.pkg, fn) {
+		return hit.pkg, hit.decl
 	}
-	for _, pkg := range candidates {
-		if pkg.TypesInfo == nil {
-			continue
+	if origin := fn.Origin(); origin != nil && origin != fn {
+		if hit, ok := p.funcDeclByObj[origin]; ok && funcDeclPkgOK(hit.pkg, fn) {
+			return hit.pkg, hit.decl
 		}
-		for _, file := range pkg.Syntax {
-			for _, decl := range file.Decls {
-				fd, ok := decl.(*ast.FuncDecl)
-				if !ok {
-					continue
-				}
-				origin := fn.Origin()
-				if obj := pkg.TypesInfo.Defs[fd.Name]; obj == fn || (origin != nil && obj == origin) {
-					return pkg, fd
-				}
-				if fn.Pos().IsValid() && fd.Name.Pos() == fn.Pos() {
-					return pkg, fd
-				}
-			}
+	}
+	if pos := fn.Pos(); pos.IsValid() {
+		if hit, ok := p.funcDeclByPos[pos]; ok && funcDeclPkgOK(hit.pkg, fn) {
+			return hit.pkg, hit.decl
 		}
 	}
 	return nil, nil

@@ -868,9 +868,6 @@ func (p *Program) wrapperRegistration(pkg *packages.Package, call *ast.CallExpr)
 		return reg, true
 	}
 	if p.isChiRegistration(pkg, call) {
-		if p.isChiWrapInnerReg(pkg, call) {
-			return wrapperReg{}, false
-		}
 		reg.kind = kindChi
 		reg.chiName = sc.Name
 		switch sc.Name {
@@ -1672,6 +1669,10 @@ func (p *Program) expandReg(w *routeWrapper, reg wrapperReg, site wrapperHit, bi
 	}
 	pattern, ok := p.resolveRegPattern(w.pkg, reg, env)
 	if !ok {
+		p.ensureChiWraps()
+		if w.fn != nil && p.chiWrapMeth[w.fn] != nil {
+			return nil
+		}
 		pathArg := p.callSitePathArg(site, w)
 		if pathArg == nil {
 			pathArg = reg.pathExpr
@@ -2265,6 +2266,9 @@ func (p *Program) routesFromWrapperHit(hit wrapperHit, schemas map[string]*Schem
 				for i := range sites {
 					sites[i].prefix = joinPaths(sites[i].prefix, templateOfState(ref))
 				}
+			}
+			if p.chiRecvIsWrapMux(hit.pkg, recv) {
+				sites = chiCollapseAmbiguousSites(sites)
 			}
 		} else if framework == FrameworkGin {
 			sites = []chiSite{{prefix: ginTemplateOfState(ref), mwIDs: nil}}

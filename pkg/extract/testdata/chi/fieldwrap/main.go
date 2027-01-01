@@ -16,8 +16,20 @@ type Surface struct {
 
 func NewSurface() *Surface { return &Surface{mux: chi.NewRouter()} }
 
+func lastHandler(handlers ...any) http.HandlerFunc {
+	h := handlers[len(handlers)-1]
+	switch v := h.(type) {
+	case http.HandlerFunc:
+		return v
+	case func(http.ResponseWriter, *http.Request):
+		return v
+	default:
+		panic("unsupported handler")
+	}
+}
+
 func (s *Surface) Methods(method, pattern string, handlers ...any) {
-	h := handlers[len(handlers)-1].(http.HandlerFunc)
+	h := lastHandler(handlers...)
 	s.mux.Method(method, s.prefix+pattern, h)
 }
 
