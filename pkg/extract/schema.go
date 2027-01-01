@@ -61,7 +61,7 @@ func (p *Program) schemaOfVisited(t types.Type, schemas map[string]*Schema, visi
 		if b, ok := t.Elem().(*types.Basic); ok && b.Kind() == types.Byte {
 			return &Schema{Type: "string", Format: "byte"}
 		}
-		return &Schema{Type: "array", Items: p.schemaOfVisited(t.Elem(), schemas, visiting, tagKey, encode, true)}
+		return &Schema{Type: "array", Items: p.schemaOfVisited(t.Elem(), schemas, visiting, tagKey, encode, addr)}
 	case *types.Map:
 		return &Schema{Type: "object", Additional: p.schemaOfVisited(t.Elem(), schemas, visiting, tagKey, encode, false)}
 	case *types.Basic:

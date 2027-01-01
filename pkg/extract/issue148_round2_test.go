@@ -28,7 +28,7 @@ func (a A) MarshalJSON() ([]byte, error) {
 	if a.N > 0 {
 		return json.Marshal(B{A: a})
 	}
-	return []byte("null")
+	return []byte("null"), nil
 }
 
 type Alpha struct{}
@@ -220,6 +220,60 @@ func pairHasPromotedString(spec *extract.Spec, s *extract.Schema) bool {
 		}
 	}
 	return false
+}
+
+const issue148Round2ArraySrc = `package main
+
+import (
+	"encoding/json"
+	"net/http"
+)
+
+type PtrOut struct {
+	N int ` + "`json:\"n\"`" + `
+}
+
+func (p *PtrOut) MarshalJSON() ([]byte, error) {
+	return json.Marshal(map[string]any{"count": p.N})
+}
+
+func writeArr(w http.ResponseWriter, r *http.Request) {
+	json.NewEncoder(w).Encode([1]PtrOut{})
+}
+
+func writeArrPtr(w http.ResponseWriter, r *http.Request) {
+	json.NewEncoder(w).Encode(&[1]PtrOut{})
+}
+
+func main() {
+	m := http.NewServeMux()
+	m.HandleFunc("GET /arr", writeArr)
+	m.HandleFunc("GET /arr-ptr", writeArrPtr)
+	http.ListenAndServe(":8080", m)
+}
+`
+
+func TestExtract_Issue148Round2ArrayInheritsAddr(t *testing.T) {
+	spec := extractStdlibSrc(t, issue148Round2ArraySrc)
+	got := indexRoutes(spec)
+
+	arrOK := responseByStatus(got["GET /arr"], http.StatusOK)
+	arrSch := bodySchema(spec, arrOK.Body)
+	require.NotNil(t, arrSch)
+	require.Equal(t, "array", arrSch.Type)
+	arrItem := resolveSchema(spec, arrSch.Items)
+	require.NotNil(t, arrItem)
+	require.True(t, hasProp(arrItem, "n"), "top-level [1]PtrOut elements are not addressable")
+	require.False(t, hasProp(arrItem, "count"))
+
+	ptrOK := responseByStatus(got["GET /arr-ptr"], http.StatusOK)
+	ptrSch := bodySchema(spec, ptrOK.Body)
+	require.NotNil(t, ptrSch)
+	require.Equal(t, "array", ptrSch.Type)
+	ptrItem := resolveSchema(spec, ptrSch.Items)
+	require.NotNil(t, ptrItem)
+	require.True(t, hasProp(ptrItem, "count"), "*[1]PtrOut makes array elements addressable")
+	require.False(t, hasProp(ptrItem, "n"))
 }
 
 func pairHasPromotedInt(spec *extract.Spec, s *extract.Schema) bool {

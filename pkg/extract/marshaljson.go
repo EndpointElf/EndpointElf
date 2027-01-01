@@ -293,7 +293,7 @@ func (p *Program) typeHasCustomMarshalJSONSeen(t types.Type, seen map[string]boo
 	case *types.Slice:
 		return p.typeHasCustomMarshalJSONSeen(t.Elem(), seen, true)
 	case *types.Array:
-		return p.typeHasCustomMarshalJSONSeen(t.Elem(), seen, true)
+		return p.typeHasCustomMarshalJSONSeen(t.Elem(), seen, addr)
 	case *types.Map:
 		return p.typeHasCustomMarshalJSONSeen(t.Elem(), seen, false)
 	case *types.Named:
