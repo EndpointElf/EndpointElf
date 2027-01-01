@@ -5489,6 +5489,23 @@ func mergeBody(dst, src *Body, schemas map[string]*Schema) *Body {
 	}
 	if dst.Schema == nil || (dst.Schema.Type == "string" && src.Schema != nil && src.Schema.Type != "string") {
 		dst.Schema = src.Schema
+	} else if dst.ContentType == "application/json" && dst.Schema.Additional != nil && len(dst.Schema.Properties) > 0 {
+		// Different branches can send different values for the same key
+		// and status. Keep only refinements both responses agree on.
+		other := make(map[string]*Schema)
+		if src.Schema != nil {
+			for _, prop := range src.Schema.Properties {
+				other[prop.Name] = prop.Schema
+			}
+		}
+		merged := *dst.Schema
+		merged.Properties = slices.Clone(merged.Properties)
+		for i, prop := range merged.Properties {
+			if !reflect.DeepEqual(prop.Schema, other[prop.Name]) {
+				merged.Properties[i].Schema = merged.Additional
+			}
+		}
+		dst.Schema = &merged
 	}
 	ex := dst.Example
 	if ex != nil && !exampleMatches(ex, dst.Schema, schemas) {

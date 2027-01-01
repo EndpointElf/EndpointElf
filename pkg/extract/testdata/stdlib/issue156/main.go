@@ -32,6 +32,7 @@ func main() {
 	http.HandleFunc("GET /quoted", quoted)
 	http.HandleFunc("GET /bytes", byteArray)
 	http.HandleFunc("GET /ambiguous", ambiguous)
+	http.HandleFunc("GET /alternatives", alternatives)
 	http.ListenAndServe(":8080", nil)
 }
 
@@ -173,4 +174,12 @@ func ambiguous(w http.ResponseWriter, r *http.Request) {
 		B
 	}
 	json.NewEncoder(w).Encode(map[string]any{"data": d})
+}
+
+func alternatives(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Query().Has("text") {
+		json.NewEncoder(w).Encode(map[string]any{"count": "x", "ok": true})
+	} else {
+		json.NewEncoder(w).Encode(map[string]any{"count": 3, "ok": false})
+	}
 }

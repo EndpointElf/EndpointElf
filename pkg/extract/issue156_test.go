@@ -1,7 +1,9 @@
 package extract_test
 
 import (
+	"encoding/json"
 	"net/http"
+	"net/url"
 	"testing"
 
 	"github.com/EndpointElf/EndpointElf/pkg/extract"
@@ -53,6 +55,10 @@ func TestExtract_StdlibIssue156WireValues(t *testing.T) {
 	spec := mustExtract(t, "stdlib/issue156", extract.Options{Engine: "stdlib"})
 	doc, err := openapi3.NewLoader().LoadFromData([]byte(marshalSpecYAML(t, spec)))
 	require.NoError(t, err)
+	raw, err := json.Marshal(url.URL{Scheme: "https", Host: "example.org"})
+	require.NoError(t, err)
+	var link map[string]any
+	require.NoError(t, json.Unmarshal(raw, &link))
 	for _, tc := range []struct {
 		path  string
 		value map[string]any
@@ -62,7 +68,9 @@ func TestExtract_StdlibIssue156WireValues(t *testing.T) {
 		{"/escape", map[string]any{"count": "new"}},
 		{"/branch", map[string]any{"count": "new"}},
 		{"/number", map[string]any{"n": 3}},
-		{"/url", map[string]any{"url": map[string]any{"Scheme": "https", "Host": "example.org"}}},
+		{"/url", map[string]any{"url": link}},
+		{"/alternatives", map[string]any{"count": "x", "ok": true}},
+		{"/alternatives", map[string]any{"count": 3, "ok": false}},
 		{"/ambiguous", map[string]any{"data": map[string]any{}}},
 		{"/nested", map[string]any{"data": map[string]any{"Tags": nil}}},
 		{"/quoted", map[string]any{"data": map[string]any{"count": "0"}}},
@@ -78,6 +86,9 @@ func TestExtract_StdlibIssue156WireValues(t *testing.T) {
 			resp := doc.Paths.Find(tc.path).Get.Responses.Status(http.StatusOK)
 			schema := resp.Value.Content.Get("application/json").Schema.Value
 			require.NoError(t, schema.VisitJSON(tc.value))
+			if tc.path == "/alternatives" {
+				require.Error(t, schema.VisitJSON(map[string]any{"count": 3, "ok": "no"}))
+			}
 			if tc.path == "/shadow" {
 				require.Error(t, schema.VisitJSON(map[string]any{"count": "inner"}))
 			}
