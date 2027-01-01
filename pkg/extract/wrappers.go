@@ -88,6 +88,8 @@ type wrapperBind struct {
 	muxEnv     map[string]ast.Expr
 	handlerEnv map[types.Object]ast.Expr
 	methods    []string
+	strByObj   map[types.Object]string
+	muxByObj   map[types.Object]ast.Expr
 }
 
 const maxWrapperDepth = 8
@@ -120,9 +122,11 @@ func (p *Program) wrapperAt(pkg *packages.Package, pos token.Pos) *routeWrapper 
 	if file == nil {
 		return nil
 	}
-	if lit := enclosingFuncLit(file, pos); lit != nil && p.wrapperLit != nil {
-		if w := p.wrapperLit[lit]; w != nil {
-			return w
+	if p.wrapperLit != nil {
+		for _, lit := range enclosingFuncLits(file, pos) {
+			if w := p.wrapperLit[lit]; w != nil {
+				return w
+			}
 		}
 	}
 	if p.wrapperDecl == nil {
@@ -154,7 +158,16 @@ func enclosingFuncDecl(file *ast.File, pos token.Pos) *ast.FuncDecl {
 }
 
 func enclosingFuncLit(file *ast.File, pos token.Pos) *ast.FuncLit {
-	var found *ast.FuncLit
+	lits := enclosingFuncLits(file, pos)
+	if len(lits) == 0 {
+		return nil
+	}
+	return lits[0]
+}
+
+// enclosingFuncLits returns function literals containing pos, innermost first.
+func enclosingFuncLits(file *ast.File, pos token.Pos) []*ast.FuncLit {
+	var all []*ast.FuncLit
 	if file == nil || !pos.IsValid() {
 		return nil
 	}
@@ -164,11 +177,14 @@ func enclosingFuncLit(file *ast.File, pos token.Pos) *ast.FuncLit {
 			return true
 		}
 		if lit.Pos() <= pos && pos <= lit.End() {
-			found = lit
+			all = append(all, lit)
 		}
 		return true
 	})
-	return found
+	for i, j := 0, len(all)-1; i < j; i, j = i+1, j-1 {
+		all[i], all[j] = all[j], all[i]
+	}
+	return all
 }
 
 // inspectWrapperBody walks a wrapper body, including immediately invoked
@@ -325,16 +341,14 @@ func (p *Program) findRouteWrappers() {
 }
 
 func (p *Program) dropRegsInsideOtherWrappers(w *routeWrapper) {
-	if w == nil || w.file == nil || len(w.regs) == 0 {
+	if w == nil || len(w.regs) == 0 {
 		return
 	}
 	keep := w.regs[:0]
 	for _, reg := range w.regs {
 		if reg.call != nil {
-			if lit := enclosingFuncLit(w.file, reg.call.Pos()); lit != nil {
-				if inner := p.wrapperLit[lit]; inner != nil && inner != w {
-					continue
-				}
+			if owner := p.wrapperAt(w.pkg, reg.call.Pos()); owner != nil && owner != w {
+				continue
 			}
 		}
 		keep = append(keep, reg)
@@ -620,8 +634,13 @@ func (p *Program) newLitRouteWrapper(pkg *packages.Package, file *ast.File, obj 
 	if obj == nil || lit == nil || lit.Body == nil {
 		return nil
 	}
-	sig, ok := obj.Type().Underlying().(*types.Signature)
-	if !ok {
+	sig := p.funcLitSignature(pkg, lit)
+	if sig == nil {
+		if t := obj.Type(); t != nil {
+			sig, _ = t.Underlying().(*types.Signature)
+		}
+	}
+	if sig == nil {
 		return nil
 	}
 	w := p.newRouteWrapperFromSig(pkg, file, sig)
@@ -631,6 +650,62 @@ func (p *Program) newLitRouteWrapper(pkg *packages.Package, file *ast.File, obj 
 	w.obj = obj
 	w.lit = lit
 	return w
+}
+
+func (p *Program) funcLitSignature(pkg *packages.Package, lit *ast.FuncLit) *types.Signature {
+	if pkg == nil || pkg.TypesInfo == nil || lit == nil {
+		return nil
+	}
+	var base *types.Signature
+	if tv, ok := pkg.TypesInfo.Types[lit]; ok && tv.Type != nil {
+		base, _ = tv.Type.Underlying().(*types.Signature)
+	}
+	params := p.varsFromNamedFields(pkg, lit.Type)
+	if len(params) == 0 {
+		return base
+	}
+	var results *types.Tuple
+	variadic := false
+	if base != nil {
+		results = base.Results()
+		variadic = base.Variadic()
+	} else if lit.Type != nil && lit.Type.Params != nil && len(lit.Type.Params.List) > 0 {
+		if _, ok := lit.Type.Params.List[len(lit.Type.Params.List)-1].Type.(*ast.Ellipsis); ok {
+			variadic = true
+		}
+	}
+	return types.NewSignatureType(nil, nil, nil, types.NewTuple(params...), results, variadic)
+}
+
+// varsFromNamedFields returns the *types.Var objects for a function literal's
+// own parameter names. Variable types such as func(string) or a named function
+// type have anonymous parameters; the literal's Defs still name them.
+func (p *Program) varsFromNamedFields(pkg *packages.Package, ft *ast.FuncType) []*types.Var {
+	if pkg == nil || pkg.TypesInfo == nil || ft == nil || ft.Params == nil {
+		return nil
+	}
+	want := ft.Params.NumFields()
+	if want == 0 {
+		return nil
+	}
+	var out []*types.Var
+	for _, field := range ft.Params.List {
+		if len(field.Names) == 0 {
+			return nil
+		}
+		for _, name := range field.Names {
+			obj := pkg.TypesInfo.Defs[name]
+			v, ok := obj.(*types.Var)
+			if !ok {
+				return nil
+			}
+			out = append(out, v)
+		}
+	}
+	if len(out) != want {
+		return nil
+	}
+	return out
 }
 
 func (p *Program) newRouteWrapperFromSig(pkg *packages.Package, file *ast.File, sig *types.Signature) *routeWrapper {
@@ -1159,6 +1234,8 @@ func (p *Program) bindWrapperCall(pkg *packages.Package, file *ast.File, call *a
 		env:        map[string]string{},
 		muxEnv:     map[string]ast.Expr{},
 		handlerEnv: map[types.Object]ast.Expr{},
+		strByObj:   map[types.Object]string{},
+		muxByObj:   map[types.Object]ast.Expr{},
 	}
 	env := parent.env
 	if env == nil {
@@ -1167,7 +1244,7 @@ func (p *Program) bindWrapperCall(pkg *packages.Package, file *ast.File, call *a
 
 	sc := p.resolveCall(pkg, call)
 	if w.recvIsMux && w.recvName != "" && sc.RecvExpr != nil {
-		out.muxEnv[w.recvName] = p.substExpr(sc.RecvExpr, parent.muxEnv)
+		out.muxEnv[w.recvName] = p.substMuxExpr(pkg, sc.RecvExpr, parent)
 	}
 
 	for i, name := range w.paramNames {
@@ -1182,11 +1259,17 @@ func (p *Program) bindWrapperCall(pkg *packages.Package, file *ast.File, call *a
 		}
 		arg := call.Args[i]
 		if i < len(w.params) && isMuxLikeType(w.params[i].Type()) {
-			out.muxEnv[name] = p.substExpr(arg, parent.muxEnv)
+			expr := p.substMuxExpr(pkg, arg, parent)
+			out.muxEnv[name] = expr
+			out.muxByObj[w.params[i]] = expr
 			continue
 		}
 		if i == w.muxParam {
-			out.muxEnv[name] = p.substExpr(arg, parent.muxEnv)
+			expr := p.substMuxExpr(pkg, arg, parent)
+			out.muxEnv[name] = expr
+			if i < len(w.params) {
+				out.muxByObj[w.params[i]] = expr
+			}
 			continue
 		}
 		if w.handlerParams[i] {
@@ -1199,6 +1282,9 @@ func (p *Program) bindWrapperCall(pkg *packages.Package, file *ast.File, call *a
 		}
 		if s, ok := p.stringValueEnv(pkg, arg, env); ok {
 			out.env[name] = s
+			if i < len(w.params) {
+				out.strByObj[w.params[i]] = s
+			}
 			continue
 		}
 		if parent.handlerEnv != nil {
@@ -1215,33 +1301,67 @@ func (p *Program) bindWrapperCall(pkg *packages.Package, file *ast.File, call *a
 	if len(out.methods) == 0 && len(parent.methods) > 0 {
 		out.methods = append([]string(nil), parent.methods...)
 	}
-	calleeNames := map[string]bool{}
-	for _, name := range w.paramNames {
-		if name != "" && name != "_" {
-			calleeNames[name] = true
+	p.inheritCapturedBind(&out, w, parent)
+	return out
+}
+
+func (p *Program) inheritCapturedBind(out *wrapperBind, w *routeWrapper, parent wrapperBind) {
+	if out == nil || w == nil || w.lit == nil {
+		return
+	}
+	for obj := range p.funcLitCapturedObjs(w) {
+		if s, ok := parent.strByObj[obj]; ok {
+			if _, exists := out.strByObj[obj]; !exists {
+				out.strByObj[obj] = s
+				if name := obj.Name(); name != "" && name != "_" {
+					if _, ok := out.env[name]; !ok {
+						out.env[name] = s
+					}
+				}
+			}
+		}
+		if e, ok := parent.muxByObj[obj]; ok && e != nil {
+			if _, exists := out.muxByObj[obj]; !exists {
+				out.muxByObj[obj] = e
+				if name := obj.Name(); name != "" && name != "_" {
+					if _, ok := out.muxEnv[name]; !ok {
+						out.muxEnv[name] = e
+					}
+				}
+			}
+		}
+		if e, ok := parent.handlerEnv[obj]; ok && e != nil {
+			if _, exists := out.handlerEnv[obj]; !exists {
+				out.handlerEnv[obj] = e
+			}
 		}
 	}
-	for k, v := range parent.env {
-		if calleeNames[k] {
-			continue
-		}
-		if _, ok := out.env[k]; !ok {
-			out.env[k] = v
-		}
+}
+
+func (p *Program) funcLitCapturedObjs(w *routeWrapper) map[types.Object]bool {
+	out := map[types.Object]bool{}
+	if w == nil || w.lit == nil || w.pkg == nil || w.pkg.TypesInfo == nil {
+		return out
 	}
-	for k, v := range parent.muxEnv {
-		if calleeNames[k] {
-			continue
-		}
-		if _, ok := out.muxEnv[k]; !ok {
-			out.muxEnv[k] = v
-		}
+	own := map[types.Object]bool{}
+	for _, v := range w.params {
+		own[v] = true
 	}
-	for obj, e := range parent.handlerEnv {
-		if _, ok := out.handlerEnv[obj]; !ok {
-			out.handlerEnv[obj] = e
+	ast.Inspect(w.lit, func(n ast.Node) bool {
+		id, ok := n.(*ast.Ident)
+		if !ok {
+			return true
 		}
-	}
+		obj := w.pkg.TypesInfo.Uses[id]
+		if obj == nil || own[obj] {
+			return true
+		}
+		if _, isVar := obj.(*types.Var); !isVar {
+			return true
+		}
+		out[obj] = true
+		return true
+	})
 	return out
 }
 
@@ -1256,6 +1376,24 @@ func (p *Program) substExpr(expr ast.Expr, env map[string]ast.Expr) ast.Expr {
 		}
 	}
 	return expr
+}
+
+func (p *Program) substMuxExpr(pkg *packages.Package, expr ast.Expr, bind wrapperBind) ast.Expr {
+	if id, ok := unparen(expr).(*ast.Ident); ok && pkg != nil && pkg.TypesInfo != nil {
+		obj := pkg.TypesInfo.Uses[id]
+		if obj == nil {
+			obj = p.objectOf(pkg, id)
+		}
+		if obj != nil {
+			if next, ok := bind.muxByObj[obj]; ok && next != nil {
+				return next
+			}
+			if _, isVar := obj.(*types.Var); isVar {
+				return expr
+			}
+		}
+	}
+	return p.substExpr(expr, bind.muxEnv)
 }
 
 func (p *Program) substHandlerArg(pkg *packages.Package, arg ast.Expr, parent wrapperBind) ast.Expr {
@@ -1561,7 +1699,7 @@ func (p *Program) expandReg(w *routeWrapper, reg wrapperReg, site wrapperHit, bi
 	if mountChild == "" {
 		mountChild, mountStrip = p.mountedServeMux(handlerPkg, handler)
 	}
-	recv := p.muxForReg(reg, bind)
+	recv := p.muxForReg(w.pkg, reg, bind)
 	if recv == nil && w.recvIsMux && w.recvName != "" {
 		recv = bind.muxEnv[w.recvName]
 	}
@@ -1833,11 +1971,11 @@ func (p *Program) handlerDependsOnParams(pkg *packages.Package, expr ast.Expr, h
 	return found
 }
 
-func (p *Program) muxForReg(reg wrapperReg, bind wrapperBind) ast.Expr {
+func (p *Program) muxForReg(pkg *packages.Package, reg wrapperReg, bind wrapperBind) ast.Expr {
 	if reg.muxExpr == nil {
 		return nil
 	}
-	return p.substExpr(reg.muxExpr, bind.muxEnv)
+	return p.substMuxExpr(pkg, reg.muxExpr, bind)
 }
 
 func (p *Program) wrapperMuxKey(wrapperPkg, sitePkg *packages.Package, recv ast.Expr) string {
@@ -2042,13 +2180,17 @@ func (p *Program) routesFromWrapperHit(hit wrapperHit, schemas map[string]*Schem
 				path, pathParams = openAPIPath(full)
 			}
 			applyMW := func(info handlerInfo, method string) handlerInfo {
+				mwPos := token.NoPos
+				if framework == FrameworkGin && hit.call != nil {
+					mwPos = hit.call.Pos()
+				}
 				if framework == FrameworkGin && len(hit.handlers) > 0 {
-					mwInfo := p.inspectRouterMiddlewareAt(ref.routerID, schemas, token.NoPos, method, methodKnow{})
+					mwInfo := p.inspectRouterMiddlewareAt(ref.routerID, schemas, mwPos, method, methodKnow{})
 					scoped := p.applyGinHandlersFilter(inspectPkg, hit.handlers, schemas, method, mwInfo.methodOut)
 					return overlayHandlerInfo(mwInfo, scoped, schemas)
 				}
 				if framework == FrameworkGorilla || framework == FrameworkGin {
-					return p.applyRouterMiddlewareAt(ref.routerID, info, schemas, token.NoPos, method)
+					return p.applyRouterMiddlewareAt(ref.routerID, info, schemas, mwPos, method)
 				}
 				if framework == FrameworkChi && len(site.mwIDs) > 0 {
 					return p.applyChiMiddleware(site.mwIDs, info, schemas, method)

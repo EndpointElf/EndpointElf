@@ -125,7 +125,7 @@ func TestExtract_Issue142LocalClosureRegistration(t *testing.T) {
 }
 
 func TestExtract_Issue142FixturesTypeCheck(t *testing.T) {
-	for i, src := range []string{issue142Src, issue142NamedSrc} {
+	for i, src := range []string{issue142Src, issue142NamedSrc, issue142TypedSrc, issue142NestedIIFESrc} {
 		dir := writeTempModule(t, map[string]string{"main.go": src})
 		restore, _ := extract.PinGoCommandForTest()
 		cfg := &packages.Config{
@@ -200,6 +200,11 @@ func TestExtract_Issue142GorillaCapturedSubrouter(t *testing.T) {
 	require.Contains(t, got, "PUT /a/param")
 	require.Contains(t, got, "PUT /b/param")
 	require.Contains(t, got, "GET /a/nested")
+	require.Contains(t, got, "GET /inner/x")
+	require.NotContains(t, got, "GET /x")
+	require.Contains(t, got, "GET /inferred")
+	require.Contains(t, got, "GET /typed")
+	require.Contains(t, got, "GET /aliased")
 	require.Equal(t, "Widget", schemaRef(responseByStatus(got["GET /named"], http.StatusOK).Body))
 }
 
@@ -212,4 +217,77 @@ func TestExtract_Issue142GinLastHandler(t *testing.T) {
 	require.True(t, hasStatus(last, http.StatusUnauthorized), "preceding gin handler is middleware")
 	require.True(t, hasParam(last, extract.InHeader, "X-MW"))
 	require.Equal(t, "Widget", schemaRef(responseByStatus(last, http.StatusCreated).Body))
+
+	require.Contains(t, got, "GET /early")
+	require.Contains(t, got, "GET /late")
+	require.False(t, hasStatus(got["GET /early"], http.StatusUnauthorized), "Use after the wrapper call must not apply retroactively")
+	require.True(t, hasStatus(got["GET /late"], http.StatusUnauthorized), "Use before a later wrapper call applies")
+
+	joined := strings.Join(spec.Warnings, "\n")
+	require.Contains(t, joined, "could not resolve route path")
+}
+
+const issue142TypedSrc = `package main
+
+import (
+	"net/http"
+)
+
+func ok(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusNoContent)
+}
+
+type pathFn func(string)
+
+func main() {
+	mux := http.NewServeMux()
+	add := func(p string) { mux.HandleFunc(p, ok) }
+	add("GET /inferred")
+	var typed func(string) = func(p string) { mux.HandleFunc(p, ok) }
+	typed("GET /typed")
+	var aliased pathFn = func(p string) { mux.HandleFunc(p, ok) }
+	aliased("GET /aliased")
+	http.ListenAndServe(":8080", mux)
+}
+`
+
+func TestExtract_Issue142TypedClosureVars(t *testing.T) {
+	spec := extractStdlibSrc(t, issue142TypedSrc)
+	got := indexRoutes(spec)
+	require.Contains(t, got, "GET /inferred")
+	require.Contains(t, got, "GET /typed")
+	require.Contains(t, got, "GET /aliased")
+	require.True(t, hasStatus(got["GET /typed"], http.StatusNoContent))
+	require.True(t, hasStatus(got["GET /aliased"], http.StatusNoContent))
+}
+
+const issue142NestedIIFESrc = `package main
+
+import (
+	"net/http"
+)
+
+func ok(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func main() {
+	m := http.NewServeMux()
+	outer := func(p, q string) {
+		inner := func(q string) {
+			func() { m.HandleFunc(p+q, ok) }()
+		}
+		inner("/inner")
+	}
+	outer("GET /base", "/ghost")
+	http.ListenAndServe(":8080", m)
+}
+`
+
+func TestExtract_Issue142NestedIIFEUsesInnerWrapper(t *testing.T) {
+	spec := extractStdlibSrc(t, issue142NestedIIFESrc)
+	got := indexRoutes(spec)
+	require.Contains(t, got, "GET /base/inner")
+	require.NotContains(t, got, "GET /base/ghost")
+	require.True(t, hasStatus(got["GET /base/inner"], http.StatusNoContent))
 }

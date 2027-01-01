@@ -183,9 +183,7 @@ func (p *Program) routesFromGinCall(pkg *packages.Package, file *ast.File, call 
 	case "Static", "StaticFS":
 		relPath, ok = strArg(0)
 		if !ok {
-			if !p.skipUnresolvedWrapperPath(pkg, call.Pos(), pathArg(0)) {
-				p.warnUnresolvedPath(call.Pos(), pathArg(0))
-			}
+			p.warnUnresolvedPath(call.Pos(), pathArg(0))
 			return nil
 		}
 		methods = []string{http.MethodGet, http.MethodHead}
@@ -193,9 +191,7 @@ func (p *Program) routesFromGinCall(pkg *packages.Package, file *ast.File, call 
 	case "StaticFile", "StaticFileFS":
 		relPath, ok = strArg(0)
 		if !ok {
-			if !p.skipUnresolvedWrapperPath(pkg, call.Pos(), pathArg(0)) {
-				p.warnUnresolvedPath(call.Pos(), pathArg(0))
-			}
+			p.warnUnresolvedPath(call.Pos(), pathArg(0))
 			return nil
 		}
 		methods = []string{http.MethodGet, http.MethodHead}

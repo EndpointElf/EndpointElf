@@ -28,6 +28,13 @@ func outer(m *mux.Router, prefix string) {
 	add("/outer")
 }
 
+func collideOuter(other *mux.Router, p string) { collideInner(other, p) }
+
+func collideInner(m *mux.Router, p string) {
+	other := m.PathPrefix("/inner").Subrouter()
+	other.HandleFunc(p, h).Methods("GET")
+}
+
 func main() {
 	r := mux.NewRouter()
 	a := r.PathPrefix("/a").Subrouter()
@@ -42,5 +49,13 @@ func main() {
 	outer(b, "/prefix")
 	nested := func(p string) { captured(p) }
 	nested("/nested")
+	collideOuter(r, "/x")
+	add := func(p string) { r.HandleFunc(p, h).Methods("GET") }
+	add("/inferred")
+	var typed func(string) = func(p string) { r.HandleFunc(p, h).Methods("GET") }
+	typed("/typed")
+	type pathFn func(string)
+	var aliased pathFn = func(p string) { r.HandleFunc(p, h).Methods("GET") }
+	aliased("/aliased")
 	_ = http.ListenAndServe(":8080", r)
 }
