@@ -8951,22 +8951,17 @@ func (p *Program) resolveUniqueFuncFieldHandler(pkg *packages.Package, sel *ast.
 		if init.expr == nil || init.pkg == nil {
 			return nil
 		}
-		hs := p.resolveHandler(init.pkg, init.expr, depth+1)
-		if len(hs) == 0 {
+		h, ok := p.resolveStrictFuncValue(init.pkg, init.expr, depth+1)
+		if !ok || h.body == nil {
 			return nil
 		}
-		for _, h := range hs {
-			if h.body == nil {
-				return nil
-			}
-			if seen[h.body.Pos()] {
-				continue
-			}
-			seen[h.body.Pos()] = true
-			out = append(out, h)
-			if len(out) > 1 {
-				return nil
-			}
+		if seen[h.body.Pos()] {
+			continue
+		}
+		seen[h.body.Pos()] = true
+		out = append(out, h)
+		if len(out) > 1 {
+			return nil
 		}
 	}
 	if len(out) != 1 {
@@ -8984,6 +8979,124 @@ func (p *Program) funcFieldInits(field *types.Var) ([]fieldInit, bool) {
 		return nil, false
 	}
 	return inits, true
+}
+
+func (p *Program) resolveStrictFuncValue(pkg *packages.Package, expr ast.Expr, depth int) (resolvedHandler, bool) {
+	if pkg == nil || expr == nil || depth > maxHandlerDepth {
+		return resolvedHandler{}, false
+	}
+	expr = unparen(expr)
+	if lit, ok := expr.(*ast.FuncLit); ok {
+		if lit.Body == nil {
+			return resolvedHandler{}, false
+		}
+		return resolvedHandler{
+			pkg:  pkg,
+			file: p.fileContaining(pkg, lit.Pos()),
+			body: lit.Body,
+			fn:   lit,
+			name: "funcLit",
+		}, true
+	}
+	if id, ok := expr.(*ast.Ident); ok {
+		obj := p.objectOf(pkg, id)
+		if fn, ok := obj.(*types.Func); ok {
+			return p.strictFuncDecl(fn)
+		}
+		v, ok := obj.(*types.Var)
+		if !ok || v == nil || v.IsField() {
+			return resolvedHandler{}, false
+		}
+		init := p.uniqueLocalInitExpr(v)
+		if init == nil {
+			return resolvedHandler{}, false
+		}
+		return p.resolveStrictFuncValue(pkg, init, depth+1)
+	}
+	if sel, ok := expr.(*ast.SelectorExpr); ok {
+		if sel.Sel != nil {
+			if t := p.typeOf(pkg, sel.X); t != nil {
+				if fn := lookupMethod(t, sel.Sel.Name); fn != nil {
+					return p.strictFuncDecl(fn)
+				}
+			}
+		}
+		obj := p.objectOf(pkg, sel)
+		if fn, ok := obj.(*types.Func); ok {
+			return p.strictFuncDecl(fn)
+		}
+		return resolvedHandler{}, false
+	}
+	if call, ok := expr.(*ast.CallExpr); ok {
+		return p.resolveStrictFactory(pkg, call, depth)
+	}
+	return resolvedHandler{}, false
+}
+
+func (p *Program) strictFuncDecl(fn *types.Func) (resolvedHandler, bool) {
+	pkg2, decl := p.findFuncDecl(fn)
+	if pkg2 == nil || decl == nil || decl.Body == nil {
+		return resolvedHandler{}, false
+	}
+	return resolvedHandler{
+		pkg:  pkg2,
+		file: p.fileContaining(pkg2, decl.Pos()),
+		body: decl.Body,
+		fn:   decl,
+		name: decl.Name.Name,
+	}, true
+}
+
+func (p *Program) resolveStrictFactory(pkg *packages.Package, call *ast.CallExpr, depth int) (resolvedHandler, bool) {
+	if call == nil {
+		return resolvedHandler{}, false
+	}
+	if obj := p.objectOf(pkg, call.Fun); obj != nil {
+		if _, isType := obj.(*types.TypeName); isType {
+			return resolvedHandler{}, false
+		}
+	}
+	bodyPkg, body, _, _ := p.constructorCallBody(pkg, call)
+	if bodyPkg == nil || body == nil {
+		return resolvedHandler{}, false
+	}
+	var found *resolvedHandler
+	ok := true
+	ast.Inspect(body, func(n ast.Node) bool {
+		if !ok || n == nil {
+			return false
+		}
+		if _, isLit := n.(*ast.FuncLit); isLit {
+			return false
+		}
+		ret, isRet := n.(*ast.ReturnStmt)
+		if !isRet {
+			return true
+		}
+		if len(ret.Results) == 0 {
+			ok = false
+			return false
+		}
+		h, rok := p.resolveStrictFuncValue(bodyPkg, ret.Results[0], depth+1)
+		if !rok || h.body == nil {
+			ok = false
+			return false
+		}
+		if found == nil {
+			cp := h
+			found = &cp
+			return true
+		}
+		if found.body.Pos() != h.body.Pos() {
+			ok = false
+			return false
+		}
+		return true
+	})
+	if !ok || found == nil {
+		return resolvedHandler{}, false
+	}
+	return *found, true
 }
 
 func lookupMethod(t types.Type, name string) *types.Func {

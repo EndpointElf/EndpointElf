@@ -785,11 +785,17 @@ func (p *Program) fieldInitsOfVar(field types.Object) []fieldInit {
 }
 
 func (p *Program) addFieldInit(t types.Type, fieldName string, field types.Object, init fieldInit) {
-	init.field = field
-	if key, ok := fieldInitKeyOf(t, fieldName); ok {
-		p.fieldInits[key] = append(p.fieldInits[key], init)
-	}
+	p.addNamedTypeFieldInit(t, fieldName, field, init)
 	p.addFieldInitByVar(field, init)
+}
+
+func (p *Program) addNamedTypeFieldInit(t types.Type, fieldName string, field types.Object, init fieldInit) {
+	init.field = field
+	key, ok := fieldInitKeyOf(t, fieldName)
+	if !ok {
+		return
+	}
+	p.fieldInits[key] = append(p.fieldInits[key], init)
 }
 
 func (p *Program) addFieldInitByVar(field types.Object, init fieldInit) {
@@ -825,6 +831,39 @@ func (p *Program) markSelectorFieldUnknown(pkg *packages.Package, expr ast.Expr)
 		return
 	}
 	p.addFieldInitByVar(field, fieldInit{field: field})
+}
+
+func (p *Program) markWholeStructReplaceUnknown(pkg *packages.Package, lhs ast.Expr) {
+	if pkg == nil || lhs == nil {
+		return
+	}
+	lhs = unparen(lhs)
+	var t types.Type
+	if star, ok := lhs.(*ast.StarExpr); ok {
+		t = p.typeOf(pkg, star)
+	} else if _, ok := lhs.(*ast.SelectorExpr); ok {
+		return
+	} else if _, ok := lhs.(*ast.IndexExpr); ok {
+		return
+	} else {
+		t = p.typeOf(pkg, lhs)
+		if t != nil {
+			if _, isPtr := types.Unalias(t).(*types.Pointer); isPtr {
+				return
+			}
+		}
+	}
+	st := structOf(t)
+	if st == nil {
+		return
+	}
+	for i := 0; i < st.NumFields(); i++ {
+		f := st.Field(i)
+		if f == nil || !isSignatureType(f.Type()) {
+			continue
+		}
+		p.addFieldInitByVar(f, fieldInit{field: f})
+	}
 }
 
 func (p *Program) addPositionalStructFieldInits(pkg *packages.Package, t types.Type, lit *ast.CompositeLit) {
@@ -877,9 +916,13 @@ func (p *Program) ensureFieldInits() {
 					return true
 				}
 				if as, ok := n.(*ast.AssignStmt); ok {
+					tuple := len(as.Lhs) > 1 && len(as.Rhs) == 1
 					for i, lhs := range as.Lhs {
 						sel, ok := unparen(lhs).(*ast.SelectorExpr)
 						if !ok || sel.Sel == nil {
+							if tuple {
+								p.markSelectorFieldUnknown(pkg, lhs)
+							}
 							continue
 						}
 						rhs := as.Rhs[0]
@@ -890,7 +933,20 @@ func (p *Program) ensureFieldInits() {
 						if id, ok := unparen(sel.X).(*ast.Ident); ok {
 							inst = p.objectOf(pkg, id)
 						}
-						p.addFieldInit(p.typeOf(pkg, sel.X), sel.Sel.Name, pkg.TypesInfo.ObjectOf(sel.Sel), fieldInit{pkg: pkg, expr: rhs, inst: inst})
+						t := p.typeOf(pkg, sel.X)
+						field := pkg.TypesInfo.ObjectOf(sel.Sel)
+						init := fieldInit{pkg: pkg, expr: rhs, inst: inst}
+						if tuple {
+							p.addNamedTypeFieldInit(t, sel.Sel.Name, field, init)
+							p.markSelectorFieldUnknown(pkg, lhs)
+							continue
+						}
+						p.addFieldInit(t, sel.Sel.Name, field, init)
+					}
+					if as.Tok == token.ASSIGN {
+						for _, lhs := range as.Lhs {
+							p.markWholeStructReplaceUnknown(pkg, lhs)
+						}
 					}
 					return true
 				}

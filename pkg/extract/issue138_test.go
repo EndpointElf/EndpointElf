@@ -1,11 +1,13 @@
 package extract_test
 
 import (
+	"go/token"
 	"net/http"
 	"testing"
 
 	"github.com/EndpointElf/EndpointElf/pkg/extract"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/tools/go/packages"
 )
 
 // Issue 138: a handler that calls a function stored in a struct field must
@@ -25,12 +27,12 @@ type Other struct {
 	Name string ` + "`json:\"name\"`" + `
 }
 
-func writeInfo(w http.ResponseWriter) error {
+func writeInfo(w http.ResponseWriter, r *http.Request) error {
 	w.Header().Set("Content-Type", "application/json")
 	return json.NewEncoder(w).Encode(Info{Version: 1})
 }
 
-func writeOther(w http.ResponseWriter) error {
+func writeOther(w http.ResponseWriter, r *http.Request) error {
 	w.Header().Set("Content-Type", "application/json")
 	return json.NewEncoder(w).Encode(Other{Name: "n"})
 }
@@ -53,7 +55,7 @@ type factoryCtrl struct {
 
 func makeInfo() func(http.ResponseWriter, *http.Request) error {
 	return func(w http.ResponseWriter, r *http.Request) error {
-		return writeInfo(w)
+		return writeInfo(w, r)
 	}
 }
 
@@ -71,7 +73,7 @@ type methCtrl struct {
 }
 
 func (c *methCtrl) write(w http.ResponseWriter, r *http.Request) error {
-	return writeInfo(w)
+	return writeInfo(w, r)
 }
 
 func newMeth() *methCtrl {
@@ -210,12 +212,12 @@ type Other struct {
 
 type fn func(http.ResponseWriter, *http.Request) error
 
-func writeInfo(w http.ResponseWriter) error {
+func writeInfo(w http.ResponseWriter, r *http.Request) error {
 	w.Header().Set("Content-Type", "application/json")
 	return json.NewEncoder(w).Encode(Info{Version: 1})
 }
 
-func writeOther(w http.ResponseWriter) error {
+func writeOther(w http.ResponseWriter, r *http.Request) error {
 	w.Header().Set("Content-Type", "application/json")
 	return json.NewEncoder(w).Encode(Other{Name: "n"})
 }
@@ -286,4 +288,142 @@ func TestExtract_Issue138FieldWritesStayGeneric(t *testing.T) {
 	assertIssue138Generic(t, got["GET /address"], "GET /address")
 	assertIssue138Generic(t, got["GET /range"], "GET /range")
 	assertIssue138Generic(t, got["GET /local"], "GET /local")
+}
+
+const issue138ReviewSrc = `package main
+
+import (
+	"encoding/json"
+	"net/http"
+)
+
+type Info struct {
+	Version int ` + "`json:\"version\"`" + `
+}
+
+type Other struct {
+	Name string ` + "`json:\"name\"`" + `
+}
+
+type fn func(http.ResponseWriter, *http.Request) error
+
+func writeInfo(w http.ResponseWriter, r *http.Request) error {
+	w.Header().Set("Content-Type", "application/json")
+	return json.NewEncoder(w).Encode(Info{Version: 1})
+}
+
+func writeOther(w http.ResponseWriter, r *http.Request) error {
+	w.Header().Set("Content-Type", "application/json")
+	return json.NewEncoder(w).Encode(Other{Name: "n"})
+}
+
+type aliasCtrl struct {
+	info fn
+}
+
+var target fn = writeInfo
+
+func init() {
+	target = writeOther
+}
+
+type nilFactoryCtrl struct {
+	info fn
+}
+
+func nilFactory(b bool) fn {
+	if b {
+		return writeInfo
+	}
+	return nil
+}
+
+type paramFactoryCtrl struct {
+	info fn
+}
+
+func paramFactory(b bool, h fn) fn {
+	if b {
+		return writeInfo
+	}
+	return h
+}
+
+type replaceCtrl struct {
+	info fn
+}
+
+type tupleCtrl struct {
+	info fn
+}
+
+func pair2() (fn, fn) {
+	var unknown fn
+	return unknown, writeInfo
+}
+
+func main() {
+	var unknown fn
+	ac := &aliasCtrl{info: target}
+	nc := &nilFactoryCtrl{info: nilFactory(true)}
+	pc := &paramFactoryCtrl{info: paramFactory(true, unknown)}
+	rc := &replaceCtrl{info: writeInfo}
+	*rc = replaceCtrl{}
+	tc := &tupleCtrl{}
+	var ignored fn
+	tc.info, ignored = pair2()
+	_ = ignored
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /alias", func(w http.ResponseWriter, r *http.Request) {
+		_ = ac.info(w, r)
+	})
+	mux.HandleFunc("GET /factory-nil", func(w http.ResponseWriter, r *http.Request) {
+		_ = nc.info(w, r)
+	})
+	mux.HandleFunc("GET /factory-param", func(w http.ResponseWriter, r *http.Request) {
+		_ = pc.info(w, r)
+	})
+	mux.HandleFunc("GET /replace", func(w http.ResponseWriter, r *http.Request) {
+		_ = rc.info(w, r)
+	})
+	mux.HandleFunc("GET /tuple", func(w http.ResponseWriter, r *http.Request) {
+		_ = tc.info(w, r)
+	})
+	_ = http.ListenAndServe(":8080", mux)
+}
+`
+
+func TestExtract_Issue138StrictFieldValuesStayGeneric(t *testing.T) {
+	spec := extractStdlibSrc(t, issue138ReviewSrc)
+	got := indexRoutes(spec)
+
+	assertIssue138Generic(t, got["GET /alias"], "GET /alias")
+	assertIssue138Generic(t, got["GET /factory-nil"], "GET /factory-nil")
+	assertIssue138Generic(t, got["GET /factory-param"], "GET /factory-param")
+	assertIssue138Generic(t, got["GET /replace"], "GET /replace")
+	assertIssue138Generic(t, got["GET /tuple"], "GET /tuple")
+}
+
+func TestExtract_Issue138FixturesTypeCheck(t *testing.T) {
+	for i, src := range []string{issue138Src, issue138WriteSrc, issue138ReviewSrc} {
+		dir := writeTempModule(t, map[string]string{"main.go": src})
+		cfg := &packages.Config{
+			Mode: packages.NeedName | packages.NeedTypes | packages.NeedTypesInfo | packages.NeedSyntax,
+			Fset: token.NewFileSet(),
+			Dir:  dir,
+		}
+		pkgs, err := packages.Load(cfg, ".")
+		require.NoError(t, err)
+		require.NotEmpty(t, pkgs, "fixture %d", i)
+		for _, pkg := range pkgs {
+			var typeErrs []packages.Error
+			for _, e := range pkg.Errors {
+				if e.Kind == packages.TypeError {
+					typeErrs = append(typeErrs, e)
+				}
+			}
+			require.Empty(t, typeErrs, "type errors in fixture %d (%s): %v", i, pkg.PkgPath, typeErrs)
+		}
+	}
 }
