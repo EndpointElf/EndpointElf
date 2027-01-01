@@ -1446,9 +1446,10 @@ func (in *inspector) walkSwitchStmt(s *ast.SwitchStmt) {
 			}
 			fellThrough = caseEndsWithFallthrough(cc.Body)
 			if fellThrough {
-				// Fallthrough continues into the next case; it is not a
-				// path that leaves the switch.
+				// Headers pass to the next case, not directly out of the switch.
+				// Preserve the existing status join for later body writes.
 				fallHdr = in.snapshotHeaders()
+				join.record(in.unreachable, in.sawWrite, in.statusState(), nil)
 			} else {
 				join.record(in.unreachable, in.sawWrite, in.statusState(), in.headers)
 			}

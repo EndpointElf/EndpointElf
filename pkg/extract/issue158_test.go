@@ -508,3 +508,40 @@ func main() {
 	require.True(t, hasRespHeader(empty, "X-Probe"))
 	require.True(t, hasRespHeader(empty, "X-Shared"))
 }
+
+func TestExtract_Issue158FallthroughPreservesLaterBodyStatus(t *testing.T) {
+	spec := extractStdlibSrc(t, `package main
+
+import (
+	"fmt"
+	"net/http"
+)
+
+func get(w http.ResponseWriter, r *http.Request) {
+	switch r.URL.Query().Get("q") {
+	case "conflict":
+		w.Header().Set("X-Conflict", "v")
+		w.WriteHeader(http.StatusConflict)
+		fallthrough
+	default:
+		w.WriteHeader(http.StatusUnprocessableEntity)
+	}
+	fmt.Fprint(w, "failure")
+}
+
+func main() {
+	http.HandleFunc("GET /probe-fallthrough-body", get)
+	http.ListenAndServe(":8080", nil)
+}
+`)
+	got := indexRoutes(spec)
+	require.Contains(t, got, "GET /probe-fallthrough-body")
+	r := got["GET /probe-fallthrough-body"]
+	conflict := responseByStatus(r, http.StatusConflict)
+	invalid := responseByStatus(r, http.StatusUnprocessableEntity)
+	require.NotNil(t, conflict)
+	require.NotNil(t, invalid)
+	require.True(t, hasRespHeader(conflict, "X-Conflict"))
+	require.NotNil(t, conflict.Body)
+	require.NotNil(t, invalid.Body)
+}
