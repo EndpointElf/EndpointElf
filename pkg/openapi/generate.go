@@ -634,6 +634,15 @@ func paramRef(p extract.Param) *openapi3.ParameterRef {
 }
 
 func bodyRef(body *extract.Body) *openapi3.RequestBodyRef {
+	return &openapi3.RequestBodyRef{
+		Value: &openapi3.RequestBody{
+			Required: body.Required,
+			Content:  bodyContentMap(body),
+		},
+	}
+}
+
+func bodyContentMap(body *extract.Body) openapi3.Content {
 	ct := body.ContentType
 	if ct == "" {
 		ct = "application/json"
@@ -653,12 +662,7 @@ func bodyRef(body *extract.Body) *openapi3.RequestBodyRef {
 		}
 		content[altCT] = mediaType(alt)
 	}
-	return &openapi3.RequestBodyRef{
-		Value: &openapi3.RequestBody{
-			Required: body.Required,
-			Content:  content,
-		},
-	}
+	return content
 }
 
 func responseRef(resp extract.Response) *openapi3.ResponseRef {
@@ -684,12 +688,7 @@ func responseRef(resp extract.Response) *openapi3.ResponseRef {
 		}
 	}
 	if resp.Body != nil {
-		ct := resp.Body.ContentType
-		if ct == "" {
-			ct = "application/json"
-		}
-		out.Content = openapi3.NewContent()
-		out.Content[ct] = mediaType(resp.Body)
+		out.Content = bodyContentMap(resp.Body)
 	}
 	return &openapi3.ResponseRef{Value: out}
 }

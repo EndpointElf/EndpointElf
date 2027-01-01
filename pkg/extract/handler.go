@@ -5648,9 +5648,55 @@ func mergeBody(dst, src *Body, schemas map[string]*Schema) *Body {
 		cp := *src
 		return finishMergedBody(&cp, schemas)
 	}
-	if dst.ContentType == "" {
-		dst.ContentType = src.ContentType
+	if dst == src {
+		return finishMergedBody(dst, schemas)
 	}
+	mergeBodyPart(dst, src, schemas)
+	for _, alt := range src.Alternates {
+		mergeBodyPart(dst, alt, schemas)
+	}
+	return finishMergedBody(dst, schemas)
+}
+
+func mergeBodyPart(dst, part *Body, schemas map[string]*Schema) {
+	if dst == nil || part == nil {
+		return
+	}
+	dstCT := normalizeContentType(dst.ContentType)
+	partCT := normalizeContentType(part.ContentType)
+	if dstCT == "" || partCT == "" || dstCT == partCT {
+		if dst.ContentType == "" {
+			dst.ContentType = part.ContentType
+		}
+		mergeSameTypeResponseBody(dst, part, schemas)
+		return
+	}
+	for i, alt := range dst.Alternates {
+		if alt == nil {
+			continue
+		}
+		altCT := normalizeContentType(alt.ContentType)
+		if altCT != partCT && altCT != "" {
+			continue
+		}
+		if alt.ContentType == "" {
+			dst.Alternates[i].ContentType = part.ContentType
+		}
+		mergeSameTypeResponseBody(dst.Alternates[i], part, schemas)
+		if part.Required {
+			dst.Required = true
+		}
+		return
+	}
+	cp := *part
+	cp.Alternates = nil
+	dst.Alternates = append(dst.Alternates, finishMergedBody(&cp, schemas))
+	if part.Required {
+		dst.Required = true
+	}
+}
+
+func mergeSameTypeResponseBody(dst, src *Body, schemas map[string]*Schema) {
 	if dst.Schema == nil || (dst.Schema.Type == "string" && src.Schema != nil && src.Schema.Type != "string") {
 		dst.Schema = src.Schema
 	}
@@ -5665,7 +5711,6 @@ func mergeBody(dst, src *Body, schemas map[string]*Schema) *Body {
 	if src.Required {
 		dst.Required = true
 	}
-	return dst
 }
 
 func finishMergedBody(body *Body, schemas map[string]*Schema) *Body {

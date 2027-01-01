@@ -33,9 +33,14 @@ func TestExtract_StdlibSchemaExampleMatch(t *testing.T) {
 	bad := responseByStatus(validate, http.StatusBadRequest)
 	require.NotNil(t, bad)
 	require.NotNil(t, bad.Body)
-	require.Equal(t, "ValidationResponse", bad.Body.Schema.Ref)
-	require.False(t, isStringExample(bad.Body.Example), "http.Error string must not attach to object $ref")
-	require.Equal(t, map[string]any{"valid": false, "field": "name"}, bad.Body.Example)
+	errPlain := bodyForContentType(bad.Body, "text/plain")
+	js := bodyForContentType(bad.Body, "application/json")
+	require.NotNil(t, errPlain, "http.Error keeps a text/plain string body")
+	require.Equal(t, "string", schemaType(errPlain))
+	require.NotNil(t, js, "JSON 400 keeps ValidationResponse")
+	require.Equal(t, "ValidationResponse", schemaRef(js))
+	require.False(t, isStringExample(js.Example), "http.Error string must not attach to object $ref")
+	require.Equal(t, map[string]any{"valid": false, "field": "name"}, js.Example)
 
 	raw := got["GET /raw-json"]
 	rawOK := responseByStatus(raw, http.StatusOK)
@@ -81,7 +86,9 @@ func TestExtract_GinSchemaExampleMatch(t *testing.T) {
 	bad := responseByStatus(validate, http.StatusBadRequest)
 	require.NotNil(t, bad)
 	require.NotNil(t, bad.Body)
-	require.False(t, isStringExample(bad.Body.Example), "gin String example must not attach to JSON object schema")
+	js := bodyForContentType(bad.Body, "application/json")
+	require.NotNil(t, js, "JSON 400 keeps the object schema")
+	require.False(t, isStringExample(js.Example), "gin String example must not attach to JSON object schema")
 
 	plain := responseByStatus(got["GET /plain"], http.StatusOK)
 	require.NotNil(t, plain)

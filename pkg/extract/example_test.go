@@ -307,21 +307,31 @@ func TestMergeBodyRechecksExample(t *testing.T) {
 	schemas := map[string]*Schema{"Book": book}
 	objEx := map[string]any{"isbn": "1", "title": "Go"}
 
-	t.Run("string dst adopts object schema and drops string example", func(t *testing.T) {
+	t.Run("different content types keep their own schema and example", func(t *testing.T) {
 		t.Parallel()
 		dst := &Body{ContentType: "text/plain", Schema: &Schema{Type: "string"}, Example: "bad request"}
 		src := &Body{ContentType: "application/json", Schema: &Schema{Ref: "Book"}, Example: objEx}
 		got := mergeBody(dst, src, schemas)
-		require.Equal(t, "Book", got.Schema.Ref)
-		require.Equal(t, objEx, got.Example)
+		require.Equal(t, "text/plain", got.ContentType)
+		require.Equal(t, "string", got.Schema.Type)
+		require.Equal(t, "bad request", got.Example)
+		require.Len(t, got.Alternates, 1)
+		require.Equal(t, "application/json", got.Alternates[0].ContentType)
+		require.Equal(t, "Book", got.Alternates[0].Schema.Ref)
+		require.Equal(t, objEx, got.Alternates[0].Example)
 	})
-	t.Run("object dst adopts src string example then drops it", func(t *testing.T) {
+	t.Run("object dst keeps json schema when merging a string alternate", func(t *testing.T) {
 		t.Parallel()
 		dst := &Body{ContentType: "application/json", Schema: &Schema{Ref: "Book"}}
 		src := &Body{ContentType: "text/plain", Schema: &Schema{Type: "string"}, Example: "\n"}
 		got := mergeBody(dst, src, schemas)
+		require.Equal(t, "application/json", got.ContentType)
 		require.Equal(t, "Book", got.Schema.Ref)
 		require.Nil(t, got.Example)
+		require.Len(t, got.Alternates, 1)
+		require.Equal(t, "text/plain", got.Alternates[0].ContentType)
+		require.Equal(t, "string", got.Alternates[0].Schema.Type)
+		require.Equal(t, "\n", got.Alternates[0].Example)
 	})
 	t.Run("keeps matching string example", func(t *testing.T) {
 		t.Parallel()
