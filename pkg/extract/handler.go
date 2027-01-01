@@ -108,6 +108,15 @@ type resolvedHandler struct {
 	// binds fn → create). Used so the returned closure can inspect the
 	// concrete callee and bind statuses it returns.
 	handlerArgs map[types.Object]handlerArgBind
+	// writerWrapFields are receiver field names that store the live
+	// ResponseWriter (possibly through bufio.NewWriter).
+	writerWrapFields []string
+	// readerWrapFields are receiver field names that store the request body
+	// reader (possibly through bufio.NewReader/NewScanner).
+	readerWrapFields []string
+	// inheritedContentType is the caller's Content-Type header so a wrapped
+	// write can attach the media type set before NewWriter(w).Write.
+	inheritedContentType string
 }
 
 // handlerArgBind is one factory-call argument that a captured handler
@@ -523,6 +532,7 @@ func (p *Program) inspectResolvedBoundIn(h resolvedHandler, schemas map[string]*
 		in.sawBody = true
 	}
 	in.applyArgBindings(bind)
+	in.applyIOWrap(h)
 	if bind != nil && bind.copyLists {
 		in.rangeLists = cloneStringListMap(bind.rangeLists)
 		in.stringLists = cloneStringListMap(bind.stringLists)
@@ -721,6 +731,10 @@ func (p *Program) newInspector(h resolvedHandler, schemas map[string]*Schema, vi
 		bodyReaderVars:     map[types.Object]bool{},
 		bodyBytesVars:      map[types.Object]bool{},
 		bodyDirectVars:     map[types.Object]bool{},
+		writerWrapVars:     map[types.Object][]string{},
+		readerWrapVars:     map[types.Object][]string{},
+		writerWrapFields:   map[string]bool{},
+		readerWrapFields:   map[string]bool{},
 		paramTypes:         map[types.Object]types.Type{},
 		bodyInProgress:     map[string]bool{},
 		bodyHelperCache:    map[string]bodyHelperResult{},
@@ -955,6 +969,15 @@ type inspector struct {
 
 	bodyReaderVars map[types.Object]bool
 	bodyBytesVars  map[types.Object]bool
+	// writerWrapVars maps locals constructed around the live ResponseWriter
+	// to the field names that store that writer. readerWrapVars is the same
+	// for request-body readers.
+	writerWrapVars map[types.Object][]string
+	readerWrapVars map[types.Object][]string
+	// writerWrapFields / readerWrapFields are seeded when inspecting a
+	// method on such a wrapper so x.w / x.r are treated as the live I/O.
+	writerWrapFields map[string]bool
+	readerWrapFields map[string]bool
 	// bodyDirectVars are request-body bytes/readers that still represent the
 	// original document (ReadAll, lossless conversions). Derived values such
 	// as fmt.Sprintf wrappers are tracked in bodyBytesVars only.
@@ -1511,6 +1534,7 @@ func (in *inspector) walkDeclStmt(s *ast.DeclStmt) {
 		in.recordQueryValueSpec(vs)
 		in.recordStringListValueSpec(vs)
 		in.recordBodyValueSpec(vs)
+		in.recordWrapValueSpec(vs)
 	}
 }
 
@@ -3155,6 +3179,31 @@ func (in *inspector) handleCall(call *ast.CallExpr) {
 		return
 	}
 
+	// Write/WriteString/Flush on a wrapper field that stores the live
+	// ResponseWriter (possibly through bufio.NewWriter). Direct writers
+	// keep the Write-only rule above so a forwarded WriteHeader on an
+	// embedded ResponseWriter is not turned into a body commit.
+	if (sc.Name == "Write" || sc.Name == "WriteString" || sc.Name == "Flush") && in.isWrappedLiveWriter(sc.RecvExpr) {
+		if sc.Name == "Write" && len(sc.Args) > 0 && in.emitBufferWrite(sc.Args[0]) {
+			return
+		}
+		if sc.Name == "WriteString" && len(sc.Args) > 0 && in.emitBufferWrite(sc.Args[0]) {
+			return
+		}
+		var body *Body
+		if sc.Name == "Write" && len(sc.Args) > 0 {
+			body = in.bodyFromWriteArg(sc.Args[0])
+		} else {
+			var ex any
+			if sc.Name == "WriteString" && len(sc.Args) > 0 {
+				ex = in.p.exampleFromExpr(in.pkg, sc.Args[0])
+			}
+			body = in.finishBody(&Body{ContentType: in.preferredContentType("text/plain"), Schema: &Schema{Type: "string"}, Example: ex})
+		}
+		in.emitWriterBody(body)
+		return
+	}
+
 	// buf.WriteTo(w)
 	if sc.Name == "WriteTo" && len(sc.Args) > 0 && in.isWriterRecv(sc.Args[0]) {
 		if in.emitBufferWrite(sc.RecvExpr) {
@@ -3324,9 +3373,9 @@ func (in *inspector) handleCall(call *ast.CallExpr) {
 		return
 	}
 
-	// io.WriteString(w, ...)
+	// io.WriteString(w, ...) including a wrapper field that stores w.
 	if sc.Name == "WriteString" && (sc.PkgPath == pkgIO || sc.PkgPath == "") {
-		if len(sc.Args) > 0 && in.isWriterRecv(sc.Args[0]) {
+		if len(sc.Args) > 0 && (in.isWriterRecv(sc.Args[0]) || in.isWrappedLiveWriter(sc.Args[0])) {
 			if len(sc.Args) > 1 && in.emitBufferWrite(sc.Args[1]) {
 				return
 			}
@@ -3350,6 +3399,7 @@ func (in *inspector) handleCall(call *ast.CallExpr) {
 	in.followQueryHelper(call, sc)
 	in.followDepParams(call, sc)
 	in.observeBodyUse(call, sc)
+	in.noteWrappedIOUse(call, sc)
 	in.followBodyHelper(call, sc)
 }
 
@@ -3444,6 +3494,7 @@ func (in *inspector) inspectCallee(call *ast.CallExpr, sc staticCall) {
 		h.inheritedBody = in.sawBody
 		h.skipAdoptReturns = in.discardedResultCalls[call]
 		in.inheritHandlerArgs(&h)
+		in.seedIOWrapForCallee(&h, call, sc)
 		child := in.p.inspectResolvedBoundIn(h, in.schemas, in.visited, in.depth+1, in.filterMethod, bind, in.snapshotMethodKnow())
 		if shared {
 			in.dropArgIntsInvalidatedIn(sharedBefore)
@@ -4494,6 +4545,7 @@ func (in *inspector) recordAssign(stmt *ast.AssignStmt) {
 	in.recordMethodMutation(stmt)
 	in.recordStringListAssign(stmt)
 	in.recordBodyAssign(stmt)
+	in.recordWrapAssign(stmt)
 	in.recordArgBindingAssign(stmt)
 	in.recordNextHandlerAssign(stmt)
 }
@@ -4714,6 +4766,8 @@ type objTrack struct {
 	bodyReader     map[types.Object]bool
 	bodyBytes      map[types.Object]bool
 	bodyDirect     map[types.Object]bool
+	writerWrap     map[types.Object][]string
+	readerWrap     map[types.Object][]string
 	statusBinds    map[types.Object]int
 	bufferEncodes  map[types.Object][]*bufferEncode
 	encoderBufVars map[types.Object]bool
@@ -4769,6 +4823,8 @@ func (in *inspector) snapshotTrack() objTrack {
 		bodyReader:     cloneObjBoolMap(in.bodyReaderVars),
 		bodyBytes:      cloneObjBoolMap(in.bodyBytesVars),
 		bodyDirect:     cloneObjBoolMap(in.bodyDirectVars),
+		writerWrap:     cloneObjStrSliceMap(in.writerWrapVars),
+		readerWrap:     cloneObjStrSliceMap(in.readerWrapVars),
 		statusBinds:    cloneStatusBinds(in.statusBinds),
 		bufferEncodes:  cloneBufferEncodeMap(in.bufferEncodeBodies),
 		encoderBufVars: cloneObjBoolMap(in.encoderBufVars),
@@ -5052,6 +5108,8 @@ func (in *inspector) restoreTrack(t objTrack) {
 	in.bodyReaderVars = cloneObjBoolMap(t.bodyReader)
 	in.bodyBytesVars = cloneObjBoolMap(t.bodyBytes)
 	in.bodyDirectVars = cloneObjBoolMap(t.bodyDirect)
+	in.writerWrapVars = cloneObjStrSliceMap(t.writerWrap)
+	in.readerWrapVars = cloneObjStrSliceMap(t.readerWrap)
 	in.restoreStatusBinds(t.statusBinds)
 	in.bufferEncodeBodies = cloneBufferEncodeMap(t.bufferEncodes)
 	in.encoderBufVars = cloneObjBoolMap(t.encoderBufVars)
@@ -5074,6 +5132,8 @@ func unionTrack(a, b objTrack) objTrack {
 		bodyReader:     unionObjBoolMap(a.bodyReader, b.bodyReader),
 		bodyBytes:      unionObjBoolMap(a.bodyBytes, b.bodyBytes),
 		bodyDirect:     intersectObjBoolMap(a.bodyDirect, b.bodyDirect),
+		writerWrap:     unionObjStrSliceMap(a.writerWrap, b.writerWrap),
+		readerWrap:     unionObjStrSliceMap(a.readerWrap, b.readerWrap),
 		statusBinds:    joinStatusBinds(a.statusBinds, b.statusBinds),
 		bufferEncodes:  joinBufferEncodeMap(a.bufferEncodes, b.bufferEncodes),
 		encoderBufVars: unionObjBoolMap(a.encoderBufVars, b.encoderBufVars),
@@ -5200,6 +5260,8 @@ func joinTrack(a, b objTrack) objTrack {
 		bodyReader:     unionObjBoolMap(a.bodyReader, b.bodyReader),
 		bodyBytes:      unionObjBoolMap(a.bodyBytes, b.bodyBytes),
 		bodyDirect:     intersectObjBoolMap(a.bodyDirect, b.bodyDirect),
+		writerWrap:     unionObjStrSliceMap(a.writerWrap, b.writerWrap),
+		readerWrap:     unionObjStrSliceMap(a.readerWrap, b.readerWrap),
 		statusBinds:    joinStatusBinds(a.statusBinds, b.statusBinds),
 		bufferEncodes:  joinBufferEncodeMap(a.bufferEncodes, b.bufferEncodes),
 		encoderBufVars: joinEncoderBufVars(a.encoderBufVars, b.encoderBufVars),
@@ -8552,6 +8614,9 @@ func (in *inspector) isImplicitOKWrite(sc staticCall) bool {
 	if sc.Name == "Write" && in.isWriterRecv(sc.RecvExpr) {
 		return true
 	}
+	if (sc.Name == "Write" || sc.Name == "WriteString" || sc.Name == "Flush") && in.isWrappedLiveWriter(sc.RecvExpr) {
+		return true
+	}
 	if sc.Name == "Encode" {
 		if inner, ok := sc.RecvExpr.(*ast.CallExpr); ok {
 			innerSC := in.p.resolveCall(in.pkg, inner)
@@ -8569,7 +8634,7 @@ func (in *inspector) isImplicitOKWrite(sc staticCall) bool {
 		return len(sc.Args) > 0 && in.isWriterRecv(sc.Args[0])
 	}
 	if sc.Name == "WriteString" && (sc.PkgPath == pkgIO || sc.PkgPath == "") {
-		return len(sc.Args) > 0 && in.isWriterRecv(sc.Args[0])
+		return len(sc.Args) > 0 && (in.isWriterRecv(sc.Args[0]) || in.isWrappedLiveWriter(sc.Args[0]))
 	}
 	return false
 }
