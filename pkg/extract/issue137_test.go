@@ -25,6 +25,8 @@ func TestExtract_Issue137GorillaPrefixJoin(t *testing.T) {
 	for _, key := range want {
 		require.Contains(t, got, key)
 	}
+	tenant := got["GET /tenants/{tenant}/base/tail/"]
+	require.True(t, hasParam(tenant, extract.InPath, "tenant"))
 	require.NotContains(t, got, "GET /catalog/items/")
 	require.NotContains(t, got, "POST /catalog/items/")
 	require.NotContains(t, got, "GET /catalog/tags")
@@ -44,6 +46,10 @@ func TestExtract_Issue137GorillaPrefixJoin(t *testing.T) {
 	require.NotContains(t, got, "PATCH /combo/tail")
 	require.NotContains(t, got, "GET /item/")
 	require.NotContains(t, got, "GET /grp/item")
+	require.NotContains(t, got, "GET /base/tail/")
+	require.NotContains(t, got, "GET /tenants/{tenant}/base/tail")
+	require.NotContains(t, got, "POST /split/")
+	require.NotContains(t, got, "PUT /api/other/")
 
 	require.Equal(t, http.StatusNoContent, gorillaStatus(router, "GET", "/catalog/items"))
 	require.Equal(t, http.StatusNotFound, gorillaStatus(router, "GET", "/catalog/items/"))
@@ -67,6 +73,10 @@ func TestExtract_Issue137GorillaPrefixJoin(t *testing.T) {
 	require.Equal(t, http.StatusNotFound, gorillaStatus(router, "GET", "/layers/"))
 	require.Equal(t, http.StatusNoContent, gorillaStatus(router, "PATCH", "/combo/tail/"))
 	require.Equal(t, http.StatusNoContent, gorillaStatus(router, "GET", "/grp/item/"))
+	require.Equal(t, http.StatusNoContent, gorillaStatus(router, "GET", "/tenants/acme/base/tail/"))
+	require.Equal(t, http.StatusNoContent, gorillaStatus(router, "GET", "/api/"))
+	require.Equal(t, http.StatusNoContent, gorillaStatus(router, "GET", "/api/leaf"))
+	require.Equal(t, http.StatusNoContent, gorillaStatus(router, "PUT", "/api/other/"))
 }
 
 func issue137GorillaWant() []string {
@@ -88,6 +98,10 @@ func issue137GorillaWant() []string {
 		"GET /layers/leaf/",
 		"PATCH /combo/tail/",
 		"GET /grp/item/",
+		"GET /tenants/{tenant}/base/tail/",
+		"POST /tenants/{tenant}/split",
+		"GET /api",
+		"PUT /api/other",
 	}
 }
 
@@ -145,7 +159,28 @@ func issue137GorillaRouter() *mux.Router {
 	item := grp.NewRoute()
 	item.Path("/item/")
 	item.HandlerFunc(ok).Methods("GET")
+
+	tenants := r.PathPrefix("/tenants/{tenant}").Subrouter()
+	registerIssue137Tenants(tenants, ok)
+
+	api := r.PathPrefix("/api").Subrouter()
+	slash := api.NewRoute()
+	slash.PathPrefix("/")
+	slash.PathPrefix("")
+	slash.HandlerFunc(ok).Methods("GET")
+	other := api.NewRoute()
+	other.PathPrefix("/other/")
+	other.PathPrefix("")
+	other.HandlerFunc(ok).Methods("PUT")
 	return r
+}
+
+func registerIssue137Tenants(api *mux.Router, ok func(http.ResponseWriter, *http.Request)) {
+	rt := api.PathPrefix("/base/")
+	rt.Path("/tail/").HandlerFunc(ok).Methods("GET")
+	split := api.Path("/split/")
+	split.Path("")
+	split.HandlerFunc(ok).Methods("POST")
 }
 
 func registerIssue137(rt *mux.Route, ok func(http.ResponseWriter, *http.Request)) {

@@ -10,6 +10,14 @@ func ok(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+func registerTenants(api *mux.Router) {
+	rt := api.PathPrefix("/base/")
+	rt.Path("/tail/").HandlerFunc(ok).Methods("GET")
+	split := api.Path("/split/")
+	split.Path("")
+	split.HandlerFunc(ok).Methods("POST")
+}
+
 func main() {
 	r := mux.NewRouter()
 
@@ -61,6 +69,19 @@ func main() {
 	item := grp.NewRoute()
 	item.Path("/item/")
 	item.HandlerFunc(ok).Methods("GET")
+
+	tenants := r.PathPrefix("/tenants/{tenant}").Subrouter()
+	registerTenants(tenants)
+
+	api := r.PathPrefix("/api").Subrouter()
+	slash := api.NewRoute()
+	slash.PathPrefix("/")
+	slash.PathPrefix("")
+	slash.HandlerFunc(ok).Methods("GET")
+	other := api.NewRoute()
+	other.PathPrefix("/other/")
+	other.PathPrefix("")
+	other.HandlerFunc(ok).Methods("PUT")
 }
 
 func register(rt *mux.Route) {

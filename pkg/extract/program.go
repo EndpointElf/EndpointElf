@@ -60,8 +60,15 @@ type Program struct {
 	gorillaCallRecv map[string]objectState
 	// gorillaPathMutated marks *mux.Route objects whose Path/PathPrefix was
 	// updated after the initializer so later index passes do not restore the
-	// pre-mutation template from the assignment.
+	// pre-mutation template from the assignment unless that initializer
+	// itself changed (a helper parameter bound after the first pass).
 	gorillaPathMutated map[types.Object]bool
+	// gorillaInit is the last applied Path/PathPrefix initializer template
+	// for a *mux.Route ident, before later Path/PathPrefix mutations.
+	gorillaInit map[types.Object]string
+	// gorillaMutKeys are Path/PathPrefix mutation call keys on a route ident
+	// so a refreshed initializer can drop cached snapshots and replay them.
+	gorillaMutKeys map[types.Object][]string
 
 	// chiPrototype maps a factory call-site instance to the router identity
 	// returned inside the factory (usually the NewRouter inside it).
@@ -184,6 +191,10 @@ type objectState struct {
 	// unresolved is true when a gin group prefix could not be resolved.
 	// Routes on unresolved groups are omitted so we do not emit a wrong root path.
 	unresolved bool
+	// hasPath is true when this *mux.Route received Path or PathPrefix, even
+	// if the stored remainder is empty because the full template equals an
+	// inherited subrouter prefix.
+	hasPath bool
 }
 
 type objKind int
@@ -280,6 +291,8 @@ func LoadWithOptions(paths []string, opts Options) (*Program, error) {
 		gorillaCallState:    make(map[string]objectState),
 		gorillaCallRecv:     make(map[string]objectState),
 		gorillaPathMutated:  make(map[types.Object]bool),
+		gorillaInit:         make(map[types.Object]string),
+		gorillaMutKeys:      make(map[types.Object][]string),
 		routerParent:        make(map[string]string),
 		routerUses:          make(map[string][]gorillaMW),
 		inspectingFactories: make(map[types.Object]bool),
@@ -917,18 +930,32 @@ func (p *Program) setState(obj types.Object, st objectState) {
 	if cur == nil {
 		cp := st
 		p.objs[obj] = &cp
+		p.rememberGorillaInit(obj, st)
 		return
 	}
 	if st.kind != kindUnknown {
 		cur.kind = st.kind
 	}
-	if !p.gorillaPathMutated[obj] {
+	if p.gorillaPathMutated[obj] {
+		initTmpl := templateOfState(st)
+		if initTmpl != "" && initTmpl != p.gorillaInit[obj] {
+			cur.prefix = st.prefix
+			cur.path = st.path
+			cur.hasPath = st.hasPath
+			p.gorillaInit[obj] = initTmpl
+			p.clearGorillaRouteMutations(obj)
+		}
+	} else {
 		if st.prefix != "" {
 			cur.prefix = st.prefix
 		}
 		if st.path != "" {
 			cur.path = st.path
 		}
+		if st.hasPath {
+			cur.hasPath = true
+		}
+		p.rememberGorillaInit(obj, *cur)
 	}
 	if st.muxID != "" {
 		cur.muxID = st.muxID
@@ -1237,9 +1264,9 @@ func (p *Program) stateFromCall(pkg *packages.Package, call *ast.CallExpr) (obje
 		env := localEnvAround(pkg, file, call.Pos())
 		seg, ok := p.stringValueEnv(pkg, sc.Args[0], env)
 		if !ok {
-			return objectState{kind: kindRoute, routerID: parentID, unresolved: true}, true
+			return objectState{kind: kindRoute, routerID: parentID, unresolved: true, hasPath: true}, true
 		}
-		return objectState{kind: kindRoute, path: joinGorillaPaths(parent, seg), routerID: parentID, unresolved: recv.unresolved}, true
+		return objectState{kind: kindRoute, path: joinGorillaPaths(parent, seg), routerID: parentID, unresolved: recv.unresolved, hasPath: true}, true
 	case sc.Name == "NewRoute":
 		if st, ok := p.stateFromExpr(pkg, sc.RecvExpr); ok {
 			st.kind = kindRoute
@@ -1493,9 +1520,13 @@ func (p *Program) indexGorillaRouteMutation(pkg *packages.Package, call *ast.Cal
 			path:       joinGorillaPaths(templateOfState(recvSnap), seg),
 			routerID:   recvSnap.routerID,
 			unresolved: recvSnap.unresolved,
+			hasPath:    true,
 		}
 	}
 	p.recordGorillaPathCall(call, recvSnap, st)
+	if key != "" && p.gorillaMutKeys != nil {
+		p.gorillaMutKeys[obj] = append(p.gorillaMutKeys[obj], key)
+	}
 	joined := joinGorillaPaths(templateOfState(recvSnap), seg)
 	changed := applyGorillaJoinedPath(cur, joined)
 	if p.gorillaPathMutated != nil {
@@ -1504,14 +1535,38 @@ func (p *Program) indexGorillaRouteMutation(pkg *packages.Package, call *ast.Cal
 	return changed
 }
 
+func (p *Program) rememberGorillaInit(obj types.Object, st objectState) {
+	if p.gorillaInit == nil || obj == nil {
+		return
+	}
+	if tmpl := templateOfState(st); tmpl != "" {
+		p.gorillaInit[obj] = tmpl
+	}
+}
+
+func (p *Program) clearGorillaRouteMutations(obj types.Object) {
+	if p.gorillaMutKeys != nil {
+		for _, key := range p.gorillaMutKeys[obj] {
+			delete(p.gorillaCallState, key)
+			delete(p.gorillaCallRecv, key)
+		}
+		delete(p.gorillaMutKeys, obj)
+	}
+	if p.gorillaPathMutated != nil {
+		delete(p.gorillaPathMutated, obj)
+	}
+}
+
 // applyGorillaJoinedPath writes a gorilla-joined template onto cur. An
 // inherited subrouter prefix stays on cur.prefix; path holds only the
 // remainder. Path("") that trims a trailing slash stored on prefix updates
 // the prefix itself.
 func applyGorillaJoinedPath(cur *objectState, joined string) bool {
+	changed := !cur.hasPath
+	cur.hasPath = true
 	if cur.prefix == "" {
 		if cur.path == joined {
-			return false
+			return changed
 		}
 		cur.path = joined
 		return true
@@ -1523,7 +1578,7 @@ func applyGorillaJoinedPath(cur *objectState, joined string) bool {
 		return true
 	}
 	if cur.path == rest {
-		return false
+		return changed
 	}
 	cur.path = rest
 	return true

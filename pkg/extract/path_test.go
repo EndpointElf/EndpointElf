@@ -229,11 +229,21 @@ func TestApplyGorillaJoinedPath(t *testing.T) {
 	require.Equal(t, "/item/", cur.path)
 	require.Equal(t, "/grp/item/", templateOfState(cur))
 
-	cur = objectState{prefix: "/grp/", path: ""}
+	cur = objectState{kind: kindRoute, prefix: "/grp/", path: ""}
 	require.True(t, applyGorillaJoinedPath(&cur, joinGorillaPaths("/grp/", "")))
 	require.Equal(t, "/grp", cur.prefix)
 	require.Equal(t, "", cur.path)
 	require.Equal(t, "/grp", templateOfState(cur))
+	require.True(t, cur.hasPath)
+	require.True(t, gorillaRouteHasOwnPath(cur))
+
+	cur = objectState{kind: kindRoute, prefix: "/api"}
+	require.True(t, applyGorillaJoinedPath(&cur, joinGorillaPaths("/api", "/")))
+	require.True(t, applyGorillaJoinedPath(&cur, joinGorillaPaths(templateOfState(cur), "")))
+	require.Equal(t, "/api", templateOfState(cur))
+	require.Equal(t, "", cur.path)
+	require.True(t, cur.hasPath)
+	require.True(t, gorillaRouteHasOwnPath(cur))
 }
 
 func TestJoinPaths(t *testing.T) {
