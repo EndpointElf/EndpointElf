@@ -134,6 +134,97 @@ func requireExclusiveHTMLAndJSON(t *testing.T, resp *extract.Response) {
 	require.NotEqual(t, "string", schemaType(js), "JSON branch must not take the HTML string schema")
 }
 
+const issue157SequentialSrc = `package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+)
+
+type Reply struct {
+	Result string
+}
+
+func inner(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(Reply{Result: "ok"})
+}
+
+func delegated(w http.ResponseWriter, r *http.Request) {
+	h := http.HandlerFunc(inner)
+	h.ServeHTTP(w, r)
+	io.WriteString(w, "\n")
+}
+
+func direct(w http.ResponseWriter, r *http.Request) {
+	inner(w, r)
+	io.WriteString(w, "ok")
+}
+
+func same(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(Reply{Result: "ok"})
+	io.WriteString(w, "\n")
+}
+
+func fprintAfter(w http.ResponseWriter, r *http.Request) {
+	inner(w, r)
+	fmt.Fprint(w, "ok")
+}
+
+func main() {
+	http.HandleFunc("GET /delegated", delegated)
+	http.HandleFunc("GET /direct", direct)
+	http.HandleFunc("GET /same", same)
+	http.HandleFunc("GET /fprint", fprintAfter)
+	http.ListenAndServe(":8080", nil)
+}
+`
+
+func TestExtract_Issue157SequentialHelperWrite(t *testing.T) {
+	spec := extractStdlibSrc(t, issue157SequentialSrc)
+	got := indexRoutes(spec)
+	require.Contains(t, got, "GET /direct")
+	require.Contains(t, got, "GET /fprint")
+	requireJSONReplyOnly(t, responseByStatus(got["GET /direct"], http.StatusOK))
+	requireJSONReplyOnly(t, responseByStatus(got["GET /fprint"], http.StatusOK))
+	requireNoPlainAlternate(t, got["GET /direct"])
+	requireNoPlainAlternate(t, got["GET /fprint"])
+}
+
+func TestExtract_Issue157SequentialServeHTTPWrite(t *testing.T) {
+	spec := extractStdlibSrc(t, issue157SequentialSrc)
+	got := indexRoutes(spec)
+	require.Contains(t, got, "GET /delegated")
+	require.Contains(t, got, "GET /same")
+	requireJSONReplyOnly(t, responseByStatus(got["GET /delegated"], http.StatusOK))
+	requireJSONReplyOnly(t, responseByStatus(got["GET /same"], http.StatusOK))
+	requireNoPlainAlternate(t, got["GET /delegated"])
+	requireNoPlainAlternate(t, got["GET /same"])
+
+	doc := openapi.FromSpec(spec)
+	for _, path := range []string{"/delegated", "/direct", "/same", "/fprint"} {
+		get := doc.Paths.Find(path).Get
+		require.NotNil(t, get, path)
+		ok := get.Responses.Value("200")
+		require.NotNil(t, ok, path)
+		require.NotNil(t, ok.Value, path)
+		require.Contains(t, ok.Value.Content, "application/json", path)
+		require.NotContains(t, ok.Value.Content, "text/plain", path)
+		require.Equal(t, "#/components/schemas/Reply", ok.Value.Content["application/json"].Schema.Ref, path)
+	}
+}
+
+func requireNoPlainAlternate(t *testing.T, r extract.Route) {
+	t.Helper()
+	ok := responseByStatus(r, http.StatusOK)
+	require.NotNil(t, ok)
+	require.False(t, hasBodyContentType(ok.Body, "text/plain"),
+		"sequential write must not add a text/plain representation")
+}
+
 func requireJSONReplyOnly(t *testing.T, resp *extract.Response) {
 	t.Helper()
 	require.NotNil(t, resp)

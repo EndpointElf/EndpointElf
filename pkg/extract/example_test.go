@@ -357,6 +357,20 @@ func TestMergeBodyRechecksExample(t *testing.T) {
 	})
 }
 
+func TestContinueCommittedBodyKeepsExistingType(t *testing.T) {
+	t.Parallel()
+	book := &Schema{Type: "object", Required: []string{"isbn"}}
+	schemas := map[string]*Schema{"Book": book}
+	objEx := map[string]any{"isbn": "1"}
+	dst := &Body{ContentType: "application/json", Schema: &Schema{Ref: "Book"}, Example: objEx}
+	src := &Body{ContentType: "text/plain", Schema: &Schema{Type: "string"}, Example: "ok"}
+	got := attachMergedBody(dst, src, schemas)
+	require.Equal(t, "application/json", got.ContentType)
+	require.Equal(t, "Book", got.Schema.Ref)
+	require.Equal(t, objEx, got.Example)
+	require.Empty(t, got.Alternates)
+}
+
 func TestNegateNumericExample(t *testing.T) {
 	t.Parallel()
 	require.Equal(t, -1, negateNumericExample(1))

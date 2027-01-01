@@ -4953,7 +4953,7 @@ func (in *inspector) attachBodyToStatuses(body *Body, codes []int) {
 		found := false
 		for i := range in.responses {
 			if in.responses[i].Status == code {
-				in.responses[i].Body = mergeBody(in.responses[i].Body, body, in.schemas)
+				in.responses[i].Body = attachMergedBody(in.responses[i].Body, body, in.schemas)
 				found = true
 				break
 			}
@@ -5522,7 +5522,7 @@ func (in *inspector) attachBody(body *Body) {
 			found := false
 			for i := range in.responses {
 				if in.responses[i].Status == code {
-					in.responses[i].Body = mergeBody(in.responses[i].Body, body, in.schemas)
+					in.responses[i].Body = attachMergedBody(in.responses[i].Body, body, in.schemas)
 					found = true
 					break
 				}
@@ -5600,7 +5600,7 @@ func (in *inspector) attachBody(body *Body) {
 			return
 		}
 	}
-	in.responses[idx].Body = mergeBody(in.responses[idx].Body, body, in.schemas)
+	in.responses[idx].Body = attachMergedBody(in.responses[idx].Body, body, in.schemas)
 }
 
 // attachGinBindShadowBody copies a later write onto the 400 that Gin already
@@ -5614,7 +5614,7 @@ func (in *inspector) attachGinBindShadowBody(body *Body) {
 		if in.responses[i].Status != http.StatusBadRequest {
 			continue
 		}
-		in.responses[i].Body = mergeBody(in.responses[i].Body, body, in.schemas)
+		in.responses[i].Body = attachMergedBody(in.responses[i].Body, body, in.schemas)
 		if body.ContentType != "" {
 			ct := normalizeContentType(body.ContentType)
 			hasCT := false
@@ -5638,6 +5638,47 @@ func (in *inspector) attachGinBindShadowBody(body *Body) {
 	if !found {
 		in.recordResponse(http.StatusBadRequest, body)
 	}
+}
+
+// attachMergedBody attaches a later write to a status already recorded.
+// A trailing string write on the same path continues the committed
+// representation. Other bodies use mergeBody so exclusive branches keep
+// each content type with its own schema.
+func attachMergedBody(dst, src *Body, schemas map[string]*Schema) *Body {
+	if trailingStringContinue(dst, src) {
+		return continueCommittedBody(dst, src, schemas)
+	}
+	return mergeBody(dst, src, schemas)
+}
+
+func trailingStringContinue(dst, src *Body) bool {
+	if dst == nil || src == nil || src.Schema == nil {
+		return false
+	}
+	if src.Schema.Type != "string" || src.Schema.Ref != "" {
+		return false
+	}
+	dstCT := normalizeContentType(dst.ContentType)
+	srcCT := normalizeContentType(src.ContentType)
+	return dstCT != "" && srcCT != "" && dstCT != srcCT
+}
+
+// continueCommittedBody attaches a later write on the same path to the
+// status already committed. Exclusive branches use mergeBody so each
+// content type keeps its own schema.
+func continueCommittedBody(dst, src *Body, schemas map[string]*Schema) *Body {
+	if src == nil {
+		return finishMergedBody(dst, schemas)
+	}
+	if dst == nil {
+		cp := *src
+		return finishMergedBody(&cp, schemas)
+	}
+	if dst.ContentType == "" {
+		dst.ContentType = src.ContentType
+	}
+	mergeSameTypeResponseBody(dst, src, schemas)
+	return finishMergedBody(dst, schemas)
 }
 
 func mergeBody(dst, src *Body, schemas map[string]*Schema) *Body {
