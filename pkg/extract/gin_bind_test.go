@@ -508,13 +508,13 @@ func TestSchemaStructYAMLBSONInlineFlattens(t *testing.T) {
 
 	p := &Program{}
 	for _, tag := range []string{"yaml", "bson"} {
-		inline := p.schemaStruct(envelope, "Envelope", map[string]*Schema{}, map[string]bool{}, tag, false)
+		inline := p.schemaStruct(envelope, "Envelope", map[string]*Schema{}, map[string]bool{}, tag, false, false)
 		require.True(t, schemaHasProp(inline, "code"), "%s inline must flatten Stamp.Code", tag)
 		require.False(t, schemaHasProp(inline, "stamp"), "%s inline must not nest under stamp", tag)
 		require.False(t, schemaHasProp(inline, "Stamp"), "%s inline must not nest under Stamp", tag)
 		require.Contains(t, inline.Required, "code", "%s inline required fields stay at the top level", tag)
 
-		nested := p.schemaStruct(parcel, "Parcel", map[string]*Schema{}, map[string]bool{}, tag, false)
+		nested := p.schemaStruct(parcel, "Parcel", map[string]*Schema{}, map[string]bool{}, tag, false, false)
 		require.True(t, schemaHasProp(nested, "stamp"), "%s without inline nests under the lowercase name", tag)
 		require.False(t, schemaHasProp(nested, "code"), "%s without inline must not flatten", tag)
 		require.False(t, schemaHasProp(nested, "Stamp"))
@@ -529,7 +529,7 @@ func TestSchemaStructTOMLInlineStaysNested(t *testing.T) {
 	wrap := types.NewStruct([]*types.Var{
 		types.NewField(token.NoPos, nil, "Stamp", stamp, true),
 	}, []string{`toml:"stamp,inline"`})
-	sch := (&Program{}).schemaStruct(wrap, "Wrapper", map[string]*Schema{}, map[string]bool{}, "toml", false)
+	sch := (&Program{}).schemaStruct(wrap, "Wrapper", map[string]*Schema{}, map[string]bool{}, "toml", false, false)
 	require.True(t, schemaHasProp(sch, "stamp"), "toml inline keeps the explicit stamp name")
 	require.False(t, schemaHasProp(sch, "code"), "toml inline must not promote Stamp fields")
 	require.False(t, schemaHasProp(sch, "Stamp"))

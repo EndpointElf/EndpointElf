@@ -432,6 +432,10 @@ func xmlEnv(w http.ResponseWriter, r *http.Request) {
 }
 
 func writeFile(w http.ResponseWriter, r *http.Request) {
+	json.NewEncoder(w).Encode(&File{})
+}
+
+func writeFileVal(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(File{})
 }
 
@@ -455,6 +459,7 @@ func main() {
 	m := http.NewServeMux()
 ` + envHandles + `	m.HandleFunc("GET /xml-envelope", xmlEnv)
 	m.HandleFunc("GET /file", writeFile)
+	m.HandleFunc("GET /file-val", writeFileVal)
 	m.HandleFunc("GET /packet", writePacket)
 	m.HandleFunc("POST /pair", postPair)
 	m.HandleFunc("POST /when", postWhen)
@@ -510,6 +515,10 @@ func assertIssue148Review(t *testing.T, spec *extract.Spec) {
 	require.True(t, hasProp(fileSch, "header"), "embedded File fields must be preserved")
 	require.True(t, hasProp(fileSch, "opts"))
 	require.False(t, hasProp(fileSch, "Header"))
+	fileValOK := responseByStatus(got["GET /file-val"], http.StatusOK)
+	fileValSch := bodySchema(spec, fileValOK.Body)
+	require.True(t, hasProp(fileValSch, "header"), "value File does not call pointer MarshalJSON")
+	require.False(t, hasProp(fileValSch, "opts"))
 	if ex, ok := fileOK.Body.Example.(map[string]any); ok {
 		require.NotEqual(t, map[string]any{}, ex, "empty object example contradicts File schema")
 		if hasProp(fileSch, "header") && len(ex) > 0 {

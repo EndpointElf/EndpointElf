@@ -12,24 +12,33 @@ import (
 
 const marshalJSONEncodeKeySuffix = "#encode"
 
+const marshalJSONValueKeySuffix = "#encode#val"
+
 const maxMarshalJSONDepth = 24
+
+func marshalJSONCacheSuffix(addr bool) string {
+	if addr {
+		return marshalJSONEncodeKeySuffix
+	}
+	return marshalJSONValueKeySuffix
+}
 
 // tryNamedMarshalJSON infers a JSON schema from T.MarshalJSON when the
 // method is user-defined and its returns can be understood offline.
 // A nil result means the caller should keep the struct-field schema.
-func (p *Program) tryNamedMarshalJSON(named *types.Named, schemas map[string]*Schema, visiting map[string]bool) *Schema {
+func (p *Program) tryNamedMarshalJSON(named *types.Named, schemas map[string]*Schema, visiting map[string]bool, addr bool) *Schema {
 	if p == nil || named == nil || named.Obj() == nil {
 		return nil
 	}
 	if namedWellKnown(named) {
 		return nil
 	}
-	fn := lookupMarshalJSON(named)
+	fn := lookupMarshalJSON(named, addr)
 	if fn == nil {
 		return nil
 	}
 	key, instName := namedSchemaIdentity(named)
-	encodeKey := key + marshalJSONEncodeKeySuffix
+	encodeKey := key + marshalJSONCacheSuffix(addr)
 	if visiting[encodeKey] {
 		if p.schemaKeys != nil {
 			if comp, ok := p.schemaKeys[encodeKey]; ok {
@@ -65,12 +74,17 @@ func (p *Program) tryNamedMarshalJSON(named *types.Named, schemas map[string]*Sc
 	}()
 	inferred := p.inferMarshalJSONSchema(fn, named, schemas, visiting)
 
-	if inferred == nil || marshalJSONSelfRef(inferred, comp) {
-		delete(p.schemaKeys, encodeKey)
-		delete(schemas, comp)
+	selfRef := marshalJSONSelfRef(inferred, comp)
+	refsInferred := inferred != nil && schemaRefsName(inferred, comp, schemas, nil)
+	refsOther := schemasRefNameExcept(schemas, comp)
+	if inferred == nil || selfRef {
+		if !refsOther {
+			delete(p.schemaKeys, encodeKey)
+			delete(schemas, comp)
+		}
 		return nil
 	}
-	if !marshalSchemaNeedsComponent(inferred) {
+	if !marshalSchemaNeedsComponent(inferred) && !refsInferred && !refsOther {
 		delete(p.schemaKeys, encodeKey)
 		delete(schemas, comp)
 		return inferred
@@ -109,7 +123,7 @@ func marshalSchemaNeedsComponent(s *Schema) bool {
 	return false
 }
 
-func lookupMarshalJSON(t types.Type) *types.Func {
+func lookupMarshalJSON(t types.Type, addr bool) *types.Func {
 	if t == nil {
 		return nil
 	}
@@ -117,6 +131,9 @@ func lookupMarshalJSON(t types.Type) *types.Func {
 	results := jsonByteSliceAndErrorResults()
 	if fn := marshalJSONOn(t, results); fn != nil {
 		return fn
+	}
+	if !addr {
+		return nil
 	}
 	return marshalJSONOn(types.NewPointer(t), results)
 }
@@ -140,7 +157,7 @@ func marshalJSONOn(t types.Type, results []types.Type) *types.Func {
 }
 
 func (p *Program) isMarshalJSONAlias(named *types.Named) bool {
-	if named == nil || lookupMarshalJSON(named) != nil {
+	if named == nil || lookupMarshalJSON(named, true) != nil {
 		return false
 	}
 	u := named.Underlying()
@@ -177,7 +194,7 @@ func namedWellKnown(named *types.Named) bool {
 	return wellKnownSchema(pkgPath, name) != nil || isRawJSONType(pkgPath, name)
 }
 
-func (p *Program) schemaOfLocalNamed(named *types.Named, schemas map[string]*Schema, visiting map[string]bool, tagKey string, encode bool) *Schema {
+func (p *Program) schemaOfLocalNamed(named *types.Named, schemas map[string]*Schema, visiting map[string]bool, tagKey string, encode, addr bool) *Schema {
 	if named == nil {
 		return &Schema{Type: "object"}
 	}
@@ -187,11 +204,28 @@ func (p *Program) schemaOfLocalNamed(named *types.Named, schemas map[string]*Sch
 	}
 	visiting[visitKey] = true
 	defer delete(visiting, visitKey)
-	s := p.schemaOfVisited(named.Underlying(), schemas, visiting, tagKey, encode)
+	s := p.schemaOfVisited(named.Underlying(), schemas, visiting, tagKey, encode, addr)
 	if s == nil {
 		return &Schema{Type: "object"}
 	}
 	return s
+}
+
+func (p *Program) localEmbedsCurrentRecv(named *types.Named) bool {
+	if named == nil || len(p.marshalJSONRecv) == 0 {
+		return false
+	}
+	st, ok := named.Underlying().(*types.Struct)
+	if !ok {
+		return false
+	}
+	for i := 0; i < st.NumFields(); i++ {
+		f := st.Field(i)
+		if f.Embedded() && p.isCurrentMarshalRecv(f.Type()) {
+			return true
+		}
+	}
+	return false
 }
 
 func (p *Program) isCurrentMarshalRecv(t types.Type) bool {
@@ -211,16 +245,19 @@ func (p *Program) isCurrentMarshalRecv(t types.Type) bool {
 // from its struct-field decode schema because t or a nested type has a
 // user-defined MarshalJSON. Well-known types (time.Time, json.RawMessage,
 // …) are skipped so a field of those types does not split components.
-func (p *Program) typeHasCustomMarshalJSON(t types.Type) bool {
-	return p.typeHasCustomMarshalJSONSeen(t, map[string]bool{})
+func (p *Program) typeHasCustomMarshalJSON(t types.Type, addr bool) bool {
+	return p.typeHasCustomMarshalJSONSeen(t, map[string]bool{}, addr)
 }
 
-func (p *Program) typeHasCustomMarshalJSONSeen(t types.Type, seen map[string]bool) bool {
+func (p *Program) typeHasCustomMarshalJSONSeen(t types.Type, seen map[string]bool, addr bool) bool {
 	if t == nil {
 		return false
 	}
 	t = types.Unalias(t)
 	k := typeKey(t)
+	if addr {
+		k += "#addr"
+	}
 	if k != "" && seen[k] {
 		return false
 	}
@@ -229,30 +266,30 @@ func (p *Program) typeHasCustomMarshalJSONSeen(t types.Type, seen map[string]boo
 	}
 	switch t := t.(type) {
 	case *types.Pointer:
-		return p.typeHasCustomMarshalJSONSeen(t.Elem(), seen)
+		return p.typeHasCustomMarshalJSONSeen(t.Elem(), seen, true)
 	case *types.Slice:
-		return p.typeHasCustomMarshalJSONSeen(t.Elem(), seen)
+		return p.typeHasCustomMarshalJSONSeen(t.Elem(), seen, true)
 	case *types.Array:
-		return p.typeHasCustomMarshalJSONSeen(t.Elem(), seen)
+		return p.typeHasCustomMarshalJSONSeen(t.Elem(), seen, true)
 	case *types.Map:
-		return p.typeHasCustomMarshalJSONSeen(t.Elem(), seen)
+		return p.typeHasCustomMarshalJSONSeen(t.Elem(), seen, false)
 	case *types.Named:
 		if namedWellKnown(t) {
 			return false
 		}
-		if lookupMarshalJSON(t) != nil {
+		if lookupMarshalJSON(t, addr) != nil {
 			return true
 		}
-		return p.typeHasCustomMarshalJSONSeen(t.Underlying(), seen)
+		return p.typeHasCustomMarshalJSONSeen(t.Underlying(), seen, addr)
 	case *types.Alias:
-		return p.typeHasCustomMarshalJSONSeen(t.Rhs(), seen)
+		return p.typeHasCustomMarshalJSONSeen(t.Rhs(), seen, addr)
 	case *types.Struct:
 		for i := 0; i < t.NumFields(); i++ {
 			f := t.Field(i)
 			if !f.Exported() && !f.Embedded() {
 				continue
 			}
-			if p.typeHasCustomMarshalJSONSeen(f.Type(), seen) {
+			if p.typeHasCustomMarshalJSONSeen(f.Type(), seen, addr) {
 				return true
 			}
 		}
@@ -384,6 +421,13 @@ func (p *Program) schemaFromMarshalJSONIdent(st *marshalInfer, ident *ast.Ident)
 	}
 	st.idents[obj] = true
 	defer delete(st.idents, obj)
+	// obj is the MarshalJSON []byte result. Never schema it as base64.
+	// Index/star writes make the encoded contents uncertain; fall back.
+	// Whole-value assignment (named results) and passing the slice to
+	// other functions still follow the Marshal initializer.
+	if p.localIdentContentMutated(st, obj) {
+		return nil, false
+	}
 	init := p.findObjAssign(st.pkg, obj, ident)
 	if init == nil {
 		return nil, false
@@ -406,13 +450,16 @@ func (p *Program) schemaOfMarshalArg(st *marshalInfer, expr ast.Expr) *Schema {
 	st.depth++
 	defer func() { st.depth-- }()
 	expr = unparen(expr)
-	if unary, ok := expr.(*ast.UnaryExpr); ok && unary.Op == token.AND {
-		return p.schemaOfMarshalArg(st, unary.X)
+	if isNilExpr(expr) {
+		return &Schema{Nullable: true}
 	}
 	if ident, ok := expr.(*ast.Ident); ok {
 		if st.pkg != nil && st.pkg.TypesInfo != nil {
 			obj := st.pkg.TypesInfo.ObjectOf(ident)
 			if obj != nil && !st.idents[obj] {
+				if p.localIdentTainted(st, obj) {
+					return p.schemaOfMarshalValue(st, obj.Type(), false)
+				}
 				st.idents[obj] = true
 				init := p.findObjAssign(st.pkg, obj, ident)
 				delete(st.idents, obj)
@@ -429,13 +476,13 @@ func (p *Program) schemaOfMarshalArg(st *marshalInfer, expr ast.Expr) *Schema {
 	}
 	if call, ok := expr.(*ast.CallExpr); ok && p.callIsTypeConversion(st.pkg, call) && len(call.Args) == 1 {
 		t := p.typeOf(st.pkg, expr)
-		return p.schemaOfMarshalValue(st, t)
+		return p.schemaOfMarshalValue(st, t, false)
 	}
 	t := p.typeOf(st.pkg, expr)
 	if t == nil {
 		return &Schema{Type: "object"}
 	}
-	return p.schemaOfMarshalValue(st, t)
+	return p.schemaOfMarshalValue(st, t, false)
 }
 
 func (p *Program) callIsTypeConversion(pkg *packages.Package, call *ast.CallExpr) bool {
@@ -446,11 +493,15 @@ func (p *Program) callIsTypeConversion(pkg *packages.Package, call *ast.CallExpr
 	return ok && tv.IsType()
 }
 
-func (p *Program) schemaOfMarshalValue(st *marshalInfer, t types.Type) *Schema {
+func (p *Program) schemaOfMarshalValue(st *marshalInfer, t types.Type, addr bool) *Schema {
 	if t == nil {
 		return &Schema{Type: "object"}
 	}
-	s := p.schemaOfVisited(t, st.schemas, st.visiting, "json", true)
+	if st == nil {
+		return &Schema{Type: "object"}
+	}
+	t = substMarshalRecvType(t, st.recv)
+	s := p.schemaOfVisited(t, st.schemas, st.visiting, "json", true, addr)
 	if s == nil {
 		return &Schema{Type: "object"}
 	}
@@ -470,11 +521,17 @@ func (p *Program) schemaFromMarshalMapLit(st *marshalInfer, lit *ast.CompositeLi
 	}
 	t = types.Unalias(t)
 	if named, ok := t.(*types.Named); ok {
+		if lookupMarshalJSON(named, false) != nil {
+			return p.schemaOfMarshalValue(st, named, false)
+		}
 		t = named.Underlying()
 	}
 	if ptr, ok := t.(*types.Pointer); ok {
 		t = types.Unalias(ptr.Elem())
 		if named, ok := t.(*types.Named); ok {
+			if lookupMarshalJSON(named, true) != nil {
+				return p.schemaOfMarshalValue(st, named, true)
+			}
 			t = named.Underlying()
 		}
 	}
@@ -486,19 +543,26 @@ func (p *Program) schemaFromMarshalMapLit(st *marshalInfer, lit *ast.CompositeLi
 	if named, ok := keyType.(*types.Named); ok {
 		keyType = named.Underlying()
 	}
+	elemSch := p.schemaOfVisited(m.Elem(), st.schemas, st.visiting, "json", true, false)
 	if b, ok := keyType.(*types.Basic); !ok || (b.Kind() != types.String && b.Kind() != types.UntypedString) {
-		return &Schema{Type: "object", Additional: p.schemaOfVisited(m.Elem(), st.schemas, st.visiting, "json", true)}
+		return &Schema{Type: "object", Additional: elemSch}
 	}
+	unresolved := false
 	var props []Prop
 	var required []string
 	seen := map[string]bool{}
 	for _, elt := range lit.Elts {
 		kv, ok := elt.(*ast.KeyValueExpr)
 		if !ok {
+			unresolved = true
 			continue
 		}
 		key, ok := p.stringValue(st.pkg, kv.Key)
-		if !ok || key == "" || seen[key] {
+		if !ok || key == "" {
+			unresolved = true
+			continue
+		}
+		if seen[key] {
 			continue
 		}
 		seen[key] = true
@@ -509,8 +573,11 @@ func (p *Program) schemaFromMarshalMapLit(st *marshalInfer, lit *ast.CompositeLi
 		props = append(props, Prop{Name: key, Schema: valSch})
 		required = append(required, key)
 	}
+	if unresolved {
+		return &Schema{Type: "object", Additional: elemSch}
+	}
 	if len(props) == 0 {
-		return &Schema{Type: "object", Additional: p.schemaOfVisited(m.Elem(), st.schemas, st.visiting, "json", true)}
+		return &Schema{Type: "object", Additional: elemSch}
 	}
 	return &Schema{Type: "object", Properties: props, Required: unique(required)}
 }
@@ -544,12 +611,12 @@ func combineMarshalJSONSchemas(parts []*Schema, schemas map[string]*Schema) *Sch
 	if allMarshalJSONObjects(uniq) {
 		return mergeMarshalJSONObjects(uniq, schemas)
 	}
-	return &Schema{OneOf: uniq}
+	return &Schema{AnyOf: uniq}
 }
 
 func allMarshalJSONObjects(parts []*Schema) bool {
 	for _, s := range parts {
-		if s == nil || s.Ref != "" || s.Type != "object" || len(s.OneOf) > 0 || len(s.AnyOf) > 0 {
+		if s == nil || s.Ref != "" || s.Type != "object" || len(s.OneOf) > 0 || len(s.AnyOf) > 0 || s.Additional != nil {
 			return false
 		}
 	}
@@ -598,4 +665,241 @@ func mergeMarshalJSONObjects(parts []*Schema, schemas map[string]*Schema) *Schem
 
 func isJSONContentType(ct string) bool {
 	return strings.Contains(strings.ToLower(ct), "json")
+}
+
+func schemaRefsName(s *Schema, name string, schemas map[string]*Schema, seen map[string]bool) bool {
+	if s == nil || name == "" {
+		return false
+	}
+	if s.Ref != "" {
+		if s.Ref == name {
+			return true
+		}
+		if schemas == nil {
+			return false
+		}
+		if seen == nil {
+			seen = map[string]bool{}
+		}
+		if seen[s.Ref] {
+			return false
+		}
+		seen[s.Ref] = true
+		return schemaRefsName(schemas[s.Ref], name, schemas, seen)
+	}
+	if schemaRefsName(s.Items, name, schemas, seen) || schemaRefsName(s.Additional, name, schemas, seen) {
+		return true
+	}
+	for _, p := range s.Properties {
+		if schemaRefsName(p.Schema, name, schemas, seen) {
+			return true
+		}
+	}
+	for _, o := range s.OneOf {
+		if schemaRefsName(o, name, schemas, seen) {
+			return true
+		}
+	}
+	for _, o := range s.AnyOf {
+		if schemaRefsName(o, name, schemas, seen) {
+			return true
+		}
+	}
+	return false
+}
+
+func schemasRefNameExcept(schemas map[string]*Schema, name string) bool {
+	if schemas == nil {
+		return false
+	}
+	for n, s := range schemas {
+		if n == name {
+			continue
+		}
+		if schemaRefsName(s, name, schemas, map[string]bool{name: true}) {
+			return true
+		}
+	}
+	return false
+}
+
+func substFromNamed(named *types.Named) *typeSubst {
+	if named == nil {
+		return nil
+	}
+	origin := named.Origin()
+	if origin == nil {
+		origin = named
+	}
+	tparams := origin.TypeParams()
+	targs := named.TypeArgs()
+	if tparams == nil || targs == nil || tparams.Len() == 0 || tparams.Len() != targs.Len() {
+		return nil
+	}
+	m := make(map[*types.TypeParam]types.Type, tparams.Len())
+	for i := 0; i < tparams.Len(); i++ {
+		m[tparams.At(i)] = targs.At(i)
+	}
+	return &typeSubst{m: m}
+}
+
+func substMarshalRecvType(t types.Type, recv *types.Named) types.Type {
+	if t == nil || recv == nil {
+		return t
+	}
+	t = types.Unalias(t)
+	if tp, ok := t.(*types.TypeParam); ok {
+		if repl := substTypeParamFromNamed(tp, recv); repl != nil {
+			return repl
+		}
+	}
+	return substType(t, substFromNamed(recv))
+}
+
+func substTypeParamFromNamed(tp *types.TypeParam, named *types.Named) types.Type {
+	if tp == nil || named == nil {
+		return nil
+	}
+	origin := named.Origin()
+	if origin == nil {
+		origin = named
+	}
+	tparams := origin.TypeParams()
+	targs := named.TypeArgs()
+	if tparams == nil || targs == nil {
+		return nil
+	}
+	n := tparams.Len()
+	if targs.Len() < n {
+		n = targs.Len()
+	}
+	for i := 0; i < n; i++ {
+		p := tparams.At(i)
+		if p == tp {
+			return targs.At(i)
+		}
+		if p != nil && tp.Obj() != nil && p.Obj() != nil && p.Obj().Name() == tp.Obj().Name() && p.Index() == tp.Index() {
+			return targs.At(i)
+		}
+	}
+	return nil
+}
+
+func (p *Program) localIdentTainted(st *marshalInfer, obj types.Object) bool {
+	if p == nil || st == nil || st.decl == nil || st.decl.Body == nil || obj == nil || st.pkg == nil || st.pkg.TypesInfo == nil {
+		return false
+	}
+	tainted := false
+	ast.Inspect(st.decl.Body, func(n ast.Node) bool {
+		if n == nil || tainted {
+			return false
+		}
+		if _, ok := n.(*ast.FuncLit); ok {
+			return false
+		}
+		switch x := n.(type) {
+		case *ast.AssignStmt:
+			for _, lhs := range x.Lhs {
+				if x.Tok == token.DEFINE && p.exprIsObj(st.pkg, lhs, obj) {
+					continue
+				}
+				if p.exprWritesObj(st.pkg, lhs, obj) {
+					tainted = true
+					return false
+				}
+			}
+		case *ast.UnaryExpr:
+			if x.Op == token.AND && p.exprIsObj(st.pkg, x.X, obj) {
+				tainted = true
+				return false
+			}
+		case *ast.CallExpr:
+			if p.callDeletesObj(st.pkg, x, obj) {
+				tainted = true
+				return false
+			}
+			if p.isJSONMarshalCall(st.pkg, x) {
+				return true
+			}
+			for _, arg := range x.Args {
+				if p.exprIsObj(st.pkg, arg, obj) {
+					tainted = true
+					return false
+				}
+			}
+		}
+		return true
+	})
+	return tainted
+}
+
+func (p *Program) localIdentContentMutated(st *marshalInfer, obj types.Object) bool {
+	if p == nil || st == nil || st.decl == nil || st.decl.Body == nil || obj == nil || st.pkg == nil || st.pkg.TypesInfo == nil {
+		return false
+	}
+	mutated := false
+	ast.Inspect(st.decl.Body, func(n ast.Node) bool {
+		if n == nil || mutated {
+			return false
+		}
+		if _, ok := n.(*ast.FuncLit); ok {
+			return false
+		}
+		as, ok := n.(*ast.AssignStmt)
+		if !ok {
+			return true
+		}
+		for _, lhs := range as.Lhs {
+			switch l := unparen(lhs).(type) {
+			case *ast.IndexExpr:
+				if p.exprIsObj(st.pkg, l.X, obj) {
+					mutated = true
+					return false
+				}
+			case *ast.StarExpr:
+				if p.exprIsObj(st.pkg, l.X, obj) {
+					mutated = true
+					return false
+				}
+			}
+		}
+		return true
+	})
+	return mutated
+}
+
+func (p *Program) exprIsObj(pkg *packages.Package, expr ast.Expr, obj types.Object) bool {
+	if pkg == nil || pkg.TypesInfo == nil || obj == nil {
+		return false
+	}
+	id, ok := unparen(expr).(*ast.Ident)
+	if !ok {
+		return false
+	}
+	return pkg.TypesInfo.ObjectOf(id) == obj
+}
+
+func (p *Program) exprWritesObj(pkg *packages.Package, lhs ast.Expr, obj types.Object) bool {
+	lhs = unparen(lhs)
+	if p.exprIsObj(pkg, lhs, obj) {
+		return true
+	}
+	switch x := lhs.(type) {
+	case *ast.IndexExpr:
+		return p.exprIsObj(pkg, x.X, obj)
+	case *ast.StarExpr:
+		return p.exprIsObj(pkg, x.X, obj)
+	}
+	return false
+}
+
+func (p *Program) callDeletesObj(pkg *packages.Package, call *ast.CallExpr, obj types.Object) bool {
+	if call == nil || len(call.Args) == 0 {
+		return false
+	}
+	id, ok := unparen(call.Fun).(*ast.Ident)
+	if !ok || id.Name != "delete" {
+		return false
+	}
+	return p.exprIsObj(pkg, call.Args[0], obj)
 }
