@@ -461,6 +461,68 @@ func main() {
 	require.False(t, hasRespHeader(ok, "Location"))
 }
 
+func TestExtract_Issue158ConditionlessForBreakHeader(t *testing.T) {
+	spec := extractStdlibSrc(t, `package main
+
+import "net/http"
+
+func get(w http.ResponseWriter, r *http.Request) {
+	values := r.URL.Query()["q"]
+	for i := 0; ; i++ {
+		if i >= len(values) {
+			break
+		}
+		w.Header().Set("X-Probe", "v")
+	}
+	w.WriteHeader(204)
+}
+
+func main() {
+	http.HandleFunc("GET /probe-for-condless-break", get)
+	http.ListenAndServe(":8080", nil)
+}
+`)
+	got := indexRoutes(spec)
+	require.Contains(t, got, "GET /probe-for-condless-break")
+	empty := responseByStatus(got["GET /probe-for-condless-break"], http.StatusNoContent)
+	require.NotNil(t, empty)
+	require.True(t, hasRespHeader(empty, "X-Probe"))
+}
+
+func TestExtract_Issue158ConditionlessForReturningHeaderStaysOnArm(t *testing.T) {
+	spec := extractStdlibSrc(t, `package main
+
+import "net/http"
+
+func get(w http.ResponseWriter, r *http.Request) {
+	values := r.URL.Query()["q"]
+	for i := 0; ; i++ {
+		if i >= len(values) {
+			break
+		}
+		w.Header().Set("Location", "/widgets/now")
+		w.WriteHeader(http.StatusMovedPermanently)
+		return
+	}
+	w.WriteHeader(204)
+}
+
+func main() {
+	http.HandleFunc("GET /probe-for-condless-isolate", get)
+	http.ListenAndServe(":8080", nil)
+}
+`)
+	got := indexRoutes(spec)
+	require.Contains(t, got, "GET /probe-for-condless-isolate")
+	r := got["GET /probe-for-condless-isolate"]
+	moved := responseByStatus(r, http.StatusMovedPermanently)
+	empty := responseByStatus(r, http.StatusNoContent)
+	require.NotNil(t, moved)
+	require.NotNil(t, empty)
+	require.True(t, hasRespHeader(moved, "Location"))
+	require.False(t, hasRespHeader(empty, "Location"))
+}
+
 func respHeaderDesc(resp *extract.Response, name string) string {
 	if resp == nil {
 		return ""

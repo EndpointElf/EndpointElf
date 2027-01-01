@@ -2347,7 +2347,8 @@ func (in *inspector) walkForStmt(s *ast.ForStmt) {
 		in.mustWrite = mustBefore
 		return
 	}
-	in.joinResponseHeadersTouched(touch, loopBackedgeHeaders(hdrBody, bodyUnreach, loopBreak))
+	backedge := loopBackedgeHeaders(hdrBody, bodyUnreach, loopBreak)
+	in.joinResponseHeadersTouched(touch, backedge)
 	if loopBreak.breakSet {
 		// Only breaks leave a condition-less loop; the status after the loop
 		// is the status at those breaks, not at a return inside the body.
@@ -2355,7 +2356,9 @@ func (in *inspector) walkForStmt(s *ast.ForStmt) {
 		if loopBreak.breakSaw {
 			in.sawWrite = true
 		}
-		in.restoreHeaders(loopBreak.breakHdr)
+		// A later break still sees headers set on an earlier iteration
+		// (normal body completion or continue), not on returning-only arms.
+		in.restoreHeaders(joinHeaders(loopBreak.breakHdr, backedge))
 	} else {
 		in.restoreHeaders(hdrBefore)
 	}
