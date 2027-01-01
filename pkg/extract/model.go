@@ -96,6 +96,10 @@ type Body struct {
 	// returned value type (FileFromJSON → File). That outranks internal
 	// Unmarshal/Decode targets such as a nested metadata wrapper.
 	fromResult bool
+	// fromUnknownCode is true when this body was attached to an implicit
+	// 200 after WriteHeader with an unresolved status. A later body from a
+	// known status (writeJSON(w, StatusOK, Success)) replaces it.
+	fromUnknownCode bool
 }
 
 // Response is one status code the handler can produce.

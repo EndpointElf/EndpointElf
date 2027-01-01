@@ -155,17 +155,15 @@ func (in *inspector) concreteArgType(expr ast.Expr) types.Type {
 }
 
 func (in *inspector) boundParamType(expr ast.Expr) types.Type {
-	if in.paramTypes == nil || expr == nil {
+	if expr == nil {
 		return nil
 	}
 	expr = unparen(expr)
-	switch e := expr.(type) {
-	case *ast.UnaryExpr:
-		if e.Op == token.AND {
-			return in.boundParamType(e.X)
-		}
-	case *ast.StarExpr:
-		return in.boundParamType(e.X)
+	if unary, ok := expr.(*ast.UnaryExpr); ok && unary.Op == token.AND {
+		return in.boundParamType(unary.X)
+	}
+	if star, ok := expr.(*ast.StarExpr); ok {
+		return in.boundParamType(star.X)
 	}
 	ident, ok := expr.(*ast.Ident)
 	if !ok || in.pkg == nil || in.pkg.TypesInfo == nil {
@@ -175,7 +173,15 @@ func (in *inspector) boundParamType(expr ast.Expr) types.Type {
 	if obj == nil {
 		return nil
 	}
-	return in.paramTypes[obj]
+	if in.paramTypes != nil {
+		if t := in.paramTypes[obj]; t != nil {
+			return t
+		}
+	}
+	if in.argTypes != nil {
+		return in.argTypes[obj]
+	}
+	return nil
 }
 
 func (in *inspector) observeBodyUse(call *ast.CallExpr, sc staticCall) {
@@ -280,12 +286,11 @@ func (in *inspector) followBodyHelper(call *ast.CallExpr, sc staticCall) {
 	if in.bodyHelperCache == nil {
 		in.bodyHelperCache = map[string]bodyHelperResult{}
 	}
-	offset := in.methodExprArgOffset(call)
 	for _, h := range in.calleeTargets(call, sc) {
 		if h.body == nil {
 			continue
 		}
-		key := in.bodyHelperVisitKey(h, call, sc.Args, offset)
+		key := in.bodyHelperVisitKey(h, call, sc)
 		if in.bodyInProgress[key] {
 			continue
 		}
@@ -297,7 +302,7 @@ func (in *inspector) followBodyHelper(call *ast.CallExpr, sc staticCall) {
 		child := in.newBodyChild(h)
 		child.subst = in.substForTarget(h, call)
 		child.bodyHelperFn = h.fn
-		in.seedBodyTracking(child, h, sc.Args, offset)
+		in.seedBodyTracking(child, h, call, sc)
 		child.walkBlock(h.body)
 		// A helper that peeks/rebuilds the original body as a reader (Peek)
 		// still consumed the request body even when it does not JSON-decode it.
@@ -324,6 +329,9 @@ func (in *inspector) skipBodyHelperPkg(sc staticCall) bool {
 }
 
 func (in *inspector) callPassesBodySource(sc staticCall) bool {
+	if in.isHTTPContextExpr(sc.RecvExpr) || in.isTrackedRequest(sc.RecvExpr) {
+		return true
+	}
 	for _, a := range sc.Args {
 		if in.isTrackedRequest(a) || in.isBodyReaderExpr(a) || in.isBodyBytesExpr(a) {
 			return true
@@ -356,7 +364,10 @@ func (in *inspector) newBodyChild(h resolvedHandler) *inspector {
 	return child
 }
 
-func (in *inspector) seedBodyTracking(child *inspector, h resolvedHandler, args []ast.Expr, argOffset int) {
+func (in *inspector) seedBodyTracking(child *inspector, h resolvedHandler, call *ast.CallExpr, sc staticCall) {
+	args := sc.Args
+	argOffset := in.methodExprArgOffset(call)
+	in.seedBodyReceiver(child, h, call, sc)
 	objs := funcParamObjects(h.pkg, h.fn)
 	mapped := args
 	if argOffset > 0 && argOffset <= len(args) {
@@ -404,6 +415,44 @@ func (in *inspector) seedBodyTracking(child *inspector, h resolvedHandler, args 
 	}
 }
 
+func (in *inspector) seedBodyReceiver(child *inspector, h resolvedHandler, call *ast.CallExpr, sc staticCall) {
+	recv := funcReceiverObject(h.pkg, h.fn)
+	if recv == nil || child == nil {
+		return
+	}
+	recvExpr := sc.RecvExpr
+	if offset := in.methodExprArgOffset(call); offset > 0 && len(sc.Args) > 0 {
+		recvExpr = sc.Args[0]
+	}
+	if recvExpr == nil {
+		return
+	}
+	if !in.isHTTPContextExpr(recvExpr) && !in.isTrackedRequest(recvExpr) && !in.isBodyReaderExpr(recvExpr) && !in.isBodyBytesExpr(recvExpr) {
+		return
+	}
+	if child.reqVars == nil {
+		child.reqVars = map[types.Object]bool{}
+	}
+	if in.isHTTPContextExpr(recvExpr) || in.isTrackedRequest(recvExpr) {
+		child.reqVars[recv] = true
+		if name := recv.Name(); name != "" && name != "_" {
+			child.rName = name
+		}
+	}
+	if in.isBodyReaderExpr(recvExpr) {
+		if child.bodyReaderVars == nil {
+			child.bodyReaderVars = map[types.Object]bool{}
+		}
+		child.bodyReaderVars[recv] = true
+	}
+	if in.isBodyBytesExpr(recvExpr) {
+		if child.bodyBytesVars == nil {
+			child.bodyBytesVars = map[types.Object]bool{}
+		}
+		child.bodyBytesVars[recv] = true
+	}
+}
+
 func (in *inspector) bindEmptyInterfaceParam(child *inspector, obj types.Object, arg ast.Expr) {
 	if obj == nil || arg == nil || !isEmptyInterface(obj.Type()) {
 		return
@@ -418,7 +467,7 @@ func (in *inspector) bindEmptyInterfaceParam(child *inspector, obj types.Object,
 	child.paramTypes[obj] = t
 }
 
-func (in *inspector) bodyHelperVisitKey(h resolvedHandler, call *ast.CallExpr, args []ast.Expr, argOffset int) string {
+func (in *inspector) bodyHelperVisitKey(h resolvedHandler, call *ast.CallExpr, sc staticCall) string {
 	var b strings.Builder
 	b.WriteString(h.pkg.PkgPath)
 	b.WriteString(":body:")
@@ -430,6 +479,17 @@ func (in *inspector) bodyHelperVisitKey(h resolvedHandler, call *ast.CallExpr, a
 	if sub := in.substForTarget(h, call); !sub.empty() {
 		b.WriteString(":subst:")
 		b.WriteString(substKey(sub))
+	}
+	args := sc.Args
+	argOffset := in.methodExprArgOffset(call)
+	recvExpr := sc.RecvExpr
+	if argOffset > 0 && len(args) > 0 {
+		recvExpr = args[0]
+	}
+	if recvExpr != nil && (in.isHTTPContextExpr(recvExpr) || in.isTrackedRequest(recvExpr)) {
+		b.WriteByte('C')
+	} else {
+		b.WriteByte('-')
 	}
 	mapped := args
 	if argOffset > 0 && argOffset <= len(args) {

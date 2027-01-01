@@ -273,7 +273,7 @@ func callReturnsQueryWrapper(p *Program, t types.Type) bool {
 }
 
 func (in *inspector) isQuerySourceExpr(expr ast.Expr) bool {
-	return in.isQueryValues(expr) || in.isTrackedURL(expr) || in.isTrackedRequest(expr)
+	return in.isQueryValues(expr) || in.isTrackedURL(expr) || in.isTrackedRequest(expr) || in.isHTTPContextExpr(expr)
 }
 
 func (in *inspector) isTypeConversion(call *ast.CallExpr) bool {
@@ -622,12 +622,11 @@ func (in *inspector) seedQueryReceiver(child *inspector, h resolvedHandler, call
 	if recvExpr == nil {
 		return
 	}
-	switch {
-	case in.isQueryValues(recvExpr):
+	if in.isQueryValues(recvExpr) {
 		child.queryVars[recv] = true
-	case in.isTrackedURL(recvExpr):
+	} else if in.isTrackedURL(recvExpr) {
 		child.urlVars[recv] = true
-	case in.isTrackedRequest(recvExpr):
+	} else if in.isTrackedRequest(recvExpr) || in.isHTTPContextExpr(recvExpr) {
 		child.reqVars[recv] = true
 	}
 }
@@ -637,11 +636,19 @@ func (in *inspector) seedQueryStringArgs(child *inspector, h resolvedHandler, ca
 	// from h.pkg. Bind string constants only when the follow is driven by a
 	// query wrapper / url.Values (receiver or argument). A string passed
 	// beside r or r.URL that is used as a header or path key must not become
-	// a query name. queryArgString is consulted only for query-value reads.
+	// a query name. queryArgString is consulted for query-value reads.
+	// Header keys use those bindings only for HTTP context helper follows.
 	if !in.queryFollowBindsStrings(call, sc) {
 		return
 	}
+	recvExpr := sc.RecvExpr
 	offset := in.methodExprArgOffset(call)
+	if offset > 0 && len(sc.Args) > 0 {
+		recvExpr = sc.Args[0]
+	}
+	if in.isHTTPContextExpr(recvExpr) {
+		child.bindHeaderStrings = true
+	}
 	objs := funcParamObjects(h.pkg, h.fn)
 	mapped := sc.Args
 	if offset > 0 && offset <= len(sc.Args) {
@@ -671,7 +678,7 @@ func (in *inspector) queryFollowBindsStrings(call *ast.CallExpr, sc staticCall) 
 	if offset := in.methodExprArgOffset(call); offset > 0 && len(sc.Args) > 0 {
 		recvExpr = sc.Args[0]
 	}
-	if in.isQueryValues(recvExpr) {
+	if in.isQueryValues(recvExpr) || in.isHTTPContextExpr(recvExpr) {
 		return true
 	}
 	for _, arg := range sc.Args {

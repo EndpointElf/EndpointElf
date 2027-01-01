@@ -2358,6 +2358,9 @@ func isHandlerLikeType(t types.Type) bool {
 		if u.Params() != nil && u.Params().Len() == 1 && isGinContextType(u.Params().At(0).Type()) {
 			return true
 		}
+		if signatureHasHTTPContext(u) {
+			return true
+		}
 		return false
 	case *types.Interface:
 		obj, _, _ := types.LookupFieldOrMethod(t, true, nil, "ServeHTTP")

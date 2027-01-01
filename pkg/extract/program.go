@@ -129,6 +129,11 @@ type Program struct {
 	// imported syntax without nesting packages.Load under the go-command pin.
 	ctorLoadReady bool
 
+	// httpCtxCache records whether a named struct is a user HTTP context
+	// (exposes both *http.Request and http.ResponseWriter). sync.Map so
+	// concurrent handler inspection cannot race on the cache.
+	httpCtxCache sync.Map // types.Type -> bool
+
 	// writeHeaderFwd caches whether a user WriteHeader method forwards to
 	// an embedded live writer. Only completed walks are stored; a truncated
 	// false from the depth limit is not cached. A negative that depends on
