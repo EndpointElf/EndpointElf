@@ -8891,10 +8891,235 @@ func (p *Program) resolveSelectorHandler(pkg *packages.Package, sel *ast.Selecto
 	if len(out) > 0 {
 		return out
 	}
+	if hs := p.resolveUniqueFuncFieldHandler(pkg, sel, depth); len(hs) > 0 {
+		return hs
+	}
 	if hs := p.resolveFuncFieldInit(pkg, sel); len(hs) > 0 {
 		return hs
 	}
 	return nil
+}
+
+func isSignatureType(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	_, ok := types.Unalias(t).Underlying().(*types.Signature)
+	return ok
+}
+
+func (p *Program) selectedFuncField(pkg *packages.Package, sel *ast.SelectorExpr) *types.Var {
+	if pkg == nil || pkg.TypesInfo == nil || sel == nil || sel.Sel == nil {
+		return nil
+	}
+	var field *types.Var
+	if seln, ok := pkg.TypesInfo.Selections[sel]; ok && seln.Kind() == types.FieldVal {
+		field, _ = seln.Obj().(*types.Var)
+	}
+	if field == nil {
+		obj := pkg.TypesInfo.ObjectOf(sel.Sel)
+		field, _ = obj.(*types.Var)
+	}
+	if field == nil || !field.IsField() || !isSignatureType(field.Type()) {
+		return nil
+	}
+	return field
+}
+
+// resolveUniqueFuncFieldHandler follows a function-typed struct field when
+// that field's typed identity is assigned a single known function or method
+// value (composite-literal key or straightforward assignment). Several
+// possible values, or any unknown value, leave the call generic.
+func (p *Program) resolveUniqueFuncFieldHandler(pkg *packages.Package, sel *ast.SelectorExpr, depth int) []resolvedHandler {
+	if sel == nil || sel.Sel == nil || depth > maxHandlerDepth {
+		return nil
+	}
+	field := p.selectedFuncField(pkg, sel)
+	if field == nil {
+		return nil
+	}
+	inits, ok := p.funcFieldInits(field)
+	if !ok || len(inits) == 0 {
+		return nil
+	}
+	var out []resolvedHandler
+	seen := map[token.Pos]bool{}
+	for _, init := range inits {
+		if init.field != nil && init.field != field {
+			continue
+		}
+		if init.expr == nil || init.pkg == nil {
+			return nil
+		}
+		h, ok := p.resolveStrictFuncValue(init.pkg, init.expr, depth+1)
+		if !ok || h.body == nil {
+			return nil
+		}
+		if seen[h.body.Pos()] {
+			continue
+		}
+		seen[h.body.Pos()] = true
+		out = append(out, h)
+		if len(out) > 1 {
+			return nil
+		}
+	}
+	if len(out) != 1 {
+		return nil
+	}
+	return out
+}
+
+func (p *Program) funcFieldInits(field *types.Var) ([]fieldInit, bool) {
+	if field == nil {
+		return nil, false
+	}
+	inits := p.fieldInitsOfVar(field)
+	if len(inits) == 0 {
+		return nil, false
+	}
+	return inits, true
+}
+
+func (p *Program) resolveStrictFuncValue(pkg *packages.Package, expr ast.Expr, depth int) (resolvedHandler, bool) {
+	if pkg == nil || expr == nil || depth > maxHandlerDepth {
+		return resolvedHandler{}, false
+	}
+	expr = unparen(expr)
+	if lit, ok := expr.(*ast.FuncLit); ok {
+		if lit.Body == nil {
+			return resolvedHandler{}, false
+		}
+		return resolvedHandler{
+			pkg:  pkg,
+			file: p.fileContaining(pkg, lit.Pos()),
+			body: lit.Body,
+			fn:   lit,
+			name: "funcLit",
+		}, true
+	}
+	if id, ok := expr.(*ast.Ident); ok {
+		obj := p.objectOf(pkg, id)
+		if fn, ok := obj.(*types.Func); ok {
+			return p.strictFuncDecl(fn)
+		}
+		v, ok := obj.(*types.Var)
+		if !ok || v == nil || v.IsField() {
+			return resolvedHandler{}, false
+		}
+		init := p.uniqueLocalInitExpr(v)
+		if init == nil || p.callReturnsMultiple(pkg, init) {
+			return resolvedHandler{}, false
+		}
+		return p.resolveStrictFuncValue(pkg, init, depth+1)
+	}
+	if sel, ok := expr.(*ast.SelectorExpr); ok {
+		if sel.Sel != nil {
+			if t := p.typeOf(pkg, sel.X); t != nil {
+				if fn := lookupMethod(t, sel.Sel.Name); fn != nil {
+					return p.strictFuncDecl(fn)
+				}
+			}
+		}
+		obj := p.objectOf(pkg, sel)
+		if fn, ok := obj.(*types.Func); ok {
+			return p.strictFuncDecl(fn)
+		}
+		return resolvedHandler{}, false
+	}
+	if call, ok := expr.(*ast.CallExpr); ok {
+		return p.resolveStrictFactory(pkg, call, depth)
+	}
+	return resolvedHandler{}, false
+}
+
+func (p *Program) callReturnsMultiple(pkg *packages.Package, expr ast.Expr) bool {
+	call, ok := unparen(expr).(*ast.CallExpr)
+	if !ok || pkg == nil {
+		return false
+	}
+	if t := p.typeOf(pkg, call); t != nil {
+		if tuple, ok := t.(*types.Tuple); ok && tuple.Len() > 1 {
+			return true
+		}
+	}
+	obj := p.objectOf(pkg, call.Fun)
+	fn, ok := obj.(*types.Func)
+	if !ok || fn == nil {
+		return false
+	}
+	sig, ok := fn.Type().(*types.Signature)
+	return ok && sig.Results() != nil && sig.Results().Len() > 1
+}
+
+func (p *Program) strictFuncDecl(fn *types.Func) (resolvedHandler, bool) {
+	pkg2, decl := p.findFuncDecl(fn)
+	if pkg2 == nil || decl == nil || decl.Body == nil {
+		return resolvedHandler{}, false
+	}
+	return resolvedHandler{
+		pkg:  pkg2,
+		file: p.fileContaining(pkg2, decl.Pos()),
+		body: decl.Body,
+		fn:   decl,
+		name: decl.Name.Name,
+	}, true
+}
+
+func (p *Program) resolveStrictFactory(pkg *packages.Package, call *ast.CallExpr, depth int) (resolvedHandler, bool) {
+	if call == nil {
+		return resolvedHandler{}, false
+	}
+	if obj := p.objectOf(pkg, call.Fun); obj != nil {
+		if _, isType := obj.(*types.TypeName); isType {
+			return resolvedHandler{}, false
+		}
+	}
+	bodyPkg, body, _, _ := p.constructorCallBody(pkg, call)
+	if bodyPkg == nil || body == nil {
+		return resolvedHandler{}, false
+	}
+	var found *resolvedHandler
+	ok := true
+	ast.Inspect(body, func(n ast.Node) bool {
+		if !ok || n == nil {
+			return false
+		}
+		if _, isLit := n.(*ast.FuncLit); isLit {
+			return false
+		}
+		ret, isRet := n.(*ast.ReturnStmt)
+		if !isRet {
+			return true
+		}
+		if len(ret.Results) != 1 {
+			ok = false
+			return false
+		}
+		if p.callReturnsMultiple(bodyPkg, ret.Results[0]) {
+			ok = false
+			return false
+		}
+		h, rok := p.resolveStrictFuncValue(bodyPkg, ret.Results[0], depth+1)
+		if !rok || h.body == nil {
+			ok = false
+			return false
+		}
+		if found == nil {
+			cp := h
+			found = &cp
+			return true
+		}
+		if found.body.Pos() != h.body.Pos() {
+			ok = false
+			return false
+		}
+		return true
+	})
+	if !ok || found == nil {
+		return resolvedHandler{}, false
+	}
+	return *found, true
 }
 
 func lookupMethod(t types.Type, name string) *types.Func {
@@ -9470,6 +9695,15 @@ func (p *Program) resolveObjHandler(pkg *packages.Package, obj types.Object, nam
 		// Package-level var assigned a handler.
 		if decl := findVarAssign(pkg, obj); decl != nil {
 			return p.resolveHandler(pkg, decl, depth+1)
+		}
+		if !obj.IsField() {
+			if expr := p.uniqueLocalInitExpr(obj); expr != nil {
+				if _, ok := unparen(expr).(*ast.SelectorExpr); ok {
+					if hs := p.resolveHandler(pkg, expr, depth+1); len(hs) > 0 {
+						return hs
+					}
+				}
+			}
 		}
 		if lit := p.uniqueLocalFuncLit(pkg, obj); lit != nil {
 			return p.resolveHandler(pkg, lit, depth+1)
