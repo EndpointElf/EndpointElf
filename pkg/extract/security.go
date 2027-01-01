@@ -1664,6 +1664,9 @@ func (p *Program) computeMethodForwardsWriteHeader(pkg *packages.Package, fn *ty
 	if p.writeHitsLiveWriterAt(bodyPkg, recv.Type(), visiting) {
 		st.writes[recv] = true
 	}
+	if methodInSet(recv.Type(), "WriteString") != nil {
+		st.hasWriteString[recv] = true
+	}
 	if p.optionalMethodHitsLiveWriterAt(bodyPkg, recv.Type(), "WriteString", visiting) {
 		st.writeString[recv] = true
 	}
@@ -1673,20 +1676,22 @@ func (p *Program) computeMethodForwardsWriteHeader(pkg *packages.Package, fn *ty
 const maxWriteThruDepth = 16
 
 type recvWriteState struct {
-	writers     map[types.Object]bool
-	headers     map[types.Object]bool
-	writes      map[types.Object]bool
-	writeString map[types.Object]bool
-	encoders    map[types.Object]bool
+	writers        map[types.Object]bool
+	headers        map[types.Object]bool
+	writes         map[types.Object]bool
+	writeString    map[types.Object]bool
+	hasWriteString map[types.Object]bool
+	encoders       map[types.Object]bool
 }
 
 func newRecvWriteState() *recvWriteState {
 	return &recvWriteState{
-		writers:     map[types.Object]bool{},
-		headers:     map[types.Object]bool{},
-		writes:      map[types.Object]bool{},
-		writeString: map[types.Object]bool{},
-		encoders:    map[types.Object]bool{},
+		writers:        map[types.Object]bool{},
+		headers:        map[types.Object]bool{},
+		writes:         map[types.Object]bool{},
+		writeString:    map[types.Object]bool{},
+		hasWriteString: map[types.Object]bool{},
+		encoders:       map[types.Object]bool{},
 	}
 }
 
@@ -1704,6 +1709,7 @@ func (s *recvWriteState) copyFrom(src *recvWriteState) {
 	s.headers = map[types.Object]bool{}
 	s.writes = map[types.Object]bool{}
 	s.writeString = map[types.Object]bool{}
+	s.hasWriteString = map[types.Object]bool{}
 	s.encoders = map[types.Object]bool{}
 	for k, v := range src.writers {
 		if v {
@@ -1723,6 +1729,11 @@ func (s *recvWriteState) copyFrom(src *recvWriteState) {
 	for k, v := range src.writeString {
 		if v {
 			s.writeString[k] = true
+		}
+	}
+	for k, v := range src.hasWriteString {
+		if v {
+			s.hasWriteString[k] = true
 		}
 	}
 	for k, v := range src.encoders {
@@ -1757,6 +1768,11 @@ func joinRecvWriteState(a, b *recvWriteState) *recvWriteState {
 			out.writeString[k] = true
 		}
 	}
+	for k, v := range a.hasWriteString {
+		if v && b.hasWriteString[k] {
+			out.hasWriteString[k] = true
+		}
+	}
 	for k, v := range a.encoders {
 		if v && b.encoders[k] {
 			out.encoders[k] = true
@@ -1771,6 +1787,7 @@ type helperWriteKey struct {
 	hmask uint64
 	fmask uint64
 	smask uint64
+	pmask uint64
 	emask uint64
 }
 
@@ -1845,22 +1862,24 @@ func (p *Program) applyRecvWriteAssign(pkg *packages.Package, stmt *ast.AssignSt
 	headers := make([]bool, len(pairs))
 	writes := make([]bool, len(pairs))
 	writeString := make([]bool, len(pairs))
+	hasWriteString := make([]bool, len(pairs))
 	encoded := make([]bool, len(pairs))
 	for i, pr := range pairs {
 		tracked[i] = p.exprRefersToTrackedWriter(pkg, pr.rhs, st)
 		headers[i] = p.headerFwdFrom(pkg, pr.rhs, tracked[i], st, visiting)
 		writes[i] = p.writeFwdFrom(pkg, pr.rhs, tracked[i], st, visiting)
 		writeString[i] = p.writeStringFwdFrom(pkg, pr.rhs, tracked[i], st, visiting)
+		hasWriteString[i] = p.writeStringPresentFrom(pkg, pr.rhs, tracked[i], st)
 		encoded[i] = p.exprIsEncoderToTracked(pkg, pr.rhs, st, visiting)
 	}
 	for i, pr := range pairs {
-		p.setRecvWriteAliasLive(pkg, pr.lhs, tracked[i], headers[i], writes[i], writeString[i], encoded[i], st)
+		p.setRecvWriteAliasLive(pkg, pr.lhs, tracked[i], headers[i], writes[i], writeString[i], hasWriteString[i], encoded[i], st)
 	}
 }
 
 func (p *Program) setRecvWriteAlias(pkg *packages.Package, lhs, rhs ast.Expr, st *recvWriteState, visiting map[*types.Func]bool) {
 	tracked := p.exprRefersToTrackedWriter(pkg, rhs, st)
-	p.setRecvWriteAliasLive(pkg, lhs, tracked, p.headerFwdFrom(pkg, rhs, tracked, st, visiting), p.writeFwdFrom(pkg, rhs, tracked, st, visiting), p.writeStringFwdFrom(pkg, rhs, tracked, st, visiting), p.exprIsEncoderToTracked(pkg, rhs, st, visiting), st)
+	p.setRecvWriteAliasLive(pkg, lhs, tracked, p.headerFwdFrom(pkg, rhs, tracked, st, visiting), p.writeFwdFrom(pkg, rhs, tracked, st, visiting), p.writeStringFwdFrom(pkg, rhs, tracked, st, visiting), p.writeStringPresentFrom(pkg, rhs, tracked, st), p.exprIsEncoderToTracked(pkg, rhs, st, visiting), st)
 }
 
 func (p *Program) headerFwdFrom(pkg *packages.Package, rhs ast.Expr, tracked bool, st *recvWriteState, visiting map[*types.Func]bool) bool {
@@ -1911,6 +1930,22 @@ func (p *Program) writeStringFwdFrom(pkg *packages.Package, rhs ast.Expr, tracke
 	return p.optionalMethodHitsLiveWriterAt(pkg, p.typeOf(pkg, rhs), "WriteString", visiting)
 }
 
+func (p *Program) writeStringPresentFrom(pkg *packages.Package, rhs ast.Expr, tracked bool, st *recvWriteState) bool {
+	if !tracked || st == nil {
+		return false
+	}
+	if id, ok := unparen(rhs).(*ast.Ident); ok {
+		obj := p.objectOf(pkg, id)
+		if st.hasWriteString[obj] {
+			return true
+		}
+		if st.writers[obj] {
+			return false
+		}
+	}
+	return methodInSet(p.typeOf(pkg, rhs), "WriteString") != nil
+}
+
 func (p *Program) optionalMethodHitsLiveWriterAt(pkg *packages.Package, t types.Type, name string, visiting map[*types.Func]bool) bool {
 	if methodInSet(t, name) == nil {
 		return false
@@ -1918,7 +1953,7 @@ func (p *Program) optionalMethodHitsLiveWriterAt(pkg *packages.Package, t types.
 	return p.namedMethodHitsLiveWriterAt(pkg, t, name, visiting)
 }
 
-func (p *Program) setRecvWriteAliasLive(pkg *packages.Package, lhs ast.Expr, tracked, headerFwd, writeFwd, writeStringFwd, encoded bool, st *recvWriteState) {
+func (p *Program) setRecvWriteAliasLive(pkg *packages.Package, lhs ast.Expr, tracked, headerFwd, writeFwd, writeStringFwd, hasWriteString, encoded bool, st *recvWriteState) {
 	id, ok := unparen(lhs).(*ast.Ident)
 	if !ok || st == nil {
 		return
@@ -1946,6 +1981,11 @@ func (p *Program) setRecvWriteAliasLive(pkg *packages.Package, lhs ast.Expr, tra
 		st.writeString[obj] = true
 	} else {
 		delete(st.writeString, obj)
+	}
+	if hasWriteString {
+		st.hasWriteString[obj] = true
+	} else {
+		delete(st.hasWriteString, obj)
 	}
 	if encoded {
 		st.encoders[obj] = true
@@ -2379,8 +2419,9 @@ func (p *Program) exprWriteThrough(pkg *packages.Package, expr ast.Expr, st *rec
 func (p *Program) ioDestWritesThrough(pkg *packages.Package, call *ast.CallExpr, name string, dest ast.Expr, destType types.Type, st *recvWriteState, visiting map[*types.Func]bool) bool {
 	switch name {
 	case "WriteString":
-		if p.destWriteStringHits(pkg, dest, destType, st, visiting) {
-			return true
+		hits, selected := p.destWriteStringDispatch(pkg, dest, destType, st, visiting)
+		if selected {
+			return hits
 		}
 	case "Copy":
 		var src ast.Expr
@@ -2403,18 +2444,25 @@ func (p *Program) ioDestWritesThrough(pkg *packages.Package, call *ast.CallExpr,
 	return p.exprWriteThrough(pkg, dest, st, visiting)
 }
 
-func (p *Program) destWriteStringHits(pkg *packages.Package, dest ast.Expr, destType types.Type, st *recvWriteState, visiting map[*types.Func]bool) bool {
+func (p *Program) destWriteStringDispatch(pkg *packages.Package, dest ast.Expr, destType types.Type, st *recvWriteState, visiting map[*types.Func]bool) (hits, selected bool) {
 	if methodInSet(destType, "WriteString") != nil {
-		return p.namedMethodHitsLiveWriterAt(pkg, destType, "WriteString", visiting)
+		return p.namedMethodHitsLiveWriterAt(pkg, destType, "WriteString", visiting), true
 	}
 	if dest == nil || st == nil {
-		return false
+		return false, false
 	}
 	id, ok := unparen(dest).(*ast.Ident)
 	if !ok {
-		return false
+		return false, false
 	}
-	return st.writeString[p.objectOf(pkg, id)]
+	obj := p.objectOf(pkg, id)
+	if st.writeString[obj] {
+		return true, true
+	}
+	if st.hasWriteString[obj] {
+		return false, true
+	}
+	return false, false
 }
 
 func (p *Program) sourceHasWriteTo(pkg *packages.Package, expr ast.Expr) (has, known bool) {
@@ -2455,7 +2503,12 @@ func (p *Program) exprInitType(pkg *packages.Package, expr ast.Expr, seen map[ty
 	}
 	if call, ok := expr.(*ast.CallExpr); ok && pkg != nil && pkg.TypesInfo != nil && len(call.Args) == 1 {
 		if tv, ok := pkg.TypesInfo.Types[call.Fun]; ok && tv.IsType() {
-			return p.exprInitType(pkg, call.Args[0], seen, depth+1)
+			// Interface conversions hide the dynamic method set; unwrap them.
+			// Concrete conversions can change the method set, so keep the result type.
+			if types.IsInterface(types.Unalias(tv.Type)) {
+				return p.exprInitType(pkg, call.Args[0], seen, depth+1)
+			}
+			return tv.Type
 		}
 	}
 	return p.typeOf(pkg, expr)
@@ -2533,6 +2586,9 @@ func (p *Program) scanHelperWriteThru(pkg *packages.Package, call *ast.CallExpr,
 			if p.writeStringFwdFrom(pkg, arg, true, st, visiting) {
 				callee.writeString[params[idx]] = true
 			}
+			if p.writeStringPresentFrom(pkg, arg, true, st) {
+				callee.hasWriteString[params[idx]] = true
+			}
 		}
 		if p.exprIsEncoderToTracked(pkg, arg, st, visiting) {
 			callee.encoders[params[idx]] = true
@@ -2552,6 +2608,9 @@ func (p *Program) scanHelperWriteThru(pkg *packages.Package, call *ast.CallExpr,
 			if p.writeStringFwdFrom(pkg, sel.X, true, st, visiting) {
 				callee.writeString[recv] = true
 			}
+			if p.writeStringPresentFrom(pkg, sel.X, true, st) {
+				callee.hasWriteString[recv] = true
+			}
 		}
 	}
 	if len(callee.writers) == 0 && len(callee.encoders) == 0 {
@@ -2564,6 +2623,7 @@ func (p *Program) scanHelperWriteThru(pkg *packages.Package, call *ast.CallExpr,
 			hmask: trackedMask(callee.headers, recv, params),
 			fmask: trackedMask(callee.writes, recv, params),
 			smask: trackedMask(callee.writeString, recv, params),
+			pmask: trackedMask(callee.hasWriteString, recv, params),
 			emask: trackedMask(callee.encoders, nil, params),
 		}
 		remain := maxWriteThruDepth - depth

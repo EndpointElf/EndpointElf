@@ -52,6 +52,12 @@ func main() {
 	mux.HandleFunc("GET /copy-reader-opaque", copyReaderOpaque)
 	mux.HandleFunc("GET /helper-writer-param", helperWriterParam)
 	mux.HandleFunc("GET /helper-writer-drop", helperWriterDrop)
+	mux.HandleFunc("GET /discard-writestring-live-write", discardWriteStringLiveWrite)
+	mux.HandleFunc("GET /discard-writestring-live-write-alias", discardWriteStringLiveWriteAlias)
+	mux.HandleFunc("GET /absent-writestring-live-write", absentWriteStringLiveWrite)
+	mux.HandleFunc("GET /copy-concrete-conv-strip-writeto", copyConcreteConvStripWriteTo)
+	mux.HandleFunc("GET /copy-concrete-conv-strip-writeto-drop-rf", copyConcreteConvStripWriteToDropRF)
+	mux.HandleFunc("GET /copy-iface-conv-writeto", copyIfaceConvWriteTo)
 	http.ListenAndServe(":8080", mux)
 }
 
@@ -551,6 +557,124 @@ func helperWriterDrop(w http.ResponseWriter, r *http.Request) {
 	requireKey(muteDrop{w}, r)
 	requireToken(w, r)
 }
+
+type dropStringLiveWrite struct{ http.ResponseWriter }
+
+func (m dropStringLiveWrite) Write(b []byte) (int, error) {
+	return m.ResponseWriter.Write(b)
+}
+
+func (m dropStringLiveWrite) WriteString(s string) (int, error) {
+	return len(s), nil
+}
+
+func (m dropStringLiveWrite) WriteHeader(int) {
+	_, _ = io.WriteString(m, "dropped")
+}
+
+func discardWriteStringLiveWrite(w http.ResponseWriter, r *http.Request) {
+	requireKey(dropStringLiveWrite{w}, r)
+	requireToken(w, r)
+}
+
+type dropStringLiveWriteAlias struct{ http.ResponseWriter }
+
+func (m dropStringLiveWriteAlias) Write(b []byte) (int, error) {
+	return m.ResponseWriter.Write(b)
+}
+
+func (m dropStringLiveWriteAlias) WriteString(s string) (int, error) {
+	return len(s), nil
+}
+
+func (m dropStringLiveWriteAlias) WriteHeader(int) {
+	var out io.Writer = m
+	_, _ = io.WriteString(out, "dropped")
+}
+
+func discardWriteStringLiveWriteAlias(w http.ResponseWriter, r *http.Request) {
+	requireKey(dropStringLiveWriteAlias{w}, r)
+	requireToken(w, r)
+}
+
+type loudNoString struct{ http.ResponseWriter }
+
+func (l loudNoString) WriteHeader(int) {
+	_, _ = io.WriteString(l, "ok")
+}
+
+func absentWriteStringLiveWrite(w http.ResponseWriter, r *http.Request) {
+	requireKey(loudNoString{w}, r)
+	requireToken(w, r)
+}
+
+type withWT struct{ s string }
+
+func (w withWT) Read(p []byte) (int, error) {
+	if w.s == "" {
+		return 0, io.EOF
+	}
+	n := copy(p, w.s)
+	return n, io.EOF
+}
+
+func (w withWT) WriteTo(dst io.Writer) (int64, error) {
+	n, err := dst.Write([]byte(w.s))
+	return int64(n), err
+}
+
+type noWT withWT
+
+func (n noWT) Read(p []byte) (int, error) {
+	return withWT(n).Read(p)
+}
+
+type muteRFConcreteConv struct{ http.ResponseWriter }
+
+func (m muteRFConcreteConv) Write(b []byte) (int, error) {
+	return len(b), nil
+}
+
+func (m muteRFConcreteConv) ReadFrom(r io.Reader) (int64, error) {
+	buf := make([]byte, 8)
+	n, err := r.Read(buf)
+	if n > 0 {
+		wn, werr := m.ResponseWriter.Write(buf[:n])
+		return int64(wn), werr
+	}
+	return 0, err
+}
+
+func (m muteRFConcreteConv) WriteHeader(int) {
+	_, _ = io.Copy(m, noWT(withWT{s: "ok"}))
+}
+
+func copyConcreteConvStripWriteTo(w http.ResponseWriter, r *http.Request) {
+	requireKey(muteRFConcreteConv{w}, r)
+	requireToken(w, r)
+}
+
+type loudDropRFConcreteConv struct{ dropRF }
+
+func (l loudDropRFConcreteConv) WriteHeader(int) {
+	_, _ = io.Copy(l, noWT(withWT{s: "ok"}))
+}
+
+func copyConcreteConvStripWriteToDropRF(w http.ResponseWriter, r *http.Request) {
+	requireKey(loudDropRFConcreteConv{dropRF{w}}, r)
+	requireToken(w, r)
+}
+
+type loudDropRFIfaceConv struct{ dropRF }
+
+func (l loudDropRFIfaceConv) WriteHeader(int) {
+	_, _ = io.Copy(l, io.Reader(strings.NewReader("ok")))
+}
+
+func copyIfaceConvWriteTo(w http.ResponseWriter, r *http.Request) {
+	requireKey(loudDropRFIfaceConv{dropRF{w}}, r)
+	requireToken(w, r)
+}
 `
 
 func TestExtract_Issue140SharedRootPointerField(t *testing.T) {
@@ -768,5 +892,44 @@ func TestExtract_Issue140WriterAliasAndIODispatch(t *testing.T) {
 		r := got["GET /helper-writer-drop"]
 		require.Equal(t, tokenOnly, r.Security, "io.Writer helper that discards must not AND apiKeyAuth")
 		require.False(t, hasSecurityScheme(r, "apiKeyAuth"))
+	})
+
+	t.Run("discarding_writestring_live_write", func(t *testing.T) {
+		require.Contains(t, got, "GET /discard-writestring-live-write")
+		r := got["GET /discard-writestring-live-write"]
+		require.Equal(t, tokenOnly, r.Security, "io.WriteString must not fall back to Write when WriteString exists")
+		require.False(t, hasSecurityScheme(r, "apiKeyAuth"))
+	})
+
+	t.Run("discarding_writestring_live_write_alias", func(t *testing.T) {
+		require.Contains(t, got, "GET /discard-writestring-live-write-alias")
+		r := got["GET /discard-writestring-live-write-alias"]
+		require.Equal(t, tokenOnly, r.Security, "a discarding WriteString alias must not fall back to Write")
+		require.False(t, hasSecurityScheme(r, "apiKeyAuth"))
+	})
+
+	t.Run("absent_writestring_live_write", func(t *testing.T) {
+		require.Contains(t, got, "GET /absent-writestring-live-write")
+		r := got["GET /absent-writestring-live-write"]
+		require.Equal(t, andKeyToken, r.Security, "io.WriteString must use Write when WriteString is absent")
+	})
+
+	t.Run("copy_concrete_conv_strips_writeto", func(t *testing.T) {
+		require.Contains(t, got, "GET /copy-concrete-conv-strip-writeto")
+		r := got["GET /copy-concrete-conv-strip-writeto"]
+		require.Equal(t, andKeyToken, r.Security, "concrete conversion that drops WriteTo must use forwarding ReadFrom")
+	})
+
+	t.Run("copy_concrete_conv_strips_writeto_drop_rf", func(t *testing.T) {
+		require.Contains(t, got, "GET /copy-concrete-conv-strip-writeto-drop-rf")
+		r := got["GET /copy-concrete-conv-strip-writeto-drop-rf"]
+		require.Equal(t, tokenOnly, r.Security, "concrete conversion that drops WriteTo must use discarding ReadFrom")
+		require.False(t, hasSecurityScheme(r, "apiKeyAuth"))
+	})
+
+	t.Run("copy_iface_conv_keeps_writeto", func(t *testing.T) {
+		require.Contains(t, got, "GET /copy-iface-conv-writeto")
+		r := got["GET /copy-iface-conv-writeto"]
+		require.Equal(t, andKeyToken, r.Security, "interface conversion must still recover WriteTo provenance")
 	})
 }
