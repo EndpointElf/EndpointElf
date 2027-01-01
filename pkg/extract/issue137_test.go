@@ -1,0 +1,152 @@
+package extract_test
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"sort"
+	"testing"
+
+	"github.com/EndpointElf/EndpointElf/pkg/extract"
+	"github.com/gorilla/mux"
+	"github.com/stretchr/testify/require"
+)
+
+func TestExtract_Issue137GorillaPrefixJoin(t *testing.T) {
+	spec := mustExtract(t, "gorilla/issue137", extract.Options{Engine: "gorilla"})
+	got := indexRoutes(spec)
+
+	want := issue137GorillaWant()
+	router := issue137GorillaRouter()
+	live := gorillaHandlerKeys(t, router)
+	sort.Strings(want)
+	sort.Strings(live)
+	require.Equal(t, want, live, "extracted paths must match gorilla/mux GetPathTemplate")
+
+	for _, key := range want {
+		require.Contains(t, got, key)
+	}
+	require.NotContains(t, got, "GET /catalog/items/")
+	require.NotContains(t, got, "POST /catalog/items/")
+	require.NotContains(t, got, "GET /catalog/tags")
+	require.NotContains(t, got, "DELETE /v1/admin/")
+	require.NotContains(t, got, "PUT /hooks/")
+	require.NotContains(t, got, "GET /files//meta")
+	require.NotContains(t, got, "GET /a//b//c")
+	require.NotContains(t, got, "GET /a/b/c/")
+	require.NotContains(t, got, "GET /widgets")
+	require.NotContains(t, got, "GET /accounts")
+	require.NotContains(t, got, "PUT /stack/leaf")
+	require.NotContains(t, got, "POST /direct")
+
+	require.Equal(t, http.StatusNoContent, gorillaStatus(router, "GET", "/catalog/items"))
+	require.Equal(t, http.StatusNotFound, gorillaStatus(router, "GET", "/catalog/items/"))
+	require.Equal(t, http.StatusNoContent, gorillaStatus(router, "GET", "/catalog/tags/"))
+	require.Equal(t, http.StatusNotFound, gorillaStatus(router, "GET", "/catalog/tags"))
+	require.Equal(t, http.StatusNoContent, gorillaStatus(router, "GET", "/v1/admin/stats"))
+	require.Equal(t, http.StatusNoContent, gorillaStatus(router, "DELETE", "/v1/admin"))
+	require.Equal(t, http.StatusNoContent, gorillaStatus(router, "GET", "/hooks/ping"))
+	require.Equal(t, http.StatusMovedPermanently, gorillaStatus(router, "GET", "/hooks/ping/"))
+	require.Equal(t, http.StatusNoContent, gorillaStatus(router, "PUT", "/hooks"))
+	require.Equal(t, http.StatusMovedPermanently, gorillaStatus(router, "PUT", "/hooks/"))
+	require.Equal(t, http.StatusNoContent, gorillaStatus(router, "GET", "/files/meta"))
+	require.Equal(t, http.StatusNoContent, gorillaStatus(router, "GET", "/a/b/c"))
+	require.Equal(t, http.StatusNoContent, gorillaStatus(router, "GET", "/widgets/"))
+	require.Equal(t, http.StatusNotFound, gorillaStatus(router, "GET", "/widgets"))
+	require.Equal(t, http.StatusNoContent, gorillaStatus(router, "GET", "/accounts/"))
+	require.Equal(t, http.StatusNoContent, gorillaStatus(router, "PUT", "/stack/leaf/"))
+	require.Equal(t, http.StatusNotFound, gorillaStatus(router, "PUT", "/stack/leaf"))
+	require.Equal(t, http.StatusNoContent, gorillaStatus(router, "POST", "/direct/"))
+}
+
+func issue137GorillaWant() []string {
+	return []string{
+		"GET /catalog/items",
+		"POST /catalog/items",
+		"GET /catalog/tags/",
+		"GET /v1/admin/stats",
+		"DELETE /v1/admin",
+		"GET /hooks/ping",
+		"PUT /hooks",
+		"GET /files/meta",
+		"GET /a/b/c",
+		"GET /widgets/",
+		"GET /accounts/",
+		"PUT /stack/leaf/",
+		"POST /direct/",
+	}
+}
+
+func issue137GorillaRouter() *mux.Router {
+	r := mux.NewRouter()
+	ok := func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}
+
+	catalog := r.PathPrefix("/catalog/items").Subrouter()
+	catalog.Handle("", http.HandlerFunc(ok)).Methods("GET")
+	catalog.Handle("", http.HandlerFunc(ok)).Methods("POST")
+
+	tags := r.PathPrefix("/catalog/tags").Subrouter()
+	tags.Handle("/", http.HandlerFunc(ok)).Methods("GET")
+
+	v1 := r.PathPrefix("/v1").Subrouter()
+	admin := v1.PathPrefix("/admin").Subrouter()
+	admin.HandleFunc("/stats", ok).Methods("GET")
+	admin.HandleFunc("", ok).Methods("DELETE")
+
+	strict := r.PathPrefix("/hooks").Subrouter().StrictSlash(true)
+	strict.HandleFunc("/ping", ok).Methods("GET")
+	strict.HandleFunc("", ok).Methods("PUT")
+
+	files := r.PathPrefix("/files/").Subrouter()
+	files.HandleFunc("/meta", ok).Methods("GET")
+
+	nested := r.PathPrefix("/a/").Subrouter()
+	inner := nested.PathPrefix("/b/").Subrouter()
+	inner.HandleFunc("/c", ok).Methods("GET")
+
+	rt := r.Path("/widgets/")
+	rt.HandlerFunc(ok).Methods("GET")
+
+	registerIssue137(r.Path("/accounts/"), ok)
+
+	q := r.PathPrefix("/stack").PathPrefix("/leaf/")
+	q.HandlerFunc(ok).Methods("PUT")
+
+	r.PathPrefix("/direct/").HandlerFunc(ok).Methods("POST")
+	return r
+}
+
+func registerIssue137(rt *mux.Route, ok func(http.ResponseWriter, *http.Request)) {
+	rt.HandlerFunc(ok).Methods("GET")
+}
+
+func gorillaHandlerKeys(t *testing.T, r *mux.Router) []string {
+	t.Helper()
+	var keys []string
+	err := r.Walk(func(route *mux.Route, _ *mux.Router, _ []*mux.Route) error {
+		if route.GetHandler() == nil {
+			return nil
+		}
+		tpl, err := route.GetPathTemplate()
+		if err != nil {
+			return err
+		}
+		methods, err := route.GetMethods()
+		if err != nil || len(methods) == 0 {
+			return nil
+		}
+		for _, m := range methods {
+			keys = append(keys, m+" "+tpl)
+		}
+		return nil
+	})
+	require.NoError(t, err)
+	return keys
+}
+
+func gorillaStatus(r *mux.Router, method, path string) int {
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, httptest.NewRequest(method, path, nil))
+	return rec.Code
+}

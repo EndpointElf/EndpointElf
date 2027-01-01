@@ -1,0 +1,52 @@
+package main
+
+import (
+	"net/http"
+
+	"github.com/gorilla/mux"
+)
+
+func ok(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func main() {
+	r := mux.NewRouter()
+
+	catalog := r.PathPrefix("/catalog/items").Subrouter()
+	catalog.Handle("", http.HandlerFunc(ok)).Methods("GET")
+	catalog.Handle("", http.HandlerFunc(ok)).Methods("POST")
+
+	tags := r.PathPrefix("/catalog/tags").Subrouter()
+	tags.Handle("/", http.HandlerFunc(ok)).Methods("GET")
+
+	v1 := r.PathPrefix("/v1").Subrouter()
+	admin := v1.PathPrefix("/admin").Subrouter()
+	admin.HandleFunc("/stats", ok).Methods("GET")
+	admin.HandleFunc("", ok).Methods("DELETE")
+
+	strict := r.PathPrefix("/hooks").Subrouter().StrictSlash(true)
+	strict.HandleFunc("/ping", ok).Methods("GET")
+	strict.HandleFunc("", ok).Methods("PUT")
+
+	files := r.PathPrefix("/files/").Subrouter()
+	files.HandleFunc("/meta", ok).Methods("GET")
+
+	nested := r.PathPrefix("/a/").Subrouter()
+	inner := nested.PathPrefix("/b/").Subrouter()
+	inner.HandleFunc("/c", ok).Methods("GET")
+
+	rt := r.Path("/widgets/")
+	rt.HandlerFunc(ok).Methods("GET")
+
+	register(r.Path("/accounts/"))
+
+	q := r.PathPrefix("/stack").PathPrefix("/leaf/")
+	q.HandlerFunc(ok).Methods("PUT")
+
+	r.PathPrefix("/direct/").HandlerFunc(ok).Methods("POST")
+}
+
+func register(rt *mux.Route) {
+	rt.HandlerFunc(ok).Methods("GET")
+}

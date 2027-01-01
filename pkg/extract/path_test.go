@@ -1,12 +1,14 @@
 package extract
 
 import (
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/gorilla/mux"
 	"github.com/stretchr/testify/require"
 )
 
@@ -192,6 +194,16 @@ func TestFilterParamsToPathTemplate(t *testing.T) {
 	require.Equal(t, unchanged, got)
 }
 
+func TestTemplateOfState(t *testing.T) {
+	t.Parallel()
+	require.Equal(t, "", templateOfState(objectState{}))
+	require.Equal(t, "/widgets/", templateOfState(objectState{path: "/widgets/"}))
+	require.Equal(t, "/direct/", templateOfState(objectState{prefix: "/direct/"}))
+	require.Equal(t, "/stack/leaf/", templateOfState(objectState{prefix: "/stack", path: "/leaf/"}))
+	require.Equal(t, "/api/users", templateOfState(objectState{prefix: "/api/", path: "/users"}))
+	require.Equal(t, "/chi/", templateOfState(objectState{kind: kindChi, prefix: "/chi/"}))
+}
+
 func TestJoinPaths(t *testing.T) {
 	t.Parallel()
 	require.Equal(t, "/api/users", joinPaths("/api", "/users"))
@@ -201,6 +213,123 @@ func TestJoinPaths(t *testing.T) {
 	require.Equal(t, "/sub/resource", joinPaths("/sub", "/resource"))
 	require.Equal(t, "/api/", joinPaths("/api", "/"))
 	require.Equal(t, "/api/v1/items", joinPaths("/api", "/v1/items"))
+}
+
+func TestJoinGorillaPaths(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		prefix, path, want string
+	}{
+		{"/catalog/items", "", "/catalog/items"},
+		{"/catalog/items", "/", "/catalog/items/"},
+		{"/catalog/items/", "", "/catalog/items"},
+		{"/catalog/items/", "/", "/catalog/items/"},
+		{"/api/", "/users", "/api/users"},
+		{"/api", "/users", "/api/users"},
+		{"", "/users", "/users"},
+		{"", "", ""},
+		{"/v1", "/admin", "/v1/admin"},
+		{"/catalog", "/widgets/", "/catalog/widgets/"},
+		{"/files/", "/meta", "/files/meta"},
+		{"/api", "users", "/api/users"},
+		{"/hooks", "", "/hooks"},
+		{"/hooks", "/ping", "/hooks/ping"},
+	}
+	for _, tc := range cases {
+		got := joinGorillaPaths(tc.prefix, tc.path)
+		require.Equal(t, tc.want, got, "joinGorillaPaths(%q, %q)", tc.prefix, tc.path)
+	}
+}
+
+func TestJoinGorillaPathsMatchesMux(t *testing.T) {
+	t.Parallel()
+	nop := func(http.ResponseWriter, *http.Request) {}
+	cases := []struct {
+		name  string
+		setup func(*mux.Router)
+		want  string
+	}{
+		{
+			name: "PathPrefix plus empty Handle",
+			setup: func(r *mux.Router) {
+				r.PathPrefix("/catalog/items").Subrouter().HandleFunc("", nop).Methods("GET")
+			},
+			want: "/catalog/items",
+		},
+		{
+			name: "PathPrefix plus slash Handle",
+			setup: func(r *mux.Router) {
+				r.PathPrefix("/catalog/tags").Subrouter().HandleFunc("/", nop).Methods("GET")
+			},
+			want: "/catalog/tags/",
+		},
+		{
+			name: "nested prefixes",
+			setup: func(r *mux.Router) {
+				v1 := r.PathPrefix("/v1").Subrouter()
+				v1.PathPrefix("/admin").Subrouter().HandleFunc("/stats", nop).Methods("GET")
+			},
+			want: "/v1/admin/stats",
+		},
+		{
+			name: "StrictSlash empty Handle",
+			setup: func(r *mux.Router) {
+				r.PathPrefix("/hooks").Subrouter().StrictSlash(true).HandleFunc("", nop).Methods("PUT")
+			},
+			want: "/hooks",
+		},
+		{
+			name: "trailing-slash prefixes",
+			setup: func(r *mux.Router) {
+				r.PathPrefix("/a/").Subrouter().PathPrefix("/b/").Subrouter().HandleFunc("/c", nop).Methods("GET")
+			},
+			want: "/a/b/c",
+		},
+		{
+			name: "split Path then HandlerFunc keeps slash",
+			setup: func(r *mux.Router) {
+				rt := r.Path("/widgets/")
+				rt.HandlerFunc(nop).Methods("GET")
+			},
+			want: "/widgets/",
+		},
+		{
+			name: "helper Path then HandlerFunc keeps slash",
+			setup: func(r *mux.Router) {
+				register := func(rt *mux.Route) { rt.HandlerFunc(nop).Methods("GET") }
+				register(r.Path("/accounts/"))
+			},
+			want: "/accounts/",
+		},
+		{
+			name: "chained PathPrefix then HandlerFunc keeps slash",
+			setup: func(r *mux.Router) {
+				q := r.PathPrefix("/stack").PathPrefix("/leaf/")
+				q.HandlerFunc(nop).Methods("PUT")
+			},
+			want: "/stack/leaf/",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := mux.NewRouter()
+			tc.setup(r)
+			var got string
+			err := r.Walk(func(route *mux.Route, _ *mux.Router, _ []*mux.Route) error {
+				if route.GetHandler() == nil {
+					return nil
+				}
+				tpl, err := route.GetPathTemplate()
+				if err != nil {
+					return err
+				}
+				got = tpl
+				return nil
+			})
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
 }
 
 func TestJoinGinPaths(t *testing.T) {

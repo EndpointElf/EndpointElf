@@ -1229,6 +1229,8 @@ func (p *Program) resolveRegPattern(pkg *packages.Package, reg wrapperReg, env m
 			}
 			if i == 0 {
 				pattern = s
+			} else if reg.kind == kindRouter || reg.kind == kindRoute {
+				pattern = joinGorillaPaths(pattern, s)
 			} else {
 				pattern = joinPaths(pattern, s)
 			}
@@ -1569,7 +1571,12 @@ func (p *Program) routesFromWrapperHit(hit wrapperHit, schemas map[string]*Schem
 			}
 		}
 		for _, site := range sites {
-			full := joinPaths(site.prefix, hit.pattern)
+			var full string
+			if framework == FrameworkGorilla {
+				full = joinGorillaPaths(site.prefix, hit.pattern)
+			} else {
+				full = joinPaths(site.prefix, hit.pattern)
+			}
 			if full == "" {
 				full = "/"
 			}

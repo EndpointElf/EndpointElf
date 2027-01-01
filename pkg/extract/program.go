@@ -1232,10 +1232,7 @@ func (p *Program) stateFromCall(pkg *packages.Package, call *ast.CallExpr) (obje
 		if !ok {
 			return objectState{kind: kindRoute, routerID: parentID, unresolved: true}, true
 		}
-		if seg == "" {
-			return objectState{kind: kindRoute, path: parent, routerID: parentID, unresolved: recv.unresolved}, true
-		}
-		return objectState{kind: kindRoute, path: joinPaths(parent, seg), routerID: parentID, unresolved: recv.unresolved}, true
+		return objectState{kind: kindRoute, path: joinGorillaPaths(parent, seg), routerID: parentID, unresolved: recv.unresolved}, true
 	case sc.Name == "NewRoute":
 		if st, ok := p.stateFromExpr(pkg, sc.RecvExpr); ok {
 			st.kind = kindRoute
@@ -1334,8 +1331,11 @@ func (p *Program) templateOfExpr(pkg *packages.Package, expr ast.Expr) string {
 }
 
 func templateOfState(st objectState) string {
-	if st.prefix == "" && st.path == "" {
-		return ""
+	if st.prefix == "" {
+		return st.path
+	}
+	if st.path == "" {
+		return st.prefix
 	}
 	return joinPaths(st.prefix, st.path)
 }
