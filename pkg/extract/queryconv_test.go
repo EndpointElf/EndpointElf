@@ -87,6 +87,33 @@ func TestMergeQueryParamSchema_ConflictNotOverridden(t *testing.T) {
 	require.True(t, plain.queryConvConflict)
 }
 
+func TestMergeQueryParamSchema_ConflictDoesNotOverrideArray(t *testing.T) {
+	const pat = `^[A-Za-z]+$`
+	items := &Schema{Type: "string"}
+	arr := &Schema{Type: "array", Items: items}
+	conflict := mergeQueryParamSchema(&Schema{Type: "integer"}, &Schema{Type: "boolean", Pattern: pat})
+	require.True(t, conflict.queryConvConflict)
+
+	got := mergeQueryParamSchema(arr, conflict)
+	require.Equal(t, "array", got.Type)
+	require.Equal(t, items, got.Items)
+	require.False(t, got.queryConvConflict)
+	require.Equal(t, pat, got.Pattern)
+
+	got = mergeQueryParamSchema(conflict, arr)
+	require.Equal(t, "string", got.Type)
+	require.True(t, got.queryConvConflict)
+	require.Equal(t, pat, got.Pattern)
+	require.Nil(t, got.Items)
+
+	arrPat := &Schema{Type: "array", Items: items, Pattern: pat}
+	conflictPlain := mergeQueryParamSchema(&Schema{Type: "integer"}, &Schema{Type: "boolean"})
+	got = mergeQueryParamSchema(conflictPlain, arrPat)
+	require.Equal(t, "string", got.Type)
+	require.True(t, got.queryConvConflict)
+	require.Equal(t, pat, got.Pattern)
+}
+
 func TestMergeParams_PreservesQuerySchemaPatternBothOrders(t *testing.T) {
 	const pat = `^[0-9]+$`
 	dst := []Param{{Name: "page", In: InQuery, Schema: &Schema{Type: "string"}}}

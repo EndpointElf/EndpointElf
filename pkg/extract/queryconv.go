@@ -39,20 +39,17 @@ func mergeQueryParamSchema(dst, src *Schema) *Schema {
 		return dst
 	}
 	sch := *dst
-	if dst.queryConvConflict || src.queryConvConflict {
-		sch.Type = queryTypeString
-		sch.queryConvConflict = true
-		if sch.Pattern == "" && src.Pattern != "" {
-			sch.Pattern = src.Pattern
-		}
-		return &sch
-	}
 	dt := queryScalarType(dst)
 	st := queryScalarType(src)
 	if dt != "" && st != "" {
-		typ, conflict := mergedQueryScalarType(dt, st)
-		sch.Type = typ
-		sch.queryConvConflict = conflict
+		if dst.queryConvConflict || src.queryConvConflict {
+			sch.Type = queryTypeString
+			sch.queryConvConflict = true
+		} else {
+			typ, conflict := mergedQueryScalarType(dt, st)
+			sch.Type = typ
+			sch.queryConvConflict = conflict
+		}
 	}
 	if sch.Pattern == "" && src.Pattern != "" {
 		sch.Pattern = src.Pattern
