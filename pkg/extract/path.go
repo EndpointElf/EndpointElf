@@ -377,7 +377,9 @@ func mergeParams(dst, src []Param) []Param {
 			} else if dst[i].Pattern == "" && p.Pattern != "" {
 				dst[i].Pattern = p.Pattern
 			}
-			if dst[i].Schema == nil {
+			if dst[i].In == InQuery {
+				dst[i].Schema = mergeQueryParamSchema(dst[i].Schema, p.Schema)
+			} else if dst[i].Schema == nil {
 				dst[i].Schema = p.Schema
 			} else if dst[i].Schema.Pattern == "" && p.Schema != nil && p.Schema.Pattern != "" {
 				sch := *dst[i].Schema

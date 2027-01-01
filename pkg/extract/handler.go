@@ -535,6 +535,7 @@ func (p *Program) newInspector(h resolvedHandler, schemas map[string]*Schema, vi
 		paramTypes:         map[types.Object]types.Type{},
 		bodyInProgress:     map[string]bool{},
 		bodyHelperCache:    map[string]bodyHelperResult{},
+		queryValueVars:     map[types.Object]string{},
 		argTypes:           map[types.Object]types.Type{},
 		argPayloads:        map[types.Object][]types.Type{},
 		argInts:            map[types.Object]int{},
@@ -760,6 +761,7 @@ type inspector struct {
 	stringListStores  stringListStores
 	ctorDepth         int
 	queryStringArgs   map[types.Object]string
+	queryValueVars    map[types.Object]string
 	bindHeaderStrings bool
 
 	bodyReaderVars map[types.Object]bool
@@ -1102,6 +1104,7 @@ func (in *inspector) walkStmt(stmt ast.Stmt) {
 		in.invalidateStatusExpr(s.X)
 		in.invalidateArgIntExpr(s.X)
 		in.invalidateQueryStringArg(s.X)
+		in.invalidateQueryValueVar(s.X)
 	case *ast.SendStmt:
 		in.walkSendStmt(s)
 	case *ast.LabeledStmt:
@@ -2484,6 +2487,8 @@ func (in *inspector) walkRangeStmt(s *ast.RangeStmt) {
 		// resolved. bindRangeStringList replaces the nil entry if it can.
 		in.invalidateRangeListExpr(s.Key)
 		in.invalidateRangeListExpr(s.Value)
+		in.invalidateQueryValueVar(s.Key)
+		in.invalidateQueryValueVar(s.Value)
 	}
 	unreachBefore := in.unreachable
 	snap := in.snapshotTrack()
@@ -2909,6 +2914,7 @@ func (in *inspector) handleCall(call *ast.CallExpr) {
 	}
 	sc := in.p.resolveCall(in.pkg, call)
 	in.walkCallArgs(call)
+	in.noteStrconvQueryConv(call)
 	in.observeDelegation(call, sc)
 	in.observeAuthPrefixCall(sc)
 	if sc.Name == "BasicAuth" && in.isRequestIdent(sc.RecvExpr) {
@@ -4523,6 +4529,7 @@ type objTrack struct {
 	bufferEncodes  map[types.Object][]*bufferEncode
 	encoderBufVars map[types.Object]bool
 	encoderBufObjs map[types.Object][]types.Object
+	queryValue     map[types.Object]string
 }
 
 func emptyTrack() objTrack {
@@ -4577,6 +4584,7 @@ func (in *inspector) snapshotTrack() objTrack {
 		bufferEncodes:  cloneBufferEncodeMap(in.bufferEncodeBodies),
 		encoderBufVars: cloneObjBoolMap(in.encoderBufVars),
 		encoderBufObjs: cloneObjObjSliceMap(in.encoderBufObjs),
+		queryValue:     cloneObjStrMap(in.queryValueVars),
 	}
 }
 
@@ -4859,6 +4867,7 @@ func (in *inspector) restoreTrack(t objTrack) {
 	in.bufferEncodeBodies = cloneBufferEncodeMap(t.bufferEncodes)
 	in.encoderBufVars = cloneObjBoolMap(t.encoderBufVars)
 	in.encoderBufObjs = cloneObjObjSliceMap(t.encoderBufObjs)
+	in.queryValueVars = cloneObjStrMap(t.queryValue)
 }
 
 func unionTrack(a, b objTrack) objTrack {
@@ -4880,6 +4889,7 @@ func unionTrack(a, b objTrack) objTrack {
 		bufferEncodes:  joinBufferEncodeMap(a.bufferEncodes, b.bufferEncodes),
 		encoderBufVars: unionObjBoolMap(a.encoderBufVars, b.encoderBufVars),
 		encoderBufObjs: joinEncoderBufObjMap(a.encoderBufObjs, b.encoderBufObjs),
+		queryValue:     joinQueryValueVars(a.queryValue, b.queryValue),
 	}
 }
 
@@ -5005,6 +5015,7 @@ func joinTrack(a, b objTrack) objTrack {
 		bufferEncodes:  joinBufferEncodeMap(a.bufferEncodes, b.bufferEncodes),
 		encoderBufVars: joinEncoderBufVars(a.encoderBufVars, b.encoderBufVars),
 		encoderBufObjs: joinEncoderBufObjMap(a.encoderBufObjs, b.encoderBufObjs),
+		queryValue:     joinQueryValueVars(a.queryValue, b.queryValue),
 	}
 }
 
@@ -7073,6 +7084,7 @@ func (in *inspector) recordQueryTracking(lhs, rhs []ast.Expr, op token.Token) {
 	updates := make([]pending, 0, len(lhs))
 	fieldUpdates := make([]pendingField, 0)
 	stringUpdates := make([]queryStringArgUpdate, 0)
+	valueUpdates := make([]queryValueVarUpdate, 0)
 	for i, lhsExpr := range lhs {
 		if len(rhs) != 1 && i >= len(rhs) {
 			continue
@@ -7082,6 +7094,9 @@ func (in *inspector) recordQueryTracking(lhs, rhs []ast.Expr, op token.Token) {
 		if ident, ok := lhsExpr.(*ast.Ident); ok {
 			if u, take := in.classifyQueryStringArg(ident, rhsExpr, op); take {
 				stringUpdates = append(stringUpdates, u)
+			}
+			if u, take := in.classifyQueryValueVar(ident, rhsExpr, op); take {
+				valueUpdates = append(valueUpdates, u)
 			}
 		}
 		if sel, ok := lhsExpr.(*ast.SelectorExpr); ok {
@@ -7118,6 +7133,9 @@ func (in *inspector) recordQueryTracking(lhs, rhs []ast.Expr, op token.Token) {
 	}
 	for _, u := range stringUpdates {
 		in.applyQueryStringArg(u.obj, u.ok, u.s)
+	}
+	for _, u := range valueUpdates {
+		in.applyQueryValueVar(u.obj, u.ok, u.name)
 	}
 	for _, u := range fieldUpdates {
 		in.applyQueryTrack(u.obj, u.kind)
@@ -7688,6 +7706,13 @@ func (in *inspector) queryHelperVisitKey(h resolvedHandler, call *ast.CallExpr, 
 			b.WriteByte('R')
 		default:
 			if arg != nil {
+				if name, ok := in.queryValueName(arg); ok && name != "" {
+					b.WriteByte('V')
+					b.WriteString(strconv.Itoa(len(name)))
+					b.WriteByte(':')
+					b.WriteString(name)
+					break
+				}
 				if s, ok := in.queryArgString(arg); ok {
 					b.WriteByte('S')
 					b.WriteString(strconv.Itoa(len(s)))
@@ -7749,6 +7774,7 @@ func (in *inspector) newQueryChild(h resolvedHandler) *inspector {
 		bodyInProgress:     map[string]bool{},
 		bodyHelperCache:    map[string]bodyHelperResult{},
 		queryStringArgs:    map[types.Object]string{},
+		queryValueVars:     map[types.Object]string{},
 	}
 }
 
@@ -7783,6 +7809,7 @@ func (in *inspector) seedQueryTracking(child *inspector, h resolvedHandler, call
 	}
 	in.seedQueryReceiver(child, h, call, sc)
 	in.seedQueryStringArgs(child, h, call, sc)
+	in.seedQueryValueArgs(child, h, call, sc)
 }
 
 func funcParamObjects(pkg *packages.Package, fn ast.Node) []types.Object {
