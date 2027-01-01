@@ -1017,6 +1017,10 @@ type breakTarget struct {
 	breakState statusState
 	breakSaw   bool
 	breakHdr   []Header
+	// continueSet/Hdr join header state at reachable continues so a later
+	// iteration or loop exit still sees headers from `continue` paths.
+	continueSet bool
+	continueHdr []Header
 	// breakEncVars/Objs join encoder destinations at reachable breaks so a
 	// later Encode after the loop still sees a writer dest from `break`.
 	breakEncSet  bool
@@ -1039,14 +1043,19 @@ func (in *inspector) walkLabeledStmt(s *ast.LabeledStmt) {
 }
 
 func (in *inspector) walkBranchStmt(s *ast.BranchStmt) {
-	if s == nil || s.Tok != token.BREAK {
+	if s == nil {
 		return
 	}
 	label := ""
 	if s.Label != nil {
 		label = s.Label.Name
 	}
-	in.noteBreak(label)
+	switch s.Tok {
+	case token.BREAK:
+		in.noteBreak(label)
+	case token.CONTINUE:
+		in.noteContinue(label)
+	}
 }
 
 func (in *inspector) pushBreakTarget(kind breakTargetKind) {
@@ -1099,6 +1108,36 @@ func (in *inspector) noteBreak(label string) {
 	}
 }
 
+func (in *inspector) noteContinue(label string) {
+	if in.unreachable {
+		return
+	}
+	n := len(in.breakTargets)
+	if n == 0 {
+		return
+	}
+	if label == "" {
+		for i := n - 1; i >= 0; i-- {
+			if in.breakTargets[i].kind == breakKindLoop {
+				in.recordContinueState(i)
+				return
+			}
+		}
+		return
+	}
+	for i := n - 1; i >= 0; i-- {
+		if in.breakTargets[i].kind != breakKindLoop {
+			continue
+		}
+		for _, l := range in.breakTargets[i].labels {
+			if l == label {
+				in.recordContinueState(i)
+				return
+			}
+		}
+	}
+}
+
 func (in *inspector) recordBreakState(i int) {
 	t := &in.breakTargets[i]
 	st := in.statusState()
@@ -1123,6 +1162,17 @@ func (in *inspector) recordBreakState(i int) {
 	}
 	t.breakEncVars = joinEncoderBufVars(t.breakEncVars, vars)
 	t.breakEncObjs = joinEncoderBufObjMap(t.breakEncObjs, objs)
+}
+
+func (in *inspector) recordContinueState(i int) {
+	t := &in.breakTargets[i]
+	hdr := in.snapshotHeaders()
+	if !t.continueSet {
+		t.continueSet = true
+		t.continueHdr = hdr
+		return
+	}
+	t.continueHdr = joinHeaders(t.continueHdr, hdr)
 }
 
 func (t breakTarget) isBreakable() bool {
@@ -1347,6 +1397,8 @@ func (in *inspector) walkSwitchStmt(s *ast.SwitchStmt) {
 	join := statusJoin{sawBefore: sawBefore, statusBefore: statusBefore, choicesBefore: choicesBefore, hdrBefore: hdrBefore, hasDefault: false}
 	mustAcc := true
 	var bufArms []bufferEncodeArm
+	fellThrough := false
+	var fallHdr []Header
 	if s.Body != nil {
 		for _, stmt := range s.Body.List {
 			cc, ok := stmt.(*ast.CaseClause)
@@ -1368,7 +1420,11 @@ func (in *inspector) walkSwitchStmt(s *ast.SwitchStmt) {
 			in.mustWrite = mustBefore
 			in.open = openBefore
 			in.returned = retBefore
-			in.restoreHeaders(hdrBefore)
+			if fellThrough {
+				in.restoreHeaders(fallHdr)
+			} else {
+				in.restoreHeaders(hdrBefore)
+			}
 			for _, e := range cc.List {
 				if methodSwitch {
 					if m, ok := in.p.methodValue(in.pkg, e); ok && isHTTPMethod(m) {
@@ -1381,6 +1437,10 @@ func (in *inspector) walkSwitchStmt(s *ast.SwitchStmt) {
 			}
 			for _, b := range cc.Body {
 				in.walkStmt(b)
+			}
+			fellThrough = caseEndsWithFallthrough(cc.Body)
+			if fellThrough {
+				fallHdr = in.snapshotHeaders()
 			}
 			join.record(in.unreachable, in.sawWrite, in.statusState(), in.headers)
 			caseTrack := in.snapshotTrack()
@@ -1461,6 +1521,7 @@ func (in *inspector) walkSwitchStmt(s *ast.SwitchStmt) {
 	} else {
 		in.unreachable = unreachBefore
 	}
+	join.recordBreak(in.innermostBreakTarget())
 	join.apply(in)
 	if in.filterMethod == "" && methodSwitch && defaultBody != nil && in.branchDocumentsDefaultGET(defaultBody) {
 		in.methods = append(in.methods, http.MethodGet)
@@ -1495,6 +1556,21 @@ func (j *statusJoin) record(unreach, saw bool, st statusState, hdr []Header) {
 	j.fallSaw = j.fallSaw || saw
 	j.fall = joinStatusStates(j.fall, st)
 	j.fallHdr = joinHeaders(j.fallHdr, hdr)
+}
+
+func (j *statusJoin) recordBreak(t breakTarget) {
+	if !t.breakSet {
+		return
+	}
+	j.record(false, t.breakSaw, t.breakState, t.breakHdr)
+}
+
+func (in *inspector) innermostBreakTarget() breakTarget {
+	n := len(in.breakTargets)
+	if n == 0 {
+		return breakTarget{}
+	}
+	return in.breakTargets[n-1]
 }
 
 func (j statusJoin) apply(in *inspector) {
@@ -1977,6 +2053,7 @@ func (in *inspector) walkSelectStmt(s *ast.SelectStmt) {
 	} else {
 		in.unreachable = unreachBefore
 	}
+	join.recordBreak(in.innermostBreakTarget())
 	join.apply(in)
 }
 
@@ -2117,6 +2194,7 @@ func (in *inspector) walkTypeSwitchStmt(s *ast.TypeSwitchStmt) {
 	} else {
 		in.unreachable = unreachBefore
 	}
+	join.recordBreak(in.innermostBreakTarget())
 	join.apply(in)
 }
 
@@ -2149,6 +2227,7 @@ func (in *inspector) walkRangeStmt(s *ast.RangeStmt) {
 	retBefore := in.returned
 	hdrBefore := in.snapshotHeaders()
 	in.pushBreakTarget(breakKindLoop)
+	respStart := len(in.responses)
 	in.walkBlock(s.Body)
 	rangeBreak := in.popBreakTarget()
 	body := in.snapshotTrack()
@@ -2180,7 +2259,7 @@ func (in *inspector) walkRangeStmt(s *ast.RangeStmt) {
 		states = append(states, rangeBreak.breakState)
 	}
 	in.setStatusState(joinStatusStates(states...))
-	in.restoreHeaders(joinLoopHeaders(hdrBefore, hdrBody, bodyUnreach, rangeBreak))
+	in.finishLoopHeaders(hdrBefore, hdrBody, bodyUnreach, rangeBreak, respStart)
 	in.mustWrite = mustBefore
 }
 
@@ -2206,6 +2285,7 @@ func (in *inspector) walkForStmt(s *ast.ForStmt) {
 	retBefore := in.returned
 	hdrBefore := in.snapshotHeaders()
 	in.pushBreakTarget(breakKindLoop)
+	respStart := len(in.responses)
 	in.walkBlock(s.Body)
 	if s.Post != nil && !in.unreachable {
 		in.walkStmt(s.Post)
@@ -2241,10 +2321,11 @@ func (in *inspector) walkForStmt(s *ast.ForStmt) {
 			states = append(states, loopBreak.breakState)
 		}
 		in.setStatusState(joinStatusStates(states...))
-		in.restoreHeaders(joinLoopHeaders(hdrBefore, hdrBody, bodyUnreach, loopBreak))
+		in.finishLoopHeaders(hdrBefore, hdrBody, bodyUnreach, loopBreak, respStart)
 		in.mustWrite = mustBefore
 		return
 	}
+	in.joinResponseHeadersFrom(respStart, loopBackedgeHeaders(hdrBody, bodyUnreach, loopBreak))
 	if loopBreak.breakSet {
 		// Only breaks leave a condition-less loop; the status after the loop
 		// is the status at those breaks, not at a return inside the body.
@@ -5189,7 +5270,37 @@ func joinLoopHeaders(before, body []Header, bodyUnreach bool, brk breakTarget) [
 	if brk.breakSet {
 		out = joinHeaders(out, brk.breakHdr)
 	}
+	if brk.continueSet {
+		out = joinHeaders(out, brk.continueHdr)
+	}
 	return out
+}
+
+// loopBackedgeHeaders is the header state a later iteration can start with:
+// headers at a normal body completion, plus headers at continue.
+func loopBackedgeHeaders(body []Header, bodyUnreach bool, brk breakTarget) []Header {
+	var out []Header
+	if !bodyUnreach {
+		out = cloneHeaders(body)
+	}
+	if brk.continueSet {
+		out = joinHeaders(out, brk.continueHdr)
+	}
+	return out
+}
+
+func (in *inspector) finishLoopHeaders(hdrBefore, hdrBody []Header, bodyUnreach bool, brk breakTarget, respStart int) {
+	in.joinResponseHeadersFrom(respStart, loopBackedgeHeaders(hdrBody, bodyUnreach, brk))
+	in.restoreHeaders(joinLoopHeaders(hdrBefore, hdrBody, bodyUnreach, brk))
+}
+
+func (in *inspector) joinResponseHeadersFrom(start int, extra []Header) {
+	if len(extra) == 0 || start < 0 {
+		return
+	}
+	for i := start; i < len(in.responses); i++ {
+		in.responses[i].Headers = joinHeaders(in.responses[i].Headers, extra)
+	}
 }
 
 func accumulateContinuingHeaders(acc []Header, valid *bool, unreach bool, hdr []Header) []Header {

@@ -205,6 +205,192 @@ func main() {
 	require.False(t, hasRespHeader(empty, "Location"))
 }
 
+func TestExtract_Issue158SwitchFallthroughHeader(t *testing.T) {
+	spec := extractStdlibSrc(t, `package main
+
+import "net/http"
+
+func get(w http.ResponseWriter, r *http.Request) {
+	switch r.URL.Query().Get("q") {
+	case "set":
+		w.Header().Set("X-Probe", "v")
+		fallthrough
+	case "write":
+		w.WriteHeader(204)
+	}
+}
+
+func main() {
+	http.HandleFunc("GET /probe-fallthrough", get)
+	http.ListenAndServe(":8080", nil)
+}
+`)
+	got := indexRoutes(spec)
+	require.Contains(t, got, "GET /probe-fallthrough")
+	empty := responseByStatus(got["GET /probe-fallthrough"], http.StatusNoContent)
+	require.NotNil(t, empty)
+	require.True(t, hasRespHeader(empty, "X-Probe"))
+}
+
+func TestExtract_Issue158SwitchBreakHeader(t *testing.T) {
+	spec := extractStdlibSrc(t, `package main
+
+import "net/http"
+
+func get(w http.ResponseWriter, r *http.Request) {
+	switch r.URL.Query().Get("q") {
+	case "set":
+		if r.URL.Query().Get("b") == "1" {
+			w.Header().Set("X-Probe", "v")
+			break
+		}
+		return
+	default:
+	}
+	w.WriteHeader(204)
+}
+
+func main() {
+	http.HandleFunc("GET /probe-break", get)
+	http.ListenAndServe(":8080", nil)
+}
+`)
+	got := indexRoutes(spec)
+	require.Contains(t, got, "GET /probe-break")
+	empty := responseByStatus(got["GET /probe-break"], http.StatusNoContent)
+	require.NotNil(t, empty)
+	require.True(t, hasRespHeader(empty, "X-Probe"))
+}
+
+func TestExtract_Issue158LoopBackedgeHeader(t *testing.T) {
+	spec := extractStdlibSrc(t, `package main
+
+import "net/http"
+
+func get(w http.ResponseWriter, r *http.Request) {
+	for _, value := range r.URL.Query()["q"] {
+		if value == "set" {
+			w.Header().Set("X-Probe", "v")
+		} else {
+			w.WriteHeader(204)
+			return
+		}
+	}
+	w.WriteHeader(200)
+}
+
+func main() {
+	http.HandleFunc("GET /probe-backedge", get)
+	http.ListenAndServe(":8080", nil)
+}
+`)
+	got := indexRoutes(spec)
+	require.Contains(t, got, "GET /probe-backedge")
+	r := got["GET /probe-backedge"]
+	empty := responseByStatus(r, http.StatusNoContent)
+	ok := responseByStatus(r, http.StatusOK)
+	require.NotNil(t, empty)
+	require.NotNil(t, ok)
+	require.True(t, hasRespHeader(empty, "X-Probe"))
+	require.True(t, hasRespHeader(ok, "X-Probe"))
+}
+
+func TestExtract_Issue158ForLoopBackedgeHeader(t *testing.T) {
+	spec := extractStdlibSrc(t, `package main
+
+import "net/http"
+
+func get(w http.ResponseWriter, r *http.Request) {
+	values := r.URL.Query()["q"]
+	for i := 0; i < len(values); i++ {
+		if values[i] == "set" {
+			w.Header().Set("X-Probe", "v")
+		} else {
+			w.WriteHeader(204)
+			return
+		}
+	}
+	w.WriteHeader(200)
+}
+
+func main() {
+	http.HandleFunc("GET /probe-for-backedge", get)
+	http.ListenAndServe(":8080", nil)
+}
+`)
+	got := indexRoutes(spec)
+	require.Contains(t, got, "GET /probe-for-backedge")
+	r := got["GET /probe-for-backedge"]
+	empty := responseByStatus(r, http.StatusNoContent)
+	ok := responseByStatus(r, http.StatusOK)
+	require.NotNil(t, empty)
+	require.NotNil(t, ok)
+	require.True(t, hasRespHeader(empty, "X-Probe"))
+	require.True(t, hasRespHeader(ok, "X-Probe"))
+}
+
+func TestExtract_Issue158LoopContinueHeader(t *testing.T) {
+	spec := extractStdlibSrc(t, `package main
+
+import "net/http"
+
+func get(w http.ResponseWriter, r *http.Request) {
+	for _, value := range r.URL.Query()["q"] {
+		if value == "set" {
+			w.Header().Set("X-Probe", "v")
+			continue
+		}
+		return
+	}
+	w.WriteHeader(204)
+}
+
+func main() {
+	http.HandleFunc("GET /probe-continue", get)
+	http.ListenAndServe(":8080", nil)
+}
+`)
+	got := indexRoutes(spec)
+	require.Contains(t, got, "GET /probe-continue")
+	empty := responseByStatus(got["GET /probe-continue"], http.StatusNoContent)
+	require.NotNil(t, empty)
+	require.True(t, hasRespHeader(empty, "X-Probe"))
+}
+
+func TestExtract_Issue158LoopReturningHeaderStaysOnArm(t *testing.T) {
+	spec := extractStdlibSrc(t, `package main
+
+import "net/http"
+
+func get(w http.ResponseWriter, r *http.Request) {
+	for _, value := range r.URL.Query()["q"] {
+		if value == "legacy" {
+			w.Header().Set("Location", "/widgets/now")
+			w.WriteHeader(http.StatusMovedPermanently)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
+func main() {
+	http.HandleFunc("GET /probe-loop-isolate", get)
+	http.ListenAndServe(":8080", nil)
+}
+`)
+	got := indexRoutes(spec)
+	require.Contains(t, got, "GET /probe-loop-isolate")
+	r := got["GET /probe-loop-isolate"]
+	moved := responseByStatus(r, http.StatusMovedPermanently)
+	empty := responseByStatus(r, http.StatusNoContent)
+	ok := responseByStatus(r, http.StatusOK)
+	require.True(t, hasRespHeader(moved, "Location"))
+	require.False(t, hasRespHeader(empty, "Location"))
+	require.False(t, hasRespHeader(ok, "Location"))
+}
+
 func respHeaderDesc(resp *extract.Response, name string) string {
 	if resp == nil {
 		return ""

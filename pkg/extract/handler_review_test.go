@@ -60,6 +60,31 @@ func TestJoinHeadersUnionAndFill(t *testing.T) {
 	require.Len(t, joined, 2)
 }
 
+func TestJoinLoopHeadersContinueAndBackedge(t *testing.T) {
+	t.Parallel()
+	before := []Header{{Name: "X-Trace", Description: "t", Schema: &Schema{Type: "string"}}}
+	body := []Header{
+		{Name: "X-Trace", Description: "t", Schema: &Schema{Type: "string"}},
+		{Name: "X-Probe", Description: "v", Schema: &Schema{Type: "string"}},
+	}
+	cont := breakTarget{
+		continueSet: true,
+		continueHdr: []Header{{Name: "X-Probe", Description: "v", Schema: &Schema{Type: "string"}}},
+	}
+
+	joined := joinLoopHeaders(before, body, true, cont)
+	require.Len(t, joined, 2)
+	require.Equal(t, "X-Trace", joined[0].Name)
+	require.Equal(t, "X-Probe", joined[1].Name)
+
+	back := loopBackedgeHeaders(body, true, cont)
+	require.Len(t, back, 1)
+	require.Equal(t, "X-Probe", back[0].Name)
+
+	back = loopBackedgeHeaders(body, false, breakTarget{})
+	require.Len(t, back, 2)
+}
+
 func TestJoinIntBindsUnknownBranch(t *testing.T) {
 	t.Parallel()
 	a := types.NewVar(token.NoPos, nil, "a", types.Typ[types.Int])
