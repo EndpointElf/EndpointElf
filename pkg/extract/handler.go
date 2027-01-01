@@ -6,6 +6,8 @@ import (
 	"go/token"
 	"go/types"
 	"net/http"
+	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -4294,26 +4296,64 @@ func (in *inspector) mapValueSchema(expr ast.Expr) *Schema {
 			return nil
 		}
 	}
-	// These general-purpose schemas don't describe encoding/json's wire
-	// types: Number is a number, RawMessage can be any JSON, and URL is
-	// an object rather than a URI string.
-	base, _ := unwrapUnnamedPointers(t)
-	if named, ok := base.(*types.Named); ok && named.Obj().Pkg() != nil {
-		obj := named.Obj()
-		switch obj.Pkg().Path() + "." + obj.Name() {
-		case "encoding/json.Number", "encoding/json.RawMessage", "net/url.URL":
-			return nil
-		}
-	}
-	if jsonTypeHasValueMarshaler(t) {
-		// The wire format of a custom marshaler need not resemble its Go
-		// fields. Only use a known representation such as time.Time.
-		if named, ok := types.Unalias(t).(*types.Named); ok && named.Obj().Pkg() != nil {
-			return wellKnownSchema(named.Obj().Pkg().Path(), named.Obj().Name())
-		}
+	if !jsonMapSchemaCompatible(t, true) {
 		return nil
 	}
 	return in.p.schemaOf(t, in.schemas)
+}
+
+// Only narrow a map property when schemaOf describes its JSON representation.
+// The non-nil proof for the expression does not extend to its fields or elements.
+func jsonMapSchemaCompatible(t types.Type, nonNil bool) bool {
+	t = types.Unalias(t)
+	if named, ok := t.(*types.Named); ok && named.Obj().Pkg() != nil {
+		obj := named.Obj()
+		switch obj.Pkg().Path() + "." + obj.Name() {
+		case "encoding/json.Number", "encoding/json.RawMessage", "net/url.URL":
+			return false
+		}
+		if wellKnownSchema(obj.Pkg().Path(), obj.Name()) != nil {
+			return true
+		}
+	}
+	if jsonTypeHasValueMarshaler(t) {
+		return false
+	}
+	switch u := jsonUnderlying(t).(type) {
+	case *types.Basic:
+		return true
+	case *types.Pointer:
+		return nonNil && jsonMapSchemaCompatible(u.Elem(), false)
+	case *types.Slice:
+		if b, ok := jsonUnderlying(u.Elem()).(*types.Basic); ok && b.Kind() == types.Byte {
+			// schemaOf only recognizes direct byte elements.
+			_, direct := u.Elem().(*types.Basic)
+			return nonNil && direct
+		}
+		return nonNil && jsonMapSchemaCompatible(u.Elem(), false)
+	case *types.Map:
+		return nonNil && jsonMapSchemaCompatible(u.Elem(), false)
+	case *types.Array:
+		// Only byte slices are base64 strings in encoding/json.
+		if b, ok := jsonUnderlying(u.Elem()).(*types.Basic); ok && b.Kind() == types.Byte {
+			return false
+		}
+		return jsonMapSchemaCompatible(u.Elem(), false)
+	case *types.Struct:
+		for i := range u.NumFields() {
+			f := u.Field(i)
+			tag := reflect.StructTag(u.Tag(i)).Get("json")
+			if (!f.Exported() && !f.Embedded()) || tag == "-" {
+				continue
+			}
+			_, opts, _ := strings.Cut(tag, ",")
+			if slices.Contains(strings.Split(opts, ","), "string") || !jsonMapSchemaCompatible(f.Type(), false) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
 }
 
 func (in *inspector) bodyFromEncode(call *ast.CallExpr, sc staticCall) *Body {

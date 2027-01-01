@@ -28,6 +28,9 @@ func main() {
 	http.HandleFunc("GET /url", link)
 	http.HandleFunc("GET /loop", loop)
 	http.HandleFunc("GET /closure", closure)
+	http.HandleFunc("GET /nested", nested)
+	http.HandleFunc("GET /quoted", quoted)
+	http.HandleFunc("GET /bytes", byteArray)
 	http.ListenAndServe(":8080", nil)
 }
 
@@ -138,4 +141,25 @@ func closure(w http.ResponseWriter, r *http.Request) {
 	send := func() { json.NewEncoder(w).Encode(body) }
 	body["count"] = "new"
 	send()
+}
+
+func nested(w http.ResponseWriter, r *http.Request) {
+	type Data struct{ Tags []string }
+	var d Data
+	json.NewEncoder(w).Encode(map[string]any{"data": d})
+}
+
+func quoted(w http.ResponseWriter, r *http.Request) {
+	var d struct {
+		Count int `json:"count,string"`
+	}
+	b, _ := json.Marshal(map[string]any{"data": d})
+	w.Write(b)
+}
+
+func byteArray(w http.ResponseWriter, r *http.Request) {
+	var data [2]byte
+	var buf bytes.Buffer
+	json.NewEncoder(&buf).Encode(map[string]any{"data": data})
+	w.Write(buf.Bytes())
 }
