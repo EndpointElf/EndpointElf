@@ -243,6 +243,47 @@ func TestExtract_Issue145CustomContext(t *testing.T) {
 	require.Nil(t, not.RequestBody, "NotCtx must not invent a request body")
 }
 
+// Context helper methods that read headers must document the bound header
+// name, the same way Query helpers document query parameters.
+const issue145HeaderHelperSrc = `package main
+
+import "net/http"
+
+type Ctx struct {
+	Req  *http.Request
+	Resp http.ResponseWriter
+}
+
+func (c *Ctx) Header(k string) string { return c.Req.Header.Get(k) }
+func (c *Ctx) Query(k string) string  { return c.Req.URL.Query().Get(k) }
+
+func wrap(h func(*Ctx)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		h(&Ctx{Req: r, Resp: w})
+	}
+}
+
+func handler(c *Ctx) {
+	_ = c.Header("X-Custom")
+	_ = c.Query("filter")
+}
+
+func main() {
+	http.HandleFunc("GET /x", wrap(handler))
+}
+`
+
+func TestExtract_Issue145ContextHeaderHelper(t *testing.T) {
+	spec := extractStdlibSrc(t, issue145HeaderHelperSrc)
+	got := indexRoutes(spec)
+
+	rt := got["GET /x"]
+	require.True(t, hasParam(rt, extract.InHeader, "X-Custom"),
+		"c.Header(\"X-Custom\") must document the header parameter")
+	require.True(t, hasParam(rt, extract.InQuery, "filter"),
+		"c.Query(\"filter\") must still document the query parameter")
+}
+
 // Adapter that writes http.Error on the handler's error, plus Decode helpers
 // on both an adapted handler and a locally constructed context.
 const issue145AdapterSrc = `package main

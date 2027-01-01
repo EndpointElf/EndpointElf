@@ -756,9 +756,10 @@ type inspector struct {
 	// rangeLists binds a range value variable to a string list for the loop.
 	rangeLists map[types.Object][]string
 	// stringListStores links slice variables that share backing storage.
-	stringListStores stringListStores
-	ctorDepth        int
-	queryStringArgs  map[types.Object]string
+	stringListStores  stringListStores
+	ctorDepth         int
+	queryStringArgs   map[types.Object]string
+	bindHeaderStrings bool
 
 	bodyReaderVars map[types.Object]bool
 	bodyBytesVars  map[types.Object]bool

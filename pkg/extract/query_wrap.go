@@ -636,11 +636,19 @@ func (in *inspector) seedQueryStringArgs(child *inspector, h resolvedHandler, ca
 	// from h.pkg. Bind string constants only when the follow is driven by a
 	// query wrapper / url.Values (receiver or argument). A string passed
 	// beside r or r.URL that is used as a header or path key must not become
-	// a query name. queryArgString is consulted only for query-value reads.
+	// a query name. queryArgString is consulted for query-value reads.
+	// Header keys use those bindings only for HTTP context helper follows.
 	if !in.queryFollowBindsStrings(call, sc) {
 		return
 	}
+	recvExpr := sc.RecvExpr
 	offset := in.methodExprArgOffset(call)
+	if offset > 0 && len(sc.Args) > 0 {
+		recvExpr = sc.Args[0]
+	}
+	if in.isHTTPContextExpr(recvExpr) {
+		child.bindHeaderStrings = true
+	}
 	objs := funcParamObjects(h.pkg, h.fn)
 	mapped := sc.Args
 	if offset > 0 && offset <= len(sc.Args) {

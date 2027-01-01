@@ -436,7 +436,13 @@ func (in *inspector) emitParamKeys(expr ast.Expr, loc string, canonicalize, requ
 		}
 		return
 	}
-	if s, ok := in.p.stringValue(in.pkg, expr); ok {
+	if loc == InHeader && in.bindHeaderStrings {
+		// Bound names from HTTP context helpers such as Header(k string).
+		if s, ok := in.queryArgString(expr); ok {
+			emit(s)
+			return
+		}
+	} else if s, ok := in.p.stringValue(in.pkg, expr); ok {
 		emit(s)
 		return
 	}
