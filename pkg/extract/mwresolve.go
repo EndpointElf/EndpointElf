@@ -841,17 +841,14 @@ func (p *Program) markWholeStructReplaceUnknown(pkg *packages.Package, lhs ast.E
 	var t types.Type
 	if star, ok := lhs.(*ast.StarExpr); ok {
 		t = p.typeOf(pkg, star)
-	} else if _, ok := lhs.(*ast.SelectorExpr); ok {
-		return
-	} else if _, ok := lhs.(*ast.IndexExpr); ok {
-		return
 	} else {
 		t = p.typeOf(pkg, lhs)
-		if t != nil {
-			if _, isPtr := types.Unalias(t).(*types.Pointer); isPtr {
-				return
-			}
-		}
+	}
+	if t == nil {
+		return
+	}
+	if _, isPtr := types.Unalias(t).(*types.Pointer); isPtr {
+		return
 	}
 	st := structOf(t)
 	if st == nil {

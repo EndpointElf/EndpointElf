@@ -9008,7 +9008,7 @@ func (p *Program) resolveStrictFuncValue(pkg *packages.Package, expr ast.Expr, d
 			return resolvedHandler{}, false
 		}
 		init := p.uniqueLocalInitExpr(v)
-		if init == nil {
+		if init == nil || p.callReturnsMultiple(pkg, init) {
 			return resolvedHandler{}, false
 		}
 		return p.resolveStrictFuncValue(pkg, init, depth+1)
@@ -9031,6 +9031,25 @@ func (p *Program) resolveStrictFuncValue(pkg *packages.Package, expr ast.Expr, d
 		return p.resolveStrictFactory(pkg, call, depth)
 	}
 	return resolvedHandler{}, false
+}
+
+func (p *Program) callReturnsMultiple(pkg *packages.Package, expr ast.Expr) bool {
+	call, ok := unparen(expr).(*ast.CallExpr)
+	if !ok || pkg == nil {
+		return false
+	}
+	if t := p.typeOf(pkg, call); t != nil {
+		if tuple, ok := t.(*types.Tuple); ok && tuple.Len() > 1 {
+			return true
+		}
+	}
+	obj := p.objectOf(pkg, call.Fun)
+	fn, ok := obj.(*types.Func)
+	if !ok || fn == nil {
+		return false
+	}
+	sig, ok := fn.Type().(*types.Signature)
+	return ok && sig.Results() != nil && sig.Results().Len() > 1
 }
 
 func (p *Program) strictFuncDecl(fn *types.Func) (resolvedHandler, bool) {
@@ -9073,7 +9092,11 @@ func (p *Program) resolveStrictFactory(pkg *packages.Package, call *ast.CallExpr
 		if !isRet {
 			return true
 		}
-		if len(ret.Results) == 0 {
+		if len(ret.Results) != 1 {
+			ok = false
+			return false
+		}
+		if p.callReturnsMultiple(bodyPkg, ret.Results[0]) {
 			ok = false
 			return false
 		}

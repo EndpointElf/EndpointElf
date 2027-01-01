@@ -405,25 +405,127 @@ func TestExtract_Issue138StrictFieldValuesStayGeneric(t *testing.T) {
 	assertIssue138Generic(t, got["GET /tuple"], "GET /tuple")
 }
 
+const issue138Round2Src = `package main
+
+import (
+	"encoding/json"
+	"net/http"
+)
+
+type Info struct {
+	Version int ` + "`json:\"version\"`" + `
+}
+
+type Other struct {
+	Name string ` + "`json:\"name\"`" + `
+}
+
+type fn func(http.ResponseWriter, *http.Request) error
+
+func writeInfo(w http.ResponseWriter, r *http.Request) error {
+	w.Header().Set("Content-Type", "application/json")
+	return json.NewEncoder(w).Encode(Info{Version: 1})
+}
+
+func writeOther(w http.ResponseWriter, r *http.Request) error {
+	w.Header().Set("Content-Type", "application/json")
+	return json.NewEncoder(w).Encode(Other{Name: "n"})
+}
+
+func pair2() (fn, fn) {
+	return writeInfo, writeOther
+}
+
+func tupleFactory() fn {
+	_, h := pair2()
+	return h
+}
+
+type aliasCtrl struct {
+	info fn
+}
+
+type litCtrl struct {
+	info fn
+}
+
+type factoryCtrl struct {
+	info fn
+}
+
+type Outer struct {
+	c nestedCtrl
+}
+
+type nestedCtrl struct {
+	info fn
+}
+
+func (o *Outer) serve(w http.ResponseWriter, r *http.Request) {
+	_ = o.c.info(w, r)
+}
+
+type slotCtrl struct {
+	info fn
+}
+
+func main() {
+	_, h := pair2()
+	ac := &aliasCtrl{}
+	ac.info = h
+	lc := &litCtrl{info: h}
+	fc := &factoryCtrl{info: tupleFactory()}
+
+	o := Outer{c: nestedCtrl{info: writeInfo}}
+	o.c = nestedCtrl{}
+
+	arr := [1]slotCtrl{{info: writeInfo}}
+	arr[0] = slotCtrl{}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /tuple-alias", func(w http.ResponseWriter, r *http.Request) {
+		_ = ac.info(w, r)
+	})
+	mux.HandleFunc("GET /tuple-literal", func(w http.ResponseWriter, r *http.Request) {
+		_ = lc.info(w, r)
+	})
+	mux.HandleFunc("GET /tuple-factory", func(w http.ResponseWriter, r *http.Request) {
+		_ = fc.info(w, r)
+	})
+	mux.HandleFunc("GET /nested", o.serve)
+	mux.HandleFunc("GET /array", func(w http.ResponseWriter, r *http.Request) {
+		_ = arr[0].info(w, r)
+	})
+	_ = http.ListenAndServe(":8080", mux)
+}
+`
+
+func TestExtract_Issue138TupleAliasAndStructReplace(t *testing.T) {
+	spec := extractStdlibSrc(t, issue138Round2Src)
+	got := indexRoutes(spec)
+
+	assertIssue138Generic(t, got["GET /tuple-alias"], "GET /tuple-alias")
+	assertIssue138Generic(t, got["GET /tuple-literal"], "GET /tuple-literal")
+	assertIssue138Generic(t, got["GET /tuple-factory"], "GET /tuple-factory")
+	assertIssue138Generic(t, got["GET /nested"], "GET /nested")
+	assertIssue138Generic(t, got["GET /array"], "GET /array")
+}
+
 func TestExtract_Issue138FixturesTypeCheck(t *testing.T) {
-	for i, src := range []string{issue138Src, issue138WriteSrc, issue138ReviewSrc} {
+	for i, src := range []string{issue138Src, issue138WriteSrc, issue138ReviewSrc, issue138Round2Src} {
 		dir := writeTempModule(t, map[string]string{"main.go": src})
+		restore, _ := extract.PinGoCommandForTest()
 		cfg := &packages.Config{
 			Mode: packages.NeedName | packages.NeedTypes | packages.NeedTypesInfo | packages.NeedSyntax,
 			Fset: token.NewFileSet(),
 			Dir:  dir,
 		}
 		pkgs, err := packages.Load(cfg, ".")
-		require.NoError(t, err)
+		restore()
+		require.NoError(t, err, "fixture %d", i)
 		require.NotEmpty(t, pkgs, "fixture %d", i)
 		for _, pkg := range pkgs {
-			var typeErrs []packages.Error
-			for _, e := range pkg.Errors {
-				if e.Kind == packages.TypeError {
-					typeErrs = append(typeErrs, e)
-				}
-			}
-			require.Empty(t, typeErrs, "type errors in fixture %d (%s): %v", i, pkg.PkgPath, typeErrs)
+			require.Empty(t, pkg.Errors, "load errors in fixture %d (%s): %v", i, pkg.PkgPath, pkg.Errors)
 		}
 	}
 }
