@@ -255,6 +255,16 @@ func TestExtract_GorillaPathless(t *testing.T) {
 	require.Contains(t, got, "PUT /rh")
 	require.Contains(t, got, "PUT /rhp")
 	require.Contains(t, got, "PUT /api/rh-sub")
+	require.Contains(t, got, "PUT /held")
+	require.NotContains(t, got, "PUT /held/")
+	require.NotContains(t, got, "PUT /held/rh")
+	heldN := 0
+	for _, r := range spec.Routes {
+		if r.Method == "PUT" && r.Path == "/held" {
+			heldN++
+		}
+	}
+	require.Equal(t, 1, heldN)
 	require.Contains(t, got, "POST /reassign")
 	require.Contains(t, got, "GET /varassign")
 	require.Contains(t, got, "GET /named")
@@ -267,6 +277,14 @@ func TestExtract_GorillaPathless(t *testing.T) {
 	require.NotContains(t, got, "GET /pfx/pfx")
 	require.Contains(t, got, "GET /saved")
 	require.NotContains(t, got, "GET /saved/saved")
+	require.Contains(t, got, "GET /alias")
+	require.NotContains(t, got, "GET /alias/alias")
+	require.Contains(t, got, "GET /other/tail/")
+	require.NotContains(t, got, "GET /other")
+	require.Contains(t, got, "GET /link/mid/end")
+	require.NotContains(t, got, "GET /link")
+	require.Contains(t, got, "GET /decl/")
+	require.Contains(t, got, "GET /via-arg")
 	require.Contains(t, got, "GET /bare")
 	require.Contains(t, got, "GET /api/subchain")
 	require.NotContains(t, got, "GET /api/subchain/subchain")

@@ -1,12 +1,14 @@
 package extract
 
 import (
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/gorilla/mux"
 	"github.com/stretchr/testify/require"
 )
 
@@ -192,6 +194,87 @@ func TestFilterParamsToPathTemplate(t *testing.T) {
 	require.Equal(t, unchanged, got)
 }
 
+func TestTemplateOfState(t *testing.T) {
+	t.Parallel()
+	require.Equal(t, "", templateOfState(objectState{}))
+	require.Equal(t, "/widgets/", templateOfState(objectState{path: "/widgets/"}))
+	require.Equal(t, "/direct/", templateOfState(objectState{prefix: "/direct/"}))
+	require.Equal(t, "/stack/leaf/", templateOfState(objectState{prefix: "/stack", path: "/leaf/"}))
+	require.Equal(t, "/api/users", templateOfState(objectState{prefix: "/api/", path: "/users"}))
+	require.Equal(t, "/chi/", templateOfState(objectState{kind: kindChi, prefix: "/chi/"}))
+}
+
+func TestGorillaPathAfterPrefix(t *testing.T) {
+	t.Parallel()
+	require.Equal(t, "/reassign", gorillaPathAfterPrefix("/api", "/api/reassign"))
+	require.Equal(t, "/second/", gorillaPathAfterPrefix("/layers/", "/layers/second/"))
+	require.Equal(t, "", gorillaPathAfterPrefix("/trim/", "/trim"))
+	require.Equal(t, "", gorillaPathAfterPrefix("/api", "/api"))
+	require.Equal(t, "/leaf/", gorillaPathAfterPrefix("", "/leaf/"))
+}
+
+func TestGorillaSlashOnlyDiff(t *testing.T) {
+	t.Parallel()
+	require.False(t, gorillaSlashOnlyDiff("/second/mid", "/second/mid"))
+	require.True(t, gorillaSlashOnlyDiff("/second/mid/", "/second/mid"))
+	require.True(t, gorillaSlashOnlyDiff("/third/mid", "/third/mid/"))
+	require.False(t, gorillaSlashOnlyDiff("/second/mid", "/second/mid/mid"))
+	require.False(t, gorillaSlashOnlyDiff("/plain", "/api"))
+}
+
+func TestGorillaPreservesRoute(t *testing.T) {
+	t.Parallel()
+	require.True(t, gorillaPreservesRoute("Path"))
+	require.True(t, gorillaPreservesRoute("PathPrefix"))
+	require.True(t, gorillaPreservesRoute("Methods"))
+	require.True(t, gorillaPreservesRoute("HandlerFunc"))
+	require.False(t, gorillaPreservesRoute("Subrouter"))
+	require.False(t, gorillaPreservesRoute("NewRoute"))
+}
+
+func TestApplyGorillaJoinedPath(t *testing.T) {
+	t.Parallel()
+	cur := objectState{path: "/trim/"}
+	require.True(t, applyGorillaJoinedPath(&cur, joinGorillaPaths("/trim/", "")))
+	require.Equal(t, "/trim", cur.path)
+
+	cur = objectState{path: "/layers/"}
+	require.True(t, applyGorillaJoinedPath(&cur, joinGorillaPaths("/layers/", "/leaf/")))
+	require.Equal(t, "/layers/leaf/", cur.path)
+
+	cur = objectState{prefix: "/grp", path: ""}
+	require.True(t, applyGorillaJoinedPath(&cur, joinGorillaPaths("/grp", "/item/")))
+	require.Equal(t, "/grp", cur.prefix)
+	require.Equal(t, "/item/", cur.path)
+	require.Equal(t, "/grp/item/", templateOfState(cur))
+
+	cur = objectState{kind: kindRoute, prefix: "/grp/", path: ""}
+	require.True(t, applyGorillaJoinedPath(&cur, joinGorillaPaths("/grp/", "")))
+	require.Equal(t, "/grp", cur.prefix)
+	require.Equal(t, "", cur.path)
+	require.Equal(t, "/grp", templateOfState(cur))
+	require.True(t, cur.hasPath)
+	require.True(t, gorillaRouteHasOwnPath(cur))
+
+	cur = objectState{kind: kindRoute, prefix: "/api"}
+	require.True(t, applyGorillaJoinedPath(&cur, joinGorillaPaths("/api", "/")))
+	require.True(t, applyGorillaJoinedPath(&cur, joinGorillaPaths(templateOfState(cur), "")))
+	require.Equal(t, "/api", templateOfState(cur))
+	require.Equal(t, "", cur.path)
+	require.True(t, cur.hasPath)
+	require.True(t, gorillaRouteHasOwnPath(cur))
+}
+
+func TestSameRouterStateHasPath(t *testing.T) {
+	t.Parallel()
+	base := objectState{kind: kindRoute, prefix: "/api", routerID: "r"}
+	withPath := base
+	withPath.hasPath = true
+	require.False(t, sameRouterState(base, withPath))
+	require.True(t, sameRouterState(withPath, withPath))
+	require.True(t, sameRouterState(base, base))
+}
+
 func TestJoinPaths(t *testing.T) {
 	t.Parallel()
 	require.Equal(t, "/api/users", joinPaths("/api", "/users"))
@@ -201,6 +284,282 @@ func TestJoinPaths(t *testing.T) {
 	require.Equal(t, "/sub/resource", joinPaths("/sub", "/resource"))
 	require.Equal(t, "/api/", joinPaths("/api", "/"))
 	require.Equal(t, "/api/v1/items", joinPaths("/api", "/v1/items"))
+}
+
+func TestJoinGorillaPaths(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		prefix, path, want string
+	}{
+		{"/catalog/items", "", "/catalog/items"},
+		{"/catalog/items", "/", "/catalog/items/"},
+		{"/catalog/items/", "", "/catalog/items"},
+		{"/catalog/items/", "/", "/catalog/items/"},
+		{"/api/", "/users", "/api/users"},
+		{"/api", "/users", "/api/users"},
+		{"", "/users", "/users"},
+		{"", "", ""},
+		{"/v1", "/admin", "/v1/admin"},
+		{"/catalog", "/widgets/", "/catalog/widgets/"},
+		{"/files/", "/meta", "/files/meta"},
+		{"/api", "users", "/api/users"},
+		{"/hooks", "", "/hooks"},
+		{"/hooks", "/ping", "/hooks/ping"},
+	}
+	for _, tc := range cases {
+		got := joinGorillaPaths(tc.prefix, tc.path)
+		require.Equal(t, tc.want, got, "joinGorillaPaths(%q, %q)", tc.prefix, tc.path)
+	}
+}
+
+func TestJoinGorillaPathsMatchesMux(t *testing.T) {
+	t.Parallel()
+	nop := func(http.ResponseWriter, *http.Request) {}
+	cases := []struct {
+		name  string
+		setup func(*mux.Router)
+		want  string
+	}{
+		{
+			name: "PathPrefix plus empty Handle",
+			setup: func(r *mux.Router) {
+				r.PathPrefix("/catalog/items").Subrouter().HandleFunc("", nop).Methods("GET")
+			},
+			want: "/catalog/items",
+		},
+		{
+			name: "PathPrefix plus slash Handle",
+			setup: func(r *mux.Router) {
+				r.PathPrefix("/catalog/tags").Subrouter().HandleFunc("/", nop).Methods("GET")
+			},
+			want: "/catalog/tags/",
+		},
+		{
+			name: "nested prefixes",
+			setup: func(r *mux.Router) {
+				v1 := r.PathPrefix("/v1").Subrouter()
+				v1.PathPrefix("/admin").Subrouter().HandleFunc("/stats", nop).Methods("GET")
+			},
+			want: "/v1/admin/stats",
+		},
+		{
+			name: "StrictSlash empty Handle",
+			setup: func(r *mux.Router) {
+				r.PathPrefix("/hooks").Subrouter().StrictSlash(true).HandleFunc("", nop).Methods("PUT")
+			},
+			want: "/hooks",
+		},
+		{
+			name: "trailing-slash prefixes",
+			setup: func(r *mux.Router) {
+				r.PathPrefix("/a/").Subrouter().PathPrefix("/b/").Subrouter().HandleFunc("/c", nop).Methods("GET")
+			},
+			want: "/a/b/c",
+		},
+		{
+			name: "split Path then HandlerFunc keeps slash",
+			setup: func(r *mux.Router) {
+				rt := r.Path("/widgets/")
+				rt.HandlerFunc(nop).Methods("GET")
+			},
+			want: "/widgets/",
+		},
+		{
+			name: "helper Path then HandlerFunc keeps slash",
+			setup: func(r *mux.Router) {
+				register := func(rt *mux.Route) { rt.HandlerFunc(nop).Methods("GET") }
+				register(r.Path("/accounts/"))
+			},
+			want: "/accounts/",
+		},
+		{
+			name: "chained PathPrefix then HandlerFunc keeps slash",
+			setup: func(r *mux.Router) {
+				q := r.PathPrefix("/stack").PathPrefix("/leaf/")
+				q.HandlerFunc(nop).Methods("PUT")
+			},
+			want: "/stack/leaf/",
+		},
+		{
+			name: "split Path then empty Path trims slash",
+			setup: func(r *mux.Router) {
+				rt := r.Path("/trim/")
+				rt.Path("")
+				rt.HandlerFunc(nop).Methods("GET")
+			},
+			want: "/trim",
+		},
+		{
+			name: "split PathPrefix then Path joins slash",
+			setup: func(r *mux.Router) {
+				x := r.PathPrefix("/layers/")
+				x.Path("/leaf/")
+				x.HandlerFunc(nop).Methods("GET")
+			},
+			want: "/layers/leaf/",
+		},
+		{
+			name: "Path mutation in handler chain does not double-join",
+			setup: func(r *mux.Router) {
+				x := r.PathPrefix("/combo/")
+				x.Path("/tail/").HandlerFunc(nop).Methods("PATCH")
+			},
+			want: "/combo/tail/",
+		},
+		{
+			name: "Path assigned to another variable mutates original",
+			setup: func(r *mux.Router) {
+				rt := r.NewRoute()
+				alias := rt.Path("/alias")
+				_ = alias
+				rt.HandlerFunc(nop).Methods("POST")
+			},
+			want: "/alias",
+		},
+		{
+			name: "PathPrefix then Path assigned to another variable mutates original",
+			setup: func(r *mux.Router) {
+				a := r.PathPrefix("/other")
+				b := a.Path("/tail/")
+				_ = b
+				a.HandlerFunc(nop).Methods("GET")
+			},
+			want: "/other/tail/",
+		},
+		{
+			name: "chained PathPrefix Path assigned to another variable mutates original",
+			setup: func(r *mux.Router) {
+				c := r.PathPrefix("/link")
+				d := c.PathPrefix("/mid").Path("/end")
+				_ = d
+				c.HandlerFunc(nop).Methods("PUT")
+			},
+			want: "/link/mid/end",
+		},
+		{
+			name: "var declaration Path mutates original",
+			setup: func(r *mux.Router) {
+				var rt = r.NewRoute()
+				var alias = rt.Path("/decl/")
+				_ = alias
+				rt.HandlerFunc(nop).Methods("DELETE")
+			},
+			want: "/decl/",
+		},
+		{
+			name: "Path passed to function mutates original",
+			setup: func(r *mux.Router) {
+				hold := func(rt *mux.Route) { _ = rt }
+				rt := r.NewRoute()
+				hold(rt.Path("/via-arg"))
+				rt.HandlerFunc(nop).Methods("PATCH")
+			},
+			want: "/via-arg",
+		},
+		{
+			name: "self-assigned Path is applied once",
+			setup: func(r *mux.Router) {
+				rt := r.PathPrefix("/base")
+				rt = rt.Path("/tail")
+				rt.HandlerFunc(nop).Methods("GET")
+			},
+			want: "/base/tail",
+		},
+		{
+			name: "assigned Path then HandlerFunc keeps slash",
+			setup: func(r *mux.Router) {
+				rt := r.Path("/separate/")
+				rt.HandlerFunc(nop).Methods("GET")
+			},
+			want: "/separate/",
+		},
+		{
+			name: "helper Path keeps slash",
+			setup: func(r *mux.Router) {
+				register := func(rt *mux.Route) { rt.HandlerFunc(nop).Methods("GET") }
+				register(r.Path("/helper/"))
+			},
+			want: "/helper/",
+		},
+		{
+			name: "PathPrefix subrouter empty Path",
+			setup: func(r *mux.Router) {
+				s := r.PathPrefix("/prefix/").Subrouter()
+				s.Path("").HandlerFunc(nop).Methods("GET")
+			},
+			want: "/prefix",
+		},
+		{
+			name: "empty PathPrefix subrouter Handle child",
+			setup: func(r *mux.Router) {
+				z := r.PathPrefix("/zero/").Subrouter()
+				z.PathPrefix("").Subrouter().HandleFunc("/child", nop).Methods("GET")
+			},
+			want: "/zero/child",
+		},
+		{
+			name: "root PathPrefix child Handle",
+			setup: func(r *mux.Router) {
+				root := r.PathPrefix("/").Subrouter()
+				root.HandleFunc("/rootchild/", nop).Methods("GET")
+			},
+			want: "/rootchild/",
+		},
+		{
+			name: "Subrouter Path does not mutate parent route",
+			setup: func(r *mux.Router) {
+				rt := r.PathPrefix("/base")
+				rt.Subrouter().Path("/child").HandlerFunc(nop).Methods("GET")
+			},
+			want: "/base/child",
+		},
+		{
+			name: "PathPrefix then empty Path trims slash once",
+			setup: func(r *mux.Router) {
+				rt := r.PathPrefix("/second")
+				rt.PathPrefix("/mid/").Path("").HandlerFunc(nop).Methods("GET")
+			},
+			want: "/second/mid",
+		},
+		{
+			name: "PathPrefix then Path slash keeps one slash",
+			setup: func(r *mux.Router) {
+				rt := r.PathPrefix("/third")
+				rt.PathPrefix("/mid").Path("/").HandlerFunc(nop).Methods("PUT")
+			},
+			want: "/third/mid/",
+		},
+		{
+			name: "NewRoute PathPrefix empty keeps inherited prefix",
+			setup: func(r *mux.Router) {
+				sub := r.PathPrefix("/plain").Subrouter()
+				rt := sub.NewRoute()
+				rt.PathPrefix("")
+				rt.HandlerFunc(nop).Methods("GET")
+			},
+			want: "/plain",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := mux.NewRouter()
+			tc.setup(r)
+			var got string
+			err := r.Walk(func(route *mux.Route, _ *mux.Router, _ []*mux.Route) error {
+				if route.GetHandler() == nil {
+					return nil
+				}
+				tpl, err := route.GetPathTemplate()
+				if err != nil {
+					return err
+				}
+				got = tpl
+				return nil
+			})
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
 }
 
 func TestJoinGinPaths(t *testing.T) {

@@ -206,9 +206,9 @@ func (p *Program) routesFromGorillaCall(pkg *packages.Package, file *ast.File, c
 	for _, ref := range p.routerRefsOf(pkg, p.muxChainRoot(pkg, call)) {
 		// Helper parameters have no Path/PathPrefix in this chain, but
 		// extraRouters may bind several *mux.Route objects, some with their
-		// own path and some without. Keep a ref only when this chain set a
-		// matcher or the tracked *mux.Route already has st.path (or is an
-		// unresolved Path/PathPrefix, which still warns below).
+		// own matcher and some without. Keep a ref only when this chain set a
+		// matcher or the tracked *mux.Route already has one (hasPath, a path
+		// remainder, or an unresolved Path/PathPrefix, which still warns).
 		if !chain.hasPathMatcher && !gorillaRouteHasOwnPath(ref) {
 			continue
 		}
@@ -222,7 +222,13 @@ func (p *Program) routesFromGorillaCall(pkg *packages.Package, file *ast.File, c
 		if hasRecvBefore {
 			parent = templateOfState(recvBefore)
 		}
-		full := joinPaths(parent, chain.path)
+		// Attaching Handler/Methods does not call addRegexpMatcher, so a
+		// stored template such as Path("/separate/") keeps its trailing slash.
+		// Path("") / Handle("") still join an empty tpl and trim, matching mux.
+		full := parent
+		if chain.hasPathMatcher {
+			full = joinGorillaPaths(parent, chain.path)
+		}
 		if full == "" {
 			full = "/"
 		}
@@ -362,7 +368,7 @@ func (p *Program) fillGorillaChain(pkg *packages.Package, expr ast.Expr, chain *
 			chain.isPrefix = true
 		}
 		if s, ok := strArg(0); ok {
-			chain.path = joinPaths(chain.path, s)
+			chain.path = joinGorillaPaths(chain.path, s)
 		} else if len(sc.Args) > 0 {
 			chain.pathOK = false
 			chain.pathExpr = sc.Args[0]
@@ -376,7 +382,7 @@ func (p *Program) fillGorillaChain(pkg *packages.Package, expr ast.Expr, chain *
 		if len(sc.Args) >= 2 {
 			chain.hasPathMatcher = true
 			if s, ok := strArg(0); ok {
-				chain.path = joinPaths(chain.path, s)
+				chain.path = joinGorillaPaths(chain.path, s)
 			} else {
 				chain.pathOK = false
 				chain.pathExpr = sc.Args[0]
@@ -466,12 +472,13 @@ func (p *Program) fillGorillaChain(pkg *packages.Package, expr ast.Expr, chain *
 }
 
 // gorillaRouteHasOwnPath reports whether st is a *mux.Route that itself
-// received Path or PathPrefix. Those calls store the accumulated template in
-// st.path, or leave path empty and set unresolved when the argument cannot be
-// resolved. Subrouter stores an inherited prefix in st.prefix and leaves
-// st.path empty; a path-less NewRoute is kindRoute with an empty path.
+// received Path or PathPrefix. Those calls set hasPath and store the
+// accumulated template in st.path, or leave path empty when the full
+// template equals an inherited prefix (PathPrefix("") under /api). Unresolved
+// arguments still count. Subrouter stores an inherited prefix in st.prefix
+// and leaves st.path empty; a path-less NewRoute is kindRoute with no matcher.
 func gorillaRouteHasOwnPath(st objectState) bool {
-	return st.kind == kindRoute && (st.path != "" || st.unresolved)
+	return st.kind == kindRoute && (st.hasPath || st.path != "" || st.unresolved)
 }
 
 func (p *Program) muxChainRoot(pkg *packages.Package, expr ast.Expr) ast.Expr {
@@ -499,6 +506,9 @@ func (p *Program) routerRefsOf(pkg *packages.Package, expr ast.Expr) []objectSta
 	seen := map[string]bool{}
 	add := func(st objectState) {
 		key := templateOfState(st) + "\x00" + st.routerID
+		if st.hasPath {
+			key += "\x00p"
+		}
 		if seen[key] {
 			return
 		}

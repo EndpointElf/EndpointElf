@@ -260,6 +260,42 @@ func joinPaths(prefix, path string) string {
 	return prefix + path
 }
 
+// joinGorillaPaths concatenates a gorilla/mux prefix and a later Path,
+// PathPrefix, or Handle template the way mux.Route.addRegexpMatcher does:
+//
+//	strings.TrimRight(existing, "/") + tpl
+//
+// An empty tpl (Handle("")) stays empty, so a prefix of "/api/users" stays
+// "/api/users" instead of growing a trailing slash. A trailing slash is kept
+// when tpl itself has one. Non-empty templates that omit a leading slash get
+// one so extraction still produces a usable path.
+func joinGorillaPaths(prefix, path string) string {
+	if path != "" && path[0] != '/' {
+		path = "/" + path
+	}
+	if prefix == "" {
+		return path
+	}
+	return strings.TrimRight(prefix, "/") + path
+}
+
+// gorillaPathAfterPrefix is the Path/PathPrefix remainder to store on a
+// *mux.Route that already has an inherited subrouter prefix, so
+// templateOfState(prefix, remainder) equals joined.
+func gorillaPathAfterPrefix(prefix, joined string) string {
+	if prefix == "" {
+		return joined
+	}
+	head := strings.TrimRight(prefix, "/")
+	if head == "" || joined == head || joined == prefix {
+		return ""
+	}
+	if strings.HasPrefix(joined, head) && len(joined) > len(head) && joined[len(head)] == '/' {
+		return joined[len(head):]
+	}
+	return joined
+}
+
 // filterParamsToPathTemplate drops in:path parameters whose names are not
 // placeholders in path. Query, header, and other locations are unchanged.
 func filterParamsToPathTemplate(params []Param, path string) []Param {
