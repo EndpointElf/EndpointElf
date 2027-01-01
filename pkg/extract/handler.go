@@ -594,10 +594,11 @@ func handlerParamNames(pkg *packages.Package, fn ast.Node) (wName, rName, cName 
 		rName = ""
 	}
 	if wName == "" || rName == "" {
-		// Skip receiver; pick first two remaining names that are not gin.Context.
+		// Skip receiver; pick first two remaining names that are not gin.Context
+		// or a user HTTP context struct.
 		names := make([]string, 0, len(params))
 		for _, p := range params {
-			if p.name != "" && p.name != "_" && p.name != cName {
+			if p.name != "" && p.name != "_" && p.name != cName && !isHTTPContextParam(pkg, p.typ) {
 				names = append(names, p.name)
 			}
 		}
@@ -3033,7 +3034,9 @@ func (in *inspector) handleCall(call *ast.CallExpr) {
 		}
 	}
 
-	// json.NewDecoder(r.Body).Decode(&x)
+	// json.NewDecoder(r.Body).Decode(&x). A user helper named Decode
+	// (c.Decode(&in)) does not match decodeSchema and must fall through to
+	// inspectCallee / followBodyHelper so the helper body is analyzed.
 	if sc.Name == "Decode" && len(sc.Args) >= 1 {
 		if ct, sch := in.decodeSchema(call); ct != "" {
 			required := !in.discardedCallError(call)
@@ -3049,8 +3052,8 @@ func (in *inspector) handleCall(call *ast.CallExpr) {
 				discarded:   !required,
 			})
 			in.bodyDecoded = true
+			return
 		}
-		return
 	}
 
 	// r.Header.Get / Values
@@ -5204,7 +5207,7 @@ func (in *inspector) bodyFromEncode(call *ast.CallExpr, sc staticCall) *Body {
 	tag := tagForContentType(ct)
 	body := in.finishBody(&Body{
 		ContentType: in.preferredContentType(ct),
-		Schema:      in.schemaOfType(in.p.typeOf(in.pkg, call.Args[0])),
+		Schema:      in.schemaOfType(in.typeOfArg(call.Args[0])),
 		Example:     in.p.exampleFromExprTag(in.pkg, arg, tag),
 	})
 	// Mixed writer + buffer destinations: the writer arm is a response, but
@@ -5236,7 +5239,8 @@ func (in *inspector) emitMixedEncoderWriterBody(body *Body) {
 	if in.sawWrite && in.activeStatus == 0 && len(in.responses) == 0 {
 		return
 	}
-	in.recordResponse(http.StatusOK, body)
+	unknown := in.activeStatus == statusUnknownCommitted
+	in.recordResponse(http.StatusOK, markUnknownCodeBody(body, unknown))
 }
 
 func (in *inspector) encodeWritesToClientBuffer(_ *ast.CallExpr, sc staticCall) bool {
@@ -5862,7 +5866,7 @@ func (in *inspector) bodyFromMarshal(call *ast.CallExpr, sc staticCall) *Body {
 	arg := call.Args[0]
 	return in.finishBody(&Body{
 		ContentType: ct,
-		Schema:      in.schemaOfType(in.p.typeOf(in.pkg, arg)),
+		Schema:      in.schemaOfType(in.typeOfArg(arg)),
 		Example:     in.p.exampleFromExprTag(in.pkg, in.resolveValue(arg), tagForContentType(ct)),
 	})
 }
@@ -6312,6 +6316,15 @@ func (in *inspector) recordResponse(code int, body *Body) {
 	in.noteOnPathAuthGate(code)
 }
 
+func markUnknownCodeBody(body *Body, unknown bool) *Body {
+	if body == nil || !unknown {
+		return body
+	}
+	cp := *body
+	cp.fromUnknownCode = true
+	return &cp
+}
+
 func (in *inspector) attachBody(body *Body) {
 	if body == nil {
 		return
@@ -6351,13 +6364,15 @@ func (in *inspector) attachBody(body *Body) {
 		}
 		// No status yet, or unknown WriteHeader in this same function
 		// (activeStatus == statusUnknownCommitted): attach to implicit 200
-		// like master (writeStatusResponse(w, code, Status)).
+		// like master (writeStatusResponse(w, code, Status)). Marked so a
+		// later known-status 200 (writeJSON(w, StatusOK, Success)) wins.
 		in.sawWrite = true
 		in.mustWrite = true
-		if in.activeStatus != statusUnknownCommitted {
+		unknown := in.activeStatus == statusUnknownCommitted
+		if !unknown {
 			in.activeStatus = http.StatusOK
 		}
-		in.recordResponse(http.StatusOK, body)
+		in.recordResponse(http.StatusOK, markUnknownCodeBody(body, unknown))
 		return
 	}
 	idx := len(in.responses) - 1
@@ -6396,10 +6411,11 @@ func (in *inspector) attachBody(body *Body) {
 		if onlyInfo {
 			in.sawWrite = true
 			in.mustWrite = true
-			if in.activeStatus != statusUnknownCommitted {
+			unknown := in.activeStatus == statusUnknownCommitted
+			if !unknown {
 				in.activeStatus = http.StatusOK
 			}
-			in.recordResponse(http.StatusOK, body)
+			in.recordResponse(http.StatusOK, markUnknownCodeBody(body, unknown))
 			return
 		}
 	}
@@ -6549,8 +6565,16 @@ func mergeBodyPart(dst, part *Body, schemas map[string]*Schema) {
 }
 
 func mergeSameTypeResponseBody(dst, src *Body, schemas map[string]*Schema) {
-	if dst.Schema == nil || (dst.Schema.Type == "string" && src.Schema != nil && src.Schema.Type != "string") {
+	if src != nil && dst.fromUnknownCode && !src.fromUnknownCode {
 		dst.Schema = src.Schema
+		dst.fromUnknownCode = false
+	} else if src != nil && src.fromUnknownCode && !dst.fromUnknownCode {
+		// Known-status body already on dst; keep it.
+	} else if dst.Schema == nil || (dst.Schema.Type == "string" && src.Schema != nil && src.Schema.Type != "string") {
+		dst.Schema = src.Schema
+	}
+	if src != nil && !src.fromUnknownCode {
+		dst.fromUnknownCode = false
 	}
 	ex := dst.Example
 	if ex != nil && !exampleMatches(ex, dst.Schema, schemas) {
@@ -6576,7 +6600,10 @@ func finishMergedBody(body *Body, schemas map[string]*Schema) *Body {
 }
 
 func (in *inspector) isWriterRecv(expr ast.Expr) bool {
-	return identName(expr) == in.wName
+	if identName(expr) == in.wName {
+		return true
+	}
+	return in.isHTTPContextWriterExpr(expr)
 }
 
 // helperRejectNotOnLiveWriter reports whether h takes a ResponseWriter or
@@ -6735,7 +6762,7 @@ func (in *inspector) isHeaderSet(call *ast.CallExpr) bool {
 	// w.Header().Set
 	if inner, ok := sel.X.(*ast.CallExpr); ok {
 		innerSel, ok := inner.Fun.(*ast.SelectorExpr)
-		if ok && innerSel.Sel.Name == "Header" && identName(innerSel.X) == in.wName {
+		if ok && innerSel.Sel.Name == "Header" && in.isWriterRecv(innerSel.X) {
 			return true
 		}
 	}
@@ -7447,7 +7474,13 @@ func (in *inspector) isQueryValues(expr ast.Expr) bool {
 func (in *inspector) isTrackedRequest(expr ast.Expr) bool {
 	expr = unparen(expr)
 	if call, ok := expr.(*ast.CallExpr); ok {
-		return in.isRequestWithContext(call)
+		if in.isRequestWithContext(call) {
+			return true
+		}
+		return in.isHTTPContextRequestExpr(call)
+	}
+	if in.isHTTPContextRequestExpr(expr) {
+		return true
 	}
 	ident, ok := expr.(*ast.Ident)
 	if !ok {
@@ -7563,14 +7596,13 @@ func (in *inspector) queryHelperVisitKey(h resolvedHandler, call *ast.CallExpr, 
 	if offset > 0 && len(sc.Args) > 0 {
 		recvExpr = sc.Args[0]
 	}
-	switch {
-	case recvExpr != nil && in.isQueryValues(recvExpr):
+	if recvExpr != nil && in.isQueryValues(recvExpr) {
 		b.WriteByte('q')
-	case recvExpr != nil && in.isTrackedURL(recvExpr):
+	} else if recvExpr != nil && in.isTrackedURL(recvExpr) {
 		b.WriteByte('u')
-	case recvExpr != nil && in.isTrackedRequest(recvExpr):
+	} else if recvExpr != nil && (in.isTrackedRequest(recvExpr) || in.isHTTPContextExpr(recvExpr)) {
 		b.WriteByte('r')
-	default:
+	} else {
 		b.WriteByte('-')
 	}
 	mapped := sc.Args

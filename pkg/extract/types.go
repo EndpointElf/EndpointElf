@@ -195,7 +195,7 @@ func isHTTPRelatedFunc(fn *types.Func) bool {
 	}
 	httpish := func(t types.Type) bool {
 		return isHTTPHandlerType(t) || isHTTPRequestType(t) || isHTTPResponseWriterType(t) ||
-			isGinContextType(t) || isHandlerMiddlewareType(t)
+			isGinContextType(t) || isHandlerMiddlewareType(t) || isHTTPContextType(t)
 	}
 	for i := 0; i < sig.Params().Len(); i++ {
 		if httpish(sig.Params().At(i).Type()) {

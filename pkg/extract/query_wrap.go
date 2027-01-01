@@ -273,7 +273,7 @@ func callReturnsQueryWrapper(p *Program, t types.Type) bool {
 }
 
 func (in *inspector) isQuerySourceExpr(expr ast.Expr) bool {
-	return in.isQueryValues(expr) || in.isTrackedURL(expr) || in.isTrackedRequest(expr)
+	return in.isQueryValues(expr) || in.isTrackedURL(expr) || in.isTrackedRequest(expr) || in.isHTTPContextExpr(expr)
 }
 
 func (in *inspector) isTypeConversion(call *ast.CallExpr) bool {
@@ -622,12 +622,11 @@ func (in *inspector) seedQueryReceiver(child *inspector, h resolvedHandler, call
 	if recvExpr == nil {
 		return
 	}
-	switch {
-	case in.isQueryValues(recvExpr):
+	if in.isQueryValues(recvExpr) {
 		child.queryVars[recv] = true
-	case in.isTrackedURL(recvExpr):
+	} else if in.isTrackedURL(recvExpr) {
 		child.urlVars[recv] = true
-	case in.isTrackedRequest(recvExpr):
+	} else if in.isTrackedRequest(recvExpr) || in.isHTTPContextExpr(recvExpr) {
 		child.reqVars[recv] = true
 	}
 }
@@ -671,7 +670,7 @@ func (in *inspector) queryFollowBindsStrings(call *ast.CallExpr, sc staticCall) 
 	if offset := in.methodExprArgOffset(call); offset > 0 && len(sc.Args) > 0 {
 		recvExpr = sc.Args[0]
 	}
-	if in.isQueryValues(recvExpr) {
+	if in.isQueryValues(recvExpr) || in.isHTTPContextExpr(recvExpr) {
 		return true
 	}
 	for _, arg := range sc.Args {
