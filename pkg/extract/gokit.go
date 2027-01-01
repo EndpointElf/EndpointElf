@@ -100,7 +100,8 @@ func (p *Program) goKitOverlayFor(srv goKitServer, info handlerInfo, schemas map
 	readerText := p.encoderCopiesReader(encPkg, encExpr, srv.bind) ||
 		strings.Contains(ct, "text/plain") ||
 		strings.Contains(ct, "octet-stream")
-	sch := p.schemaFromEndpointTypes(found, schemas, readerText)
+	jsonEncode := !readerText && (ct == "" || isJSONContentType(ct))
+	sch := p.schemaFromEndpointTypes(found, schemas, readerText, jsonEncode)
 	if sch == nil {
 		return goKitOverlay{}, false
 	}
@@ -1066,10 +1067,12 @@ func isConcreteResponseType(t types.Type) bool {
 	return false
 }
 
-func (p *Program) schemaFromEndpointTypes(ts []types.Type, schemas map[string]*Schema, readerText bool) *Schema {
+func (p *Program) schemaFromEndpointTypes(ts []types.Type, schemas map[string]*Schema, readerText bool, jsonEncode bool) *Schema {
 	var parts []*Schema
 	for _, t := range uniqueTypes(ts) {
-		t = deref(types.Unalias(t))
+		orig := types.Unalias(t)
+		_, wasPtr := orig.(*types.Pointer)
+		t = deref(orig)
 		if readerText && implementsIOReader(t) {
 			parts = append(parts, &Schema{Type: "string"})
 			continue
@@ -1077,7 +1080,15 @@ func (p *Program) schemaFromEndpointTypes(ts []types.Type, schemas map[string]*S
 		if isEmptyInterface(t) {
 			continue
 		}
-		if s := p.schemaOf(t, schemas); s != nil {
+		var s *Schema
+		if jsonEncode {
+			// Pointer endpoint values are addressable for MarshalJSON, but
+			// the JSON body is the pointed-to shape (not nullable).
+			s = p.schemaOfEncodeAddr(t, schemas, wasPtr)
+		} else {
+			s = p.schemaOf(t, schemas)
+		}
+		if s != nil {
 			parts = append(parts, s)
 		}
 	}

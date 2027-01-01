@@ -904,6 +904,14 @@ func (in *inspector) schemaOfType(t types.Type) *Schema {
 	return in.p.schemaOf(substType(t, in.subst), in.schemas)
 }
 
+func (in *inspector) schemaOfEncodedType(t types.Type, ct string) *Schema {
+	t = substType(t, in.subst)
+	if isJSONContentType(ct) {
+		return in.p.schemaOfEncode(t, in.schemas)
+	}
+	return in.p.schemaOf(t, in.schemas)
+}
+
 // statusUnknownCommitted is stored in activeStatus when WriteHeader's code
 // could not be resolved. Same-function Encode/Write still attaches to 200
 // (master). Child helpers inherit this via inspectResolved so they do not

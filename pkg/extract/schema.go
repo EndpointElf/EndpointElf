@@ -13,14 +13,31 @@ func (p *Program) schemaOf(t types.Type, schemas map[string]*Schema) *Schema {
 	return p.schemaOfTag(t, schemas, "json")
 }
 
+// schemaOfEncode builds the JSON schema produced by encoding t, including
+// inferred user-defined MarshalJSON methods. Request/decode schemas use
+// schemaOf / schemaOfTag so MarshalJSON cannot change input shapes.
+func (p *Program) schemaOfEncode(t types.Type, schemas map[string]*Schema) *Schema {
+	// Top-level values passed through interface{} are not addressable, so a
+	// pointer-receiver MarshalJSON is not called. *T and later pointer
+	// steps mark the pointed-to value as addressable.
+	return p.schemaOfEncodeAddr(t, schemas, false)
+}
+
+// schemaOfEncodeAddr is schemaOfEncode with an explicit addressability flag.
+// Callers that already dereferenced *T (so the schema is not nullable) pass
+// addr=true when the original value was a pointer.
+func (p *Program) schemaOfEncodeAddr(t types.Type, schemas map[string]*Schema, addr bool) *Schema {
+	return p.schemaOfVisited(t, schemas, make(map[string]bool), "json", true, addr)
+}
+
 func (p *Program) schemaOfTag(t types.Type, schemas map[string]*Schema, tagKey string) *Schema {
 	if tagKey == "" {
 		tagKey = "json"
 	}
-	return p.schemaOfVisited(t, schemas, make(map[string]bool), tagKey)
+	return p.schemaOfVisited(t, schemas, make(map[string]bool), tagKey, false, false)
 }
 
-func (p *Program) schemaOfVisited(t types.Type, schemas map[string]*Schema, visiting map[string]bool, tagKey string) *Schema {
+func (p *Program) schemaOfVisited(t types.Type, schemas map[string]*Schema, visiting map[string]bool, tagKey string, encode, addr bool) *Schema {
 	if t == nil {
 		return &Schema{Type: "object"}
 	}
@@ -28,7 +45,7 @@ func (p *Program) schemaOfVisited(t types.Type, schemas map[string]*Schema, visi
 
 	switch t := t.(type) {
 	case *types.Pointer:
-		s := p.schemaOfVisited(t.Elem(), schemas, visiting, tagKey)
+		s := p.schemaOfVisited(t.Elem(), schemas, visiting, tagKey, encode, true)
 		if s != nil {
 			cp := *s
 			cp.Nullable = true
@@ -39,14 +56,14 @@ func (p *Program) schemaOfVisited(t types.Type, schemas map[string]*Schema, visi
 		if b, ok := t.Elem().(*types.Basic); ok && b.Kind() == types.Byte {
 			return &Schema{Type: "string", Format: "byte"}
 		}
-		return &Schema{Type: "array", Items: p.schemaOfVisited(t.Elem(), schemas, visiting, tagKey)}
+		return &Schema{Type: "array", Items: p.schemaOfVisited(t.Elem(), schemas, visiting, tagKey, encode, true)}
 	case *types.Array:
 		if b, ok := t.Elem().(*types.Basic); ok && b.Kind() == types.Byte {
 			return &Schema{Type: "string", Format: "byte"}
 		}
-		return &Schema{Type: "array", Items: p.schemaOfVisited(t.Elem(), schemas, visiting, tagKey)}
+		return &Schema{Type: "array", Items: p.schemaOfVisited(t.Elem(), schemas, visiting, tagKey, encode, addr)}
 	case *types.Map:
-		return &Schema{Type: "object", Additional: p.schemaOfVisited(t.Elem(), schemas, visiting, tagKey)}
+		return &Schema{Type: "object", Additional: p.schemaOfVisited(t.Elem(), schemas, visiting, tagKey, encode, false)}
 	case *types.Basic:
 		return schemaFromBasic(t)
 	case *types.Interface:
@@ -59,11 +76,11 @@ func (p *Program) schemaOfVisited(t types.Type, schemas map[string]*Schema, visi
 		}
 		return &Schema{Type: "object"}
 	case *types.Named:
-		return p.schemaNamed(t, schemas, visiting, tagKey)
+		return p.schemaNamed(t, schemas, visiting, tagKey, encode, addr)
 	case *types.Struct:
-		return p.schemaStruct(t, "", schemas, visiting, tagKey)
+		return p.schemaStruct(t, "", schemas, visiting, tagKey, encode, addr)
 	case *types.Alias:
-		return p.schemaOfVisited(t.Rhs(), schemas, visiting, tagKey)
+		return p.schemaOfVisited(t.Rhs(), schemas, visiting, tagKey, encode, addr)
 	case *types.TypeParam:
 		return &Schema{Type: "object"}
 	case *types.Chan, *types.Signature, *types.Tuple:
@@ -72,9 +89,9 @@ func (p *Program) schemaOfVisited(t types.Type, schemas map[string]*Schema, visi
 	return &Schema{Type: "object"}
 }
 
-func (p *Program) schemaNamed(named *types.Named, schemas map[string]*Schema, visiting map[string]bool, tagKey string) *Schema {
+func (p *Program) schemaNamed(named *types.Named, schemas map[string]*Schema, visiting map[string]bool, tagKey string, encode, addr bool) *Schema {
 	if named.Obj() == nil {
-		return p.schemaOfVisited(named.Underlying(), schemas, visiting, tagKey)
+		return p.schemaOfVisited(named.Underlying(), schemas, visiting, tagKey, encode, addr)
 	}
 	pkgPath := ""
 	if named.Obj().Pkg() != nil {
@@ -90,6 +107,25 @@ func (p *Program) schemaNamed(named *types.Named, schemas map[string]*Schema, vi
 		return s
 	}
 
+	jsonTag := tagKey == "" || tagKey == "json"
+	if encode && jsonTag {
+		// Local Aux embedding the receiver must expand fields instead of
+		// re-entering the receiver's MarshalJSON. Other local types may use
+		// a promoted MarshalJSON (json.Marshal of a local wrapper).
+		if isLocalNamed(named) && p.localEmbedsCurrentRecv(named) {
+			return p.schemaOfLocalNamed(named, schemas, visiting, tagKey, encode, addr)
+		}
+		if s := p.tryNamedMarshalJSON(named, schemas, visiting, addr); s != nil {
+			return s
+		}
+		if len(p.marshalJSONRecv) > 0 && isLocalNamed(named) {
+			return p.schemaOfLocalNamed(named, schemas, visiting, tagKey, encode, addr)
+		}
+		if p.isMarshalJSONAlias(named) {
+			return p.schemaOfVisited(named.Underlying(), schemas, visiting, tagKey, encode, addr)
+		}
+	}
+
 	// Don't put basic named types (type UserID string) in components unless they're structs.
 	switch u := named.Underlying().(type) {
 	case *types.Basic:
@@ -97,7 +133,7 @@ func (p *Program) schemaNamed(named *types.Named, schemas map[string]*Schema, vi
 		s.Name = name
 		return s
 	case *types.Slice, *types.Array, *types.Map, *types.Pointer:
-		return p.schemaOfVisited(u, schemas, visiting, tagKey)
+		return p.schemaOfVisited(u, schemas, visiting, tagKey, encode, addr)
 	}
 
 	// Form/xml field names can differ from json; keep those representations
@@ -108,7 +144,7 @@ func (p *Program) schemaNamed(named *types.Named, schemas map[string]*Schema, vi
 			return &Schema{Type: "object"}
 		}
 		visiting[visitKey] = true
-		s := p.schemaOfVisited(named.Underlying(), schemas, visiting, tagKey)
+		s := p.schemaOfVisited(named.Underlying(), schemas, visiting, tagKey, encode, addr)
 		delete(visiting, visitKey)
 		if s == nil {
 			return &Schema{Type: "object"}
@@ -119,23 +155,32 @@ func (p *Program) schemaNamed(named *types.Named, schemas map[string]*Schema, vi
 	if p.schemaKeys == nil {
 		p.schemaKeys = map[string]string{}
 	}
-	if comp, ok := p.schemaKeys[key]; ok {
+	// Decode/struct uses key. JSON encode uses key#encode only when this
+	// type transitively contains a user MarshalJSON (so Envelope{Stamp}
+	// cannot reuse a request component). Types without custom marshalers
+	// keep a single shared component. Pointer-only marshalers also split
+	// addressable vs value encodings (#encode vs #encode#val).
+	cacheKey := key
+	if encode && jsonTag && p.typeHasCustomMarshalJSON(named, addr) {
+		cacheKey = key + marshalJSONCacheSuffix(addr)
+	}
+	if comp, ok := p.schemaKeys[cacheKey]; ok {
 		return &Schema{Ref: comp}
 	}
 	comp := componentName(pkgPath, name, schemas)
-	p.schemaKeys[key] = comp
-	if visiting[key] {
+	p.schemaKeys[cacheKey] = comp
+	if visiting[cacheKey] {
 		return &Schema{Ref: comp}
 	}
 	if existing, ok := schemas[comp]; ok && existing != nil {
 		return &Schema{Ref: comp}
 	}
 
-	visiting[key] = true
+	visiting[cacheKey] = true
 	// Placeholder so recursive fields can ref this type.
 	schemas[comp] = &Schema{Name: comp, Type: "object"}
 
-	s := p.schemaOfVisited(named.Underlying(), schemas, visiting, tagKey)
+	s := p.schemaOfVisited(named.Underlying(), schemas, visiting, tagKey, encode, addr)
 	if s == nil {
 		s = &Schema{Type: "object"}
 	}
@@ -146,7 +191,7 @@ func (p *Program) schemaNamed(named *types.Named, schemas map[string]*Schema, vi
 		}
 	}
 	schemas[comp] = s
-	delete(visiting, key)
+	delete(visiting, cacheKey)
 	return &Schema{Ref: comp}
 }
 
@@ -155,7 +200,7 @@ func (p *Program) namedDoc(named *types.Named) string {
 	return ""
 }
 
-func (p *Program) schemaStruct(st *types.Struct, name string, schemas map[string]*Schema, visiting map[string]bool, tagKey string) *Schema {
+func (p *Program) schemaStruct(st *types.Struct, name string, schemas map[string]*Schema, visiting map[string]bool, tagKey string, encode, addr bool) *Schema {
 	if tagKey != "" && tagKey != "json" {
 		structKey := tagKey + "\x00struct:" + fmt.Sprintf("%p", st)
 		if visiting[structKey] {
@@ -193,7 +238,19 @@ func (p *Program) schemaStruct(st *types.Struct, name string, schemas map[string
 			flattenEmbedded = field.Embedded() && (!hasJSON || explicit == "") && isStructLike(field.Type())
 		}
 		if flattenEmbedded {
-			emb := p.schemaOfVisited(deref(field.Type()), schemas, visiting, tagKey)
+			fieldT := deref(types.Unalias(field.Type()))
+			var emb *Schema
+			if encode && p.isCurrentMarshalRecv(fieldT) {
+				// Aux embeds File while File.MarshalJSON is being inferred.
+				// Re-entering the named type hits the empty placeholder and
+				// drops File's fields; expand the receiver's underlying fields.
+				if named, ok := types.Unalias(fieldT).(*types.Named); ok {
+					emb = p.schemaOfVisited(named.Underlying(), schemas, visiting, tagKey, encode, addr)
+				}
+			}
+			if emb == nil {
+				emb = p.schemaOfVisited(fieldT, schemas, visiting, tagKey, encode, addr)
+			}
 			if emb != nil && emb.Ref != "" {
 				if ref, ok := schemas[emb.Ref]; ok {
 					emb = ref
@@ -205,7 +262,7 @@ func (p *Program) schemaStruct(st *types.Struct, name string, schemas map[string
 				continue
 			}
 		}
-		fs := p.schemaOfVisited(field.Type(), schemas, visiting, tagKey)
+		fs := p.schemaOfVisited(field.Type(), schemas, visiting, tagKey, encode, addr)
 		if fs == nil {
 			continue
 		}
@@ -385,12 +442,26 @@ func wellKnownSchema(pkgPath, name string) *Schema {
 		if name == "RawMessage" || name == "Number" {
 			return &Schema{Type: "object"}
 		}
+	case "encoding/json/jsontext":
+		if name == "Value" {
+			return wellKnownSchema("encoding/json", "RawMessage")
+		}
 	case "net/url":
 		if name == "URL" {
 			return &Schema{Type: "string", Format: "uri"}
 		}
 	}
 	return nil
+}
+
+// isRawJSONType reports types that encode as raw JSON bytes rather than a
+// base64 string. encoding/json.RawMessage is an alias of jsontext.Value on
+// recent Go, so Unalias exposes the latter.
+func isRawJSONType(pkgPath, name string) bool {
+	if name == "RawMessage" && pkgPath == "encoding/json" {
+		return true
+	}
+	return name == "Value" && pkgPath == "encoding/json/jsontext"
 }
 
 func componentName(pkgPath, name string, schemas map[string]*Schema) string {

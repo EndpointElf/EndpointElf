@@ -362,12 +362,12 @@ func (in *inspector) payloadTypesOf(expr ast.Expr) ([]types.Type, bool) {
 	return ts, true
 }
 
-func (in *inspector) schemaOfEncodedArg(expr ast.Expr) *Schema {
+func (in *inspector) schemaOfEncodedArg(expr ast.Expr, ct string) *Schema {
 	ts, ok := in.payloadTypesOf(expr)
 	if ok && len(ts) > 1 {
 		var parts []*Schema
 		for _, t := range ts {
-			if s := in.schemaOfType(t); s != nil {
+			if s := in.schemaOfEncodedType(t, ct); s != nil {
 				parts = append(parts, s)
 			}
 		}
@@ -375,7 +375,7 @@ func (in *inspector) schemaOfEncodedArg(expr ast.Expr) *Schema {
 			return s
 		}
 	}
-	return in.schemaOfType(in.typeOfArg(expr))
+	return in.schemaOfEncodedType(in.typeOfArg(expr), ct)
 }
 
 func typeSwitchAssertExpr(s *ast.TypeSwitchStmt) ast.Expr {

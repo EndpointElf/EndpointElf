@@ -5282,7 +5282,7 @@ func (in *inspector) bodyFromEncode(call *ast.CallExpr, sc staticCall) *Body {
 	tag := tagForContentType(ct)
 	body := in.finishBody(&Body{
 		ContentType: in.preferredContentType(ct),
-		Schema:      in.schemaOfEncodedArg(call.Args[0]),
+		Schema:      in.schemaOfEncodedArg(call.Args[0], ct),
 		Example:     in.p.exampleFromExprTag(in.pkg, arg, tag),
 	})
 	// Mixed writer + buffer destinations: the writer arm is a response, but
@@ -5768,7 +5768,7 @@ func (in *inspector) bodyFromBufferWrite(expr ast.Expr) *Body {
 	}
 	return in.finishBody(&Body{
 		ContentType: in.preferredContentType(be.ct),
-		Schema:      in.schemaOfType(be.argType),
+		Schema:      in.schemaOfEncodedType(be.argType, be.ct),
 		Example:     be.example,
 	})
 }
@@ -5788,7 +5788,7 @@ func (in *inspector) emitBufferWrite(expr ast.Expr) bool {
 		}
 		body := in.finishBody(&Body{
 			ContentType: in.preferredContentType(be.ct),
-			Schema:      in.schemaOfType(be.argType),
+			Schema:      in.schemaOfEncodedType(be.argType, be.ct),
 			Example:     be.example,
 		})
 		if len(be.statuses) > 0 {
@@ -5941,7 +5941,7 @@ func (in *inspector) bodyFromMarshal(call *ast.CallExpr, sc staticCall) *Body {
 	arg := call.Args[0]
 	return in.finishBody(&Body{
 		ContentType: ct,
-		Schema:      in.schemaOfEncodedArg(arg),
+		Schema:      in.schemaOfEncodedArg(arg, ct),
 		Example:     in.p.exampleFromExprTag(in.pkg, in.resolveValue(arg), tagForContentType(ct)),
 	})
 }
