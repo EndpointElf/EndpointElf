@@ -82,6 +82,18 @@ func main() {
 	other.PathPrefix("/other/")
 	other.PathPrefix("")
 	other.HandlerFunc(ok).Methods("PUT")
+
+	baseTail := r.PathPrefix("/base")
+	baseTail = baseTail.Path("/tail")
+	baseTail.HandlerFunc(ok).Methods("GET")
+
+	initRt := r.NewRoute()
+	initRt = initRt.Path("/initial/")
+	initRt.HandlerFunc(ok).Methods("POST")
+
+	chainRt := r.PathPrefix("/chain")
+	chainRt = chainRt.PathPrefix("/mid").Path("/end/")
+	chainRt.HandlerFunc(ok).Methods("PUT")
 }
 
 func register(rt *mux.Route) {

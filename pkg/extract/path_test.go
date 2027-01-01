@@ -246,6 +246,16 @@ func TestApplyGorillaJoinedPath(t *testing.T) {
 	require.True(t, gorillaRouteHasOwnPath(cur))
 }
 
+func TestSameRouterStateHasPath(t *testing.T) {
+	t.Parallel()
+	base := objectState{kind: kindRoute, prefix: "/api", routerID: "r"}
+	withPath := base
+	withPath.hasPath = true
+	require.False(t, sameRouterState(base, withPath))
+	require.True(t, sameRouterState(withPath, withPath))
+	require.True(t, sameRouterState(base, base))
+}
+
 func TestJoinPaths(t *testing.T) {
 	t.Parallel()
 	require.Equal(t, "/api/users", joinPaths("/api", "/users"))

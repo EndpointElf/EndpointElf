@@ -506,6 +506,9 @@ func (p *Program) routerRefsOf(pkg *packages.Package, expr ast.Expr) []objectSta
 	seen := map[string]bool{}
 	add := func(st objectState) {
 		key := templateOfState(st) + "\x00" + st.routerID
+		if st.hasPath {
+			key += "\x00p"
+		}
 		if seen[key] {
 			return
 		}

@@ -255,6 +255,16 @@ func TestExtract_GorillaPathless(t *testing.T) {
 	require.Contains(t, got, "PUT /rh")
 	require.Contains(t, got, "PUT /rhp")
 	require.Contains(t, got, "PUT /api/rh-sub")
+	require.Contains(t, got, "PUT /held")
+	require.NotContains(t, got, "PUT /held/")
+	require.NotContains(t, got, "PUT /held/rh")
+	heldN := 0
+	for _, r := range spec.Routes {
+		if r.Method == "PUT" && r.Path == "/held" {
+			heldN++
+		}
+	}
+	require.Equal(t, 1, heldN)
 	require.Contains(t, got, "POST /reassign")
 	require.Contains(t, got, "GET /varassign")
 	require.Contains(t, got, "GET /named")

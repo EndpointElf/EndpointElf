@@ -1247,13 +1247,21 @@ func (p *Program) stateFromCall(pkg *packages.Package, call *ast.CallExpr) (obje
 		// accumulated so far (including a parent subrouter or PathPrefix).
 		key := p.gorillaCallKey(call)
 		recv, _ := p.stateFromExpr(pkg, sc.RecvExpr)
-		if st, ok := p.gorillaCallState[key]; ok && gorillaRouteHasOwnPath(recv) {
-			// Receiver already carries this mutation. Reusing the first
-			// computation avoids joining the segment onto the mutated
-			// ident. Path/PathPrefix that are not mutations (factory
-			// Subrouter, Router.PathPrefix) recompute so a later-bound
-			// parent routerID is not frozen.
-			return st, true
+		if cached, ok := p.gorillaCallState[key]; ok && recv.kind == kindRoute {
+			// Reuse the first join for this call. Router.Path/PathPrefix
+			// (kindRouter) recompute so a later-bound parent is not frozen.
+			// The ident may already hold this call's result (self-assignment
+			// on a later pass). Recompute only when the receiver is neither
+			// the original snapshot nor that result (parent binding changed).
+			recvTmpl := templateOfState(recv)
+			if recvTmpl == templateOfState(cached) {
+				return cached, true
+			}
+			if prev, ok := p.gorillaCallRecv[key]; ok && (prev == recv || templateOfState(prev) == recvTmpl) {
+				return cached, true
+			}
+			delete(p.gorillaCallState, key)
+			delete(p.gorillaCallRecv, key)
 		}
 		parent := templateOfState(recv)
 		if parent == "/" {
@@ -1263,10 +1271,18 @@ func (p *Program) stateFromCall(pkg *packages.Package, call *ast.CallExpr) (obje
 		file := p.fileContaining(pkg, call.Pos())
 		env := localEnvAround(pkg, file, call.Pos())
 		seg, ok := p.stringValueEnv(pkg, sc.Args[0], env)
+		st := objectState{kind: kindRoute, routerID: parentID, unresolved: recv.unresolved, hasPath: true}
 		if !ok {
-			return objectState{kind: kindRoute, routerID: parentID, unresolved: true, hasPath: true}, true
+			st.unresolved = true
+		} else {
+			st.path = joinGorillaPaths(parent, seg)
 		}
-		return objectState{kind: kindRoute, path: joinGorillaPaths(parent, seg), routerID: parentID, unresolved: recv.unresolved, hasPath: true}, true
+		// Record before indexGorillaRouteMutation so rt = rt.Path("/tail")
+		// applies the join once (assignment) and the mutation skips.
+		if recv.kind == kindRoute {
+			p.recordGorillaPathCall(call, recv, st)
+		}
+		return st, true
 	case sc.Name == "NewRoute":
 		if st, ok := p.stateFromExpr(pkg, sc.RecvExpr); ok {
 			st.kind = kindRoute
@@ -1692,6 +1708,13 @@ func (p *Program) bindRouterState(obj types.Object, st objectState) bool {
 		if st.path != "" {
 			cur.path = st.path
 		}
+		if st.hasPath {
+			cur.hasPath = true
+		}
+		changed = true
+	}
+	if !cur.hasPath && st.hasPath {
+		cur.hasPath = true
 		changed = true
 	}
 	if sameRouterState(*cur, st) {
@@ -1707,7 +1730,7 @@ func (p *Program) bindRouterState(obj types.Object, st objectState) bool {
 }
 
 func sameRouterState(a, b objectState) bool {
-	return templateOfState(a) == templateOfState(b) && a.routerID == b.routerID && a.kind == b.kind && a.unresolved == b.unresolved
+	return templateOfState(a) == templateOfState(b) && a.routerID == b.routerID && a.kind == b.kind && a.unresolved == b.unresolved && a.hasPath == b.hasPath
 }
 
 func (p *Program) bindExtraCallStates(obj types.Object, expr ast.Expr) bool {

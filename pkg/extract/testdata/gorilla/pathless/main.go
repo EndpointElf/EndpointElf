@@ -51,6 +51,13 @@ func main() {
 	routeHandler(sub.Path("/rh-sub"))
 	routeHandler(r.NewRoute()) // path-less extraRouter; omit PUT /
 
+	held := r.PathPrefix("/held").Subrouter()
+	attachHeld(held.NewRoute())
+	heldRt := held.NewRoute()
+	heldRt.PathPrefix("/")
+	heldRt.PathPrefix("")
+	attachHeld(heldRt)
+
 	mut := r.NewRoute()
 	mut.Path("/reassign")
 	mut.Methods("POST").HandlerFunc(ok)
@@ -87,6 +94,10 @@ func register(r *mux.Router) {
 }
 
 func routeHandler(rt *mux.Route) {
+	rt.Methods("PUT").HandlerFunc(ok)
+}
+
+func attachHeld(rt *mux.Route) {
 	rt.Methods("PUT").HandlerFunc(ok)
 }
 
