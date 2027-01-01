@@ -116,7 +116,7 @@ func (p *Program) routesFromGinCallSubst(pkg *packages.Package, file *ast.File, 
 		if i >= len(sc.Args) {
 			return "", false
 		}
-		return p.stringValueOwned(pkg, sc.Args[i], env)
+		return p.evalGinPath(pkg, sc.Args[i], env)
 	}
 	pathArg := func(i int) ast.Expr {
 		if i >= len(sc.Args) {
@@ -241,7 +241,7 @@ func (p *Program) routesFromGinCallSubst(pkg *packages.Package, file *ast.File, 
 	var routes []Route
 	for _, ref := range p.routerRefsOf(pkg, sc.RecvExpr) {
 		if ref.unresolved {
-			p.warnUnresolvedPath(call.Pos(), sc.RecvExpr)
+			p.warnUnresolvedPath(call.Pos(), unresolvedPathExpr(ref, sc.RecvExpr))
 			continue
 		}
 		full := joinGinPaths(ginTemplateOfState(ref), relPath)
@@ -278,7 +278,7 @@ func (p *Program) ginStaticRoutes(pkg *packages.Package, file *ast.File, call *a
 	var routes []Route
 	for _, ref := range p.routerRefsOf(pkg, recv) {
 		if ref.unresolved {
-			p.warnUnresolvedPath(call.Pos(), recv)
+			p.warnUnresolvedPath(call.Pos(), unresolvedPathExpr(ref, recv))
 			continue
 		}
 		base := joinGinPaths(ginTemplateOfState(ref), relPath)
@@ -478,7 +478,7 @@ func (p *Program) ginGroupStates(pkg *packages.Package, call *ast.CallExpr, sc s
 		segSeen = true
 		file := p.fileContaining(pkg, call.Pos())
 		env := localEnvAround(pkg, file, call.Pos())
-		seg, segOK = p.stringValueEnv(pkg, sc.Args[0], env)
+		seg, segOK = p.evalGinPath(pkg, sc.Args[0], env)
 	}
 
 	var out []objectState
@@ -502,6 +502,10 @@ func (p *Program) ginGroupStates(pkg *packages.Package, call *ast.CallExpr, sc s
 		st := objectState{kind: kindGin, routerID: id}
 		if parent.unresolved || (segSeen && !segOK) {
 			st.unresolved = true
+			st.unresolvedExpr = parent.unresolvedExpr
+			if st.unresolvedExpr == nil && segSeen && !segOK && len(sc.Args) > 0 {
+				st.unresolvedExpr = sc.Args[0]
+			}
 			out = append(out, st)
 			continue
 		}
@@ -612,6 +616,13 @@ func ginTemplateOfState(st objectState) string {
 		return ""
 	}
 	return joinGinPaths(st.prefix, st.path)
+}
+
+func unresolvedPathExpr(st objectState, fallback ast.Expr) ast.Expr {
+	if st.unresolvedExpr != nil {
+		return st.unresolvedExpr
+	}
+	return fallback
 }
 
 func (in *inspector) handleGinCall(call *ast.CallExpr, sc staticCall) bool {

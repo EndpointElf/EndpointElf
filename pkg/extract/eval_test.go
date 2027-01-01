@@ -147,6 +147,88 @@ var devices = "^/v1/devices/(" + IDPattern + ")$"
 	require.True(t, found[`devices=^/v1/devices/(d_[A-Za-z0-9]{24})$`], "got %v", keys(found))
 }
 
+func TestEvalString_UnknownFieldConcat(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/eval\n\ngo 1.22\n"), 0o644))
+	src := `package main
+
+type Cfg struct{ Base string }
+
+const known = "/const"
+
+func use(cfg *Cfg, param string) {
+	_ = cfg.Base + "/api/v1"
+	_ = "/pre" + cfg.Base + "/suf"
+	_ = cfg.Base + "/api" + "/v3"
+	_ = known + "/v2"
+	_ = cfg.Base
+	_ = param + "/api/v1"
+	local := cfg.Base + "/localp"
+	_ = local
+}
+`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "main.go"), []byte(src), 0o644))
+	prog, err := Load([]string{dir})
+	require.NoError(t, err)
+	require.NotEmpty(t, prog.pkgs)
+	pkg := prog.pkgs[0]
+
+	found := map[string]bool{}
+	unresolved := map[string]bool{}
+	for _, file := range pkg.Syntax {
+		ast.Inspect(file, func(n ast.Node) bool {
+			as, ok := n.(*ast.AssignStmt)
+			if !ok || len(as.Rhs) != 1 {
+				return true
+			}
+			s, ok := prog.stringValue(pkg, as.Rhs[0])
+			text := exprString(prog.fset, as.Rhs[0])
+			if ok {
+				found[text+"="+s] = true
+			} else {
+				unresolved[text] = true
+			}
+			return true
+		})
+	}
+
+	require.True(t, unresolved[`cfg.Base + "/api/v1"`], "general evalString must not approximate fields, got %v", keys(found))
+	require.True(t, unresolved[`"/pre" + cfg.Base + "/suf"`], "general evalString must not approximate fields, got %v", keys(found))
+	require.True(t, unresolved[`cfg.Base + "/api" + "/v3"`], "general evalString must not approximate fields, got %v", keys(found))
+	require.True(t, found[`known + "/v2"=/const/v2`], "got %v", keys(found))
+	require.True(t, unresolved["cfg.Base"], "field-only must stay unresolved, got %v", keys(found))
+	require.True(t, unresolved[`param + "/api/v1"`], "param concat must stay unresolved, got %v", keys(found))
+	require.True(t, unresolved["local"], "local field-concat must stay unresolved in general eval, got %v", keys(found))
+	require.True(t, unresolved[`cfg.Base + "/localp"`], "general evalString must not approximate fields, got %v", keys(found))
+
+	ginFound := map[string]bool{}
+	ginUnresolved := map[string]bool{}
+	for _, file := range pkg.Syntax {
+		ast.Inspect(file, func(n ast.Node) bool {
+			as, ok := n.(*ast.AssignStmt)
+			if !ok || len(as.Rhs) != 1 {
+				return true
+			}
+			s, ok := prog.evalGinPath(pkg, as.Rhs[0], nil)
+			text := exprString(prog.fset, as.Rhs[0])
+			if ok {
+				ginFound[text+"="+s] = true
+			} else {
+				ginUnresolved[text] = true
+			}
+			return true
+		})
+	}
+	require.True(t, ginFound[`cfg.Base + "/api/v1"=/api/v1`], "got %v", keys(ginFound))
+	require.True(t, ginFound[`"/pre" + cfg.Base + "/suf"=/pre/suf`], "got %v", keys(ginFound))
+	require.True(t, ginFound[`cfg.Base + "/api" + "/v3"=/api/v3`], "got %v", keys(ginFound))
+	require.True(t, ginFound[`known + "/v2"=/const/v2`], "got %v", keys(ginFound))
+	require.True(t, ginUnresolved["cfg.Base"], "field-only gin path must stay unresolved, got %v", keys(ginFound))
+	require.True(t, ginUnresolved[`param + "/api/v1"`], "param concat gin path must stay unresolved, got %v", keys(ginFound))
+	require.True(t, ginFound[`cfg.Base + "/localp"=/localp`], "got %v", keys(ginFound))
+	require.True(t, ginFound[`local=/localp`], "local var prefix must be followed, got %v", keys(ginFound))
+}
+
 func keys(m map[string]bool) []string {
 	out := make([]string, 0, len(m))
 	for k := range m {

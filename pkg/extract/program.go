@@ -241,6 +241,9 @@ type objectState struct {
 	// unresolved is true when a gin group prefix could not be resolved.
 	// Routes on unresolved groups are omitted so we do not emit a wrong root path.
 	unresolved bool
+	// unresolvedExpr is the Group prefix (or other path) that could not be
+	// resolved. Warnings should name this expression, not the router variable.
+	unresolvedExpr ast.Expr
 	// hasPath is true when this *mux.Route received Path or PathPrefix, even
 	// if the stored remainder is empty because the full template equals an
 	// inherited subrouter prefix.

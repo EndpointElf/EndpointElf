@@ -70,6 +70,91 @@ func (p *Program) evalString(pkg *packages.Package, expr ast.Expr, env map[strin
 	return "", false
 }
 
+// evalGinPath evaluates a gin route path or group prefix. Fully known strings
+// are unchanged. Unresolved string struct fields in a + chain contribute the
+// zero value ("") so cfg.Base+"/api/v1" yields "/api/v1". Local variables that
+// hold such a chain are followed. An all-unknown chain stays unresolved.
+func (p *Program) evalGinPath(pkg *packages.Package, expr ast.Expr, env map[string]string) (string, bool) {
+	if expr == nil || pkg == nil {
+		return "", false
+	}
+	evalPkg := p.exprPkg(pkg, expr)
+	useEnv := env
+	if evalPkg != pkg {
+		useEnv = nil
+	}
+	if s, ok := p.evalString(evalPkg, expr, useEnv, nil, 0); ok {
+		return s, true
+	}
+	s, ok, approx := p.evalGinConcatParts(evalPkg, expr, useEnv, nil, 0)
+	if !ok || (approx && s == "") {
+		return "", false
+	}
+	return s, true
+}
+
+func (p *Program) evalGinConcatParts(pkg *packages.Package, expr ast.Expr, env map[string]string, visiting map[types.Object]bool, depth int) (string, bool, bool) {
+	if expr == nil || pkg == nil || depth > maxStringDepth {
+		return "", false, false
+	}
+	expr = unparen(expr)
+	if bin, ok := expr.(*ast.BinaryExpr); ok && bin.Op == token.ADD {
+		left, ok1, a1 := p.evalGinConcatParts(pkg, bin.X, env, visiting, depth+1)
+		right, ok2, a2 := p.evalGinConcatParts(pkg, bin.Y, env, visiting, depth+1)
+		if !ok1 || !ok2 {
+			return "", false, false
+		}
+		return left + right, true, a1 || a2
+	}
+	if s, ok := p.evalString(pkg, expr, env, visiting, depth); ok {
+		return s, true, false
+	}
+	if p.isUnresolvedStringField(pkg, expr) {
+		return "", true, true
+	}
+	id, ok := expr.(*ast.Ident)
+	if !ok {
+		return "", false, false
+	}
+	obj := p.objectOf(pkg, id)
+	if obj == nil {
+		return "", false, false
+	}
+	if visiting == nil {
+		visiting = make(map[types.Object]bool)
+	}
+	if visiting[obj] {
+		return "", false, false
+	}
+	rhs, hasInit := p.varInitAt(obj, id.Pos())
+	if !hasInit {
+		return "", false, false
+	}
+	visiting[obj] = true
+	initPkg := pkg
+	if op := p.pkgOf(obj); op != nil {
+		initPkg = op
+	}
+	s, ok, approx := p.evalGinConcatParts(initPkg, rhs, env, visiting, depth+1)
+	delete(visiting, obj)
+	return s, ok, approx
+}
+
+func (p *Program) isUnresolvedStringField(pkg *packages.Package, expr ast.Expr) bool {
+	if pkg == nil || expr == nil {
+		return false
+	}
+	sel, ok := unparen(expr).(*ast.SelectorExpr)
+	if !ok {
+		return false
+	}
+	v, ok := p.objectOf(pkg, sel).(*types.Var)
+	if !ok || !v.IsField() {
+		return false
+	}
+	return isStringType(v.Type())
+}
+
 func (p *Program) evalIdentString(pkg *packages.Package, id *ast.Ident, env map[string]string, visiting map[types.Object]bool, depth int) (string, bool) {
 	if pkg == nil || pkg.TypesInfo == nil {
 		if env != nil {
