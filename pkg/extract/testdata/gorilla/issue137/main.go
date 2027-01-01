@@ -129,6 +129,24 @@ func main() {
 	rootSlash := r.PathPrefix("/").Subrouter()
 	rootSlash.HandleFunc("", ok).Methods("DELETE")
 	rootSlash.HandleFunc("/rootchild/", ok).Methods("GET")
+
+	baseChild := r.PathPrefix("/base")
+	baseChild.Subrouter().Path("/child").HandlerFunc(ok).Methods("GET")
+
+	second := r.PathPrefix("/second")
+	second.PathPrefix("/mid/").Path("").HandlerFunc(ok).Methods("GET")
+
+	third := r.PathPrefix("/third")
+	third.PathPrefix("/mid").Path("/").HandlerFunc(ok).Methods("PUT")
+
+	plain := r.PathPrefix("/plain").Subrouter()
+	plainRt := plain.NewRoute()
+	plainRt.PathPrefix("")
+	plainRt.HandlerFunc(ok).Methods("GET")
+
+	stored := r.PathPrefix("/stored")
+	stored.Subrouter().Path("/alias").HandlerFunc(ok).Methods("POST")
+	stored.HandlerFunc(ok).Methods("PUT")
 }
 
 func holdIssue137(rt *mux.Route) { _ = rt }

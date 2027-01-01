@@ -78,6 +78,17 @@ func TestExtract_Issue137GorillaPrefixJoin(t *testing.T) {
 	require.Equal(t, 1, countRoutes(spec, "PUT", "/link/mid/end"))
 	require.Equal(t, 1, countRoutes(spec, "DELETE", "/decl/"))
 	require.Equal(t, 1, countRoutes(spec, "PATCH", "/via-arg"))
+	require.NotContains(t, got, "GET /base/child/child")
+	require.NotContains(t, got, "GET /second/mid/mid")
+	require.NotContains(t, got, "PUT /third/mid/mid")
+	require.NotContains(t, got, "PUT /stored/alias")
+	require.NotContains(t, got, "POST /stored/alias/alias")
+	require.Equal(t, 1, countRoutes(spec, "GET", "/base/child"))
+	require.Equal(t, 1, countRoutes(spec, "GET", "/second/mid"))
+	require.Equal(t, 1, countRoutes(spec, "PUT", "/third/mid/"))
+	require.Equal(t, 1, countRoutes(spec, "GET", "/plain"))
+	require.Equal(t, 1, countRoutes(spec, "POST", "/stored/alias"))
+	require.Equal(t, 1, countRoutes(spec, "PUT", "/stored"))
 
 	require.Equal(t, http.StatusNoContent, gorillaStatus(router, "GET", "/catalog/items"))
 	require.Equal(t, http.StatusNotFound, gorillaStatus(router, "GET", "/catalog/items/"))
@@ -117,6 +128,9 @@ func TestExtract_Issue137GorillaPrefixJoin(t *testing.T) {
 	require.Equal(t, http.StatusNoContent, gorillaStatus(router, "GET", "/helper/"))
 	require.Equal(t, http.StatusNoContent, gorillaStatus(router, "GET", "/zero/child"))
 	require.Equal(t, http.StatusNoContent, gorillaStatus(router, "GET", "/rootchild/"))
+	require.Equal(t, http.StatusNoContent, gorillaStatus(router, "GET", "/base/child"))
+	require.Equal(t, http.StatusNoContent, gorillaStatus(router, "PUT", "/third/mid/"))
+	require.Equal(t, http.StatusNoContent, gorillaStatus(router, "GET", "/plain"))
 }
 
 func issue137GorillaWant() []string {
@@ -156,6 +170,12 @@ func issue137GorillaWant() []string {
 		"GET /zero/child",
 		"DELETE /",
 		"GET /rootchild/",
+		"GET /base/child",
+		"GET /second/mid",
+		"PUT /third/mid/",
+		"GET /plain",
+		"POST /stored/alias",
+		"PUT /stored",
 	}
 }
 
@@ -273,6 +293,24 @@ func issue137GorillaRouter() *mux.Router {
 	rootSlash := r.PathPrefix("/").Subrouter()
 	rootSlash.HandleFunc("", ok).Methods("DELETE")
 	rootSlash.HandleFunc("/rootchild/", ok).Methods("GET")
+
+	baseChild := r.PathPrefix("/base")
+	baseChild.Subrouter().Path("/child").HandlerFunc(ok).Methods("GET")
+
+	second := r.PathPrefix("/second")
+	second.PathPrefix("/mid/").Path("").HandlerFunc(ok).Methods("GET")
+
+	third := r.PathPrefix("/third")
+	third.PathPrefix("/mid").Path("/").HandlerFunc(ok).Methods("PUT")
+
+	plain := r.PathPrefix("/plain").Subrouter()
+	plainRt := plain.NewRoute()
+	plainRt.PathPrefix("")
+	plainRt.HandlerFunc(ok).Methods("GET")
+
+	stored := r.PathPrefix("/stored")
+	stored.Subrouter().Path("/alias").HandlerFunc(ok).Methods("POST")
+	stored.HandlerFunc(ok).Methods("PUT")
 	return r
 }
 

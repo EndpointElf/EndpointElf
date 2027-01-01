@@ -213,6 +213,25 @@ func TestGorillaPathAfterPrefix(t *testing.T) {
 	require.Equal(t, "/leaf/", gorillaPathAfterPrefix("", "/leaf/"))
 }
 
+func TestGorillaSlashOnlyDiff(t *testing.T) {
+	t.Parallel()
+	require.False(t, gorillaSlashOnlyDiff("/second/mid", "/second/mid"))
+	require.True(t, gorillaSlashOnlyDiff("/second/mid/", "/second/mid"))
+	require.True(t, gorillaSlashOnlyDiff("/third/mid", "/third/mid/"))
+	require.False(t, gorillaSlashOnlyDiff("/second/mid", "/second/mid/mid"))
+	require.False(t, gorillaSlashOnlyDiff("/plain", "/api"))
+}
+
+func TestGorillaPreservesRoute(t *testing.T) {
+	t.Parallel()
+	require.True(t, gorillaPreservesRoute("Path"))
+	require.True(t, gorillaPreservesRoute("PathPrefix"))
+	require.True(t, gorillaPreservesRoute("Methods"))
+	require.True(t, gorillaPreservesRoute("HandlerFunc"))
+	require.False(t, gorillaPreservesRoute("Subrouter"))
+	require.False(t, gorillaPreservesRoute("NewRoute"))
+}
+
 func TestApplyGorillaJoinedPath(t *testing.T) {
 	t.Parallel()
 	cur := objectState{path: "/trim/"}
@@ -485,6 +504,40 @@ func TestJoinGorillaPathsMatchesMux(t *testing.T) {
 				root.HandleFunc("/rootchild/", nop).Methods("GET")
 			},
 			want: "/rootchild/",
+		},
+		{
+			name: "Subrouter Path does not mutate parent route",
+			setup: func(r *mux.Router) {
+				rt := r.PathPrefix("/base")
+				rt.Subrouter().Path("/child").HandlerFunc(nop).Methods("GET")
+			},
+			want: "/base/child",
+		},
+		{
+			name: "PathPrefix then empty Path trims slash once",
+			setup: func(r *mux.Router) {
+				rt := r.PathPrefix("/second")
+				rt.PathPrefix("/mid/").Path("").HandlerFunc(nop).Methods("GET")
+			},
+			want: "/second/mid",
+		},
+		{
+			name: "PathPrefix then Path slash keeps one slash",
+			setup: func(r *mux.Router) {
+				rt := r.PathPrefix("/third")
+				rt.PathPrefix("/mid").Path("/").HandlerFunc(nop).Methods("PUT")
+			},
+			want: "/third/mid/",
+		},
+		{
+			name: "NewRoute PathPrefix empty keeps inherited prefix",
+			setup: func(r *mux.Router) {
+				sub := r.PathPrefix("/plain").Subrouter()
+				rt := sub.NewRoute()
+				rt.PathPrefix("")
+				rt.HandlerFunc(nop).Methods("GET")
+			},
+			want: "/plain",
 		},
 	}
 	for _, tc := range cases {
