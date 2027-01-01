@@ -215,7 +215,8 @@ func (p *Program) routesFromGorillaCallSubst(pkg *packages.Package, file *ast.Fi
 		return nil
 	}
 
-	info := p.inspectHandler(p.exprPkg(pkg, chain.handler), chain.handler, schemas)
+	hPkg := p.exprPkg(pkg, chain.handler)
+	info := p.inspectHandler(hPkg, chain.handler, schemas)
 	summary := commentBefore(file, call.Pos(), p.fset)
 	src := p.position(call.Pos())
 
@@ -260,7 +261,7 @@ func (p *Program) routesFromGorillaCallSubst(pkg *packages.Package, file *ast.Fi
 		}
 
 		if chain.isPrefix {
-			if expanded := p.expandDispatchRoutes(pkg, chain.handler, schemas, expandOpts{
+			if expanded := p.expandDispatchRoutes(hPkg, chain.handler, schemas, expandOpts{
 				framework:          FrameworkGorilla,
 				summary:            summary,
 				regSrc:             src,
@@ -293,7 +294,6 @@ func (p *Program) routesFromGorillaCallSubst(pkg *packages.Package, file *ast.Fi
 		}
 
 		for _, method := range methods {
-			hPkg := p.exprPkg(pkg, chain.handler)
 			scoped := applyMW(p.infoForMethod(hPkg, chain.handler, schemas, method, info), method)
 			params := mergeParams(append([]Param(nil), pathParams...), chain.headers)
 			params = mergeParams(params, chain.queries)
@@ -382,13 +382,13 @@ func (p *Program) fillGorillaChain(pkg *packages.Package, expr ast.Expr, chain *
 		if i >= len(sc.Args) {
 			return "", false
 		}
-		return p.stringValueEnv(pkg, sc.Args[i], env)
+		return p.stringValueOwned(pkg, sc.Args[i], env)
 	}
 
 	switch sc.Name {
 	case "Methods":
 		for _, a := range sc.Args {
-			if m, ok := p.methodValue(pkg, a); ok {
+			if m, ok := p.methodValueOwned(pkg, a); ok {
 				chain.methods = append(chain.methods, m)
 				continue
 			}

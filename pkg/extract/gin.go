@@ -116,7 +116,7 @@ func (p *Program) routesFromGinCallSubst(pkg *packages.Package, file *ast.File, 
 		if i >= len(sc.Args) {
 			return "", false
 		}
-		return p.stringValueEnv(pkg, sc.Args[i], env)
+		return p.stringValueOwned(pkg, sc.Args[i], env)
 	}
 	pathArg := func(i int) ast.Expr {
 		if i >= len(sc.Args) {
@@ -164,7 +164,7 @@ func (p *Program) routesFromGinCallSubst(pkg *packages.Package, file *ast.File, 
 		if len(sc.Args) < 2 {
 			return nil
 		}
-		method, mok := p.methodValue(pkg, sc.Args[0])
+		method, mok := p.methodValueOwned(pkg, sc.Args[0])
 		relPath, ok = strArg(1)
 		if !ok {
 			if sub.active() || !p.skipUnresolvedWrapperPath(pkg, call.Pos(), pathArg(1)) {
@@ -318,12 +318,13 @@ func (p *Program) applyGinHandlersFilter(pkg *packages.Package, handlers []ast.E
 	if len(handlers) > 1 {
 		seenMW := map[string]bool{}
 		for _, h := range handlers[:len(handlers)-1] {
-			key := p.middlewareKey(pkg, h)
+			hPkg := p.exprPkg(pkg, h)
+			key := p.middlewareKey(hPkg, h)
 			if seenMW[key] {
 				continue
 			}
 			seenMW[key] = true
-			got := p.inspectHandlerRawFilterIn(pkg, h, schemas, filterMethod, method)
+			got := p.inspectHandlerRawFilterIn(hPkg, h, schemas, filterMethod, method)
 			mwInfo.params = mergeParams(mwInfo.params, got.params)
 			mwInfo.responses = mergeResponses(mwInfo.responses, got.responses, schemas)
 			mwInfo.auth.merge(got.auth)
@@ -337,7 +338,8 @@ func (p *Program) applyGinHandlersFilter(pkg *packages.Package, handlers []ast.E
 			}
 		}
 	}
-	info := p.inspectHandlerFilterIn(pkg, handlers[len(handlers)-1], schemas, filterMethod, method)
+	last := handlers[len(handlers)-1]
+	info := p.inspectHandlerFilterIn(p.exprPkg(pkg, last), last, schemas, filterMethod, method)
 	info.params = mergeParams(mwInfo.params, info.params)
 	info.responses = mergeResponses(mwInfo.responses, info.responses, schemas)
 	info.auth.merge(mwInfo.auth)
@@ -521,7 +523,7 @@ func (p *Program) ginMatchMethods(pkg *packages.Package, expr ast.Expr) []string
 	expr = unparen(expr)
 	lit, ok := expr.(*ast.CompositeLit)
 	if !ok {
-		if m, ok := p.methodValue(pkg, expr); ok {
+		if m, ok := p.methodValueOwned(pkg, expr); ok {
 			return []string{m}
 		}
 		return nil
@@ -531,7 +533,7 @@ func (p *Program) ginMatchMethods(pkg *packages.Package, expr ast.Expr) []string
 		if kv, ok := elt.(*ast.KeyValueExpr); ok {
 			elt = kv.Value
 		}
-		if m, ok := p.methodValue(pkg, elt); ok {
+		if m, ok := p.methodValueOwned(pkg, elt); ok {
 			methods = append(methods, m)
 		}
 	}

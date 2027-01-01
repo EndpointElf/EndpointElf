@@ -167,7 +167,7 @@ func (p *Program) routesFromChiCallSubst(pkg *packages.Package, file *ast.File, 
 		if i >= len(sc.Args) {
 			return "", false
 		}
-		return p.stringValueEnv(pkg, sc.Args[i], env)
+		return p.stringValueOwned(pkg, sc.Args[i], env)
 	}
 	pathArg := func(i int) ast.Expr {
 		if i >= len(sc.Args) {
@@ -201,7 +201,7 @@ func (p *Program) routesFromChiCallSubst(pkg *packages.Package, file *ast.File, 
 		if len(sc.Args) < 3 {
 			return nil
 		}
-		method, mok := p.methodValue(pkg, sc.Args[0])
+		method, mok := p.methodValueOwned(pkg, sc.Args[0])
 		relPath, ok = strArg(1)
 		if !ok {
 			if sub.active() || !p.skipUnresolvedWrapperPath(pkg, call.Pos(), pathArg(1)) {

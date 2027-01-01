@@ -27,7 +27,7 @@ func (p *Program) stringValueEnv(pkg *packages.Package, expr ast.Expr, env map[s
 
 func (p *Program) resolveRoutePath(pkg *packages.Package, file *ast.File, expr ast.Expr, pos token.Pos) (string, bool) {
 	env := localEnvAround(pkg, file, pos)
-	return p.stringValueEnv(pkg, expr, env)
+	return p.stringValueOwned(pkg, expr, env)
 }
 
 func (p *Program) evalString(pkg *packages.Package, expr ast.Expr, env map[string]string, visiting map[types.Object]bool, depth int) (string, bool) {

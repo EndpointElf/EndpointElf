@@ -366,6 +366,51 @@ func main() {
 	require.NotContains(t, got, "GET /conditional")
 }
 
+func TestExtract_Issue143RangeAliasAndBuiltinMutation(t *testing.T) {
+	spec := extractStdlibSrc(t, `package main
+
+import "net/http"
+
+type Route struct {
+	Pattern string
+	Handler http.HandlerFunc
+}
+
+func get(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func main() {
+	m := http.NewServeMux()
+	aliased := []Route{{"GET /alias-stale", get}}
+	alias := aliased
+	for _, rt := range aliased {
+		alias[0].Pattern = "GET /alias-actual"
+		m.HandleFunc(rt.Pattern, rt.Handler)
+	}
+	src := []Route{{"GET /src-stale", get}}
+	via := src
+	for _, rt := range via {
+		src[0].Pattern = "GET /src-actual"
+		m.HandleFunc(rt.Pattern, rt.Handler)
+	}
+	copied := []Route{{"GET /copy-stale", get}}
+	rep := []Route{{"GET /copy-actual", get}}
+	for _, rt := range copied {
+		copy(copied[:], rep)
+		m.HandleFunc(rt.Pattern, rt.Handler)
+	}
+	http.ListenAndServe(":8080", m)
+}
+`)
+	got := indexRoutes(spec)
+	require.NotContains(t, got, "GET /alias-stale")
+	require.NotContains(t, got, "GET /src-stale")
+	require.NotContains(t, got, "GET /copy-stale")
+	joined := strings.Join(spec.Warnings, "\n")
+	require.Contains(t, joined, "could not resolve route path")
+}
+
 func TestExtract_Issue143ImportedPositionalTable(t *testing.T) {
 	dir := writeTempModule(t, map[string]string{
 		"routes/routes.go": `package routes
@@ -405,6 +450,125 @@ func main() {
 	got := indexRoutes(spec)
 	require.Contains(t, got, "GET /imported")
 	require.True(t, hasStatus(got["GET /imported"], http.StatusNoContent))
+}
+
+func TestExtract_Issue143ImportedTableScalarConst(t *testing.T) {
+	dir := writeTempModule(t, map[string]string{
+		"routes/routes.go": `package routes
+
+import "net/http"
+
+type Route struct {
+	Pattern string
+	Handler http.HandlerFunc
+}
+
+const Pattern = "GET /imported-const"
+
+func Get(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusNoContent)
+}
+
+var Table = []Route{{Pattern: Pattern, Handler: Get}}
+`,
+		"main.go": `package main
+
+import (
+	"net/http"
+
+	"example.com/app/routes"
+)
+
+func Get(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusOK)
+}
+
+func main() {
+	m := http.NewServeMux()
+	Pattern := "GET /local"
+	_ = Pattern
+	for _, rt := range routes.Table {
+		m.HandleFunc(rt.Pattern, rt.Handler)
+	}
+	http.ListenAndServe(":8080", m)
+}
+`,
+	})
+	spec, err := extract.Extract([]string{dir}, extract.Options{Engine: "stdlib"})
+	require.NoError(t, err)
+	got := indexRoutes(spec)
+	require.Contains(t, got, "GET /imported-const")
+	require.NotContains(t, got, "GET /local")
+	require.True(t, hasStatus(got["GET /imported-const"], http.StatusNoContent))
+	require.False(t, hasStatus(got["GET /imported-const"], http.StatusOK))
+}
+
+func TestExtract_Issue143ImportedDispatchHandler(t *testing.T) {
+	dir := writeTempModule(t, map[string]string{
+		"routes/routes.go": `package routes
+
+import "net/http"
+
+type Route struct {
+	Pattern string
+	Handler http.HandlerFunc
+}
+
+func Dispatch(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/inner" {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	http.NotFound(w, r)
+}
+
+var Table = []Route{{Pattern: "/", Handler: Dispatch}}
+`,
+		"main.go": `package main
+
+import (
+	"net/http"
+
+	"example.com/app/routes"
+)
+
+func Dispatch(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/local-disp" {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	http.NotFound(w, r)
+}
+
+func main() {
+	m := http.NewServeMux()
+	for _, rt := range routes.Table {
+		m.HandleFunc(rt.Pattern, rt.Handler)
+	}
+	http.ListenAndServe(":8080", m)
+}
+`,
+	})
+	spec, err := extract.Extract([]string{dir}, extract.Options{Engine: "stdlib"})
+	require.NoError(t, err)
+	got := indexRoutes(spec)
+	require.Contains(t, got, "GET /inner")
+	require.NotContains(t, got, "GET /local-disp")
+	require.True(t, hasStatus(got["GET /inner"], http.StatusNoContent))
+}
+
+func TestExtract_Issue143GinImportedHandlerAndConst(t *testing.T) {
+	spec := mustExtract(t, "gin/issue143import", extract.Options{Engine: "gin"})
+	got := indexRoutes(spec)
+	require.Contains(t, got, "GET /widgets")
+	require.NotContains(t, got, "GET /local")
+	w := got["GET /widgets"]
+	requireBearerAuth(t, w)
+	require.True(t, hasStatus(w, http.StatusOK))
+	require.True(t, hasStatus(w, http.StatusUnauthorized))
+	require.False(t, hasStatus(w, http.StatusNoContent))
+	require.False(t, hasStatus(w, http.StatusForbidden))
+	require.Equal(t, "Widget", schemaRef(responseByStatus(w, http.StatusOK).Body))
 }
 
 func TestExtract_Issue143FixturesTypeCheck(t *testing.T) {

@@ -368,10 +368,26 @@ func (p *Program) exprPkg(pkg *packages.Package, expr ast.Expr) *packages.Packag
 	return pkg
 }
 
+// stringValueOwned evaluates expr in the package that owns it. Substituted
+// table fields may be identifiers from an imported package; a local env
+// entry with the same name must not override them.
+func (p *Program) stringValueOwned(pkg *packages.Package, expr ast.Expr, env map[string]string) (string, bool) {
+	evalPkg := p.exprPkg(pkg, expr)
+	if evalPkg != pkg {
+		env = nil
+	}
+	return p.stringValueEnv(evalPkg, expr, env)
+}
+
+func (p *Program) methodValueOwned(pkg *packages.Package, expr ast.Expr) (string, bool) {
+	return p.methodValue(p.exprPkg(pkg, expr), expr)
+}
+
 // rangeLoopInvalidates reports writes that make table expansion unsafe:
 // assignments to the range key/value (or their fields) before call,
 // address-taking of those variables anywhere in the body, and writes to
-// the ranged-over table inside the loop.
+// the ranged-over table (including aliases and mutating builtins) inside
+// the loop.
 func (p *Program) rangeLoopInvalidates(pkg *packages.Package, rng *ast.RangeStmt, call *ast.CallExpr, keyObj, valObj types.Object) bool {
 	if pkg == nil || rng == nil || rng.Body == nil || call == nil {
 		return false
@@ -383,12 +399,15 @@ func (p *Program) rangeLoopInvalidates(pkg *packages.Package, rng *ast.RangeStmt
 	if valObj != nil {
 		rangeObjs[valObj] = true
 	}
-	tableObjs := map[types.Object]bool{}
-	if obj := p.objectOf(pkg, rng.X); obj != nil {
-		tableObjs[obj] = true
-	}
+	tableObjs := p.collectionAliasObjs(pkg, p.objectOf(pkg, rng.X), rng.Pos())
 	if len(rangeObjs) == 0 && len(tableObjs) == 0 {
 		return false
+	}
+	if p.objsMutatedIn(tableObjs, rng.Body.Pos(), rng.Body.End()) {
+		return true
+	}
+	if p.objsMutatedIn(rangeObjs, rng.Body.Pos(), call.Pos()) {
+		return true
 	}
 	found := false
 	ast.Inspect(rng.Body, func(n ast.Node) bool {
@@ -425,6 +444,79 @@ func (p *Program) rangeLoopInvalidates(pkg *packages.Package, rng *ast.RangeStmt
 		return true
 	})
 	return found
+}
+
+func (p *Program) objsMutatedIn(objs map[types.Object]bool, start, end token.Pos) bool {
+	if p == nil || len(objs) == 0 {
+		return false
+	}
+	for obj := range objs {
+		for _, m := range p.varMuts[obj] {
+			if m.pos >= start && m.pos < end {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// collectionAliasObjs is obj and every slice/map/pointer variable that shares
+// storage with it at at, following both alias := tbl and tbl reached through
+// an alias used as the range expression.
+func (p *Program) collectionAliasObjs(pkg *packages.Package, obj types.Object, at token.Pos) map[types.Object]bool {
+	out := map[types.Object]bool{}
+	if p == nil || obj == nil {
+		return out
+	}
+	var add func(types.Object)
+	add = func(o types.Object) {
+		if o == nil || out[o] {
+			return
+		}
+		out[o] = true
+		if !isRefAliasType(o.Type()) {
+			return
+		}
+		for _, rhs := range p.varInitExprsBefore(o, at) {
+			add(p.collectionAliasRoot(pkg, rhs))
+		}
+	}
+	add(obj)
+	if p.varInits == nil {
+		return out
+	}
+	changed := true
+	for changed {
+		changed = false
+		for other, inits := range p.varInits {
+			if out[other] || other == nil || !isRefAliasType(other.Type()) {
+				continue
+			}
+			for _, in := range inits {
+				if at.IsValid() && in.pos >= at {
+					continue
+				}
+				src := p.collectionAliasRoot(pkg, in.expr)
+				if src != nil && out[src] {
+					add(other)
+					changed = true
+					break
+				}
+			}
+		}
+	}
+	return out
+}
+
+func (p *Program) collectionAliasRoot(pkg *packages.Package, expr ast.Expr) types.Object {
+	if expr == nil {
+		return nil
+	}
+	expr = unparen(expr)
+	if sl, ok := expr.(*ast.SliceExpr); ok {
+		return p.collectionAliasRoot(pkg, sl.X)
+	}
+	return p.objectOf(p.exprPkg(pkg, expr), expr)
 }
 
 func (p *Program) lhsWritesObjects(pkg *packages.Package, lhs ast.Expr, objs map[types.Object]bool) bool {

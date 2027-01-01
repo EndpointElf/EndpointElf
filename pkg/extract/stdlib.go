@@ -126,7 +126,7 @@ func (p *Program) collectStdlibLeavesAndMounts() ([]stdlibLeaf, []stdlibMount) {
 					if len(sc.Args) < 2 {
 						continue
 					}
-					pattern, ok := p.resolveRoutePath(pkg, file, sc.Args[0], call.Pos())
+					pattern, ok := p.stringValueOwned(pkg, sc.Args[0], localEnvAround(pkg, file, call.Pos()))
 					if !ok {
 						if sub.active() || !p.skipUnresolvedWrapperPath(pkg, call.Pos(), sc.Args[0]) {
 							p.warnUnresolvedPath(call.Pos(), sc.Args[0])
@@ -222,7 +222,8 @@ func (p *Program) routesFromStdlibLeafPath(l stdlibLeaf, path string, mwIDs []st
 	method, _ := parsePattern(l.pattern)
 	path, pathParams := openAPIPath(path)
 
-	info := p.inspectHandler(p.exprPkg(l.pkg, l.handler), l.handler, schemas)
+	hPkg := p.exprPkg(l.pkg, l.handler)
+	info := p.inspectHandler(hPkg, l.handler, schemas)
 	applyMW := func(info handlerInfo, method string) handlerInfo {
 		if len(mwIDs) == 0 {
 			return info
@@ -238,7 +239,7 @@ func (p *Program) routesFromStdlibLeafPath(l stdlibLeaf, path string, mwIDs []st
 		allowed = append([]string(nil), l.methods...)
 	}
 	if isCatchAllOrPrefix(path) {
-		if expanded := p.expandDispatchRoutes(l.pkg, l.handler, schemas, expandOpts{
+		if expanded := p.expandDispatchRoutes(hPkg, l.handler, schemas, expandOpts{
 			framework:      FrameworkStdlib,
 			summary:        summary,
 			regSrc:         src,
@@ -268,7 +269,6 @@ func (p *Program) routesFromStdlibLeafPath(l stdlibLeaf, path string, mwIDs []st
 
 	var routes []Route
 	for _, m := range methods {
-		hPkg := p.exprPkg(l.pkg, l.handler)
 		scoped := applyMW(p.infoForMethod(hPkg, l.handler, schemas, m, info), m)
 		params := mergeParams(append([]Param(nil), pathParams...), scoped.params)
 		routes = append(routes, finishRoute(Route{

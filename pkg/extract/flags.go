@@ -412,6 +412,8 @@ func (p *Program) walkMutate(pkg *packages.Package, expr ast.Expr, pos token.Pos
 		p.walkMutate(pkg, e.X, pos, fn, seen)
 	case *ast.IndexListExpr:
 		p.walkMutate(pkg, e.X, pos, fn, seen)
+	case *ast.SliceExpr:
+		p.walkMutate(pkg, e.X, pos, fn, seen)
 	case *ast.StarExpr:
 		p.walkMutate(pkg, e.X, pos, fn, seen)
 	case *ast.UnaryExpr:
