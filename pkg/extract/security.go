@@ -2742,18 +2742,19 @@ func (p *Program) ifaceAddrTakenBefore(obj types.Object, use token.Pos) bool {
 		if m.pos < use {
 			return true
 		}
-		if p.ifaceAddrTakenSharesLoop(m.pos, use, useFn) {
+		if p.ifaceAddrTakenSharesLoop(m.pos, use, initPos, useFn) {
 			return true
 		}
 	}
 	return false
 }
 
-// ifaceAddrTakenSharesLoop reports whether pos and use sit in the same
-// for or range loop of fn, so a later address-of is still reachable
-// through the backedge. Straight-line address-taking after the use is
-// left unchanged.
-func (p *Program) ifaceAddrTakenSharesLoop(pos, use, fn token.Pos) bool {
+// ifaceAddrTakenSharesLoop reports whether a later address-of is reachable
+// through a for/range backedge without the initializer running again.
+// A shared loop body whose initializer sits before the use is refreshed
+// each iteration, so that backedge does not invalidate. Straight-line
+// address-taking after the use is left unchanged.
+func (p *Program) ifaceAddrTakenSharesLoop(pos, use, initPos, fn token.Pos) bool {
 	if p == nil || !pos.IsValid() || !use.IsValid() {
 		return false
 	}
@@ -2761,9 +2762,13 @@ func (p *Program) ifaceAddrTakenSharesLoop(pos, use, fn token.Pos) bool {
 		if r.fn != fn {
 			continue
 		}
-		if pos >= r.start && pos <= r.end && use >= r.start && use <= r.end {
-			return true
+		if pos < r.start || pos > r.end || use < r.start || use > r.end {
+			continue
 		}
+		if initPos.IsValid() && initPos >= r.start && initPos <= r.end && initPos < use {
+			continue
+		}
+		return true
 	}
 	return false
 }

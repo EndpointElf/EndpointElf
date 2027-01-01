@@ -120,9 +120,10 @@ type Program struct {
 	// funcRanges maps function bodies so mutation checks can tell same-
 	// function writes from writes in other functions.
 	funcRanges []funcRange
-	// loopRanges records for and range statement spans so io.Copy source
+	// loopRanges records for and range body spans so io.Copy source
 	// analysis can treat address-taking after a use as reachable through
-	// a loop backedge. Lookups filter by enclosing function.
+	// a loop backedge when the initializer is outside that body. Lookups
+	// filter by enclosing function.
 	loopRanges []loopRange
 	// ctorDeclPkgs caches same-module imported packages loaded on demand so
 	// query-wrapper constructor bodies can be inspected. findFuncDecl, pkgOf,

@@ -978,6 +978,8 @@ func main() {
 	mux.HandleFunc("GET /range-src-mute", rangeSrcMute)
 	mux.HandleFunc("GET /after-src-echo", afterSrcEcho)
 	mux.HandleFunc("GET /loop-plain-echo", loopPlainEcho)
+	mux.HandleFunc("GET /inner-src-echo", innerSrcEcho)
+	mux.HandleFunc("GET /inner-src-mute", innerSrcMute)
 	http.ListenAndServe(":8080", mux)
 }
 
@@ -1211,6 +1213,58 @@ func loopPlainEcho(w http.ResponseWriter, r *http.Request) {
 	needKey(loopPlainEchoSink{w}, r)
 	needToken(w, r)
 }
+
+type innerSrcEchoSink struct{ http.ResponseWriter }
+
+func (s innerSrcEchoSink) Write(b []byte) (int, error) {
+	return s.ResponseWriter.Write(b)
+}
+
+func (s innerSrcEchoSink) ReadFrom(r io.Reader) (int64, error) {
+	buf := make([]byte, 8)
+	n, err := r.Read(buf)
+	return int64(n), err
+}
+
+func (s innerSrcEchoSink) WriteHeader(int) {
+	for i := 0; i < 2; i++ {
+		var src io.Reader = leafReader{}
+		_, _ = io.Copy(s, src)
+		ptr := &src
+		*ptr = strings.NewReader("ok")
+	}
+}
+
+func innerSrcEcho(w http.ResponseWriter, r *http.Request) {
+	needKey(innerSrcEchoSink{w}, r)
+	needToken(w, r)
+}
+
+type innerSrcMuteSink struct{ http.ResponseWriter }
+
+func (s innerSrcMuteSink) Write(b []byte) (int, error) {
+	return len(b), nil
+}
+
+func (s innerSrcMuteSink) ReadFrom(r io.Reader) (int64, error) {
+	buf := make([]byte, 8)
+	n, err := r.Read(buf)
+	return int64(n), err
+}
+
+func (s innerSrcMuteSink) WriteHeader(int) {
+	for i := 0; i < 2; i++ {
+		var src io.Reader = leafReader{}
+		_, _ = io.Copy(s, src)
+		ptr := &src
+		*ptr = strings.NewReader("ok")
+	}
+}
+
+func innerSrcMute(w http.ResponseWriter, r *http.Request) {
+	needKey(innerSrcMuteSink{w}, r)
+	needToken(w, r)
+}
 `
 
 func TestExtract_Issue199EarlyAliasAndLoopSource(t *testing.T) {
@@ -1273,6 +1327,20 @@ func TestExtract_Issue199EarlyAliasAndLoopSource(t *testing.T) {
 		require.Contains(t, got, "GET /loop-plain-echo")
 		r := got["GET /loop-plain-echo"]
 		require.Equal(t, tokenOnly, r.Security, "a loop that does not replace the source must keep exclusive discarding ReadFrom")
+		require.False(t, hasSecurityScheme(r, "apiKeyAuth"))
+	})
+
+	t.Run("loop_inner_init_keeps_readfrom", func(t *testing.T) {
+		require.Contains(t, got, "GET /inner-src-echo")
+		r := got["GET /inner-src-echo"]
+		require.Equal(t, tokenOnly, r.Security, "a source initialized inside the loop body must keep exclusive discarding ReadFrom")
+		require.False(t, hasSecurityScheme(r, "apiKeyAuth"))
+	})
+
+	t.Run("loop_inner_init_discards_all", func(t *testing.T) {
+		require.Contains(t, got, "GET /inner-src-mute")
+		r := got["GET /inner-src-mute"]
+		require.Equal(t, tokenOnly, r.Security, "in-loop source init with discarding dest must not AND apiKeyAuth")
 		require.False(t, hasSecurityScheme(r, "apiKeyAuth"))
 	})
 }
