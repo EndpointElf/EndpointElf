@@ -159,6 +159,7 @@ type Program struct {
 	// path parameter). Rebuilt each Extract because package filters change.
 	wrappers         map[types.Object]*routeWrapper
 	wrapperDecl      map[*ast.FuncDecl]*routeWrapper
+	wrapperLit       map[*ast.FuncLit]*routeWrapper
 	wrapperHitsCache []wrapperHit
 	wrapperHitsDone  bool
 }

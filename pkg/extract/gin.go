@@ -34,6 +34,7 @@ func (p *Program) detectGin(schemas map[string]*Schema) []Route {
 			})
 		}
 	}
+	routes = append(routes, p.wrapperGinRoutes(schemas)...)
 	return routes
 }
 
@@ -121,7 +122,9 @@ func (p *Program) routesFromGinCall(pkg *packages.Package, file *ast.File, call 
 	case "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS":
 		relPath, ok = strArg(0)
 		if !ok {
-			p.warnUnresolvedPath(call.Pos(), pathArg(0))
+			if !p.skipUnresolvedWrapperPath(pkg, call.Pos(), pathArg(0)) {
+				p.warnUnresolvedPath(call.Pos(), pathArg(0))
+			}
 			return nil
 		}
 		methods = []string{sc.Name}
@@ -131,7 +134,9 @@ func (p *Program) routesFromGinCall(pkg *packages.Package, file *ast.File, call 
 	case "Any":
 		relPath, ok = strArg(0)
 		if !ok {
-			p.warnUnresolvedPath(call.Pos(), pathArg(0))
+			if !p.skipUnresolvedWrapperPath(pkg, call.Pos(), pathArg(0)) {
+				p.warnUnresolvedPath(call.Pos(), pathArg(0))
+			}
 			return nil
 		}
 		methods = append([]string(nil), ginAnyMethods...)
@@ -145,7 +150,9 @@ func (p *Program) routesFromGinCall(pkg *packages.Package, file *ast.File, call 
 		method, mok := p.methodValue(pkg, sc.Args[0])
 		relPath, ok = strArg(1)
 		if !ok {
-			p.warnUnresolvedPath(call.Pos(), pathArg(1))
+			if !p.skipUnresolvedWrapperPath(pkg, call.Pos(), pathArg(1)) {
+				p.warnUnresolvedPath(call.Pos(), pathArg(1))
+			}
 			return nil
 		}
 		if !mok || method == "" {
@@ -162,7 +169,9 @@ func (p *Program) routesFromGinCall(pkg *packages.Package, file *ast.File, call 
 		methods = p.ginMatchMethods(pkg, sc.Args[0])
 		relPath, ok = strArg(1)
 		if !ok {
-			p.warnUnresolvedPath(call.Pos(), pathArg(1))
+			if !p.skipUnresolvedWrapperPath(pkg, call.Pos(), pathArg(1)) {
+				p.warnUnresolvedPath(call.Pos(), pathArg(1))
+			}
 			return nil
 		}
 		if len(methods) == 0 {
@@ -174,7 +183,9 @@ func (p *Program) routesFromGinCall(pkg *packages.Package, file *ast.File, call 
 	case "Static", "StaticFS":
 		relPath, ok = strArg(0)
 		if !ok {
-			p.warnUnresolvedPath(call.Pos(), pathArg(0))
+			if !p.skipUnresolvedWrapperPath(pkg, call.Pos(), pathArg(0)) {
+				p.warnUnresolvedPath(call.Pos(), pathArg(0))
+			}
 			return nil
 		}
 		methods = []string{http.MethodGet, http.MethodHead}
@@ -182,7 +193,9 @@ func (p *Program) routesFromGinCall(pkg *packages.Package, file *ast.File, call 
 	case "StaticFile", "StaticFileFS":
 		relPath, ok = strArg(0)
 		if !ok {
-			p.warnUnresolvedPath(call.Pos(), pathArg(0))
+			if !p.skipUnresolvedWrapperPath(pkg, call.Pos(), pathArg(0)) {
+				p.warnUnresolvedPath(call.Pos(), pathArg(0))
+			}
 			return nil
 		}
 		methods = []string{http.MethodGet, http.MethodHead}

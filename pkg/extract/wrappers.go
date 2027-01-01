@@ -17,9 +17,11 @@ import (
 // there, so constants, concatenation, and fmt.Sprintf at the caller resolve.
 type routeWrapper struct {
 	fn   *types.Func
+	obj  types.Object // *types.Func or local *types.Var assigned a FuncLit
 	pkg  *packages.Package
 	file *ast.File
 	decl *ast.FuncDecl
+	lit  *ast.FuncLit
 
 	params       []*types.Var
 	paramNames   []string
@@ -48,6 +50,7 @@ type wrapperReg struct {
 	chiName        string
 	fixedMethods   []string
 	useCallMethods bool
+	handlers       []ast.Expr // gin: all handlers; last is the endpoint
 }
 
 type wrapperNested struct {
@@ -70,6 +73,7 @@ type wrapperHit struct {
 	chiName    string
 	mountChild string
 	mountStrip string
+	handlers   []ast.Expr
 }
 
 func (h wrapperHit) inspectPkg() *packages.Package {
@@ -95,6 +99,7 @@ func (p *Program) ensureWrappers() {
 	}
 	p.wrappers = make(map[types.Object]*routeWrapper)
 	p.wrapperDecl = make(map[*ast.FuncDecl]*routeWrapper)
+	p.wrapperLit = make(map[*ast.FuncLit]*routeWrapper)
 	p.findRouteWrappers()
 }
 
@@ -108,11 +113,19 @@ func (p *Program) skipUnresolvedWrapperPath(pkg *packages.Package, pos token.Pos
 }
 
 func (p *Program) wrapperAt(pkg *packages.Package, pos token.Pos) *routeWrapper {
-	if pkg == nil || p.wrapperDecl == nil {
+	if pkg == nil {
 		return nil
 	}
 	file := p.fileContaining(pkg, pos)
 	if file == nil {
+		return nil
+	}
+	if lit := enclosingFuncLit(file, pos); lit != nil && p.wrapperLit != nil {
+		if w := p.wrapperLit[lit]; w != nil {
+			return w
+		}
+	}
+	if p.wrapperDecl == nil {
 		return nil
 	}
 	decl := enclosingFuncDecl(file, pos)
@@ -140,14 +153,91 @@ func enclosingFuncDecl(file *ast.File, pos token.Pos) *ast.FuncDecl {
 	return found
 }
 
-func (p *Program) findRouteWrappers() {
-	type pending struct {
-		pkg  *packages.Package
-		file *ast.File
-		decl *ast.FuncDecl
-		fn   *types.Func
+func enclosingFuncLit(file *ast.File, pos token.Pos) *ast.FuncLit {
+	var found *ast.FuncLit
+	if file == nil || !pos.IsValid() {
+		return nil
 	}
-	var fns []pending
+	ast.Inspect(file, func(n ast.Node) bool {
+		lit, ok := n.(*ast.FuncLit)
+		if !ok {
+			return true
+		}
+		if lit.Pos() <= pos && pos <= lit.End() {
+			found = lit
+		}
+		return true
+	})
+	return found
+}
+
+// inspectWrapperBody walks a wrapper body, including immediately invoked
+// function literals. Nested function literals that are themselves route
+// wrappers are skipped so those registrations are not attributed twice.
+func (p *Program) inspectWrapperBody(w *routeWrapper, fn func(ast.Node) bool) {
+	if w == nil {
+		return
+	}
+	body := w.body()
+	if body == nil {
+		return
+	}
+	ast.Inspect(body, func(n ast.Node) bool {
+		if lit, ok := n.(*ast.FuncLit); ok {
+			if inner := p.wrapperLit[lit]; inner != nil && inner != w {
+				return false
+			}
+		}
+		return fn(n)
+	})
+}
+
+func (w *routeWrapper) body() *ast.BlockStmt {
+	if w == nil {
+		return nil
+	}
+	if w.lit != nil {
+		return w.lit.Body
+	}
+	if w.decl != nil {
+		return w.decl.Body
+	}
+	return nil
+}
+
+func (w *routeWrapper) signature() *types.Signature {
+	if w == nil {
+		return nil
+	}
+	if w.fn != nil {
+		sig, _ := w.fn.Type().(*types.Signature)
+		return sig
+	}
+	if w.obj != nil {
+		sig, _ := w.obj.Type().Underlying().(*types.Signature)
+		return sig
+	}
+	return nil
+}
+
+type wrapperPending struct {
+	pkg  *packages.Package
+	file *ast.File
+	decl *ast.FuncDecl
+	lit  *ast.FuncLit
+	fn   *types.Func
+	obj  types.Object
+}
+
+func (item wrapperPending) key() types.Object {
+	if item.fn != nil {
+		return item.fn
+	}
+	return item.obj
+}
+
+func (p *Program) findRouteWrappers() {
+	var named []wrapperPending
 	for _, pkg := range p.userPackages() {
 		for _, file := range pkg.Syntax {
 			for _, decl := range file.Decls {
@@ -160,32 +250,44 @@ func (p *Program) findRouteWrappers() {
 				if !ok {
 					continue
 				}
-				fns = append(fns, pending{pkg: pkg, file: file, decl: fd, fn: fn})
+				named = append(named, wrapperPending{pkg: pkg, file: file, decl: fd, fn: fn, obj: fn})
 			}
 		}
 	}
-
-	for _, item := range fns {
-		w := p.inspectWrapperCandidate(item.pkg, item.file, item.decl, item.fn)
+	lits := p.localClosurePendings()
+	// Local closures first so named helpers can skip those FuncLits and
+	// still see immediately invoked literals that are not wrappers.
+	for _, item := range lits {
+		w := p.inspectPendingWrapper(item)
 		if w == nil || len(w.regs) == 0 {
 			continue
 		}
-		p.wrappers[item.fn] = w
-		p.wrapperDecl[item.decl] = w
+		p.storeWrapper(item, w)
 	}
+	for _, item := range named {
+		w := p.inspectPendingWrapper(item)
+		if w == nil || len(w.regs) == 0 {
+			continue
+		}
+		p.storeWrapper(item, w)
+	}
+	for _, w := range p.wrappers {
+		p.dropRegsInsideOtherWrappers(w)
+	}
+	fns := append(append([]wrapperPending{}, named...), lits...)
 
 	for {
 		changed := false
 		for _, item := range fns {
-			if p.wrappers[item.fn] != nil {
+			key := item.key()
+			if key == nil || p.wrappers[key] != nil {
 				continue
 			}
-			w := p.inspectNestedWrapper(item.pkg, item.file, item.decl, item.fn)
+			w := p.inspectPendingNested(item)
 			if w == nil || len(w.nested) == 0 {
 				continue
 			}
-			p.wrappers[item.fn] = w
-			p.wrapperDecl[item.decl] = w
+			p.storeWrapper(item, w)
 			changed = true
 		}
 		if !changed {
@@ -198,16 +300,16 @@ func (p *Program) findRouteWrappers() {
 	// expand at the outer wrapper's call sites. Uncalled wrappers never
 	// reach expandWrapper, so they cannot invent routes.
 	for _, w := range p.wrappers {
-		if w.decl == nil || w.decl.Body == nil {
+		body := w.body()
+		if body == nil {
 			continue
 		}
-		ast.Inspect(w.decl.Body, func(n ast.Node) bool {
+		p.inspectWrapperBody(w, func(n ast.Node) bool {
 			call, ok := n.(*ast.CallExpr)
 			if !ok {
 				return true
 			}
-			calleeFn := p.calleeFunc(w.pkg, call)
-			callee := p.wrappers[calleeFn]
+			callee := p.calleeWrapper(w.pkg, call)
 			if callee == nil {
 				return true
 			}
@@ -222,13 +324,149 @@ func (p *Program) findRouteWrappers() {
 	}
 }
 
-func (p *Program) inspectWrapperCandidate(pkg *packages.Package, file *ast.File, decl *ast.FuncDecl, fn *types.Func) *routeWrapper {
-	w := p.newRouteWrapper(pkg, file, decl, fn)
+func (p *Program) dropRegsInsideOtherWrappers(w *routeWrapper) {
+	if w == nil || w.file == nil || len(w.regs) == 0 {
+		return
+	}
+	keep := w.regs[:0]
+	for _, reg := range w.regs {
+		if reg.call != nil {
+			if lit := enclosingFuncLit(w.file, reg.call.Pos()); lit != nil {
+				if inner := p.wrapperLit[lit]; inner != nil && inner != w {
+					continue
+				}
+			}
+		}
+		keep = append(keep, reg)
+	}
+	w.regs = keep
+}
+
+func (p *Program) storeWrapper(item wrapperPending, w *routeWrapper) {
+	if w == nil {
+		return
+	}
+	if key := item.key(); key != nil {
+		p.wrappers[key] = w
+	}
+	if item.decl != nil {
+		p.wrapperDecl[item.decl] = w
+	}
+	if item.lit != nil {
+		p.wrapperLit[item.lit] = w
+	}
+}
+
+func (p *Program) localClosurePendings() []wrapperPending {
+	var out []wrapperPending
+	seen := map[types.Object]bool{}
+	for _, pkg := range p.userPackages() {
+		if pkg == nil || pkg.TypesInfo == nil {
+			continue
+		}
+		for _, file := range pkg.Syntax {
+			ast.Inspect(file, func(n ast.Node) bool {
+				var ids []*ast.Ident
+				if stmt, ok := n.(*ast.AssignStmt); ok {
+					for _, lhs := range stmt.Lhs {
+						id, ok := unparen(lhs).(*ast.Ident)
+						if !ok {
+							continue
+						}
+						ids = append(ids, id)
+					}
+				} else if spec, ok := n.(*ast.ValueSpec); ok {
+					ids = spec.Names
+				} else {
+					return true
+				}
+				for _, id := range ids {
+					obj := pkg.TypesInfo.Defs[id]
+					if obj == nil {
+						obj = pkg.TypesInfo.Uses[id]
+					}
+					if obj == nil || seen[obj] {
+						continue
+					}
+					if _, isVar := obj.(*types.Var); !isVar {
+						continue
+					}
+					lit := p.singleFuncLitInit(obj)
+					if lit == nil || lit.Body == nil {
+						continue
+					}
+					seen[obj] = true
+					out = append(out, wrapperPending{pkg: pkg, file: file, lit: lit, obj: obj})
+				}
+				return true
+			})
+		}
+	}
+	return out
+}
+
+func (p *Program) singleFuncLitInit(obj types.Object) *ast.FuncLit {
+	if obj == nil || p.varInits == nil {
+		return nil
+	}
+	inits := p.varInits[obj]
+	if len(inits) == 0 {
+		return nil
+	}
+	var lit *ast.FuncLit
+	for _, in := range inits {
+		fl, ok := unparen(in.expr).(*ast.FuncLit)
+		if !ok {
+			return nil
+		}
+		if lit != nil && lit != fl {
+			return nil
+		}
+		lit = fl
+	}
+	return lit
+}
+
+func (p *Program) inspectPendingWrapper(item wrapperPending) *routeWrapper {
+	w := p.newPendingWrapper(item)
 	if w == nil {
 		return nil
 	}
+	p.scanWrapperRegs(w)
+	if len(w.regs) == 0 {
+		return nil
+	}
+	p.classifyMethodsParam(w)
+	return w
+}
+
+func (p *Program) inspectPendingNested(item wrapperPending) *routeWrapper {
+	w := p.newPendingWrapper(item)
+	if w == nil {
+		return nil
+	}
+	p.scanNestedWrappers(w)
+	if len(w.nested) == 0 {
+		return nil
+	}
+	p.classifyMethodsParam(w)
+	return w
+}
+
+func (p *Program) newPendingWrapper(item wrapperPending) *routeWrapper {
+	if item.lit != nil {
+		return p.newLitRouteWrapper(item.pkg, item.file, item.obj, item.lit)
+	}
+	return p.newRouteWrapper(item.pkg, item.file, item.decl, item.fn)
+}
+
+func (p *Program) scanWrapperRegs(w *routeWrapper) {
+	if w == nil {
+		return
+	}
+	pkg := w.pkg
 	inner := map[*ast.CallExpr]bool{}
-	ast.Inspect(decl.Body, func(n ast.Node) bool {
+	p.inspectWrapperBody(w, func(n ast.Node) bool {
 		call, ok := n.(*ast.CallExpr)
 		if !ok {
 			return true
@@ -240,7 +478,7 @@ func (p *Program) inspectWrapperCandidate(pkg *packages.Package, file *ast.File,
 		}
 		return true
 	})
-	ast.Inspect(decl.Body, func(n ast.Node) bool {
+	p.inspectWrapperBody(w, func(n ast.Node) bool {
 		call, ok := n.(*ast.CallExpr)
 		if !ok {
 			return true
@@ -271,11 +509,6 @@ func (p *Program) inspectWrapperCandidate(pkg *packages.Package, file *ast.File,
 		}
 		return true
 	})
-	if len(w.regs) == 0 {
-		return nil
-	}
-	p.classifyMethodsParam(w)
-	return w
 }
 
 func (p *Program) regUsesPathParam(pkg *packages.Package, w *routeWrapper, reg *wrapperReg) bool {
@@ -290,45 +523,123 @@ func (p *Program) regUsesPathParam(pkg *packages.Package, w *routeWrapper, reg *
 	return false
 }
 
-func (p *Program) inspectNestedWrapper(pkg *packages.Package, file *ast.File, decl *ast.FuncDecl, fn *types.Func) *routeWrapper {
-	w := p.newRouteWrapper(pkg, file, decl, fn)
+func (p *Program) scanNestedWrappers(w *routeWrapper) {
 	if w == nil {
-		return nil
+		return
 	}
-	ast.Inspect(decl.Body, func(n ast.Node) bool {
+	pkg := w.pkg
+	p.inspectWrapperBody(w, func(n ast.Node) bool {
 		call, ok := n.(*ast.CallExpr)
 		if !ok {
 			return true
 		}
-		calleeFn := p.calleeFunc(pkg, call)
-		callee := p.wrappers[calleeFn]
+		callee := p.calleeWrapper(pkg, call)
 		if callee == nil {
 			return true
 		}
-		if !p.callPassesPathParam(pkg, call, callee, w.stringParams) {
+		if !p.callPassesPathParam(pkg, call, callee, w.stringParams) && !p.calleeCapturesParams(pkg, callee, w) {
 			return true
 		}
 		w.nested = append(w.nested, wrapperNested{call: call, callee: callee})
 		p.markCallPathParams(pkg, w, call, callee)
+		p.markCapturedParams(pkg, w, callee)
 		return true
 	})
-	if len(w.nested) == 0 {
-		return nil
+}
+
+func (p *Program) calleeCapturesParams(pkg *packages.Package, callee, w *routeWrapper) bool {
+	if callee == nil || w == nil {
+		return false
 	}
-	p.classifyMethodsParam(w)
-	return w
+	objs := map[types.Object]bool{}
+	for obj := range w.stringParams {
+		objs[obj] = true
+	}
+	for _, v := range w.params {
+		if isMuxLikeType(v.Type()) {
+			objs[v] = true
+		}
+	}
+	return p.nodeUsesObjects(pkg, callee.body(), objs)
+}
+
+func (p *Program) markCapturedParams(pkg *packages.Package, w, callee *routeWrapper) {
+	if w == nil || callee == nil {
+		return
+	}
+	body := callee.body()
+	for obj := range w.stringParams {
+		if p.nodeUsesObjects(pkg, body, map[types.Object]bool{obj: true}) {
+			w.pathParams[obj] = true
+		}
+	}
+}
+
+func (p *Program) nodeUsesObjects(pkg *packages.Package, n ast.Node, objs map[types.Object]bool) bool {
+	if n == nil || pkg == nil || pkg.TypesInfo == nil || len(objs) == 0 {
+		return false
+	}
+	found := false
+	ast.Inspect(n, func(x ast.Node) bool {
+		id, ok := x.(*ast.Ident)
+		if !ok {
+			return true
+		}
+		obj := pkg.TypesInfo.Uses[id]
+		if obj == nil {
+			obj = pkg.TypesInfo.ObjectOf(id)
+		}
+		if objs[obj] {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
 }
 
 func (p *Program) newRouteWrapper(pkg *packages.Package, file *ast.File, decl *ast.FuncDecl, fn *types.Func) *routeWrapper {
+	if fn == nil {
+		return nil
+	}
 	sig, ok := fn.Type().(*types.Signature)
 	if !ok {
 		return nil
 	}
+	w := p.newRouteWrapperFromSig(pkg, file, sig)
+	if w == nil {
+		return nil
+	}
+	w.fn = fn
+	w.obj = fn
+	w.decl = decl
+	return w
+}
+
+func (p *Program) newLitRouteWrapper(pkg *packages.Package, file *ast.File, obj types.Object, lit *ast.FuncLit) *routeWrapper {
+	if obj == nil || lit == nil || lit.Body == nil {
+		return nil
+	}
+	sig, ok := obj.Type().Underlying().(*types.Signature)
+	if !ok {
+		return nil
+	}
+	w := p.newRouteWrapperFromSig(pkg, file, sig)
+	if w == nil {
+		return nil
+	}
+	w.obj = obj
+	w.lit = lit
+	return w
+}
+
+func (p *Program) newRouteWrapperFromSig(pkg *packages.Package, file *ast.File, sig *types.Signature) *routeWrapper {
+	if sig == nil {
+		return nil
+	}
 	w := &routeWrapper{
-		fn:            fn,
 		pkg:           pkg,
 		file:          file,
-		decl:          decl,
 		stringParams:  map[types.Object]bool{},
 		pathParams:    map[types.Object]bool{},
 		handlerParams: map[int]bool{},
@@ -381,11 +692,15 @@ func (p *Program) classifyMethodsParam(w *routeWrapper) {
 }
 
 func (p *Program) wrapperParamUsed(w *routeWrapper, obj types.Object) bool {
-	if w == nil || obj == nil || w.pkg == nil || w.pkg.TypesInfo == nil || w.decl == nil || w.decl.Body == nil {
+	if w == nil || obj == nil || w.pkg == nil || w.pkg.TypesInfo == nil {
+		return false
+	}
+	body := w.body()
+	if body == nil {
 		return false
 	}
 	used := false
-	ast.Inspect(w.decl.Body, func(n ast.Node) bool {
+	p.inspectWrapperBody(w, func(n ast.Node) bool {
 		id, ok := n.(*ast.Ident)
 		if !ok {
 			return true
@@ -513,7 +828,65 @@ func (p *Program) wrapperRegistration(pkg *packages.Package, call *ast.CallExpr)
 		}
 		return wrapperReg{}, false
 	}
+	if p.isGinRegistration(pkg, call) {
+		return p.wrapperGinReg(pkg, call, sc)
+	}
 	return wrapperReg{}, false
+}
+
+func (p *Program) wrapperGinReg(pkg *packages.Package, call *ast.CallExpr, sc staticCall) (wrapperReg, bool) {
+	reg := wrapperReg{call: call, muxExpr: sc.RecvExpr, kind: kindGin}
+	name := sc.Name
+	if name == "GET" || name == "POST" || name == "PUT" || name == "PATCH" || name == "DELETE" || name == "HEAD" || name == "OPTIONS" || name == "Any" {
+		if len(sc.Args) < 1 {
+			return wrapperReg{}, false
+		}
+		reg.pathExpr = sc.Args[0]
+		reg.handlerExpr, reg.handlers = ginEndpointHandlers(sc.Args, 1)
+		if name == "Any" {
+			reg.fixedMethods = append([]string(nil), ginAnyMethods...)
+		} else {
+			reg.fixedMethods = []string{name}
+		}
+		return reg, true
+	}
+	if name == "Handle" {
+		if len(sc.Args) < 2 {
+			return wrapperReg{}, false
+		}
+		reg.methodExpr = sc.Args[0]
+		reg.pathExpr = sc.Args[1]
+		reg.handlerExpr, reg.handlers = ginEndpointHandlers(sc.Args, 2)
+		if m, ok := p.methodValue(pkg, sc.Args[0]); ok {
+			reg.fixedMethods = []string{m}
+		} else {
+			reg.useCallMethods = true
+		}
+		return reg, true
+	}
+	if name == "Match" {
+		if len(sc.Args) < 2 {
+			return wrapperReg{}, false
+		}
+		reg.pathExpr = sc.Args[1]
+		reg.handlerExpr, reg.handlers = ginEndpointHandlers(sc.Args, 2)
+		ms := p.ginMatchMethods(pkg, sc.Args[0])
+		if len(ms) > 0 {
+			reg.fixedMethods = ms
+		} else {
+			reg.useCallMethods = true
+		}
+		return reg, true
+	}
+	return wrapperReg{}, false
+}
+
+func ginEndpointHandlers(args []ast.Expr, start int) (ast.Expr, []ast.Expr) {
+	if start >= len(args) {
+		return nil, nil
+	}
+	hs := append([]ast.Expr(nil), args[start:]...)
+	return hs[len(hs)-1], hs
 }
 
 func (p *Program) wrapperGorillaReg(pkg *packages.Package, call *ast.CallExpr) (wrapperReg, bool) {
@@ -562,10 +935,11 @@ func (p *Program) wrapperGorillaReg(pkg *packages.Package, call *ast.CallExpr) (
 }
 
 func (p *Program) fillRegMethods(pkg *packages.Package, w *routeWrapper, reg *wrapperReg) {
-	if reg.kind != kindRouter || w.decl == nil || w.decl.Body == nil {
+	body := w.body()
+	if reg.kind != kindRouter || body == nil {
 		return
 	}
-	ast.Inspect(w.decl.Body, func(n ast.Node) bool {
+	p.inspectWrapperBody(w, func(n ast.Node) bool {
 		call, ok := n.(*ast.CallExpr)
 		if !ok {
 			return true
@@ -625,6 +999,21 @@ func (p *Program) calleeFunc(pkg *packages.Package, call *ast.CallExpr) *types.F
 	obj := p.objectOf(pkg, call.Fun)
 	fn, _ := obj.(*types.Func)
 	return fn
+}
+
+func (p *Program) calleeWrapper(pkg *packages.Package, call *ast.CallExpr) *routeWrapper {
+	if p.wrappers == nil || call == nil {
+		return nil
+	}
+	fn := p.calleeFunc(pkg, call)
+	if w := p.wrappers[fn]; w != nil {
+		return w
+	}
+	obj := p.objectOf(pkg, unparen(call.Fun))
+	if obj == nil {
+		return nil
+	}
+	return p.wrappers[obj]
 }
 
 func (p *Program) exprUsesObjects(pkg *packages.Package, expr ast.Expr, objs map[types.Object]bool) bool {
@@ -740,8 +1129,7 @@ func (p *Program) wrapperHits() []wrapperHit {
 				if !ok {
 					return true
 				}
-				fn := p.calleeFunc(pkg, call)
-				w := p.wrappers[fn]
+				w := p.calleeWrapper(pkg, call)
 				if w == nil {
 					return true
 				}
@@ -827,6 +1215,33 @@ func (p *Program) bindWrapperCall(pkg *packages.Package, file *ast.File, call *a
 	if len(out.methods) == 0 && len(parent.methods) > 0 {
 		out.methods = append([]string(nil), parent.methods...)
 	}
+	calleeNames := map[string]bool{}
+	for _, name := range w.paramNames {
+		if name != "" && name != "_" {
+			calleeNames[name] = true
+		}
+	}
+	for k, v := range parent.env {
+		if calleeNames[k] {
+			continue
+		}
+		if _, ok := out.env[k]; !ok {
+			out.env[k] = v
+		}
+	}
+	for k, v := range parent.muxEnv {
+		if calleeNames[k] {
+			continue
+		}
+		if _, ok := out.muxEnv[k]; !ok {
+			out.muxEnv[k] = v
+		}
+	}
+	for obj, e := range parent.handlerEnv {
+		if _, ok := out.handlerEnv[obj]; !ok {
+			out.handlerEnv[obj] = e
+		}
+	}
 	return out
 }
 
@@ -884,7 +1299,7 @@ func (p *Program) evalMethodsArg(pkg *packages.Package, call *ast.CallExpr, inde
 		return nil
 	}
 	variadic := false
-	if sig, ok := w.fn.Type().(*types.Signature); ok && sig.Variadic() && index == sig.Params().Len()-1 {
+	if sig := w.signature(); sig != nil && sig.Variadic() && index == sig.Params().Len()-1 {
 		variadic = true
 	}
 	var out []string
@@ -1072,11 +1487,18 @@ func (p *Program) expandWrapper(w *routeWrapper, site wrapperHit, bind wrapperBi
 }
 
 func wrapperVisitKey(w *routeWrapper, bind wrapperBind) string {
-	if w == nil || w.fn == nil {
+	if w == nil {
 		return ""
 	}
 	var b strings.Builder
-	b.WriteString(w.fn.String())
+	if w.fn != nil {
+		b.WriteString(w.fn.String())
+	} else if w.lit != nil {
+		b.WriteString("lit:")
+		b.WriteString(fmt.Sprintf("%d", int(w.lit.Pos())))
+	} else {
+		return ""
+	}
 	for _, name := range w.paramNames {
 		if s, ok := bind.env[name]; ok {
 			b.WriteByte('|')
@@ -1117,6 +1539,20 @@ func (p *Program) expandReg(w *routeWrapper, reg wrapperReg, site wrapperHit, bi
 	}
 
 	handler := p.handlerForReg(w.pkg, reg, bind)
+	var handlers []ast.Expr
+	for _, h := range reg.handlers {
+		one := reg
+		one.handlerExpr = h
+		if subst := p.handlerForReg(w.pkg, one, bind); subst != nil {
+			handlers = append(handlers, subst)
+		}
+	}
+	if len(handlers) == 0 && handler != nil {
+		handlers = []ast.Expr{handler}
+	}
+	if handler == nil && len(handlers) > 0 {
+		handler = handlers[len(handlers)-1]
+	}
 	handlerPkg := w.pkg
 	if p.exprFromHandlerEnv(handler, bind) {
 		handlerPkg = site.pkg
@@ -1164,6 +1600,7 @@ func (p *Program) expandReg(w *routeWrapper, reg wrapperReg, site wrapperHit, bi
 		methods:    methods,
 		handler:    handler,
 		chiName:    reg.chiName,
+		handlers:   handlers,
 		mountChild: mountChild,
 		mountStrip: mountStrip,
 	}}
@@ -1520,6 +1957,17 @@ func (p *Program) wrapperChiRoutes(schemas map[string]*Schema, byChild map[strin
 	return routes
 }
 
+func (p *Program) wrapperGinRoutes(schemas map[string]*Schema) []Route {
+	var routes []Route
+	for _, hit := range p.wrapperHits() {
+		if hit.kind != kindGin {
+			continue
+		}
+		routes = append(routes, p.routesFromWrapperHit(hit, schemas, FrameworkGin, nil)...)
+	}
+	return routes
+}
+
 func (p *Program) routesFromWrapperHit(hit wrapperHit, schemas map[string]*Schema, framework string, byChild map[string][]chiMount) []Route {
 	if hit.handler == nil {
 		return nil
@@ -1569,11 +2017,15 @@ func (p *Program) routesFromWrapperHit(hit wrapperHit, schemas map[string]*Schem
 					sites[i].prefix = joinPaths(sites[i].prefix, templateOfState(ref))
 				}
 			}
+		} else if framework == FrameworkGin {
+			sites = []chiSite{{prefix: ginTemplateOfState(ref), mwIDs: nil}}
 		}
 		for _, site := range sites {
 			var full string
 			if framework == FrameworkGorilla {
 				full = joinGorillaPaths(site.prefix, hit.pattern)
+			} else if framework == FrameworkGin {
+				full = joinGinPaths(site.prefix, hit.pattern)
 			} else {
 				full = joinPaths(site.prefix, hit.pattern)
 			}
@@ -1584,11 +2036,18 @@ func (p *Program) routesFromWrapperHit(hit wrapperHit, schemas map[string]*Schem
 			var pathParams []Param
 			if framework == FrameworkChi {
 				path, pathParams = chiOpenAPIPath(full)
+			} else if framework == FrameworkGin {
+				path, pathParams = ginOpenAPIPath(full)
 			} else {
 				path, pathParams = openAPIPath(full)
 			}
 			applyMW := func(info handlerInfo, method string) handlerInfo {
-				if framework == FrameworkGorilla {
+				if framework == FrameworkGin && len(hit.handlers) > 0 {
+					mwInfo := p.inspectRouterMiddlewareAt(ref.routerID, schemas, token.NoPos, method, methodKnow{})
+					scoped := p.applyGinHandlersFilter(inspectPkg, hit.handlers, schemas, method, mwInfo.methodOut)
+					return overlayHandlerInfo(mwInfo, scoped, schemas)
+				}
+				if framework == FrameworkGorilla || framework == FrameworkGin {
 					return p.applyRouterMiddlewareAt(ref.routerID, info, schemas, token.NoPos, method)
 				}
 				if framework == FrameworkChi && len(site.mwIDs) > 0 {
@@ -1630,9 +2089,18 @@ func isHandlerLikeType(t types.Type) bool {
 	if isHTTPHandlerType(t) {
 		return true
 	}
+	if isNamed(t, pkgGin, "HandlerFunc") {
+		return true
+	}
 	switch u := t.Underlying().(type) {
 	case *types.Signature:
-		return signatureHasHTTPIO(u)
+		if signatureHasHTTPIO(u) {
+			return true
+		}
+		if u.Params() != nil && u.Params().Len() == 1 && isGinContextType(u.Params().At(0).Type()) {
+			return true
+		}
+		return false
 	case *types.Interface:
 		obj, _, _ := types.LookupFieldOrMethod(t, true, nil, "ServeHTTP")
 		fn, _ := obj.(*types.Func)
