@@ -364,7 +364,7 @@ func TestContinueCommittedBodyKeepsExistingType(t *testing.T) {
 	objEx := map[string]any{"isbn": "1"}
 	dst := &Body{ContentType: "application/json", Schema: &Schema{Ref: "Book"}, Example: objEx}
 	src := &Body{ContentType: "text/plain", Schema: &Schema{Type: "string"}, Example: "ok"}
-	got := attachMergedBody(dst, src, schemas)
+	got := continueCommittedBody(dst, src, schemas)
 	require.Equal(t, "application/json", got.ContentType)
 	require.Equal(t, "Book", got.Schema.Ref)
 	require.Equal(t, objEx, got.Example)

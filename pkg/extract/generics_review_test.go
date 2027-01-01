@@ -96,11 +96,7 @@ func TestExtract_GenericReview_SelectJoin(t *testing.T) {
 	// A prior Write commits 200, so the later WriteHeader(409) calls are
 	// ignored by net/http and the encoded body stays under 200.
 	after := got["GET /select-join-200"]
-	ok := responseByStatus(after, http.StatusOK)
-	require.NotNil(t, ok)
-	js := bodyForContentType(ok.Body, "application/json")
-	require.NotNil(t, js, "JSON encode after Write stays under 200")
-	require.Equal(t, "Status", schemaRef(js))
+	require.Equal(t, "Status", okSchema(t, after, http.StatusOK).Ref)
 }
 
 func TestExtract_GenericReview_RangeZeroIteration(t *testing.T) {

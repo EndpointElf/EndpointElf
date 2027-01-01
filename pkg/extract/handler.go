@@ -40,6 +40,10 @@ type handlerInfo struct {
 	// wroteAll is true when every path that returns to the caller wrote a
 	// status. mergeChild uses it to decide whether the caller has written.
 	wroteAll bool
+	// sawBody is true when this function wrote a response body on a path
+	// that returns to the caller. Sequential writes on that path continue
+	// the committed representation.
+	sawBody bool
 	// ginBindShadow400 is true when this helper discarded a Gin Bind error
 	// so a later write on the caller still describes the committed 400 body.
 	ginBindShadow400 bool
@@ -89,6 +93,9 @@ type resolvedHandler struct {
 	// inheritedStatuses holds the committed codes when control-flow branches
 	// committed different final statuses before the call (e.g. 400 vs 409).
 	inheritedStatuses []int
+	// inheritedBody is true when the caller already wrote a response body
+	// on this path, so a helper write continues that representation.
+	inheritedBody bool
 }
 
 func (p *Program) inspectHandler(pkg *packages.Package, expr ast.Expr, schemas map[string]*Schema) handlerInfo {
@@ -304,6 +311,9 @@ func (p *Program) inspectResolvedBoundIn(h resolvedHandler, schemas map[string]*
 		// WriteHeader(code)+Encode still attaches to 200 (see attachBody).
 		in.sawWrite = true
 	}
+	if h.inheritedBody {
+		in.sawBody = true
+	}
 	in.applyArgBindings(bind)
 	if bind != nil && bind.copyLists {
 		in.rangeLists = cloneStringListMap(bind.rangeLists)
@@ -344,6 +354,7 @@ func (p *Program) inspectResolvedBoundIn(h resolvedHandler, schemas map[string]*
 	info.fallOpen = in.fallOpen
 	info.alwaysWrites = in.wroteDefinite && !in.fallOpen
 	info.wroteAll = in.mustWrite
+	info.sawBody = in.sawBody
 	info.ginBindShadow400 = in.ginBindShadow400
 	info.methodLive = in.snapshotMethodKnow()
 	info.methodOut = info.methodLive
@@ -664,6 +675,10 @@ type inspector struct {
 	loopRespTouch []map[int]bool
 	methods       []string
 	sawWrite      bool
+	// sawBody is true when the current control-flow path already wrote a
+	// response body. A later write on this path continues that body;
+	// a path that has not written one is an exclusive branch.
+	sawBody bool
 	// activeStatus is the WriteHeader code on the current control-flow path.
 	// 0 means no status has been committed (implicit 200 on the next body write).
 	activeStatus int
@@ -1021,6 +1036,7 @@ type breakTarget struct {
 	breakSet   bool
 	breakState statusState
 	breakSaw   bool
+	breakBody  bool
 	breakHdr   []Header
 	// continueSet/Hdr join header state at reachable continues so a later
 	// iteration or loop exit still sees headers from `continue` paths.
@@ -1152,10 +1168,12 @@ func (in *inspector) recordBreakState(i int) {
 		t.breakSet = true
 		t.breakState = st
 		t.breakSaw = in.sawWrite
+		t.breakBody = in.sawBody
 		t.breakHdr = hdr
 	} else {
 		t.breakState = joinStatusStates(t.breakState, st)
 		t.breakSaw = t.breakSaw || in.sawWrite
+		t.breakBody = t.breakBody || in.sawBody
 		t.breakHdr = joinHeaders(t.breakHdr, hdr)
 	}
 	vars := cloneObjBoolMap(in.encoderBufVars)
@@ -1241,6 +1259,7 @@ func (in *inspector) walkIfStmt(s *ast.IfStmt) {
 	argBefore := in.snapshotArgs()
 	unreachBefore := in.unreachable
 	sawBefore := in.sawWrite
+	bodyBefore := in.sawBody
 	statusBefore := in.activeStatus
 	choicesBefore := in.statusChoices
 	mustBefore := in.mustWrite
@@ -1253,6 +1272,7 @@ func (in *inspector) walkIfStmt(s *ast.IfStmt) {
 	bodyArgs := in.snapshotArgs()
 	bodyUnreach := in.unreachable
 	bodySaw := in.sawWrite
+	bodyWrote := in.sawBody
 	bodyStatus := in.activeStatus
 	bodyChoices := in.statusChoices
 	bodyMust := in.mustWrite
@@ -1261,8 +1281,8 @@ func (in *inspector) walkIfStmt(s *ast.IfStmt) {
 	hdrBody := in.snapshotHeaders()
 	in.unreachable = unreachBefore
 	in.sawWrite = sawBefore
+	in.sawBody = bodyBefore
 	in.activeStatus = statusBefore
-	in.statusChoices = choicesBefore
 	in.statusChoices = choicesBefore
 	in.mustWrite = mustBefore
 	in.open = openBefore
@@ -1276,6 +1296,7 @@ func (in *inspector) walkIfStmt(s *ast.IfStmt) {
 	}
 	elseUnreach := in.unreachable
 	elseSaw := in.sawWrite
+	elseBody := in.sawBody
 	elseStatus := in.activeStatus
 	elseChoices := in.statusChoices
 	elseMust := in.mustWrite
@@ -1298,11 +1319,13 @@ func (in *inspector) walkIfStmt(s *ast.IfStmt) {
 		if bodyUnreach {
 			// Then returned; later statements are the implicit else path.
 			in.sawWrite = sawBefore
+			in.sawBody = bodyBefore
 			in.activeStatus = statusBefore
 			in.statusChoices = choicesBefore
 			in.mustWrite = mustBefore
 		} else {
 			in.sawWrite = bodySaw
+			in.sawBody = bodyWrote
 			// Continuation joins "then wrote a status" with "then not taken".
 			// Keep a definite active status only when both sides agree.
 			in.setStatusState(joinStatusStates(
@@ -1317,6 +1340,7 @@ func (in *inspector) walkIfStmt(s *ast.IfStmt) {
 		in.restoreHeaders(joinBranchHeaders(bodyUnreach, false, false, hdrBefore, hdrBody, nil))
 	} else {
 		in.sawWrite = (bodySaw && !bodyUnreach) || elseSaw
+		in.sawBody = (bodyWrote && !bodyUnreach) || elseBody
 		switch {
 		case bodyUnreach:
 			in.setStatusState(statusState{status: elseStatus, choices: elseChoices})
@@ -1384,6 +1408,7 @@ func (in *inspector) walkSwitchStmt(s *ast.SwitchStmt) {
 	argBefore := in.snapshotArgs()
 	unreachBefore := in.unreachable
 	sawBefore := in.sawWrite
+	bodyBefore := in.sawBody
 	statusBefore := in.activeStatus
 	choicesBefore := in.statusChoices
 	mustBefore := in.mustWrite
@@ -1400,7 +1425,7 @@ func (in *inspector) walkSwitchStmt(s *ast.SwitchStmt) {
 	allUnreach := true
 	hasCase := false
 	hasDefault := false
-	join := statusJoin{sawBefore: sawBefore, statusBefore: statusBefore, choicesBefore: choicesBefore, hdrBefore: hdrBefore, hasDefault: false}
+	join := statusJoin{sawBefore: sawBefore, bodyBefore: bodyBefore, statusBefore: statusBefore, choicesBefore: choicesBefore, hdrBefore: hdrBefore, hasDefault: false}
 	mustAcc := true
 	var bufArms []bufferEncodeArm
 	fellThrough := false
@@ -1421,6 +1446,7 @@ func (in *inspector) walkSwitchStmt(s *ast.SwitchStmt) {
 			in.restoreArgs(argBefore)
 			in.unreachable = unreachBefore
 			in.sawWrite = sawBefore
+			in.sawBody = bodyBefore
 			in.activeStatus = statusBefore
 			in.statusChoices = choicesBefore
 			in.mustWrite = mustBefore
@@ -1449,9 +1475,9 @@ func (in *inspector) walkSwitchStmt(s *ast.SwitchStmt) {
 				// Headers pass to the next case, not directly out of the switch.
 				// Preserve the existing status join for later body writes.
 				fallHdr = in.snapshotHeaders()
-				join.record(in.unreachable, in.sawWrite, in.statusState(), nil)
+				join.record(in.unreachable, in.sawWrite, in.sawBody, in.statusState(), nil)
 			} else {
-				join.record(in.unreachable, in.sawWrite, in.statusState(), in.headers)
+				join.record(in.unreachable, in.sawWrite, in.sawBody, in.statusState(), in.headers)
 			}
 			caseTrack := in.snapshotTrack()
 			bufArms = append(bufArms, trackEncodeArm(caseTrack, !in.unreachable))
@@ -1542,28 +1568,32 @@ func (in *inspector) walkSwitchStmt(s *ast.SwitchStmt) {
 // statements that run after the construct (same idea as if-without-else).
 type statusJoin struct {
 	sawBefore     bool
+	bodyBefore    bool
 	statusBefore  int
 	choicesBefore []int
 	hdrBefore     []Header
 	hasDefault    bool
 	fallSet       bool
 	fallSaw       bool
+	fallBody      bool
 	fall          statusState
 	fallHdr       []Header
 }
 
-func (j *statusJoin) record(unreach, saw bool, st statusState, hdr []Header) {
+func (j *statusJoin) record(unreach, saw, body bool, st statusState, hdr []Header) {
 	if unreach {
 		return
 	}
 	if !j.fallSet {
 		j.fallSaw = saw
+		j.fallBody = body
 		j.fall = st
 		j.fallHdr = cloneHeaders(hdr)
 		j.fallSet = true
 		return
 	}
 	j.fallSaw = j.fallSaw || saw
+	j.fallBody = j.fallBody || body
 	j.fall = joinStatusStates(j.fall, st)
 	j.fallHdr = joinHeaders(j.fallHdr, hdr)
 }
@@ -1579,6 +1609,7 @@ func (j *statusJoin) recordBreak(t breakTarget) {
 		j.fallHdr = cloneHeaders(t.breakHdr)
 		j.fallSet = true
 		j.fallSaw = j.sawBefore
+		j.fallBody = j.bodyBefore
 		j.fall = statusState{status: j.statusBefore, choices: j.choicesBefore}
 		return
 	}
@@ -1599,22 +1630,26 @@ func (j statusJoin) apply(in *inspector) {
 		if !j.fallSet {
 			// Every case returned; continuation is the implicit default.
 			in.sawWrite = j.sawBefore
+			in.sawBody = j.bodyBefore
 			in.setStatusState(before)
 			in.restoreHeaders(j.hdrBefore)
 			return
 		}
 		in.sawWrite = j.fallSaw || j.sawBefore
+		in.sawBody = j.fallBody || j.bodyBefore
 		in.setStatusState(joinStatusStates(j.fall, before))
 		in.restoreHeaders(joinHeaders(j.fallHdr, j.hdrBefore))
 		return
 	}
 	if !j.fallSet {
 		in.sawWrite = j.sawBefore
+		in.sawBody = j.bodyBefore
 		in.setStatusState(before)
 		in.restoreHeaders(j.hdrBefore)
 		return
 	}
 	in.sawWrite = j.fallSaw
+	in.sawBody = j.fallBody
 	in.setStatusState(j.fall)
 	in.restoreHeaders(j.fallHdr)
 }
@@ -1708,6 +1743,7 @@ func (in *inspector) walkTaglessSwitchFiltered(s *ast.SwitchStmt) {
 	argBefore := in.snapshotArgs()
 	unreachBefore := in.unreachable
 	sawBefore := in.sawWrite
+	bodyBefore := in.sawBody
 	statusBefore := in.activeStatus
 	choicesBefore := in.statusChoices
 	mustBefore := in.mustWrite
@@ -1721,6 +1757,7 @@ func (in *inspector) walkTaglessSwitchFiltered(s *ast.SwitchStmt) {
 	openAcc := false
 	retAcc := true
 	sawAcc := sawBefore
+	bodyAcc := bodyBefore
 	flowValid := false
 	hasCase := false
 	matchedTrue := false
@@ -1736,6 +1773,7 @@ func (in *inspector) walkTaglessSwitchFiltered(s *ast.SwitchStmt) {
 		in.restoreArgs(argBefore)
 		in.unreachable = unreachBefore
 		in.sawWrite = sawBefore
+		in.sawBody = bodyBefore
 		in.activeStatus = statusBefore
 		in.statusChoices = choicesBefore
 		in.mustWrite = mustBefore
@@ -1774,10 +1812,12 @@ func (in *inspector) walkTaglessSwitchFiltered(s *ast.SwitchStmt) {
 			openAcc = openAcc || (in.open && !in.returned)
 			retAcc = retAcc && in.returned
 			sawAcc = sawAcc || in.sawWrite
+			bodyAcc = bodyAcc || in.sawBody
 		} else {
 			openAcc = in.open && !in.returned
 			retAcc = in.returned
 			sawAcc = in.sawWrite
+			bodyAcc = in.sawBody
 			flowValid = true
 		}
 		if !hasCase {
@@ -1798,6 +1838,7 @@ func (in *inspector) walkTaglessSwitchFiltered(s *ast.SwitchStmt) {
 			in.restoreArgs(argBefore)
 			in.unreachable = unreachBefore
 			in.sawWrite = sawBefore
+			in.sawBody = bodyBefore
 			in.activeStatus = statusBefore
 			in.statusChoices = choicesBefore
 			in.mustWrite = mustBefore
@@ -1822,10 +1863,12 @@ func (in *inspector) walkTaglessSwitchFiltered(s *ast.SwitchStmt) {
 				openAcc = openAcc || (in.open && !in.returned)
 				retAcc = retAcc && in.returned
 				sawAcc = sawAcc || in.sawWrite
+				bodyAcc = bodyAcc || in.sawBody
 			} else {
 				openAcc = in.open && !in.returned
 				retAcc = in.returned
 				sawAcc = in.sawWrite
+				bodyAcc = in.sawBody
 				flowValid = true
 			}
 			if !hasCase {
@@ -1853,10 +1896,12 @@ func (in *inspector) walkTaglessSwitchFiltered(s *ast.SwitchStmt) {
 			openAcc = openAcc || (openBefore && !retBefore)
 			retAcc = retAcc && retBefore
 			sawAcc = sawAcc || sawBefore
+			bodyAcc = bodyAcc || bodyBefore
 		} else {
 			openAcc = openBefore && !retBefore
 			retAcc = retBefore
 			sawAcc = sawBefore
+			bodyAcc = bodyBefore
 			flowValid = true
 		}
 		if hasCase {
@@ -1891,10 +1936,12 @@ func (in *inspector) walkTaglessSwitchFiltered(s *ast.SwitchStmt) {
 		in.open = openAcc
 		in.returned = retAcc
 		in.sawWrite = sawAcc
+		in.sawBody = bodyAcc
 	} else {
 		in.open = openBefore
 		in.returned = retBefore
 		in.sawWrite = sawBefore
+		in.sawBody = bodyBefore
 	}
 }
 
@@ -1952,6 +1999,7 @@ func (in *inspector) walkSelectStmt(s *ast.SelectStmt) {
 	argBefore := in.snapshotArgs()
 	unreachBefore := in.unreachable
 	sawBefore := in.sawWrite
+	bodyBefore := in.sawBody
 	statusBefore := in.activeStatus
 	choicesBefore := in.statusChoices
 	mustBefore := in.mustWrite
@@ -1970,7 +2018,7 @@ func (in *inspector) walkSelectStmt(s *ast.SelectStmt) {
 	hasCase := false
 	// A select (with or without default) always runs exactly one clause, so
 	// the pre-select status is not an implicit join arm.
-	join := statusJoin{sawBefore: sawBefore, statusBefore: statusBefore, choicesBefore: choicesBefore, hdrBefore: hdrBefore, hasDefault: true}
+	join := statusJoin{sawBefore: sawBefore, bodyBefore: bodyBefore, statusBefore: statusBefore, choicesBefore: choicesBefore, hdrBefore: hdrBefore, hasDefault: true}
 	mustAcc := true
 	var bufArms []bufferEncodeArm
 	for _, stmt := range s.Body.List {
@@ -1987,6 +2035,7 @@ func (in *inspector) walkSelectStmt(s *ast.SelectStmt) {
 		in.restoreArgs(argBefore)
 		in.unreachable = unreachBefore
 		in.sawWrite = sawBefore
+		in.sawBody = bodyBefore
 		in.activeStatus = statusBefore
 		in.statusChoices = choicesBefore
 		in.mustWrite = mustBefore
@@ -1999,7 +2048,7 @@ func (in *inspector) walkSelectStmt(s *ast.SelectStmt) {
 		for _, b := range cc.Body {
 			in.walkStmt(b)
 		}
-		join.record(in.unreachable, in.sawWrite, in.statusState(), in.headers)
+		join.record(in.unreachable, in.sawWrite, in.sawBody, in.statusState(), in.headers)
 		caseTrack := in.snapshotTrack()
 		bufArms = append(bufArms, trackEncodeArm(caseTrack, !in.unreachable))
 		if accValid {
@@ -2097,6 +2146,7 @@ func (in *inspector) walkTypeSwitchStmt(s *ast.TypeSwitchStmt) {
 	argBefore := in.snapshotArgs()
 	unreachBefore := in.unreachable
 	sawBefore := in.sawWrite
+	bodyBefore := in.sawBody
 	statusBefore := in.activeStatus
 	choicesBefore := in.statusChoices
 	mustBefore := in.mustWrite
@@ -2113,7 +2163,7 @@ func (in *inspector) walkTypeSwitchStmt(s *ast.TypeSwitchStmt) {
 	allUnreach := true
 	hasDefault := false
 	hasCase := false
-	join := statusJoin{sawBefore: sawBefore, statusBefore: statusBefore, choicesBefore: choicesBefore, hdrBefore: hdrBefore}
+	join := statusJoin{sawBefore: sawBefore, bodyBefore: bodyBefore, statusBefore: statusBefore, choicesBefore: choicesBefore, hdrBefore: hdrBefore}
 	mustAcc := true
 	var bufArms []bufferEncodeArm
 	for _, stmt := range s.Body.List {
@@ -2130,6 +2180,7 @@ func (in *inspector) walkTypeSwitchStmt(s *ast.TypeSwitchStmt) {
 		in.restoreArgs(argBefore)
 		in.unreachable = unreachBefore
 		in.sawWrite = sawBefore
+		in.sawBody = bodyBefore
 		in.activeStatus = statusBefore
 		in.statusChoices = choicesBefore
 		in.mustWrite = mustBefore
@@ -2139,7 +2190,7 @@ func (in *inspector) walkTypeSwitchStmt(s *ast.TypeSwitchStmt) {
 		for _, b := range cc.Body {
 			in.walkStmt(b)
 		}
-		join.record(in.unreachable, in.sawWrite, in.statusState(), in.headers)
+		join.record(in.unreachable, in.sawWrite, in.sawBody, in.statusState(), in.headers)
 		caseTrack := in.snapshotTrack()
 		bufArms = append(bufArms, trackEncodeArm(caseTrack, !in.unreachable))
 		if accValid {
@@ -2239,6 +2290,7 @@ func (in *inspector) walkRangeStmt(s *ast.RangeStmt) {
 	methodBefore := in.snapshotMethodKnow()
 	argBefore := in.snapshotArgs()
 	sawBefore := in.sawWrite
+	bodyBefore := in.sawBody
 	rangeObj := in.bindRangeStringList(s)
 	statusBefore := in.activeStatus
 	choicesBefore := in.statusChoices
@@ -2269,6 +2321,7 @@ func (in *inspector) walkRangeStmt(s *ast.RangeStmt) {
 	in.unreachable = unreachBefore
 	bodyState := in.statusState()
 	in.sawWrite = sawBefore || in.sawWrite
+	in.sawBody = bodyBefore || in.sawBody
 	before := statusState{status: statusBefore, choices: choicesBefore}
 	// Paths leaving a range: zero iterations (pre-loop status), normal
 	// completion of the body, and breaks out of the loop.
@@ -2299,6 +2352,7 @@ func (in *inspector) walkForStmt(s *ast.ForStmt) {
 	methodBefore := in.snapshotMethodKnow()
 	argBefore := in.snapshotArgs()
 	sawBefore := in.sawWrite
+	bodyBefore := in.sawBody
 	statusBefore := in.activeStatus
 	choicesBefore := in.statusChoices
 	mustBefore := in.mustWrite
@@ -2332,6 +2386,7 @@ func (in *inspector) walkForStmt(s *ast.ForStmt) {
 		in.unreachable = unreachBefore
 		bodyState := in.statusState()
 		in.sawWrite = sawBefore || in.sawWrite
+		in.sawBody = bodyBefore || in.sawBody
 		before := statusState{status: statusBefore, choices: choicesBefore}
 		// Paths leaving a conditional loop: zero iterations (pre-loop
 		// status), the condition failing after the body, and breaks.
@@ -2355,6 +2410,9 @@ func (in *inspector) walkForStmt(s *ast.ForStmt) {
 		in.setStatusState(loopBreak.breakState)
 		if loopBreak.breakSaw {
 			in.sawWrite = true
+		}
+		if loopBreak.breakBody {
+			in.sawBody = true
 		}
 		// A later break still sees headers set on an earlier iteration
 		// (normal body completion or continue), not on returning-only arms.
@@ -2586,7 +2644,14 @@ func (in *inspector) mergeChildKeep(child handlerInfo, applyWrite bool) {
 	if child.ginBindShadow400 {
 		in.ginBindShadow400 = true
 	}
-	in.responses = mergeResponses(in.responses, child.responses, in.schemas)
+	if in.sawBody {
+		in.responses = mergeResponsesContinue(in.responses, child.responses, in.schemas)
+	} else {
+		in.responses = mergeResponses(in.responses, child.responses, in.schemas)
+	}
+	if child.sawBody {
+		in.sawBody = true
+	}
 	if len(in.loopRespTouch) > 0 {
 		for _, resp := range child.responses {
 			in.noteLoopResponseIndex(resp.Status)
@@ -2973,6 +3038,7 @@ func (in *inspector) inspectCallee(call *ast.CallExpr, sc staticCall) {
 		h.subst = in.substForTarget(h, call)
 		h.inheritedStatus = in.inheritedWriteStatus()
 		h.inheritedStatuses = in.inheritedStatusChoices()
+		h.inheritedBody = in.sawBody
 		h.skipAdoptReturns = in.discardedResultCalls[call]
 		child := in.p.inspectResolvedBoundIn(h, in.schemas, in.visited, in.depth+1, in.filterMethod, bind, in.snapshotMethodKnow())
 		if shared {
@@ -3014,6 +3080,7 @@ func (in *inspector) inspectCallee(call *ast.CallExpr, sc staticCall) {
 		h.subst = in.substForTarget(h, call)
 		h.inheritedStatus = in.inheritedWriteStatus()
 		h.inheritedStatuses = in.inheritedStatusChoices()
+		h.inheritedBody = in.sawBody
 		child := in.p.inspectResolvedIn(h, in.schemas, in.visited, in.depth+1, in.filterMethod, in.snapshotMethodKnow())
 		in.mergeChild(child)
 		if in.filterMethod != "" {
@@ -4953,7 +5020,7 @@ func (in *inspector) attachBodyToStatuses(body *Body, codes []int) {
 		found := false
 		for i := range in.responses {
 			if in.responses[i].Status == code {
-				in.responses[i].Body = attachMergedBody(in.responses[i].Body, body, in.schemas)
+				in.responses[i].Body = in.attachMergedBody(in.responses[i].Body, body)
 				found = true
 				break
 			}
@@ -4963,6 +5030,7 @@ func (in *inspector) attachBodyToStatuses(body *Body, codes []int) {
 		}
 	}
 	in.sawWrite = true
+	in.sawBody = true
 }
 
 func (in *inspector) writtenBufferObject(expr ast.Expr) types.Object {
@@ -5480,6 +5548,9 @@ func (in *inspector) recordResponse(code int, body *Body) {
 	if body != nil && body.ContentType != "" {
 		body.ContentType = normalizeContentType(body.ContentType)
 	}
+	if body != nil {
+		in.sawBody = true
+	}
 	// Path-local copy: branch walkers snapshot/restore in.headers so a
 	// Set on one arm is not attached to statuses written on other arms.
 	headers := append([]Header(nil), in.headers...)
@@ -5522,7 +5593,7 @@ func (in *inspector) attachBody(body *Body) {
 			found := false
 			for i := range in.responses {
 				if in.responses[i].Status == code {
-					in.responses[i].Body = attachMergedBody(in.responses[i].Body, body, in.schemas)
+					in.responses[i].Body = in.attachMergedBody(in.responses[i].Body, body)
 					found = true
 					break
 				}
@@ -5532,6 +5603,7 @@ func (in *inspector) attachBody(body *Body) {
 			}
 		}
 		in.sawWrite = true
+		in.sawBody = true
 		return
 	}
 	if len(in.responses) == 0 {
@@ -5600,7 +5672,8 @@ func (in *inspector) attachBody(body *Body) {
 			return
 		}
 	}
-	in.responses[idx].Body = attachMergedBody(in.responses[idx].Body, body, in.schemas)
+	in.responses[idx].Body = in.attachMergedBody(in.responses[idx].Body, body)
+	in.sawBody = true
 }
 
 // attachGinBindShadowBody copies a later write onto the 400 that Gin already
@@ -5614,7 +5687,8 @@ func (in *inspector) attachGinBindShadowBody(body *Body) {
 		if in.responses[i].Status != http.StatusBadRequest {
 			continue
 		}
-		in.responses[i].Body = attachMergedBody(in.responses[i].Body, body, in.schemas)
+		in.responses[i].Body = in.attachMergedBody(in.responses[i].Body, body)
+		in.sawBody = true
 		if body.ContentType != "" {
 			ct := normalizeContentType(body.ContentType)
 			hasCT := false
@@ -5641,26 +5715,14 @@ func (in *inspector) attachGinBindShadowBody(body *Body) {
 }
 
 // attachMergedBody attaches a later write to a status already recorded.
-// A trailing string write on the same path continues the committed
-// representation. Other bodies use mergeBody so exclusive branches keep
-// each content type with its own schema.
-func attachMergedBody(dst, src *Body, schemas map[string]*Schema) *Body {
-	if trailingStringContinue(dst, src) {
-		return continueCommittedBody(dst, src, schemas)
+// A write on a path that already produced a body continues that
+// representation. A path that has not written a body is an exclusive
+// branch and keeps each content type with its own schema.
+func (in *inspector) attachMergedBody(dst, src *Body) *Body {
+	if in.sawBody {
+		return continueCommittedBody(dst, src, in.schemas)
 	}
-	return mergeBody(dst, src, schemas)
-}
-
-func trailingStringContinue(dst, src *Body) bool {
-	if dst == nil || src == nil || src.Schema == nil {
-		return false
-	}
-	if src.Schema.Type != "string" || src.Schema.Ref != "" {
-		return false
-	}
-	dstCT := normalizeContentType(dst.ContentType)
-	srcCT := normalizeContentType(src.ContentType)
-	return dstCT != "" && srcCT != "" && dstCT != srcCT
+	return mergeBody(dst, src, in.schemas)
 }
 
 // continueCommittedBody attaches a later write on the same path to the
@@ -7459,6 +7521,14 @@ func identName(expr ast.Expr) string {
 }
 
 func mergeResponses(dst, src []Response, schemas map[string]*Schema) []Response {
+	return mergeResponsesMode(dst, src, schemas, false)
+}
+
+func mergeResponsesContinue(dst, src []Response, schemas map[string]*Schema) []Response {
+	return mergeResponsesMode(dst, src, schemas, true)
+}
+
+func mergeResponsesMode(dst, src []Response, schemas map[string]*Schema, samePath bool) []Response {
 	if len(src) == 0 {
 		return dst
 	}
@@ -7468,7 +7538,7 @@ func mergeResponses(dst, src []Response, schemas map[string]*Schema) []Response 
 	}
 	for _, r := range src {
 		if i, ok := byStatus[r.Status]; ok {
-			dst[i] = mergeResponse(dst[i], r, schemas)
+			dst[i] = mergeResponse(dst[i], r, schemas, samePath)
 			continue
 		}
 		byStatus[r.Status] = len(dst)
@@ -7477,11 +7547,15 @@ func mergeResponses(dst, src []Response, schemas map[string]*Schema) []Response 
 	return dst
 }
 
-func mergeResponse(a, b Response, schemas map[string]*Schema) Response {
+func mergeResponse(a, b Response, schemas map[string]*Schema, samePath bool) Response {
 	if a.Description == "" {
 		a.Description = b.Description
 	}
-	a.Body = mergeBody(a.Body, b.Body, schemas)
+	if samePath {
+		a.Body = continueCommittedBody(a.Body, b.Body, schemas)
+	} else {
+		a.Body = mergeBody(a.Body, b.Body, schemas)
+	}
 	seen := make(map[string]bool)
 	for _, h := range a.Headers {
 		seen[strings.ToLower(h.Name)] = true

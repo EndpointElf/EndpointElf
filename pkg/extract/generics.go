@@ -160,6 +160,9 @@ func inspectKeySuffix(h resolvedHandler) string {
 			b.WriteString(strconv.Itoa(c))
 		}
 	}
+	if h.inheritedBody {
+		b.WriteString(":b")
+	}
 	return b.String()
 }
 

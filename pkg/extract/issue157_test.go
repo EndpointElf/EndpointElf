@@ -234,3 +234,121 @@ func requireJSONReplyOnly(t *testing.T, resp *extract.Response) {
 	require.Empty(t, resp.Body.Alternates)
 	require.False(t, hasBodyContentType(resp.Body, "text/html"))
 }
+
+// JSON-then-HTML exclusive WriteHeader(200) branches, sequential XML after a
+// JSON helper, and reverse-order sequential string writes after a helper.
+const issue157ControlFlowSrc = `package main
+
+import (
+	"encoding/json"
+	"encoding/xml"
+	"io"
+	"net/http"
+)
+
+type Reply struct {
+	Result string
+}
+
+func inner(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(Reply{Result: "ok"})
+}
+
+func explicit(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("Accept") == "application/json" {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		json.NewEncoder(w).Encode(Reply{Result: "ok"})
+	} else {
+		w.Header().Set("Content-Type", "text/html")
+		w.WriteHeader(http.StatusOK)
+		io.WriteString(w, "<p>hello</p>")
+	}
+}
+
+func seqxml(w http.ResponseWriter, r *http.Request) {
+	inner(w, r)
+	xml.NewEncoder(w).Encode(Reply{Result: "ok"})
+}
+
+func reverseHelper(w http.ResponseWriter, r *http.Request) {
+	inner(w, r)
+	io.WriteString(w, "ok")
+}
+
+func reverseServe(w http.ResponseWriter, r *http.Request) {
+	h := http.HandlerFunc(inner)
+	h.ServeHTTP(w, r)
+	io.WriteString(w, "\n")
+}
+
+func main() {
+	http.HandleFunc("GET /explicit", explicit)
+	http.HandleFunc("GET /seqxml", seqxml)
+	http.HandleFunc("GET /reverse-helper", reverseHelper)
+	http.HandleFunc("GET /reverse-serve", reverseServe)
+	http.ListenAndServe(":8080", nil)
+}
+`
+
+func TestExtract_Issue157ExplicitJSONThenHTML(t *testing.T) {
+	spec := extractStdlibSrc(t, issue157ControlFlowSrc)
+	got := indexRoutes(spec)
+	require.Contains(t, got, "GET /explicit")
+	ok := responseByStatus(got["GET /explicit"], http.StatusOK)
+	requireExclusiveHTMLAndJSON(t, ok)
+
+	doc := openapi.FromSpec(spec)
+	get := doc.Paths.Find("/explicit").Get
+	require.NotNil(t, get)
+	get200 := get.Responses.Value("200")
+	require.NotNil(t, get200)
+	require.NotNil(t, get200.Value)
+	require.Contains(t, get200.Value.Content, "application/json")
+	require.Contains(t, get200.Value.Content, "text/html")
+	require.Equal(t, "#/components/schemas/Reply", get200.Value.Content["application/json"].Schema.Ref)
+	require.Equal(t, []string{"string"}, get200.Value.Content["text/html"].Schema.Value.Type.Slice())
+}
+
+func TestExtract_Issue157SequentialXMLAfterHelper(t *testing.T) {
+	spec := extractStdlibSrc(t, issue157ControlFlowSrc)
+	got := indexRoutes(spec)
+	require.Contains(t, got, "GET /seqxml")
+	ok := responseByStatus(got["GET /seqxml"], http.StatusOK)
+	requireJSONReplyOnly(t, ok)
+	require.False(t, hasBodyContentType(ok.Body, "application/xml"),
+		"sequential xml.Encoder after a JSON helper must not add application/xml")
+
+	doc := openapi.FromSpec(spec)
+	get := doc.Paths.Find("/seqxml").Get
+	require.NotNil(t, get)
+	get200 := get.Responses.Value("200")
+	require.NotNil(t, get200)
+	require.NotNil(t, get200.Value)
+	require.Contains(t, get200.Value.Content, "application/json")
+	require.NotContains(t, get200.Value.Content, "application/xml")
+	require.Equal(t, "#/components/schemas/Reply", get200.Value.Content["application/json"].Schema.Ref)
+}
+
+func TestExtract_Issue157ReverseOrderSequentialWrites(t *testing.T) {
+	spec := extractStdlibSrc(t, issue157ControlFlowSrc)
+	got := indexRoutes(spec)
+	for _, path := range []string{"GET /reverse-helper", "GET /reverse-serve"} {
+		require.Contains(t, got, path)
+		requireJSONReplyOnly(t, responseByStatus(got[path], http.StatusOK))
+		requireNoPlainAlternate(t, got[path])
+	}
+
+	doc := openapi.FromSpec(spec)
+	for _, path := range []string{"/reverse-helper", "/reverse-serve"} {
+		get := doc.Paths.Find(path).Get
+		require.NotNil(t, get, path)
+		ok := get.Responses.Value("200")
+		require.NotNil(t, ok, path)
+		require.NotNil(t, ok.Value, path)
+		require.Contains(t, ok.Value.Content, "application/json", path)
+		require.NotContains(t, ok.Value.Content, "text/plain", path)
+		require.Equal(t, "#/components/schemas/Reply", ok.Value.Content["application/json"].Schema.Ref, path)
+	}
+}
