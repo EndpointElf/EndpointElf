@@ -171,6 +171,15 @@ type Program struct {
 	wrapperLit       map[*ast.FuncLit]*routeWrapper
 	wrapperHitsCache []wrapperHit
 	wrapperHitsDone  bool
+
+	// chiWraps are user structs that hold a chi router field and forward
+	// registration through their own methods. Rebuilt each Extract.
+	chiWraps          map[types.Object]*chiWrap
+	chiWrapMeth       map[types.Object]*chiWrapReg
+	chiWrapGroup      map[types.Object]*chiWrapGroup
+	chiWrapMount      map[types.Object]*chiWrapMount
+	chiWrapMountedFns map[types.Object]bool
+	chiWrapsDone      bool
 }
 
 type varInit struct {

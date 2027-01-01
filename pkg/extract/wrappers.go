@@ -868,6 +868,9 @@ func (p *Program) wrapperRegistration(pkg *packages.Package, call *ast.CallExpr)
 		return reg, true
 	}
 	if p.isChiRegistration(pkg, call) {
+		if p.isChiWrapInnerReg(pkg, call) {
+			return wrapperReg{}, false
+		}
 		reg.kind = kindChi
 		reg.chiName = sc.Name
 		switch sc.Name {

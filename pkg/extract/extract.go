@@ -41,6 +41,12 @@ func (p *Program) Extract(opts Options) (*Spec, error) {
 	p.wrapperLit = nil
 	p.wrapperHitsCache = nil
 	p.wrapperHitsDone = false
+	p.chiWraps = nil
+	p.chiWrapMeth = nil
+	p.chiWrapGroup = nil
+	p.chiWrapMount = nil
+	p.chiWrapMountedFns = nil
+	p.chiWrapsDone = false
 
 	schemas := make(map[string]*Schema)
 	var routes []Route

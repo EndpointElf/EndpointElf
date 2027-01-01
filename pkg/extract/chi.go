@@ -26,6 +26,7 @@ type chiMount struct {
 }
 
 func (p *Program) detectChi(schemas map[string]*Schema) []Route {
+	p.ensureChiWraps()
 	p.collectChiUses()
 	mounts := p.collectChiMounts()
 	byChild := make(map[string][]chiMount, len(mounts))
@@ -44,12 +45,16 @@ func (p *Program) detectChi(schemas map[string]*Schema) []Route {
 				if !ok || !p.isChiRegistration(pkg, call) {
 					return true
 				}
+				if p.isChiWrapInnerReg(pkg, call) {
+					return true
+				}
 				routes = append(routes, p.routesFromChiCall(pkg, file, call, schemas, byChild)...)
 				return true
 			})
 		}
 	}
 	routes = append(routes, p.wrapperChiRoutes(schemas, byChild)...)
+	routes = append(routes, p.chiWrapRoutes(schemas, byChild)...)
 	engine := strings.ToLower(strings.TrimSpace(p.opts.Engine))
 	if engine == "chi" {
 		routes = append(routes, p.stdlibRoutesOnChiMounts(schemas, byChild)...)
@@ -516,6 +521,9 @@ func (p *Program) collectChiMounts() []chiMount {
 				if (sc.Name != "Mount" && sc.Name != "Route") || !p.isChiCall(pkg, sc) {
 					return true
 				}
+				if p.isChiWrapInnerReg(pkg, call) {
+					return true
+				}
 				if sc.Name == "Mount" && len(sc.Args) < 2 {
 					return true
 				}
@@ -801,6 +809,16 @@ func (p *Program) chiHandlerRoutersSeen(pkg *packages.Package, expr ast.Expr, se
 	expr = unparen(expr)
 	if expr == nil {
 		return nil
+	}
+	if p.chiWrapOf(p.typeOf(pkg, expr)) != nil {
+		if st := p.chiWrapInnerMuxStates(pkg, expr, seenObj, 0); len(st) > 0 {
+			return st
+		}
+	}
+	if sel, ok := expr.(*ast.SelectorExpr); ok && p.chiWrapFieldSel(pkg, sel) {
+		if st := p.chiWrapInnerMuxStates(pkg, sel.X, seenObj, 0); len(st) > 0 {
+			return st
+		}
 	}
 	if st, ok := p.stateFromExpr(pkg, expr); ok && st.kind == kindChi && st.routerID != "" {
 		return p.routerRefsOf(pkg, expr)
