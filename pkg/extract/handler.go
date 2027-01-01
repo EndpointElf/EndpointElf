@@ -6,6 +6,8 @@ import (
 	"go/token"
 	"go/types"
 	"net/http"
+	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -781,6 +783,7 @@ type inspector struct {
 type bufferEncode struct {
 	ct          string
 	argType     types.Type
+	arg         ast.Expr
 	example     any
 	statuses    []int
 	uncommitted bool
@@ -4231,6 +4234,139 @@ func (in *inspector) recordMuxVarsAssign(stmt *ast.AssignStmt) {
 	}
 }
 
+// Keep the map's additionalProperties for unknown keys, but describe the
+// entries whose names are known at compile time. Examples alone cannot tell
+// us the component type of a struct or the type of a nonconstant value.
+func (in *inspector) encodedSchema(t types.Type, arg ast.Expr, ct string, example any) *Schema {
+	s := in.schemaOfType(t)
+	if ct != "application/json" || s == nil || s.Additional == nil {
+		return s
+	}
+	lit, ok := unparen(arg).(*ast.CompositeLit)
+	if !ok || in.pkg == nil || in.pkg.TypesInfo == nil || jsonTypeHasValueMarshaler(t) {
+		return s
+	}
+	// A runtime key can collide with a literal key. Keep the names but
+	// don't narrow their types if an entry can replace them.
+	dynamic := false
+	for _, elt := range lit.Elts {
+		if kv, ok := elt.(*ast.KeyValueExpr); ok && in.pkg.TypesInfo.Types[kv.Key].Value == nil {
+			dynamic = true
+			break
+		}
+	}
+	fields, _ := example.(map[string]any)
+	for _, elt := range lit.Elts {
+		kv, ok := elt.(*ast.KeyValueExpr)
+		if !ok {
+			continue
+		}
+		key := in.pkg.TypesInfo.Types[kv.Key].Value
+		if key == nil || key.Kind() != constant.String {
+			continue
+		}
+		name := constant.StringVal(key)
+		value := s.Additional
+		if !dynamic && !isNilValue(in.pkg, kv.Value) {
+			// An embedded field may be omitted by encoding/json even when
+			// its inferred component requires it. Keep the map value schema
+			// in that case rather than discarding the whole example.
+			prop := in.mapValueSchema(kv.Value)
+			if ex, exists := fields[name]; prop != nil && (!exists || exampleMatchesRec(ex, prop, in.schemas, 1)) {
+				value = prop
+			}
+		}
+		s.Properties = append(s.Properties, Prop{Name: name, Schema: value})
+	}
+	return s
+}
+
+func (in *inspector) mapValueSchema(expr ast.Expr) *Schema {
+	t := substType(in.p.typeOf(in.pkg, expr), in.subst)
+	if t == nil {
+		return nil
+	}
+	// A nil slice, map or pointer can encode as null. OpenAPI 3.0 also
+	// drops nullable next to a $ref, so don't rely on the pointer schema.
+	switch jsonUnderlying(t).(type) {
+	case *types.Interface:
+		return nil
+	case *types.Pointer, *types.Map, *types.Slice:
+		if !jsonExprProvenNonNil(in.pkg, expr, t) {
+			return nil
+		}
+	}
+	if !jsonMapSchemaCompatible(t, true, make(map[*types.Struct]bool)) {
+		return nil
+	}
+	return in.p.schemaOf(t, in.schemas)
+}
+
+// Only narrow a map property when schemaOf describes its JSON representation.
+// The non-nil proof for the expression does not extend to its fields or elements.
+func jsonMapSchemaCompatible(t types.Type, nonNil bool, checked map[*types.Struct]bool) bool {
+	t = types.Unalias(t)
+	if named, ok := t.(*types.Named); ok && named.Obj().Pkg() != nil {
+		obj := named.Obj()
+		switch obj.Pkg().Path() + "." + obj.Name() {
+		case "encoding/json.Number", "encoding/json.RawMessage", "net/url.URL":
+			return false
+		}
+		if wellKnownSchema(obj.Pkg().Path(), obj.Name()) != nil {
+			return true
+		}
+	}
+	if jsonTypeHasValueMarshaler(t) {
+		return false
+	}
+	switch u := jsonUnderlying(t).(type) {
+	case *types.Basic:
+		return true
+	case *types.Pointer:
+		return nonNil && jsonMapSchemaCompatible(u.Elem(), false, checked)
+	case *types.Slice:
+		if b, ok := jsonUnderlying(u.Elem()).(*types.Basic); ok && b.Kind() == types.Byte {
+			// schemaOf only recognizes direct byte elements.
+			_, direct := u.Elem().(*types.Basic)
+			return nonNil && direct
+		}
+		return nonNil && jsonMapSchemaCompatible(u.Elem(), false, checked)
+	case *types.Map:
+		return nonNil && jsonMapSchemaCompatible(u.Elem(), false, checked)
+	case *types.Array:
+		// Only byte slices are base64 strings in encoding/json.
+		if b, ok := jsonUnderlying(u.Elem()).(*types.Basic); ok && b.Kind() == types.Byte {
+			return false
+		}
+		return jsonMapSchemaCompatible(u.Elem(), false, checked)
+	case *types.Struct:
+		// Only structs branch. Their fields never inherit nonNil, so a
+		// shared struct needs checking just once per map value.
+		if checked[u] {
+			return true
+		}
+		// encoding/json drops ambiguous promoted fields, but the inferred
+		// component can still require them.
+		if !notePromotedJSONNames(u, "json", make(map[string]int), 0, nil, newExampleBudget()) {
+			return false
+		}
+		for i := range u.NumFields() {
+			f := u.Field(i)
+			tag := reflect.StructTag(u.Tag(i)).Get("json")
+			if (!f.Exported() && !f.Embedded()) || tag == "-" {
+				continue
+			}
+			_, opts, _ := strings.Cut(tag, ",")
+			if slices.Contains(strings.Split(opts, ","), "string") || !jsonMapSchemaCompatible(f.Type(), false, checked) {
+				return false
+			}
+		}
+		checked[u] = true
+		return true
+	}
+	return false
+}
+
 func (in *inspector) bodyFromEncode(call *ast.CallExpr, sc staticCall) *Body {
 	ct := ""
 	if sc.PkgPath == pkgEncodingJSON {
@@ -4259,11 +4395,11 @@ func (in *inspector) bodyFromEncode(call *ast.CallExpr, sc staticCall) *Body {
 		return nil
 	}
 	arg := in.resolveValue(call.Args[0])
-	tag := tagForContentType(ct)
+	example := in.p.exampleFromExprTag(in.pkg, arg, tagForContentType(ct))
 	body := in.finishBody(&Body{
 		ContentType: in.preferredContentType(ct),
-		Schema:      in.schemaOfType(in.p.typeOf(in.pkg, call.Args[0])),
-		Example:     in.p.exampleFromExprTag(in.pkg, arg, tag),
+		Schema:      in.encodedSchema(in.p.typeOf(in.pkg, call.Args[0]), arg, ct, example),
+		Example:     example,
 	})
 	// Mixed writer + buffer destinations: the writer arm is a response, but
 	// encoderBufVars is false so the buffer dest would otherwise lose the
@@ -4479,6 +4615,7 @@ func (in *inspector) recordBufferEncode(sc staticCall, call *ast.CallExpr, ct st
 	be := &bufferEncode{
 		ct:          ct,
 		argType:     in.p.typeOf(in.pkg, call.Args[0]),
+		arg:         arg,
 		example:     in.p.exampleFromExprTag(in.pkg, arg, tag),
 		statuses:    statuses,
 		uncommitted: len(statuses) == 0,
@@ -4747,7 +4884,7 @@ func (in *inspector) bodyFromBufferWrite(expr ast.Expr) *Body {
 	}
 	return in.finishBody(&Body{
 		ContentType: in.preferredContentType(be.ct),
-		Schema:      in.schemaOfType(be.argType),
+		Schema:      in.encodedSchema(be.argType, be.arg, be.ct, be.example),
 		Example:     be.example,
 	})
 }
@@ -4767,7 +4904,7 @@ func (in *inspector) emitBufferWrite(expr ast.Expr) bool {
 		}
 		body := in.finishBody(&Body{
 			ContentType: in.preferredContentType(be.ct),
-			Schema:      in.schemaOfType(be.argType),
+			Schema:      in.encodedSchema(be.argType, be.arg, be.ct, be.example),
 			Example:     be.example,
 		})
 		if len(be.statuses) > 0 {
@@ -4893,6 +5030,21 @@ func (in *inspector) resolveValue(expr ast.Expr) ast.Expr {
 	if !ok || in.valueVars == nil {
 		return expr
 	}
+	// Only trust a single-use local map. A later use in source order may
+	// mutate it before encoding in a loop or closure. Compare objects so
+	// an inner block cannot shadow the encoded map.
+	if obj := in.identObject(ident); obj != nil && isMapType(obj.Type()) {
+		init, ok := in.p.varInitRecordAt(obj, ident.Pos())
+		if !ok || init.pos != obj.Pos() || isPackageLevel(obj) {
+			return expr
+		}
+		for use, other := range in.pkg.TypesInfo.Uses {
+			if other == obj && use != ident {
+				return expr
+			}
+		}
+		return init.expr
+	}
 	if alt, ok := in.valueVars[ident.Name]; ok && alt != nil {
 		return alt
 	}
@@ -4916,11 +5068,12 @@ func (in *inspector) bodyFromMarshal(call *ast.CallExpr, sc staticCall) *Body {
 	if ct == "" || len(call.Args) == 0 {
 		return nil
 	}
-	arg := call.Args[0]
+	arg := in.resolveValue(call.Args[0])
+	example := in.p.exampleFromExprTag(in.pkg, arg, tagForContentType(ct))
 	return in.finishBody(&Body{
 		ContentType: ct,
-		Schema:      in.schemaOfType(in.p.typeOf(in.pkg, arg)),
-		Example:     in.p.exampleFromExprTag(in.pkg, in.resolveValue(arg), tagForContentType(ct)),
+		Schema:      in.encodedSchema(in.p.typeOf(in.pkg, call.Args[0]), arg, ct, example),
+		Example:     example,
 	})
 }
 
@@ -5336,6 +5489,23 @@ func mergeBody(dst, src *Body, schemas map[string]*Schema) *Body {
 	}
 	if dst.Schema == nil || (dst.Schema.Type == "string" && src.Schema != nil && src.Schema.Type != "string") {
 		dst.Schema = src.Schema
+	} else if dst.ContentType == "application/json" && dst.Schema.Additional != nil && len(dst.Schema.Properties) > 0 {
+		// Different branches can send different values for the same key
+		// and status. Keep only refinements both responses agree on.
+		other := make(map[string]*Schema)
+		if src.Schema != nil {
+			for _, prop := range src.Schema.Properties {
+				other[prop.Name] = prop.Schema
+			}
+		}
+		merged := *dst.Schema
+		merged.Properties = slices.Clone(merged.Properties)
+		for i, prop := range merged.Properties {
+			if !reflect.DeepEqual(prop.Schema, other[prop.Name]) {
+				merged.Properties[i].Schema = merged.Additional
+			}
+		}
+		dst.Schema = &merged
 	}
 	ex := dst.Example
 	if ex != nil && !exampleMatches(ex, dst.Schema, schemas) {
