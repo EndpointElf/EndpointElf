@@ -58,6 +58,10 @@ func main() {
 	mux.HandleFunc("GET /copy-concrete-conv-strip-writeto", copyConcreteConvStripWriteTo)
 	mux.HandleFunc("GET /copy-concrete-conv-strip-writeto-drop-rf", copyConcreteConvStripWriteToDropRF)
 	mux.HandleFunc("GET /copy-iface-conv-writeto", copyIfaceConvWriteTo)
+	mux.HandleFunc("GET /writestring-join-both-fwd", writeStringJoinBothFwd)
+	mux.HandleFunc("GET /writestring-join-discard-ws", writeStringJoinDiscardWS)
+	mux.HandleFunc("GET /writestring-iface-alias", writeStringIfaceAlias)
+	mux.HandleFunc("GET /writestring-iface-alias-discard", writeStringIfaceAliasDiscard)
 	http.ListenAndServe(":8080", mux)
 }
 
@@ -675,6 +679,98 @@ func copyIfaceConvWriteTo(w http.ResponseWriter, r *http.Request) {
 	requireKey(loudDropRFIfaceConv{dropRF{w}}, r)
 	requireToken(w, r)
 }
+
+type muteWSFwd struct{ http.ResponseWriter }
+
+func (m muteWSFwd) Write(b []byte) (int, error) {
+	return len(b), nil
+}
+
+func (m muteWSFwd) WriteString(s string) (int, error) {
+	return m.ResponseWriter.Write([]byte(s))
+}
+
+func (m muteWSFwd) WriteHeader(code int) {
+	var out io.Writer = m
+	if code > 0 {
+		out = m.ResponseWriter
+	}
+	_, _ = io.WriteString(out, "ok")
+}
+
+func writeStringJoinBothFwd(w http.ResponseWriter, r *http.Request) {
+	requireKey(muteWSFwd{w}, r)
+	requireToken(w, r)
+}
+
+type muteWSJoinDrop struct{ http.ResponseWriter }
+
+func (m muteWSJoinDrop) Write(b []byte) (int, error) {
+	return len(b), nil
+}
+
+func (m muteWSJoinDrop) WriteString(s string) (int, error) {
+	return len(s), nil
+}
+
+func (m muteWSJoinDrop) WriteHeader(code int) {
+	var out io.Writer = m
+	if code > 0 {
+		out = m.ResponseWriter
+	}
+	_, _ = io.WriteString(out, "ok")
+}
+
+func writeStringJoinDiscardWS(w http.ResponseWriter, r *http.Request) {
+	requireKey(muteWSJoinDrop{w}, r)
+	requireToken(w, r)
+}
+
+type echoWS struct{ http.ResponseWriter }
+
+func (e echoWS) Write(b []byte) (int, error) {
+	return e.ResponseWriter.Write(b)
+}
+
+func (e echoWS) WriteString(s string) (int, error) {
+	return e.ResponseWriter.Write([]byte(s))
+}
+
+func (e echoWS) WriteHeader(int) {
+	var out interface {
+		io.Writer
+		io.StringWriter
+	} = e
+	_, _ = io.WriteString(out, "ok")
+}
+
+func writeStringIfaceAlias(w http.ResponseWriter, r *http.Request) {
+	requireKey(echoWS{w}, r)
+	requireToken(w, r)
+}
+
+type dropWSIface struct{ http.ResponseWriter }
+
+func (m dropWSIface) Write(b []byte) (int, error) {
+	return m.ResponseWriter.Write(b)
+}
+
+func (m dropWSIface) WriteString(s string) (int, error) {
+	return len(s), nil
+}
+
+func (m dropWSIface) WriteHeader(int) {
+	var out interface {
+		io.Writer
+		io.StringWriter
+	} = m
+	_, _ = io.WriteString(out, "ok")
+}
+
+func writeStringIfaceAliasDiscard(w http.ResponseWriter, r *http.Request) {
+	requireKey(dropWSIface{w}, r)
+	requireToken(w, r)
+}
 `
 
 func TestExtract_Issue140SharedRootPointerField(t *testing.T) {
@@ -931,5 +1027,31 @@ func TestExtract_Issue140WriterAliasAndIODispatch(t *testing.T) {
 		require.Contains(t, got, "GET /copy-iface-conv-writeto")
 		r := got["GET /copy-iface-conv-writeto"]
 		require.Equal(t, andKeyToken, r.Security, "interface conversion must still recover WriteTo provenance")
+	})
+
+	t.Run("writestring_join_both_forward", func(t *testing.T) {
+		require.Contains(t, got, "GET /writestring-join-both-fwd")
+		r := got["GET /writestring-join-both-fwd"]
+		require.Equal(t, andKeyToken, r.Security, "joined io.WriteString dispatch must keep forwarding when each branch forwards")
+	})
+
+	t.Run("writestring_join_discard_exclusive", func(t *testing.T) {
+		require.Contains(t, got, "GET /writestring-join-discard-ws")
+		r := got["GET /writestring-join-discard-ws"]
+		require.Equal(t, tokenOnly, r.Security, "a discarding WriteString branch must not fall back to Write after join")
+		require.False(t, hasSecurityScheme(r, "apiKeyAuth"))
+	})
+
+	t.Run("writestring_iface_alias_forwards", func(t *testing.T) {
+		require.Contains(t, got, "GET /writestring-iface-alias")
+		r := got["GET /writestring-iface-alias"]
+		require.Equal(t, andKeyToken, r.Security, "io.WriteString through a Writer+StringWriter alias must keep forwarding WriteString")
+	})
+
+	t.Run("writestring_iface_alias_discard", func(t *testing.T) {
+		require.Contains(t, got, "GET /writestring-iface-alias-discard")
+		r := got["GET /writestring-iface-alias-discard"]
+		require.Equal(t, tokenOnly, r.Security, "tracked discarding WriteString on a Writer+StringWriter alias must stay exclusive")
+		require.False(t, hasSecurityScheme(r, "apiKeyAuth"))
 	})
 }
