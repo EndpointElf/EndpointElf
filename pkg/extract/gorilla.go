@@ -551,6 +551,11 @@ func (p *Program) muxChainRoot(pkg *packages.Package, expr ast.Expr) ast.Expr {
 }
 
 func (p *Program) routerRefsOf(pkg *packages.Package, expr ast.Expr) []objectState {
+	if expr != nil {
+		if got := p.exprPkg(pkg, expr); got != nil {
+			pkg = got
+		}
+	}
 	var out []objectState
 	seen := map[string]bool{}
 	add := func(st objectState) {

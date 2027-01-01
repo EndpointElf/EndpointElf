@@ -86,6 +86,7 @@ func (h wrapperHit) inspectPkg() *packages.Package {
 
 type wrapperBind struct {
 	env        map[string]string
+	ginEnv     map[string]string // gin-only approximated paths; not used by other engines
 	muxEnv     map[string]ast.Expr
 	handlerEnv map[types.Object]ast.Expr
 	methods    []string
@@ -1233,6 +1234,7 @@ func (p *Program) wrapperHits() []wrapperHit {
 func (p *Program) bindWrapperCall(pkg *packages.Package, file *ast.File, call *ast.CallExpr, w *routeWrapper, parent wrapperBind) wrapperBind {
 	out := wrapperBind{
 		env:        map[string]string{},
+		ginEnv:     map[string]string{},
 		muxEnv:     map[string]ast.Expr{},
 		handlerEnv: map[types.Object]ast.Expr{},
 		strByObj:   map[types.Object]string{},
@@ -1281,12 +1283,19 @@ func (p *Program) bindWrapperCall(pkg *packages.Package, file *ast.File, call *a
 			out.methods = p.evalMethodsArg(pkg, call, i, w, env)
 			continue
 		}
-		if s, ok := p.stringValueEnv(pkg, arg, env); ok {
+		s, ok := p.stringValueEnv(pkg, arg, env)
+		if ok {
 			out.env[name] = s
 			if i < len(w.params) {
 				out.strByObj[w.params[i]] = s
 			}
 			continue
+		}
+		if p.ginWrapperPathParam(w, i) {
+			if gs, gok := p.evalGinPath(pkg, arg, env); gok {
+				out.ginEnv[name] = gs
+				continue
+			}
 		}
 		if parent.handlerEnv != nil {
 			if subst := p.substHandlerArg(pkg, arg, parent); subst != arg {
@@ -1318,6 +1327,16 @@ func (p *Program) inheritCapturedBind(out *wrapperBind, w *routeWrapper, parent 
 					if _, ok := out.env[name]; !ok {
 						out.env[name] = s
 					}
+				}
+			}
+		}
+		if name := obj.Name(); name != "" && name != "_" {
+			if s, ok := parent.ginEnv[name]; ok {
+				if out.ginEnv == nil {
+					out.ginEnv = map[string]string{}
+				}
+				if _, exists := out.ginEnv[name]; !exists {
+					out.ginEnv[name] = s
 				}
 			}
 		}
@@ -1667,6 +1686,11 @@ func (p *Program) expandReg(w *routeWrapper, reg wrapperReg, site wrapperHit, bi
 	for k, v := range bind.env {
 		env[k] = v
 	}
+	if reg.kind == kindGin {
+		for k, v := range bind.ginEnv {
+			env[k] = v
+		}
+	}
 	pattern, ok := p.resolveRegPattern(w.pkg, reg, env)
 	if !ok {
 		p.ensureChiWraps()
@@ -1822,10 +1846,16 @@ func (p *Program) mountedServeMuxFromMuxEnv(wrapperPkg, sitePkg *packages.Packag
 }
 
 func (p *Program) resolveRegPattern(pkg *packages.Package, reg wrapperReg, env map[string]string) (string, bool) {
+	evalPart := func(part ast.Expr) (string, bool) {
+		if reg.kind == kindGin {
+			return p.evalGinPath(pkg, part, env)
+		}
+		return p.stringValueEnv(pkg, part, env)
+	}
 	if len(reg.pathParts) > 0 {
 		var pattern string
 		for i, part := range reg.pathParts {
-			s, ok := p.stringValueEnv(pkg, part, env)
+			s, ok := evalPart(part)
 			if !ok {
 				return "", false
 			}
@@ -1839,7 +1869,7 @@ func (p *Program) resolveRegPattern(pkg *packages.Package, reg wrapperReg, env m
 		}
 		return pattern, true
 	}
-	return p.stringValueEnv(pkg, reg.pathExpr, env)
+	return evalPart(reg.pathExpr)
 }
 
 func (p *Program) exprFromHandlerEnv(handler ast.Expr, bind wrapperBind) bool {
@@ -2077,7 +2107,7 @@ func (p *Program) boundMuxRecvVisited(pkg *packages.Package, expr ast.Expr, bind
 		if len(sc.Args) == 0 {
 			return nil, "", false
 		}
-		seg, ok := p.stringValueEnv(pkg, sc.Args[0], env)
+		seg, ok := p.evalGinPath(pkg, sc.Args[0], env)
 		if !ok {
 			return nil, "", false
 		}
@@ -2341,6 +2371,21 @@ func (p *Program) routesFromWrapperHit(hit wrapperHit, schemas map[string]*Schem
 		}
 	}
 	return routes
+}
+
+func (p *Program) ginWrapperPathParam(w *routeWrapper, i int) bool {
+	if w == nil || i < 0 || i >= len(w.params) {
+		return false
+	}
+	if !w.pathParams[w.params[i]] {
+		return false
+	}
+	for _, reg := range w.regs {
+		if reg.kind == kindGin {
+			return true
+		}
+	}
+	return false
 }
 
 func isMuxLikeType(t types.Type) bool {

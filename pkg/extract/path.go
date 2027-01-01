@@ -213,6 +213,45 @@ func convertGinWildcards(path string) string {
 	return b.String()
 }
 
+// ginHasUnnamedWildcard reports whether path contains a Gin : or * wildcard
+// whose parameter name is empty (":" or "*" followed by "/" or end).
+func ginHasUnnamedWildcard(path string) bool {
+	i := 0
+	for i < len(path) {
+		if path[i] == ':' || path[i] == '*' {
+			j := i + 1
+			for j < len(path) && path[j] != '/' {
+				j++
+			}
+			if i+1 == j {
+				return true
+			}
+			i = j
+			continue
+		}
+		i++
+	}
+	return false
+}
+
+// ginWildcardNameEmpty reports whether the last path segment has started a
+// Gin : or * wildcard and the name is still empty (the segment ends at the
+// marker). An unknown field concatenated onto such a prefix would become the
+// wildcard name.
+func ginWildcardNameEmpty(s string) bool {
+	i := strings.LastIndexByte(s, '/')
+	seg := s
+	if i >= 0 {
+		seg = s[i+1:]
+	}
+	for j := 0; j < len(seg); j++ {
+		if seg[j] == ':' || seg[j] == '*' {
+			return j == len(seg)-1
+		}
+	}
+	return false
+}
+
 // joinGinPaths matches github.com/gin-gonic/gin.joinPaths: empty relative
 // paths keep the absolute prefix (including a trailing slash) and path.Join
 // cleans ".." segments.
