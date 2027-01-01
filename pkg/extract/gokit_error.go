@@ -1033,6 +1033,23 @@ func chaseHandlerArgBind(pkg *packages.Package, args map[types.Object]handlerArg
 	return bind
 }
 
+func (p *Program) noteBareReturnErr(col *statusCollector, facts map[types.Object]nilFact) {
+	if col == nil {
+		return
+	}
+	for _, obj := range col.namedErrs {
+		if obj == nil {
+			continue
+		}
+		fact, ok := facts[obj]
+		if !ok || fact == nilIsNil {
+			col.addErr(true)
+			continue
+		}
+		col.addErr(false)
+	}
+}
+
 func (p *Program) noteStatusReturnErr(pkg *packages.Package, s *ast.ReturnStmt, col *statusCollector) {
 	if s == nil || col == nil || len(s.Results) == 0 {
 		return
@@ -1096,6 +1113,9 @@ func (p *Program) walkStatusFunc(pkg *packages.Package, fn ast.Node, body *ast.B
 	if body == nil || pkg == nil || depth > maxHandlerDepth {
 		return statusResolve{}
 	}
+	if facts == nil {
+		facts = map[types.Object]nilFact{}
+	}
 	if fn != nil && fn.Pos().IsValid() {
 		if seen[fn.Pos()] {
 			return statusResolve{}
@@ -1106,16 +1126,22 @@ func (p *Program) walkStatusFunc(pkg *packages.Package, fn ast.Node, body *ast.B
 		seen = map[token.Pos]bool{}
 	}
 	col := &statusCollector{codes: map[int]bool{}, complete: true}
+	for _, obj := range namedResultVars(pkg, funcTypeOf(fn)) {
+		if obj != nil && isErrorType(obj.Type()) {
+			col.namedErrs = append(col.namedErrs, obj)
+		}
+	}
 	p.walkStatusStmts(pkg, body.List, facts, depth, seen, col, switchBreak{})
 	return col.result()
 }
 
 type statusCollector struct {
-	codes    map[int]bool
-	complete bool
-	hasRet   bool
-	errSeen  bool
-	errMaybe bool
+	codes     map[int]bool
+	complete  bool
+	hasRet    bool
+	errSeen   bool
+	errMaybe  bool
+	namedErrs []types.Object
 }
 
 func (c *statusCollector) add(r statusResolve) {
@@ -1174,6 +1200,7 @@ func (p *Program) walkStatusStmt(pkg *packages.Package, stmt ast.Stmt, facts map
 	case *ast.ReturnStmt:
 		if len(s.Results) == 0 {
 			col.add(statusResolve{})
+			p.noteBareReturnErr(col, facts)
 			return
 		}
 		col.add(p.resolveStatusExpr(pkg, s.Results[0], facts, depth, seen))

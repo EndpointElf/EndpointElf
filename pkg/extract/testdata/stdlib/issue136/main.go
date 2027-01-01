@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"net/http"
+	"os"
 )
 
 type handleFunc func(w http.ResponseWriter, r *http.Request) (int, error)
@@ -37,6 +38,13 @@ func main() {
 	mux.Handle("GET /reassign", handleReassign(create))
 	mux.HandleFunc("POST /submit", submit)
 	mux.HandleFunc("GET /mixed", mixedWrite)
+	mux.Handle("GET /named-err", handleNamedErr(namedBare))
+	mux.Handle("GET /zero-else", handleZeroElse(zeroOK))
+	mux.Handle("GET /zero-later", handleZeroLater(zeroOK))
+	mux.HandleFunc("POST /continue", continueJSON)
+	mux.Handle("GET /factory-reassign", handleFactoryReassign(create))
+	mux.Handle("GET /assign-err", handleAssignErr(alwaysOK))
+	mux.Handle("GET /env-prefix", wrapEnv("x"))
 	_ = http.ListenAndServe(":8080", mux)
 }
 
@@ -138,6 +146,91 @@ func handleReassign(fn handleFunc) http.Handler {
 	})
 }
 
+func handleNamedErr(fn handleFunc) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		status, err := fn(w, r)
+		if err != nil {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		if status != 0 {
+			w.WriteHeader(status)
+		}
+	})
+}
+
+func handleZeroElse(fn handleFunc) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		status, err := fn(w, r)
+		if err != nil {
+			http.Error(w, err.Error(), status)
+			return
+		}
+		if status != 0 {
+			w.WriteHeader(status)
+		} else {
+			w.WriteHeader(http.StatusNoContent)
+		}
+	})
+}
+
+func handleZeroLater(fn handleFunc) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		status, err := fn(w, r)
+		if err != nil {
+			http.Error(w, err.Error(), status)
+			return
+		}
+		if status != 0 {
+			w.WriteHeader(status)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+}
+
+func handleFactoryReassign(fn handleFunc) http.Handler {
+	fn = fail
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		status, err := fn(w, r)
+		if err != nil {
+			http.Error(w, err.Error(), status)
+			return
+		}
+		if status != 0 {
+			w.WriteHeader(status)
+		}
+	})
+}
+
+func handleAssignErr(fn handleFunc) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		status, err := fn(w, r)
+		if r.URL.Query().Get("bad") != "" {
+			err = errMissing
+		}
+		if err != nil {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		if status != 0 {
+			w.WriteHeader(status)
+		}
+	})
+}
+
+func wrapEnv(prefix string) http.Handler {
+	prefix = os.Getenv("PREFIX")
+	if prefix == "" {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusNoContent)
+		})
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusAccepted)
+	})
+}
+
 func create(w http.ResponseWriter, r *http.Request) (int, error) {
 	if r.URL.Query().Get("name") == "" {
 		return http.StatusBadRequest, nil
@@ -229,6 +322,29 @@ func mixedWrite(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte("fallback"))
 		return
 	}
+}
+
+func namedBare(w http.ResponseWriter, r *http.Request) (code int, err error) {
+	if r.URL.Query().Get("ok") != "" {
+		return http.StatusCreated, nil
+	}
+	err = errMissing
+	return
+}
+
+func alwaysOK(w http.ResponseWriter, r *http.Request) (int, error) {
+	return http.StatusNoContent, nil
+}
+
+func continueJSON(w http.ResponseWriter, r *http.Request) {
+	status, _ := create(w, r)
+	if status == http.StatusBadRequest {
+		http.Error(w, "bad", status)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_, _ = w.Write([]byte(`{"ok":true}`))
 }
 
 var errMissing = errors.New("missing")

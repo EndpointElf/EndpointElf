@@ -360,6 +360,9 @@ func (p *Program) inspectResolvedBoundIn(h resolvedHandler, schemas map[string]*
 	in.seedNextHandlers(h.fn)
 	in.restoreMethodKnow(incoming)
 	in.walkBlock(h.body)
+	if in.pendingZeroOK {
+		in.recordResponse(http.StatusOK, nil)
+	}
 	in.finalizeRawBody()
 	in.applyReturnedBodySchema()
 	in.markPeekRequestBody()
@@ -807,6 +810,10 @@ type inspector struct {
 	// unknownStatus.
 	intUnknown map[types.Object]bool
 
+	// pendingZeroOK is true when a wrapper skipped WriteHeader for a 0
+	// status and that path has not yet committed a response. Flushed as
+	// implicit 200 at the end of the function if it stays unwritten.
+	pendingZeroOK bool
 	// open is true when the current path has not definitely written or aborted.
 	open bool
 	// returned is true when the current path has returned.
@@ -1358,9 +1365,6 @@ func (in *inspector) walkIfStmt(s *ast.IfStmt) {
 		return
 	}
 	in.walkCondEffects(s.Cond)
-	if in.condSkipsZeroWrite(s.Cond) {
-		in.recordResponse(http.StatusOK, nil)
-	}
 	snap := in.snapshotTrack()
 	methodBefore := in.snapshotMethodKnow()
 	argBefore := in.snapshotArgs()
@@ -1456,7 +1460,11 @@ func (in *inspector) walkIfStmt(s *ast.IfStmt) {
 		if narrowed {
 			joinWith = elseArgs
 		}
-		in.restoreArgs(joinArgs(bodyArgs, joinWith))
+		if bodyUnreach {
+			in.restoreArgs(joinWith)
+		} else {
+			in.restoreArgs(joinArgs(bodyArgs, joinWith))
+		}
 		in.restoreHeaders(joinBranchHeaders(bodyUnreach, false, false, hdrBefore, hdrBody, nil))
 	} else {
 		in.sawWrite = (bodySaw && !bodyUnreach) || elseSaw
@@ -1497,7 +1505,22 @@ func (in *inspector) walkIfStmt(s *ast.IfStmt) {
 		}
 		in.open = (bodyOpen && !bodyRet) || (elseOpen && !elseRet)
 		in.returned = bodyRet && elseRet
-		in.restoreArgs(joinArgs(bodyArgs, elseArgs))
+		if bodyUnreach && !elseUnreach {
+			in.restoreArgs(elseArgs)
+		} else if elseUnreach && !bodyUnreach {
+			in.restoreArgs(bodyArgs)
+		} else {
+			in.restoreArgs(joinArgs(bodyArgs, elseArgs))
+		}
+	}
+	if in.condSkipsZeroWrite(s.Cond) {
+		zeroWrote := sawBefore
+		if s.Else != nil {
+			zeroWrote = elseSaw
+		}
+		if !zeroWrote {
+			in.pendingZeroOK = true
+		}
 	}
 	if in.filterMethod != "" {
 		in.unreachable = unreachBefore || (bodyUnreach && elseUnreach)
@@ -4551,11 +4574,8 @@ func joinArgs(a, b argSnap) argSnap {
 }
 
 func joinErrAlwaysNil(a, b map[types.Object]bool) map[types.Object]bool {
-	if len(a) == 0 {
-		return cloneObjBoolMap(b)
-	}
-	if len(b) == 0 {
-		return cloneObjBoolMap(a)
+	if len(a) == 0 || len(b) == 0 {
+		return nil
 	}
 	out := map[types.Object]bool{}
 	for k, va := range a {
@@ -6226,6 +6246,7 @@ func (in *inspector) finalStatusCommitted() bool {
 // would then put the body on the wrong response. When nothing is committed yet,
 // the unknown sentinel still applies (same-function Encode attaches to 200).
 func (in *inspector) noteUnresolvedStatusWrite() {
+	in.pendingZeroOK = false
 	in.unknownStatus = true
 	in.sawWrite = true
 	in.mustWrite = true
@@ -6236,6 +6257,7 @@ func (in *inspector) noteUnresolvedStatusWrite() {
 }
 
 func (in *inspector) recordResponse(code int, body *Body) {
+	in.pendingZeroOK = false
 	if body != nil && body.ContentType != "" {
 		body.ContentType = normalizeContentType(body.ContentType)
 	}
@@ -8950,7 +8972,7 @@ func (p *Program) resolveCallHandlerAt(pkg *packages.Package, call *ast.CallExpr
 	if bodyPkg, body, _, fn := p.constructorCallBody(pkg, call); body != nil {
 		fromRet := p.factoryReturns(bodyPkg, body, depth+1, resultIdx)
 		if len(fromRet) > 0 {
-			add(attachBinds(fromRet))
+			add(p.attachFactoryBinds(fromRet, binds, bodyPkg, body))
 		} else if len(out) == 0 && resultIdx < 0 {
 			name := "funcLit"
 			if decl, ok := fn.(*ast.FuncDecl); ok && decl.Name != nil {
@@ -8967,6 +8989,67 @@ func (p *Program) resolveCallHandlerAt(pkg *packages.Package, call *ast.CallExpr
 		}
 	}
 	return out
+}
+
+func (p *Program) attachFactoryBinds(hs []resolvedHandler, binds map[types.Object]handlerArgBind, pkg *packages.Package, body *ast.BlockStmt) []resolvedHandler {
+	if len(binds) == 0 || len(hs) == 0 {
+		return hs
+	}
+	drop := p.factoryAssignedParams(pkg, body, binds)
+	filtered := binds
+	if len(drop) > 0 {
+		filtered = map[types.Object]handlerArgBind{}
+		for obj, bind := range binds {
+			if drop[obj] {
+				continue
+			}
+			filtered[obj] = bind
+		}
+		if len(filtered) == 0 {
+			return hs
+		}
+	}
+	for i := range hs {
+		hs[i].handlerArgs = mergeHandlerArgBinds(hs[i].handlerArgs, filtered)
+	}
+	return hs
+}
+
+func (p *Program) factoryAssignedParams(pkg *packages.Package, body *ast.BlockStmt, binds map[types.Object]handlerArgBind) map[types.Object]bool {
+	if body == nil || len(binds) == 0 || pkg == nil || pkg.TypesInfo == nil {
+		return nil
+	}
+	assigned := map[types.Object]bool{}
+	ast.Inspect(body, func(n ast.Node) bool {
+		if n == nil {
+			return false
+		}
+		if _, isLit := n.(*ast.FuncLit); isLit {
+			return false
+		}
+		as, ok := n.(*ast.AssignStmt)
+		if !ok {
+			return true
+		}
+		for _, lhs := range as.Lhs {
+			id, ok := unparen(lhs).(*ast.Ident)
+			if !ok {
+				continue
+			}
+			obj := pkg.TypesInfo.ObjectOf(id)
+			if obj == nil {
+				continue
+			}
+			if _, ok := binds[obj]; ok {
+				assigned[obj] = true
+			}
+		}
+		return true
+	})
+	if len(assigned) == 0 {
+		return nil
+	}
+	return assigned
 }
 
 func (p *Program) pushFactoryStrs(m map[types.Object]string) {
@@ -9113,9 +9196,49 @@ func (p *Program) walkFactoryStmt(pkg *packages.Package, stmt ast.Stmt, depth in
 		return p.walkFactoryStmt(pkg, s.Stmt, depth, resultIdx, out)
 	case *ast.IfStmt:
 		return p.walkFactoryIf(pkg, s, depth, resultIdx, out)
+	case *ast.AssignStmt:
+		p.applyFactoryStrAssign(pkg, s)
+		return false
 	}
 	p.collectFactoryReturns(pkg, stmt, depth, resultIdx, out)
 	return false
+}
+
+func (p *Program) applyFactoryStrAssign(pkg *packages.Package, as *ast.AssignStmt) {
+	if as == nil || pkg == nil || pkg.TypesInfo == nil || len(p.factoryStrStack) == 0 {
+		return
+	}
+	cur := p.factoryStrStack[len(p.factoryStrStack)-1]
+	if len(cur) == 0 {
+		return
+	}
+	tuple := len(as.Rhs) == 1 && len(as.Lhs) > 1
+	for i, lhs := range as.Lhs {
+		id, ok := unparen(lhs).(*ast.Ident)
+		if !ok {
+			continue
+		}
+		obj := pkg.TypesInfo.ObjectOf(id)
+		if obj == nil {
+			continue
+		}
+		if _, tracked := cur[obj]; !tracked {
+			continue
+		}
+		if tuple {
+			delete(cur, obj)
+			continue
+		}
+		if i >= len(as.Rhs) {
+			delete(cur, obj)
+			continue
+		}
+		if s, ok := p.factoryStringOf(pkg, as.Rhs[i]); ok {
+			cur[obj] = s
+		} else {
+			delete(cur, obj)
+		}
+	}
 }
 
 func (p *Program) walkFactoryIf(pkg *packages.Package, s *ast.IfStmt, depth int, resultIdx int, out *[]resolvedHandler) bool {
@@ -9123,7 +9246,7 @@ func (p *Program) walkFactoryIf(pkg *packages.Package, s *ast.IfStmt, depth int,
 		return false
 	}
 	if s.Init != nil {
-		p.collectFactoryReturns(pkg, s.Init, depth, resultIdx, out)
+		p.walkFactoryStmt(pkg, s.Init, depth, resultIdx, out)
 		thenRet := p.walkFactoryStmts(pkg, blockStmts(s.Body), depth, resultIdx, out)
 		elseRet := p.walkFactoryStmt(pkg, s.Else, depth, resultIdx, out)
 		return thenRet && elseRet

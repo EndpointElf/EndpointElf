@@ -2,6 +2,7 @@ package extract_test
 
 import (
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/EndpointElf/EndpointElf/pkg/extract"
@@ -104,6 +105,57 @@ func TestExtract_StdlibIssue136ReturnedStatus(t *testing.T) {
 	mixed := got["GET /mixed"]
 	require.True(t, hasStatus(mixed, http.StatusBadRequest), "known 400 is still written")
 	require.True(t, hasStatus(mixed, http.StatusOK), "mixed known+unknown must keep the unmatched fallback branch")
+
+	namedErr := got["GET /named-err"]
+	require.True(t, hasStatus(namedErr, http.StatusCreated), "named success return still writes 201")
+	require.True(t, hasStatus(namedErr, http.StatusBadGateway), "bare return of assigned err is not treated as always-nil")
+
+	zeroElse := got["GET /zero-else"]
+	require.True(t, hasStatus(zeroElse, http.StatusBadRequest), "non-zero status is written")
+	require.True(t, hasStatus(zeroElse, http.StatusNoContent), "else writes 204 for status 0")
+	require.False(t, hasStatus(zeroElse, http.StatusOK), "explicit else write must not invent 200")
+
+	zeroLater := got["GET /zero-later"]
+	require.True(t, hasStatus(zeroLater, http.StatusBadRequest), "non-zero status is written")
+	require.True(t, hasStatus(zeroLater, http.StatusNoContent), "later write covers the zero-status path")
+	require.False(t, hasStatus(zeroLater, http.StatusOK), "later write on the zero path must not invent 200")
+
+	cont := got["POST /continue"]
+	require.True(t, hasStatus(cont, http.StatusCreated), "continuing path writes 201")
+	require.True(t, hasStatus(cont, http.StatusBadRequest), "returning 400 branch is written")
+	require.Equal(t, "bad", responseExample(cont, http.StatusBadRequest), "400 keeps the error body")
+	require.False(t, responseHasJSON(cont, http.StatusBadRequest), "returning 400 branch must not keep the success JSON")
+
+	factoryReassign := got["GET /factory-reassign"]
+	require.False(t, hasStatus(factoryReassign, http.StatusCreated), "factory reassignment must not keep the original 201")
+
+	assignErr := got["GET /assign-err"]
+	require.True(t, hasStatus(assignErr, http.StatusNoContent), "success path still writes 204")
+	require.True(t, hasStatus(assignErr, http.StatusBadGateway), "conditional err assign must not keep always-nil")
+
+	envPrefix := got["GET /env-prefix"]
+	require.True(t, hasStatus(envPrefix, http.StatusNoContent), "unresolved prefix reassignment keeps the empty-prefix arm")
+	require.True(t, hasStatus(envPrefix, http.StatusAccepted), "unresolved prefix reassignment keeps the non-empty arm")
+}
+
+func responseHasJSON(r extract.Route, code int) bool {
+	resp := responseByStatus(r, code)
+	if resp == nil || resp.Body == nil {
+		return false
+	}
+	if containsJSONType(resp.Body.ContentType) {
+		return true
+	}
+	for _, alt := range resp.Body.Alternates {
+		if alt != nil && containsJSONType(alt.ContentType) {
+			return true
+		}
+	}
+	return false
+}
+
+func containsJSONType(ct string) bool {
+	return strings.Contains(ct, "json")
 }
 
 func responseExample(r extract.Route, code int) any {
