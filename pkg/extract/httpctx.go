@@ -50,7 +50,9 @@ func (p *Program) isHTTPContextType(t types.Type) bool {
 		return httpContextTypeUncached(t)
 	}
 	if v, ok := p.httpCtxCache.Load(t); ok {
-		return v.(bool)
+		if cached, isBool := v.(bool); isBool {
+			return cached
+		}
 	}
 	v := httpContextTypeUncached(t)
 	p.httpCtxCache.Store(t, v)
