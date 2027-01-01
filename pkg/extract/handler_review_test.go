@@ -31,6 +31,35 @@ func TestInspectVisitKey_SkipAdoptReturns(t *testing.T) {
 	require.Equal(t, without, inspectVisitKey(h, nil, methodKnow{}, "GET"))
 }
 
+func TestJoinHeadersUnionAndFill(t *testing.T) {
+	t.Parallel()
+	a := []Header{{Name: "Location", Description: "/a", Schema: &Schema{Type: "string"}}}
+	b := []Header{{Name: "X-Trace", Description: "t", Schema: &Schema{Type: "string"}}}
+	got := joinHeaders(a, b)
+	require.Len(t, got, 2)
+	require.Equal(t, "Location", got[0].Name)
+	require.Equal(t, "/a", got[0].Description)
+	require.Equal(t, "X-Trace", got[1].Name)
+
+	filled := joinHeaders(
+		[]Header{{Name: "Location", Schema: &Schema{Type: "string"}}},
+		[]Header{{Name: "Location", Description: "/b", Schema: &Schema{Type: "string"}}},
+	)
+	require.Len(t, filled, 1)
+	require.Equal(t, "/b", filled[0].Description)
+
+	before := []Header{{Name: "X-Trace", Description: "t", Schema: &Schema{Type: "string"}}}
+	body := []Header{
+		{Name: "X-Trace", Description: "t", Schema: &Schema{Type: "string"}},
+		{Name: "Location", Description: "/x", Schema: &Schema{Type: "string"}},
+	}
+	joined := joinBranchHeaders(true, false, false, before, body, nil)
+	require.Len(t, joined, 1)
+	require.Equal(t, "X-Trace", joined[0].Name)
+	joined = joinBranchHeaders(false, false, false, before, body, nil)
+	require.Len(t, joined, 2)
+}
+
 func TestJoinIntBindsUnknownBranch(t *testing.T) {
 	t.Parallel()
 	a := types.NewVar(token.NoPos, nil, "a", types.Typ[types.Int])

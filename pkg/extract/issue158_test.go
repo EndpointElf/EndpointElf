@@ -1,0 +1,218 @@
+package extract_test
+
+import (
+	"net/http"
+	"testing"
+
+	"github.com/EndpointElf/EndpointElf/pkg/extract"
+	"github.com/stretchr/testify/require"
+)
+
+// Issue 158: a response header set in one early-return branch must not
+// appear on unrelated statuses written on other paths.
+const issue158Src = `package main
+
+import "net/http"
+
+func get(w http.ResponseWriter, r *http.Request) {
+	slug := r.PathValue("slug")
+	if slug == "legacy" {
+		w.Header().Set("Location", "/widgets/current")
+		w.WriteHeader(http.StatusMovedPermanently)
+		return
+	}
+	if slug == "" {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func main() {
+	http.HandleFunc("GET /widgets/{slug}", get)
+	http.ListenAndServe(":8080", nil)
+}
+`
+
+func TestExtract_Issue158BranchResponseHeaders(t *testing.T) {
+	spec := extractStdlibSrc(t, issue158Src)
+	got := indexRoutes(spec)
+	require.Contains(t, got, "GET /widgets/{slug}")
+	r := got["GET /widgets/{slug}"]
+
+	moved := responseByStatus(r, http.StatusMovedPermanently)
+	missing := responseByStatus(r, http.StatusNotFound)
+	empty := responseByStatus(r, http.StatusNoContent)
+	require.NotNil(t, moved)
+	require.NotNil(t, missing)
+	require.NotNil(t, empty)
+
+	require.True(t, hasRespHeader(moved, "Location"))
+	require.Equal(t, "/widgets/current", respHeaderDesc(moved, "Location"))
+	require.False(t, hasRespHeader(missing, "Location"))
+	require.False(t, hasRespHeader(empty, "Location"))
+}
+
+func TestExtract_Issue158SharedHeaderBeforeBranches(t *testing.T) {
+	spec := extractStdlibSrc(t, `package main
+
+import "net/http"
+
+func get(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("X-Trace", "shared")
+	name := r.PathValue("name")
+	if name == "moved" {
+		w.Header().Set("Location", "/catalog/now")
+		w.WriteHeader(http.StatusMovedPermanently)
+		return
+	}
+	if name == "" {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func main() {
+	http.HandleFunc("GET /catalog/{name}", get)
+	http.ListenAndServe(":8080", nil)
+}
+`)
+	got := indexRoutes(spec)
+	require.Contains(t, got, "GET /catalog/{name}")
+	r := got["GET /catalog/{name}"]
+
+	moved := responseByStatus(r, http.StatusMovedPermanently)
+	missing := responseByStatus(r, http.StatusNotFound)
+	empty := responseByStatus(r, http.StatusNoContent)
+	require.True(t, hasRespHeader(moved, "X-Trace"))
+	require.True(t, hasRespHeader(missing, "X-Trace"))
+	require.True(t, hasRespHeader(empty, "X-Trace"))
+	require.True(t, hasRespHeader(moved, "Location"))
+	require.False(t, hasRespHeader(missing, "Location"))
+	require.False(t, hasRespHeader(empty, "Location"))
+}
+
+func TestExtract_Issue158ContinuingBranchHeader(t *testing.T) {
+	spec := extractStdlibSrc(t, `package main
+
+import "net/http"
+
+func get(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Query().Get("flag") == "1" {
+		w.Header().Set("X-Flag", "yes")
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func main() {
+	http.HandleFunc("GET /flagged", get)
+	http.ListenAndServe(":8080", nil)
+}
+`)
+	got := indexRoutes(spec)
+	require.Contains(t, got, "GET /flagged")
+	r := got["GET /flagged"]
+	empty := responseByStatus(r, http.StatusNoContent)
+	require.NotNil(t, empty)
+	require.True(t, hasRespHeader(empty, "X-Flag"))
+}
+
+func TestExtract_Issue158HeaderAfterWrite(t *testing.T) {
+	spec := extractStdlibSrc(t, `package main
+
+import "net/http"
+
+func get(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusNoContent)
+	w.Header().Set("X-Late", "too-late")
+}
+
+func main() {
+	http.HandleFunc("GET /late", get)
+	http.ListenAndServe(":8080", nil)
+}
+`)
+	got := indexRoutes(spec)
+	require.Contains(t, got, "GET /late")
+	r := got["GET /late"]
+	empty := responseByStatus(r, http.StatusNoContent)
+	require.NotNil(t, empty)
+	require.False(t, hasRespHeader(empty, "X-Late"))
+}
+
+func TestExtract_Issue158SwitchBranchHeaders(t *testing.T) {
+	spec := extractStdlibSrc(t, `package main
+
+import "net/http"
+
+func get(w http.ResponseWriter, r *http.Request) {
+	switch r.PathValue("kind") {
+	case "legacy":
+		w.Header().Set("Location", "/parts/current")
+		w.WriteHeader(http.StatusMovedPermanently)
+	case "gone":
+		w.WriteHeader(http.StatusGone)
+	default:
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
+func main() {
+	http.HandleFunc("GET /parts/{kind}", get)
+	http.ListenAndServe(":8080", nil)
+}
+`)
+	got := indexRoutes(spec)
+	require.Contains(t, got, "GET /parts/{kind}")
+	r := got["GET /parts/{kind}"]
+
+	moved := responseByStatus(r, http.StatusMovedPermanently)
+	gone := responseByStatus(r, http.StatusGone)
+	empty := responseByStatus(r, http.StatusNoContent)
+	require.True(t, hasRespHeader(moved, "Location"))
+	require.False(t, hasRespHeader(gone, "Location"))
+	require.False(t, hasRespHeader(empty, "Location"))
+}
+
+func TestExtract_Issue158RedirectHelper(t *testing.T) {
+	spec := extractStdlibSrc(t, `package main
+
+import "net/http"
+
+func get(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if id == "old" {
+		http.Redirect(w, r, "/notes/now", http.StatusMovedPermanently)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func main() {
+	http.HandleFunc("GET /notes/{id}", get)
+	http.ListenAndServe(":8080", nil)
+}
+`)
+	got := indexRoutes(spec)
+	require.Contains(t, got, "GET /notes/{id}")
+	r := got["GET /notes/{id}"]
+
+	moved := responseByStatus(r, http.StatusMovedPermanently)
+	empty := responseByStatus(r, http.StatusNoContent)
+	require.True(t, hasRespHeader(moved, "Location"))
+	require.Equal(t, "/notes/now", respHeaderDesc(moved, "Location"))
+	require.False(t, hasRespHeader(empty, "Location"))
+}
+
+func respHeaderDesc(resp *extract.Response, name string) string {
+	if resp == nil {
+		return ""
+	}
+	for _, h := range resp.Headers {
+		if http.CanonicalHeaderKey(h.Name) == http.CanonicalHeaderKey(name) {
+			return h.Description
+		}
+	}
+	return ""
+}

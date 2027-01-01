@@ -35,11 +35,6 @@ paths:
                 $ref: "#/components/schemas/File"
         "400":
           description: Bad Request
-          headers:
-            Content-Type:
-              description: application/json
-              schema:
-                type: string
   "/files/{fileID}/new":
     post:
       operationId: postFilesFileIDNew
@@ -72,11 +67,6 @@ paths:
                 $ref: "#/components/schemas/File"
         "400":
           description: Bad Request
-          headers:
-            Content-Type:
-              description: application/json
-              schema:
-                type: string
   "/files/{fileID}/validate":
     post:
       operationId: postFilesFileIDValidate
