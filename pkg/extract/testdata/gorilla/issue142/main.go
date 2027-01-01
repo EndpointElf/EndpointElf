@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"net/http"
+	"os"
 
 	"github.com/gorilla/mux"
 )
@@ -35,6 +36,11 @@ func collideInner(m *mux.Router, p string) {
 	other.HandleFunc(p, h).Methods("GET")
 }
 
+func namedSub(m *mux.Router, p string) {
+	sub := m.PathPrefix("/namedsub").Subrouter()
+	sub.HandleFunc(p, h).Methods("GET")
+}
+
 func main() {
 	r := mux.NewRouter()
 	a := r.PathPrefix("/a").Subrouter()
@@ -50,6 +56,31 @@ func main() {
 	nested := func(p string) { captured(p) }
 	nested("/nested")
 	collideOuter(r, "/x")
+	addSub := func(m *mux.Router, p string) {
+		sub := m.PathPrefix("/inner").Subrouter()
+		sub.HandleFunc(p, h).Methods("GET")
+	}
+	addSub(a, "/x")
+	addSub(b, "/y")
+	namedSub(a, "/n")
+	namedSub(b, "/n")
+	outerCap := func(m *mux.Router) {
+		add := func(p string) {
+			sub := m.PathPrefix("/cap").Subrouter()
+			sub.HandleFunc(p, h).Methods("GET")
+		}
+		add("/z")
+	}
+	outerCap(a)
+	dyn := func(m *mux.Router, p string) {
+		m.PathPrefix("/chain").Subrouter().HandleFunc(p, h).Methods("GET")
+		sub := m.PathPrefix(os.Getenv("PREFIX")).Subrouter()
+		sub.HandleFunc(p+"-dynamic", h).Methods("GET")
+		sub2 := sub.PathPrefix("/deep").Subrouter()
+		sub2.HandleFunc(p, h).Methods("POST")
+	}
+	dyn(a, "/one")
+	dyn(r.PathPrefix("/b").Subrouter(), "/two")
 	add := func(p string) { r.HandleFunc(p, h).Methods("GET") }
 	add("/inferred")
 	var typed func(string) = func(p string) { r.HandleFunc(p, h).Methods("GET") }

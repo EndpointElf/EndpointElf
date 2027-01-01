@@ -1699,7 +1699,7 @@ func (p *Program) expandReg(w *routeWrapper, reg wrapperReg, site wrapperHit, bi
 	if mountChild == "" {
 		mountChild, mountStrip = p.mountedServeMux(handlerPkg, handler)
 	}
-	recv := p.muxForReg(w.pkg, reg, bind)
+	recv, extraPrefix := p.boundMuxRecv(w.pkg, reg.muxExpr, bind, env)
 	if recv == nil && w.recvIsMux && w.recvName != "" {
 		recv = bind.muxEnv[w.recvName]
 	}
@@ -1718,6 +1718,15 @@ func (p *Program) expandReg(w *routeWrapper, reg wrapperReg, site wrapperHit, bi
 		pattern = path
 		if len(methods) == 0 {
 			methods = []string{m}
+		}
+	}
+	if extraPrefix != "" {
+		if reg.kind == kindRouter || reg.kind == kindRoute {
+			pattern = joinGorillaPaths(extraPrefix, pattern)
+		} else if reg.kind == kindGin {
+			pattern = joinGinPaths(extraPrefix, pattern)
+		} else {
+			pattern = joinPaths(extraPrefix, pattern)
 		}
 	}
 
@@ -1976,6 +1985,91 @@ func (p *Program) muxForReg(pkg *packages.Package, reg wrapperReg, bind wrapperB
 		return nil
 	}
 	return p.substMuxExpr(pkg, reg.muxExpr, bind)
+}
+
+// boundMuxRecv resolves the router a registration uses under the active
+// object-keyed wrapper binding. A local subrouter or gin Group created from a
+// bound parameter (or captured parameter) keeps that call's prefix; a child
+// local with the same name as a parent binding is followed by identity, not
+// replaced by name.
+func (p *Program) boundMuxRecv(pkg *packages.Package, expr ast.Expr, bind wrapperBind, env map[string]string) (ast.Expr, string) {
+	base, extra, ok := p.boundMuxRecvVisited(pkg, expr, bind, env, map[types.Object]bool{}, 0)
+	if !ok {
+		return p.substMuxExpr(pkg, expr, bind), ""
+	}
+	return base, extra
+}
+
+func (p *Program) boundMuxRecvVisited(pkg *packages.Package, expr ast.Expr, bind wrapperBind, env map[string]string, visiting map[types.Object]bool, depth int) (ast.Expr, string, bool) {
+	if expr == nil || depth > maxMethodListDepth {
+		return nil, "", false
+	}
+	expr = unparen(expr)
+	if id, ok := expr.(*ast.Ident); ok {
+		var obj types.Object
+		if pkg != nil && pkg.TypesInfo != nil {
+			obj = pkg.TypesInfo.Uses[id]
+			if obj == nil {
+				obj = p.objectOf(pkg, id)
+			}
+		}
+		if obj != nil {
+			if next, ok := bind.muxByObj[obj]; ok && next != nil {
+				return next, "", true
+			}
+			if _, isVar := obj.(*types.Var); isVar {
+				if visiting[obj] {
+					return nil, "", false
+				}
+				visiting[obj] = true
+				init, ok := p.varInitAt(obj, id.Pos())
+				if !ok {
+					return nil, "", false
+				}
+				return p.boundMuxRecvVisited(pkg, init, bind, env, visiting, depth+1)
+			}
+		}
+		return nil, "", false
+	}
+	call, ok := expr.(*ast.CallExpr)
+	if !ok {
+		return nil, "", false
+	}
+	sc := p.resolveCall(pkg, call)
+	if sc.RecvExpr == nil {
+		return nil, "", false
+	}
+	base, extra, bound := p.boundMuxRecvVisited(pkg, sc.RecvExpr, bind, env, visiting, depth+1)
+	if !bound {
+		return nil, "", false
+	}
+	switch sc.Name {
+	case "Subrouter":
+		return base, extra, true
+	case "PathPrefix", "Path":
+		if len(sc.Args) == 0 {
+			return nil, "", false
+		}
+		seg, ok := p.stringValueEnv(pkg, sc.Args[0], env)
+		if !ok {
+			return nil, "", false
+		}
+		return base, joinGorillaPaths(extra, seg), true
+	case "Group":
+		if len(sc.Args) == 0 {
+			return nil, "", false
+		}
+		seg, ok := p.stringValueEnv(pkg, sc.Args[0], env)
+		if !ok {
+			return nil, "", false
+		}
+		return base, joinGinPaths(extra, seg), true
+	case "Methods", "Name", "Host", "Schemes", "Headers", "HeadersRegexp",
+		"Queries", "MatchFunc", "MatcherFunc", "BuildVarsFunc", "Use":
+		return base, extra, true
+	default:
+		return nil, "", false
+	}
 }
 
 func (p *Program) wrapperMuxKey(wrapperPkg, sitePkg *packages.Package, recv ast.Expr) string {

@@ -42,5 +42,22 @@ func main() {
 	}
 	static("/assets")
 
+	ga := r.Group("/a")
+	gb := r.Group("/b")
+	addG := func(m *gin.RouterGroup, p string) {
+		inner := m.Group("/inner")
+		inner.GET(p, end)
+	}
+	addG(ga, "/x")
+	addG(gb, "/y")
+	outerG := func(m *gin.RouterGroup) {
+		add := func(p string) {
+			inner := m.Group("/cap")
+			inner.GET(p, end)
+		}
+		add("/z")
+	}
+	outerG(ga)
+
 	_ = r.Run()
 }

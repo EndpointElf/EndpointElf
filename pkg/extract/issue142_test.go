@@ -202,6 +202,17 @@ func TestExtract_Issue142GorillaCapturedSubrouter(t *testing.T) {
 	require.Contains(t, got, "GET /a/nested")
 	require.Contains(t, got, "GET /inner/x")
 	require.NotContains(t, got, "GET /x")
+	require.Contains(t, got, "GET /a/inner/x")
+	require.Contains(t, got, "GET /b/inner/y")
+	require.Contains(t, got, "GET /a/namedsub/n")
+	require.Contains(t, got, "GET /b/namedsub/n")
+	require.Contains(t, got, "GET /a/cap/z")
+	require.Contains(t, got, "GET /a/chain/one")
+	require.Contains(t, got, "GET /b/chain/two")
+	require.NotContains(t, got, "GET /a/one-dynamic")
+	require.NotContains(t, got, "GET /a/deep/one")
+	require.NotContains(t, got, "POST /a/deep/one")
+	require.NotContains(t, got, "GET /one-dynamic")
 	require.Contains(t, got, "GET /inferred")
 	require.Contains(t, got, "GET /typed")
 	require.Contains(t, got, "GET /aliased")
@@ -225,6 +236,13 @@ func TestExtract_Issue142GinLastHandler(t *testing.T) {
 
 	joined := strings.Join(spec.Warnings, "\n")
 	require.Contains(t, joined, "could not resolve route path")
+
+	require.Contains(t, got, "GET /a/inner/x")
+	require.Contains(t, got, "GET /b/inner/y")
+	require.Contains(t, got, "GET /a/cap/z")
+	require.True(t, hasStatus(got["GET /a/inner/x"], http.StatusCreated))
+	require.True(t, hasStatus(got["GET /b/inner/y"], http.StatusCreated))
+	require.True(t, hasStatus(got["GET /a/cap/z"], http.StatusCreated))
 }
 
 const issue142TypedSrc = `package main
