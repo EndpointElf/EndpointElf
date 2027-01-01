@@ -1673,6 +1673,12 @@ func (p *Program) computeMethodForwardsWriteHeader(pkg *packages.Package, fn *ty
 	if writeStringDispatch(st.hasWriteString[recv], st.writeString[recv], st.writes[recv]) {
 		st.wsDisp[recv] = true
 	}
+	if methodInSet(recv.Type(), "ReadFrom") != nil {
+		st.hasReadFrom[recv] = true
+	}
+	if p.optionalMethodHitsLiveWriterAt(bodyPkg, recv.Type(), "ReadFrom", visiting) {
+		st.readFrom[recv] = true
+	}
 	return p.stmtsWriteThrough(bodyPkg, decl.Body.List, st, visiting, 0)
 }
 
@@ -1685,6 +1691,8 @@ type recvWriteState struct {
 	writeString    map[types.Object]bool
 	hasWriteString map[types.Object]bool
 	wsDisp         map[types.Object]bool
+	readFrom       map[types.Object]bool
+	hasReadFrom    map[types.Object]bool
 	encoders       map[types.Object]bool
 }
 
@@ -1696,6 +1704,8 @@ func newRecvWriteState() *recvWriteState {
 		writeString:    map[types.Object]bool{},
 		hasWriteString: map[types.Object]bool{},
 		wsDisp:         map[types.Object]bool{},
+		readFrom:       map[types.Object]bool{},
+		hasReadFrom:    map[types.Object]bool{},
 		encoders:       map[types.Object]bool{},
 	}
 }
@@ -1723,6 +1733,8 @@ func (s *recvWriteState) copyFrom(src *recvWriteState) {
 	s.writeString = map[types.Object]bool{}
 	s.hasWriteString = map[types.Object]bool{}
 	s.wsDisp = map[types.Object]bool{}
+	s.readFrom = map[types.Object]bool{}
+	s.hasReadFrom = map[types.Object]bool{}
 	s.encoders = map[types.Object]bool{}
 	for k, v := range src.writers {
 		if v {
@@ -1752,6 +1764,16 @@ func (s *recvWriteState) copyFrom(src *recvWriteState) {
 	for k, v := range src.wsDisp {
 		if v {
 			s.wsDisp[k] = true
+		}
+	}
+	for k, v := range src.readFrom {
+		if v {
+			s.readFrom[k] = true
+		}
+	}
+	for k, v := range src.hasReadFrom {
+		if v {
+			s.hasReadFrom[k] = true
 		}
 	}
 	for k, v := range src.encoders {
@@ -1796,6 +1818,16 @@ func joinRecvWriteState(a, b *recvWriteState) *recvWriteState {
 			out.wsDisp[k] = true
 		}
 	}
+	for k, v := range a.readFrom {
+		if v && b.readFrom[k] {
+			out.readFrom[k] = true
+		}
+	}
+	for k, v := range a.hasReadFrom {
+		if v && b.hasReadFrom[k] {
+			out.hasReadFrom[k] = true
+		}
+	}
 	for k, v := range a.encoders {
 		if v && b.encoders[k] {
 			out.encoders[k] = true
@@ -1812,6 +1844,8 @@ type helperWriteKey struct {
 	smask uint64
 	pmask uint64
 	dmask uint64
+	rmask uint64
+	qmask uint64
 	emask uint64
 }
 
@@ -1888,6 +1922,8 @@ func (p *Program) applyRecvWriteAssign(pkg *packages.Package, stmt *ast.AssignSt
 	writeString := make([]bool, len(pairs))
 	hasWriteString := make([]bool, len(pairs))
 	wsDisp := make([]bool, len(pairs))
+	readFrom := make([]bool, len(pairs))
+	hasReadFrom := make([]bool, len(pairs))
 	encoded := make([]bool, len(pairs))
 	for i, pr := range pairs {
 		tracked[i] = p.exprRefersToTrackedWriter(pkg, pr.rhs, st)
@@ -1896,16 +1932,18 @@ func (p *Program) applyRecvWriteAssign(pkg *packages.Package, stmt *ast.AssignSt
 		writeString[i] = p.writeStringFwdFrom(pkg, pr.rhs, tracked[i], st, visiting)
 		hasWriteString[i] = p.writeStringPresentFrom(pkg, pr.rhs, tracked[i], st)
 		wsDisp[i] = p.writeStringDispFrom(pkg, pr.rhs, tracked[i], st, visiting)
+		readFrom[i] = p.readFromFwdFrom(pkg, pr.rhs, tracked[i], st, visiting)
+		hasReadFrom[i] = p.readFromPresentFrom(pkg, pr.rhs, tracked[i], st)
 		encoded[i] = p.exprIsEncoderToTracked(pkg, pr.rhs, st, visiting)
 	}
 	for i, pr := range pairs {
-		p.setRecvWriteAliasLive(pkg, pr.lhs, tracked[i], headers[i], writes[i], writeString[i], hasWriteString[i], wsDisp[i], encoded[i], st)
+		p.setRecvWriteAliasLive(pkg, pr.lhs, tracked[i], headers[i], writes[i], writeString[i], hasWriteString[i], wsDisp[i], readFrom[i], hasReadFrom[i], encoded[i], st)
 	}
 }
 
 func (p *Program) setRecvWriteAlias(pkg *packages.Package, lhs, rhs ast.Expr, st *recvWriteState, visiting map[*types.Func]bool) {
 	tracked := p.exprRefersToTrackedWriter(pkg, rhs, st)
-	p.setRecvWriteAliasLive(pkg, lhs, tracked, p.headerFwdFrom(pkg, rhs, tracked, st, visiting), p.writeFwdFrom(pkg, rhs, tracked, st, visiting), p.writeStringFwdFrom(pkg, rhs, tracked, st, visiting), p.writeStringPresentFrom(pkg, rhs, tracked, st), p.writeStringDispFrom(pkg, rhs, tracked, st, visiting), p.exprIsEncoderToTracked(pkg, rhs, st, visiting), st)
+	p.setRecvWriteAliasLive(pkg, lhs, tracked, p.headerFwdFrom(pkg, rhs, tracked, st, visiting), p.writeFwdFrom(pkg, rhs, tracked, st, visiting), p.writeStringFwdFrom(pkg, rhs, tracked, st, visiting), p.writeStringPresentFrom(pkg, rhs, tracked, st), p.writeStringDispFrom(pkg, rhs, tracked, st, visiting), p.readFromFwdFrom(pkg, rhs, tracked, st, visiting), p.readFromPresentFrom(pkg, rhs, tracked, st), p.exprIsEncoderToTracked(pkg, rhs, st, visiting), st)
 }
 
 func (p *Program) headerFwdFrom(pkg *packages.Package, rhs ast.Expr, tracked bool, st *recvWriteState, visiting map[*types.Func]bool) bool {
@@ -1992,6 +2030,38 @@ func (p *Program) writeStringDispFrom(pkg *packages.Package, rhs ast.Expr, track
 	return p.writeHitsLiveWriterAt(pkg, t, visiting)
 }
 
+func (p *Program) readFromFwdFrom(pkg *packages.Package, rhs ast.Expr, tracked bool, st *recvWriteState, visiting map[*types.Func]bool) bool {
+	if !tracked || st == nil {
+		return false
+	}
+	if id, ok := unparen(rhs).(*ast.Ident); ok {
+		obj := p.objectOf(pkg, id)
+		if st.readFrom[obj] {
+			return true
+		}
+		if st.writers[obj] {
+			return false
+		}
+	}
+	return p.optionalMethodHitsLiveWriterAt(pkg, p.typeOf(pkg, rhs), "ReadFrom", visiting)
+}
+
+func (p *Program) readFromPresentFrom(pkg *packages.Package, rhs ast.Expr, tracked bool, st *recvWriteState) bool {
+	if !tracked || st == nil {
+		return false
+	}
+	if id, ok := unparen(rhs).(*ast.Ident); ok {
+		obj := p.objectOf(pkg, id)
+		if st.hasReadFrom[obj] {
+			return true
+		}
+		if st.writers[obj] {
+			return false
+		}
+	}
+	return methodInSet(p.typeOf(pkg, rhs), "ReadFrom") != nil
+}
+
 func (p *Program) optionalMethodHitsLiveWriterAt(pkg *packages.Package, t types.Type, name string, visiting map[*types.Func]bool) bool {
 	if methodInSet(t, name) == nil {
 		return false
@@ -1999,7 +2069,7 @@ func (p *Program) optionalMethodHitsLiveWriterAt(pkg *packages.Package, t types.
 	return p.namedMethodHitsLiveWriterAt(pkg, t, name, visiting)
 }
 
-func (p *Program) setRecvWriteAliasLive(pkg *packages.Package, lhs ast.Expr, tracked, headerFwd, writeFwd, writeStringFwd, hasWriteString, wsDisp, encoded bool, st *recvWriteState) {
+func (p *Program) setRecvWriteAliasLive(pkg *packages.Package, lhs ast.Expr, tracked, headerFwd, writeFwd, writeStringFwd, hasWriteString, wsDisp, readFromFwd, hasReadFrom, encoded bool, st *recvWriteState) {
 	id, ok := unparen(lhs).(*ast.Ident)
 	if !ok || st == nil {
 		return
@@ -2037,6 +2107,16 @@ func (p *Program) setRecvWriteAliasLive(pkg *packages.Package, lhs ast.Expr, tra
 		st.wsDisp[obj] = true
 	} else {
 		delete(st.wsDisp, obj)
+	}
+	if readFromFwd {
+		st.readFrom[obj] = true
+	} else {
+		delete(st.readFrom, obj)
+	}
+	if hasReadFrom {
+		st.hasReadFrom[obj] = true
+	} else {
+		delete(st.hasReadFrom, obj)
 	}
 	if encoded {
 		st.encoders[obj] = true
@@ -2480,12 +2560,13 @@ func (p *Program) ioDestWritesThrough(pkg *packages.Package, call *ast.CallExpr,
 			src = call.Args[1]
 		}
 		hasWT, known := p.sourceHasWriteTo(pkg, src)
-		if methodInSet(destType, "ReadFrom") != nil {
-			switch {
-			case known && !hasWT:
-				return p.namedMethodHitsLiveWriterAt(pkg, destType, "ReadFrom", visiting)
-			case !known:
-				if p.namedMethodHitsLiveWriterAt(pkg, destType, "ReadFrom", visiting) || p.exprWriteThrough(pkg, dest, st, visiting) {
+		hits, selected := p.destReadFromDispatch(pkg, dest, destType, st, visiting)
+		if selected {
+			if known && !hasWT {
+				return hits
+			}
+			if !known {
+				if hits || p.exprWriteThrough(pkg, dest, st, visiting) {
 					return true
 				}
 				return false
@@ -2493,6 +2574,24 @@ func (p *Program) ioDestWritesThrough(pkg *packages.Package, call *ast.CallExpr,
 		}
 	}
 	return p.exprWriteThrough(pkg, dest, st, visiting)
+}
+
+func (p *Program) destReadFromDispatch(pkg *packages.Package, dest ast.Expr, destType types.Type, st *recvWriteState, visiting map[*types.Func]bool) (hits, selected bool) {
+	if dest != nil && st != nil {
+		if id, ok := unparen(dest).(*ast.Ident); ok {
+			obj := p.objectOf(pkg, id)
+			if st.readFrom[obj] {
+				return true, true
+			}
+			if st.hasReadFrom[obj] {
+				return false, true
+			}
+		}
+	}
+	if methodInSet(destType, "ReadFrom") != nil {
+		return p.namedMethodHitsLiveWriterAt(pkg, destType, "ReadFrom", visiting), true
+	}
+	return false, false
 }
 
 func (p *Program) destWriteStringDispatch(pkg *packages.Package, dest ast.Expr, destType types.Type, st *recvWriteState, visiting map[*types.Func]bool) (hits, selected bool) {
@@ -2530,6 +2629,33 @@ func (p *Program) sourceHasWriteTo(pkg *packages.Package, expr ast.Expr) (has, k
 	return false, true
 }
 
+func (p *Program) sourceInitUnreliable(obj types.Object, use token.Pos) bool {
+	if p.aggregateMutated(obj, use) {
+		return true
+	}
+	return p.ifaceAddrTakenBefore(obj, use)
+}
+
+func (p *Program) ifaceAddrTakenBefore(obj types.Object, use token.Pos) bool {
+	if obj == nil || p == nil || len(p.ifaceAddrTaken[obj]) == 0 {
+		return false
+	}
+	initPos := token.NoPos
+	if in, ok := p.varInitRecordAt(obj, use); ok {
+		initPos = in.pos
+	}
+	useFn := p.enclosingFunc(use)
+	for _, m := range p.ifaceAddrTaken[obj] {
+		if m.fn != useFn {
+			return true
+		}
+		if m.pos > initPos && m.pos < use {
+			return true
+		}
+	}
+	return false
+}
+
 func (p *Program) exprInitType(pkg *packages.Package, expr ast.Expr, seen map[types.Object]bool, depth int) types.Type {
 	if expr == nil || depth > maxHandlerDepth {
 		return nil
@@ -2542,6 +2668,9 @@ func (p *Program) exprInitType(pkg *packages.Package, expr ast.Expr, seen map[ty
 		}
 		if seen[obj] {
 			return obj.Type()
+		}
+		if p.sourceInitUnreliable(obj, expr.Pos()) {
+			return nil
 		}
 		if init := p.uniqueLocalInitExpr(obj); init != nil && init != expr {
 			if seen == nil {
@@ -2643,6 +2772,12 @@ func (p *Program) scanHelperWriteThru(pkg *packages.Package, call *ast.CallExpr,
 			if p.writeStringDispFrom(pkg, arg, true, st, visiting) {
 				callee.wsDisp[params[idx]] = true
 			}
+			if p.readFromFwdFrom(pkg, arg, true, st, visiting) {
+				callee.readFrom[params[idx]] = true
+			}
+			if p.readFromPresentFrom(pkg, arg, true, st) {
+				callee.hasReadFrom[params[idx]] = true
+			}
 		}
 		if p.exprIsEncoderToTracked(pkg, arg, st, visiting) {
 			callee.encoders[params[idx]] = true
@@ -2668,6 +2803,12 @@ func (p *Program) scanHelperWriteThru(pkg *packages.Package, call *ast.CallExpr,
 			if p.writeStringDispFrom(pkg, sel.X, true, st, visiting) {
 				callee.wsDisp[recv] = true
 			}
+			if p.readFromFwdFrom(pkg, sel.X, true, st, visiting) {
+				callee.readFrom[recv] = true
+			}
+			if p.readFromPresentFrom(pkg, sel.X, true, st) {
+				callee.hasReadFrom[recv] = true
+			}
 		}
 	}
 	if len(callee.writers) == 0 && len(callee.encoders) == 0 {
@@ -2682,6 +2823,8 @@ func (p *Program) scanHelperWriteThru(pkg *packages.Package, call *ast.CallExpr,
 			smask: trackedMask(callee.writeString, recv, params),
 			pmask: trackedMask(callee.hasWriteString, recv, params),
 			dmask: trackedMask(callee.wsDisp, recv, params),
+			rmask: trackedMask(callee.readFrom, recv, params),
+			qmask: trackedMask(callee.hasReadFrom, recv, params),
 			emask: trackedMask(callee.encoders, nil, params),
 		}
 		remain := maxWriteThruDepth - depth
