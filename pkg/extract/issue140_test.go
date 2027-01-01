@@ -18,6 +18,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 )
 
 func main() {
@@ -36,6 +37,15 @@ func main() {
 	mux.HandleFunc("GET /discard-writestring", discardWriteString)
 	mux.HandleFunc("GET /discard-encode", discardEncode)
 	mux.HandleFunc("GET /promoted-encode", promotedEncode)
+	mux.HandleFunc("GET /alias-writer-fprint", aliasWriterFprint)
+	mux.HandleFunc("GET /alias-discard-fprint", aliasDiscardFprint)
+	mux.HandleFunc("GET /alias-embedded-fprint", aliasEmbeddedFprint)
+	mux.HandleFunc("GET /forward-writestring-method", forwardWriteStringMethod)
+	mux.HandleFunc("GET /discard-writestring-method", discardWriteStringMethod)
+	mux.HandleFunc("GET /forward-readfrom", forwardReadFrom)
+	mux.HandleFunc("GET /discard-readfrom", discardReadFrom)
+	mux.HandleFunc("GET /discard-copy-write", discardCopyWrite)
+	mux.HandleFunc("GET /writeto-before-readfrom", writeToBeforeReadFrom)
 	http.ListenAndServe(":8080", mux)
 }
 
@@ -252,6 +262,184 @@ func promotedEncode(w http.ResponseWriter, r *http.Request) {
 	requireKey(loudJSON{w}, r)
 	requireToken(w, r)
 }
+
+type loudAlias struct{ http.ResponseWriter }
+
+func (l loudAlias) WriteHeader(int) {
+	var out io.Writer = l.ResponseWriter
+	fmt.Fprint(out, "ok")
+}
+
+func aliasWriterFprint(w http.ResponseWriter, r *http.Request) {
+	requireKey(loudAlias{w}, r)
+	requireToken(w, r)
+}
+
+type muteAlias struct{ http.ResponseWriter }
+
+func (m muteAlias) Write(b []byte) (int, error) {
+	return len(b), nil
+}
+
+func (m muteAlias) WriteHeader(int) {
+	var out io.Writer = m
+	fmt.Fprint(out, "dropped")
+}
+
+func aliasDiscardFprint(w http.ResponseWriter, r *http.Request) {
+	requireKey(muteAlias{w}, r)
+	requireToken(w, r)
+}
+
+type muteEmbedAlias struct{ http.ResponseWriter }
+
+func (m muteEmbedAlias) Write(b []byte) (int, error) {
+	return len(b), nil
+}
+
+func (m muteEmbedAlias) WriteHeader(int) {
+	var out io.Writer = m.ResponseWriter
+	fmt.Fprint(out, "ok")
+}
+
+func aliasEmbeddedFprint(w http.ResponseWriter, r *http.Request) {
+	requireKey(muteEmbedAlias{w}, r)
+	requireToken(w, r)
+}
+
+type muteStringFwd struct{ http.ResponseWriter }
+
+func (m muteStringFwd) Write(b []byte) (int, error) {
+	return len(b), nil
+}
+
+func (m muteStringFwd) WriteString(s string) (int, error) {
+	return m.ResponseWriter.Write([]byte(s))
+}
+
+func (m muteStringFwd) WriteHeader(int) {
+	_, _ = io.WriteString(m, "ok")
+}
+
+func forwardWriteStringMethod(w http.ResponseWriter, r *http.Request) {
+	requireKey(muteStringFwd{w}, r)
+	requireToken(w, r)
+}
+
+type muteStringDrop struct{ http.ResponseWriter }
+
+func (m muteStringDrop) Write(b []byte) (int, error) {
+	return len(b), nil
+}
+
+func (m muteStringDrop) WriteString(s string) (int, error) {
+	return len(s), nil
+}
+
+func (m muteStringDrop) WriteHeader(int) {
+	_, _ = io.WriteString(m, "dropped")
+}
+
+func discardWriteStringMethod(w http.ResponseWriter, r *http.Request) {
+	requireKey(muteStringDrop{w}, r)
+	requireToken(w, r)
+}
+
+type onlyReader struct{}
+
+func (onlyReader) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	p[0] = 'x'
+	return 1, io.EOF
+}
+
+type muteReadFrom struct{ http.ResponseWriter }
+
+func (m muteReadFrom) Write(b []byte) (int, error) {
+	return len(b), nil
+}
+
+func (m muteReadFrom) ReadFrom(r io.Reader) (int64, error) {
+	buf := make([]byte, 8)
+	n, err := r.Read(buf)
+	if n > 0 {
+		wn, werr := m.ResponseWriter.Write(buf[:n])
+		return int64(wn), werr
+	}
+	return 0, err
+}
+
+func (m muteReadFrom) WriteHeader(int) {
+	_, _ = io.Copy(m, onlyReader{})
+}
+
+func forwardReadFrom(w http.ResponseWriter, r *http.Request) {
+	requireKey(muteReadFrom{w}, r)
+	requireToken(w, r)
+}
+
+type muteReadFromDrop struct{ http.ResponseWriter }
+
+func (m muteReadFromDrop) Write(b []byte) (int, error) {
+	return len(b), nil
+}
+
+func (m muteReadFromDrop) ReadFrom(r io.Reader) (int64, error) {
+	buf := make([]byte, 8)
+	n, err := r.Read(buf)
+	return int64(n), err
+}
+
+func (m muteReadFromDrop) WriteHeader(int) {
+	_, _ = io.Copy(m, onlyReader{})
+}
+
+func discardReadFrom(w http.ResponseWriter, r *http.Request) {
+	requireKey(muteReadFromDrop{w}, r)
+	requireToken(w, r)
+}
+
+type muteCopyWrite struct{ http.ResponseWriter }
+
+func (m muteCopyWrite) Write(b []byte) (int, error) {
+	return len(b), nil
+}
+
+func (m muteCopyWrite) WriteHeader(int) {
+	_, _ = io.Copy(m, onlyReader{})
+}
+
+func discardCopyWrite(w http.ResponseWriter, r *http.Request) {
+	requireKey(muteCopyWrite{w}, r)
+	requireToken(w, r)
+}
+
+type muteReadFromWriteTo struct{ http.ResponseWriter }
+
+func (m muteReadFromWriteTo) Write(b []byte) (int, error) {
+	return len(b), nil
+}
+
+func (m muteReadFromWriteTo) ReadFrom(r io.Reader) (int64, error) {
+	buf := make([]byte, 8)
+	n, err := r.Read(buf)
+	if n > 0 {
+		wn, werr := m.ResponseWriter.Write(buf[:n])
+		return int64(wn), werr
+	}
+	return 0, err
+}
+
+func (m muteReadFromWriteTo) WriteHeader(int) {
+	_, _ = io.Copy(m, strings.NewReader("ok"))
+}
+
+func writeToBeforeReadFrom(w http.ResponseWriter, r *http.Request) {
+	requireKey(muteReadFromWriteTo{w}, r)
+	requireToken(w, r)
+}
 `
 
 func TestExtract_Issue140SharedRootPointerField(t *testing.T) {
@@ -362,5 +550,74 @@ func TestExtract_Issue140EffectiveWriteMethod(t *testing.T) {
 		require.Contains(t, got, "GET /promoted-encode")
 		r := got["GET /promoted-encode"]
 		require.Equal(t, andKeyToken, r.Security, "json.Encoder through a promoted Write must keep apiKeyAuth")
+	})
+}
+
+func TestExtract_Issue140WriterAliasAndIODispatch(t *testing.T) {
+	spec := extractStdlibSrc(t, issue140Src)
+	got := indexRoutes(spec)
+
+	andKeyToken := []extract.SecurityRequirement{
+		{"apiKeyAuth": {}, "bearerAuth": {}},
+	}
+	tokenOnly := []extract.SecurityRequirement{{"bearerAuth": {}}}
+
+	t.Run("io_writer_alias_of_live_dest", func(t *testing.T) {
+		require.Contains(t, got, "GET /alias-writer-fprint")
+		r := got["GET /alias-writer-fprint"]
+		require.Equal(t, andKeyToken, r.Security, "fmt.Fprint through an io.Writer alias of a live ResponseWriter must keep apiKeyAuth")
+	})
+
+	t.Run("io_writer_alias_of_discarding_wrapper", func(t *testing.T) {
+		require.Contains(t, got, "GET /alias-discard-fprint")
+		r := got["GET /alias-discard-fprint"]
+		require.Equal(t, tokenOnly, r.Security, "fmt.Fprint through an io.Writer alias of a discarding writer must not AND apiKeyAuth")
+		require.False(t, hasSecurityScheme(r, "apiKeyAuth"))
+	})
+
+	t.Run("io_writer_alias_of_embedded_live_writer", func(t *testing.T) {
+		require.Contains(t, got, "GET /alias-embedded-fprint")
+		r := got["GET /alias-embedded-fprint"]
+		require.Equal(t, andKeyToken, r.Security, "fmt.Fprint through an io.Writer alias of the embedded live writer must keep apiKeyAuth")
+	})
+
+	t.Run("forwarding_writestring_method", func(t *testing.T) {
+		require.Contains(t, got, "GET /forward-writestring-method")
+		r := got["GET /forward-writestring-method"]
+		require.Equal(t, andKeyToken, r.Security, "io.WriteString must follow WriteString before Write")
+	})
+
+	t.Run("discarding_writestring_method", func(t *testing.T) {
+		require.Contains(t, got, "GET /discard-writestring-method")
+		r := got["GET /discard-writestring-method"]
+		require.Equal(t, tokenOnly, r.Security, "a discarding WriteString method must not AND apiKeyAuth")
+		require.False(t, hasSecurityScheme(r, "apiKeyAuth"))
+	})
+
+	t.Run("forwarding_readfrom_reader_only_source", func(t *testing.T) {
+		require.Contains(t, got, "GET /forward-readfrom")
+		r := got["GET /forward-readfrom"]
+		require.Equal(t, andKeyToken, r.Security, "io.Copy must follow ReadFrom when the source has no WriteTo")
+	})
+
+	t.Run("discarding_readfrom_reader_only_source", func(t *testing.T) {
+		require.Contains(t, got, "GET /discard-readfrom")
+		r := got["GET /discard-readfrom"]
+		require.Equal(t, tokenOnly, r.Security, "a discarding ReadFrom method must not AND apiKeyAuth")
+		require.False(t, hasSecurityScheme(r, "apiKeyAuth"))
+	})
+
+	t.Run("copy_write_fallback_reader_only_source", func(t *testing.T) {
+		require.Contains(t, got, "GET /discard-copy-write")
+		r := got["GET /discard-copy-write"]
+		require.Equal(t, tokenOnly, r.Security, "io.Copy through a discarding Write with no ReadFrom must not AND apiKeyAuth")
+		require.False(t, hasSecurityScheme(r, "apiKeyAuth"))
+	})
+
+	t.Run("writeto_before_readfrom", func(t *testing.T) {
+		require.Contains(t, got, "GET /writeto-before-readfrom")
+		r := got["GET /writeto-before-readfrom"]
+		require.Equal(t, tokenOnly, r.Security, "io.Copy must use WriteTo before ReadFrom")
+		require.False(t, hasSecurityScheme(r, "apiKeyAuth"))
 	})
 }
