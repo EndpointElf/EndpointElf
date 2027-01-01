@@ -10,7 +10,7 @@ paths:
         - name: strict
           in: query
           schema:
-            type: string
+            type: boolean
       requestBody:
         content:
           application/json:
