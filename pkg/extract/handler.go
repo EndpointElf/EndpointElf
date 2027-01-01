@@ -657,8 +657,13 @@ type inspector struct {
 	// handler (the next parameter and aliases such as n := next.ServeHTTP).
 	nextHandlers map[types.Object]bool
 	responses    []Response
-	methods      []string
-	sawWrite     bool
+	// loopRespTouch stacks per-loop sets of response indexes that
+	// recordResponse recorded or merged into while walking the body, so
+	// backedge header updates can find a status that merged into an
+	// earlier index.
+	loopRespTouch []map[int]bool
+	methods       []string
+	sawWrite      bool
 	// activeStatus is the WriteHeader code on the current control-flow path.
 	// 0 means no status has been committed (implicit 200 on the next body write).
 	activeStatus int
@@ -1050,10 +1055,11 @@ func (in *inspector) walkBranchStmt(s *ast.BranchStmt) {
 	if s.Label != nil {
 		label = s.Label.Name
 	}
-	switch s.Tok {
-	case token.BREAK:
+	if s.Tok == token.BREAK {
 		in.noteBreak(label)
-	case token.CONTINUE:
+		return
+	}
+	if s.Tok == token.CONTINUE {
 		in.noteContinue(label)
 	}
 }
@@ -1440,9 +1446,12 @@ func (in *inspector) walkSwitchStmt(s *ast.SwitchStmt) {
 			}
 			fellThrough = caseEndsWithFallthrough(cc.Body)
 			if fellThrough {
+				// Fallthrough continues into the next case; it is not a
+				// path that leaves the switch.
 				fallHdr = in.snapshotHeaders()
+			} else {
+				join.record(in.unreachable, in.sawWrite, in.statusState(), in.headers)
 			}
-			join.record(in.unreachable, in.sawWrite, in.statusState(), in.headers)
 			caseTrack := in.snapshotTrack()
 			bufArms = append(bufArms, trackEncodeArm(caseTrack, !in.unreachable))
 			if accValid {
@@ -1558,11 +1567,21 @@ func (j *statusJoin) record(unreach, saw bool, st statusState, hdr []Header) {
 	j.fallHdr = joinHeaders(j.fallHdr, hdr)
 }
 
+// recordBreak folds headers from a reachable break into the post-switch
+// state. Status stays with recorded case paths so a break does not change
+// WriteHeader merging.
 func (j *statusJoin) recordBreak(t breakTarget) {
 	if !t.breakSet {
 		return
 	}
-	j.record(false, t.breakSaw, t.breakState, t.breakHdr)
+	if !j.fallSet {
+		j.fallHdr = cloneHeaders(t.breakHdr)
+		j.fallSet = true
+		j.fallSaw = j.sawBefore
+		j.fall = statusState{status: j.statusBefore, choices: j.choicesBefore}
+		return
+	}
+	j.fallHdr = joinHeaders(j.fallHdr, t.breakHdr)
 }
 
 func (in *inspector) innermostBreakTarget() breakTarget {
@@ -2227,9 +2246,10 @@ func (in *inspector) walkRangeStmt(s *ast.RangeStmt) {
 	retBefore := in.returned
 	hdrBefore := in.snapshotHeaders()
 	in.pushBreakTarget(breakKindLoop)
-	respStart := len(in.responses)
+	touch := in.pushLoopRespTouch()
 	in.walkBlock(s.Body)
 	rangeBreak := in.popBreakTarget()
+	in.popLoopRespTouch()
 	body := in.snapshotTrack()
 	bodyMethod := in.snapshotMethodKnow()
 	bodyArgs := in.snapshotArgs()
@@ -2259,7 +2279,7 @@ func (in *inspector) walkRangeStmt(s *ast.RangeStmt) {
 		states = append(states, rangeBreak.breakState)
 	}
 	in.setStatusState(joinStatusStates(states...))
-	in.finishLoopHeaders(hdrBefore, hdrBody, bodyUnreach, rangeBreak, respStart)
+	in.finishLoopHeaders(hdrBefore, hdrBody, bodyUnreach, rangeBreak, touch)
 	in.mustWrite = mustBefore
 }
 
@@ -2285,12 +2305,13 @@ func (in *inspector) walkForStmt(s *ast.ForStmt) {
 	retBefore := in.returned
 	hdrBefore := in.snapshotHeaders()
 	in.pushBreakTarget(breakKindLoop)
-	respStart := len(in.responses)
+	touch := in.pushLoopRespTouch()
 	in.walkBlock(s.Body)
 	if s.Post != nil && !in.unreachable {
 		in.walkStmt(s.Post)
 	}
 	loopBreak := in.popBreakTarget()
+	in.popLoopRespTouch()
 	exited := loopBreak.exited
 	bodyUnreach := in.unreachable
 	body := in.snapshotTrack()
@@ -2321,11 +2342,11 @@ func (in *inspector) walkForStmt(s *ast.ForStmt) {
 			states = append(states, loopBreak.breakState)
 		}
 		in.setStatusState(joinStatusStates(states...))
-		in.finishLoopHeaders(hdrBefore, hdrBody, bodyUnreach, loopBreak, respStart)
+		in.finishLoopHeaders(hdrBefore, hdrBody, bodyUnreach, loopBreak, touch)
 		in.mustWrite = mustBefore
 		return
 	}
-	in.joinResponseHeadersFrom(respStart, loopBackedgeHeaders(hdrBody, bodyUnreach, loopBreak))
+	in.joinResponseHeadersTouched(touch, loopBackedgeHeaders(hdrBody, bodyUnreach, loopBreak))
 	if loopBreak.breakSet {
 		// Only breaks leave a condition-less loop; the status after the loop
 		// is the status at those breaks, not at a return inside the body.
@@ -2562,6 +2583,11 @@ func (in *inspector) mergeChildKeep(child handlerInfo, applyWrite bool) {
 		in.ginBindShadow400 = true
 	}
 	in.responses = mergeResponses(in.responses, child.responses, in.schemas)
+	if len(in.loopRespTouch) > 0 {
+		for _, resp := range child.responses {
+			in.noteLoopResponseIndex(resp.Status)
+		}
+	}
 	in.methods = sortMethods(append(in.methods, child.methods...))
 	if child.unknownStatus {
 		in.unknownStatus = true
@@ -5289,17 +5315,51 @@ func loopBackedgeHeaders(body []Header, bodyUnreach bool, brk breakTarget) []Hea
 	return out
 }
 
-func (in *inspector) finishLoopHeaders(hdrBefore, hdrBody []Header, bodyUnreach bool, brk breakTarget, respStart int) {
-	in.joinResponseHeadersFrom(respStart, loopBackedgeHeaders(hdrBody, bodyUnreach, brk))
+func (in *inspector) finishLoopHeaders(hdrBefore, hdrBody []Header, bodyUnreach bool, brk breakTarget, touched map[int]bool) {
+	in.joinResponseHeadersTouched(touched, loopBackedgeHeaders(hdrBody, bodyUnreach, brk))
 	in.restoreHeaders(joinLoopHeaders(hdrBefore, hdrBody, bodyUnreach, brk))
 }
 
-func (in *inspector) joinResponseHeadersFrom(start int, extra []Header) {
-	if len(extra) == 0 || start < 0 {
+func (in *inspector) joinResponseHeadersTouched(touched map[int]bool, extra []Header) {
+	if len(extra) == 0 || len(touched) == 0 {
 		return
 	}
-	for i := start; i < len(in.responses); i++ {
-		in.responses[i].Headers = joinHeaders(in.responses[i].Headers, extra)
+	for i := range in.responses {
+		if touched[i] {
+			in.responses[i].Headers = joinHeaders(in.responses[i].Headers, extra)
+		}
+	}
+}
+
+func (in *inspector) pushLoopRespTouch() map[int]bool {
+	m := make(map[int]bool)
+	in.loopRespTouch = append(in.loopRespTouch, m)
+	return m
+}
+
+func (in *inspector) popLoopRespTouch() {
+	n := len(in.loopRespTouch)
+	if n == 0 {
+		return
+	}
+	in.loopRespTouch = in.loopRespTouch[:n-1]
+}
+
+func (in *inspector) noteLoopResponseIndex(code int) {
+	if len(in.loopRespTouch) == 0 {
+		return
+	}
+	idx := -1
+	for i, r := range in.responses {
+		if r.Status == code {
+			idx = i
+		}
+	}
+	if idx < 0 {
+		return
+	}
+	for _, m := range in.loopRespTouch {
+		m[idx] = true
 	}
 }
 
@@ -5442,6 +5502,7 @@ func (in *inspector) recordResponse(code int, body *Body) {
 		Body:        body,
 	}
 	in.responses = mergeResponses(in.responses, []Response{resp}, in.schemas)
+	in.noteLoopResponseIndex(code)
 	in.noteOnPathAuthGate(code)
 }
 

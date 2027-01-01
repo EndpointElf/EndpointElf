@@ -205,6 +205,39 @@ func main() {
 	require.False(t, hasRespHeader(empty, "Location"))
 }
 
+func TestExtract_Issue158SwitchFallthroughDoesNotReachAfterSwitch(t *testing.T) {
+	spec := extractStdlibSrc(t, `package main
+
+import "net/http"
+
+func get(w http.ResponseWriter, r *http.Request) {
+	switch r.URL.Query().Get("q") {
+	case "set":
+		w.Header().Set("X-Probe", "v")
+		fallthrough
+	case "write":
+		w.WriteHeader(204)
+		return
+	}
+	w.WriteHeader(404)
+}
+
+func main() {
+	http.HandleFunc("GET /probe-fallthrough-after", get)
+	http.ListenAndServe(":8080", nil)
+}
+`)
+	got := indexRoutes(spec)
+	require.Contains(t, got, "GET /probe-fallthrough-after")
+	r := got["GET /probe-fallthrough-after"]
+	empty := responseByStatus(r, http.StatusNoContent)
+	missing := responseByStatus(r, http.StatusNotFound)
+	require.NotNil(t, empty)
+	require.NotNil(t, missing)
+	require.True(t, hasRespHeader(empty, "X-Probe"))
+	require.False(t, hasRespHeader(missing, "X-Probe"))
+}
+
 func TestExtract_Issue158SwitchFallthroughHeader(t *testing.T) {
 	spec := extractStdlibSrc(t, `package main
 
@@ -357,6 +390,43 @@ func main() {
 	require.True(t, hasRespHeader(empty, "X-Probe"))
 }
 
+func TestExtract_Issue158LoopBackedgeHeaderWithEarlierStatus(t *testing.T) {
+	spec := extractStdlibSrc(t, `package main
+
+import "net/http"
+
+func get(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Query().Get("early") == "1" {
+		w.WriteHeader(204)
+		return
+	}
+	for _, value := range r.URL.Query()["q"] {
+		if value == "set" {
+			w.Header().Set("X-Probe", "v")
+		} else {
+			w.WriteHeader(204)
+			return
+		}
+	}
+	w.WriteHeader(200)
+}
+
+func main() {
+	http.HandleFunc("GET /probe-backedge-early", get)
+	http.ListenAndServe(":8080", nil)
+}
+`)
+	got := indexRoutes(spec)
+	require.Contains(t, got, "GET /probe-backedge-early")
+	r := got["GET /probe-backedge-early"]
+	empty := responseByStatus(r, http.StatusNoContent)
+	ok := responseByStatus(r, http.StatusOK)
+	require.NotNil(t, empty)
+	require.NotNil(t, ok)
+	require.True(t, hasRespHeader(empty, "X-Probe"))
+	require.True(t, hasRespHeader(ok, "X-Probe"))
+}
+
 func TestExtract_Issue158LoopReturningHeaderStaysOnArm(t *testing.T) {
 	spec := extractStdlibSrc(t, `package main
 
@@ -401,4 +471,40 @@ func respHeaderDesc(resp *extract.Response, name string) string {
 		}
 	}
 	return ""
+}
+
+func TestExtract_Issue158LoopBackedgeHelperHeaders(t *testing.T) {
+	spec := extractStdlibSrc(t, `package main
+
+import "net/http"
+
+func failProbe(w http.ResponseWriter) {
+	w.WriteHeader(http.StatusInternalServerError)
+}
+
+func get(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("X-Shared", "shared")
+	for _, value := range r.URL.Query()["q"] {
+		if value == "set" {
+			w.Header().Set("X-Probe", "v")
+		} else {
+			failProbe(w)
+			return
+		}
+	}
+	w.WriteHeader(200)
+}
+
+func main() {
+	http.HandleFunc("GET /probe-helper-loop", get)
+	http.ListenAndServe(":8080", nil)
+}
+`)
+	got := indexRoutes(spec)
+	require.Contains(t, got, "GET /probe-helper-loop")
+	r := got["GET /probe-helper-loop"]
+	empty := responseByStatus(r, http.StatusInternalServerError)
+	require.NotNil(t, empty)
+	require.True(t, hasRespHeader(empty, "X-Probe"))
+	require.True(t, hasRespHeader(empty, "X-Shared"))
 }
