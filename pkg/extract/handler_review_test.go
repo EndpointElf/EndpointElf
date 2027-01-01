@@ -85,6 +85,17 @@ func TestJoinLoopHeadersContinueAndBackedge(t *testing.T) {
 	require.Len(t, back, 2)
 }
 
+func TestJoinLoopSawBodyZeroIterAndBreak(t *testing.T) {
+	t.Parallel()
+	brk := breakTarget{breakSet: true, breakBody: true}
+	require.False(t, joinLoopSawBody(false, true, true, breakTarget{}),
+		"returning body must not mark the zero-iteration continuation as written")
+	require.False(t, joinLoopSawBody(false, true, true, brk),
+		"zero-iteration path stays unwritten even when a break wrote")
+	require.True(t, joinLoopSawBody(true, true, false, brk))
+	require.False(t, joinLoopSawBody(true, false, false, breakTarget{}))
+}
+
 func TestJoinResponseHeadersTouchedMergedIndex(t *testing.T) {
 	t.Parallel()
 	in := &inspector{

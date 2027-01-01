@@ -371,6 +371,22 @@ func TestContinueCommittedBodyKeepsExistingType(t *testing.T) {
 	require.Empty(t, got.Alternates)
 }
 
+func TestContinueCommittedBodyUpdatesMatchingAlternate(t *testing.T) {
+	t.Parallel()
+	html := &Body{ContentType: "text/html", Schema: &Schema{Type: "string"}, Example: "<p>hello</p>"}
+	html.Alternates = []*Body{{
+		ContentType: "application/json",
+		Schema:      &Schema{Ref: "Reply"},
+	}}
+	src := &Body{ContentType: "application/json", Schema: &Schema{Ref: "Reply"}}
+	got := continueCommittedBody(html, src, nil)
+	require.Equal(t, "text/html", got.ContentType)
+	require.Equal(t, "string", got.Schema.Type)
+	require.Len(t, got.Alternates, 1)
+	require.Equal(t, "application/json", got.Alternates[0].ContentType)
+	require.Equal(t, "Reply", got.Alternates[0].Schema.Ref)
+}
+
 func TestNegateNumericExample(t *testing.T) {
 	t.Parallel()
 	require.Equal(t, -1, negateNumericExample(1))
