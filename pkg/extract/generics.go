@@ -164,6 +164,18 @@ func inspectKeySuffix(h resolvedHandler) string {
 	if h.inheritedBody {
 		b.WriteString(":b")
 	}
+	if fp := wrapFieldsKey(h.writerWrapFields); fp != "" {
+		b.WriteString(":ww")
+		b.WriteString(fp)
+	}
+	if fp := wrapFieldsKey(h.readerWrapFields); fp != "" {
+		b.WriteString(":rw")
+		b.WriteString(fp)
+	}
+	if h.inheritedContentType != "" {
+		b.WriteString(":ct")
+		b.WriteString(h.inheritedContentType)
+	}
 	if fp := handlerArgsFingerprint(h.handlerArgs); fp != "" {
 		b.WriteString(":h")
 		b.WriteString(fp)

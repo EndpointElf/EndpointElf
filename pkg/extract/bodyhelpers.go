@@ -268,6 +268,9 @@ func (in *inspector) observeReaderCtor(call *ast.CallExpr, sc staticCall, pkgPat
 			in.bodyRawReader = true
 		}
 	default:
+		if in.ctorStoresForeignReader(call) {
+			return
+		}
 		in.bodyRawReader = true
 		in.bodyRawParser = true
 	}
@@ -330,6 +333,9 @@ func (in *inspector) skipBodyHelperPkg(sc staticCall) bool {
 
 func (in *inspector) callPassesBodySource(sc staticCall) bool {
 	if in.isHTTPContextExpr(sc.RecvExpr) || in.isTrackedRequest(sc.RecvExpr) {
+		return true
+	}
+	if len(in.bodyReaderWrapFields(sc.RecvExpr)) > 0 {
 		return true
 	}
 	for _, a := range sc.Args {
@@ -427,7 +433,10 @@ func (in *inspector) seedBodyReceiver(child *inspector, h resolvedHandler, call 
 	if recvExpr == nil {
 		return
 	}
-	if !in.isHTTPContextExpr(recvExpr) && !in.isTrackedRequest(recvExpr) && !in.isBodyReaderExpr(recvExpr) && !in.isBodyBytesExpr(recvExpr) {
+	if fields := in.bodyReaderWrapFields(recvExpr); len(fields) > 0 {
+		child.readerWrapFields = fieldNameSet(fields)
+	}
+	if !in.isHTTPContextExpr(recvExpr) && !in.isTrackedRequest(recvExpr) && !in.isBodyReaderExpr(recvExpr) && !in.isBodyBytesExpr(recvExpr) && len(child.readerWrapFields) == 0 {
 		return
 	}
 	if child.reqVars == nil {
@@ -490,6 +499,16 @@ func (in *inspector) bodyHelperVisitKey(h resolvedHandler, call *ast.CallExpr, s
 		b.WriteByte('C')
 	} else {
 		b.WriteByte('-')
+	}
+	if recvExpr != nil {
+		if fp := wrapFieldsKey(in.bodyReaderWrapFields(recvExpr)); fp != "" {
+			b.WriteString(":rw")
+			b.WriteString(fp)
+		}
+		if fp := wrapFieldsKey(in.liveWriterWrapFields(recvExpr)); fp != "" {
+			b.WriteString(":ww")
+			b.WriteString(fp)
+		}
 	}
 	mapped := args
 	if argOffset > 0 && argOffset <= len(args) {
@@ -1024,6 +1043,9 @@ func (in *inspector) isBodyReaderExprDepth(expr ast.Expr, depth int) bool {
 	}
 	expr = unparen(expr)
 	if in.isRequestBodyExpr(expr) {
+		return true
+	}
+	if in.isWrappedBodyReader(expr) {
 		return true
 	}
 	if in.trackedObj(expr, in.bodyReaderVars) {
