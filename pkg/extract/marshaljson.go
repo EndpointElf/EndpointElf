@@ -23,6 +23,17 @@ func marshalJSONCacheSuffix(addr bool) string {
 	return marshalJSONValueKeySuffix
 }
 
+// marshalJSONNamedKey is the encode cache/visiting key for a named type.
+// Function-local types include declaration identity so two locals both named
+// wire, with different promoted MarshalJSON methods, do not share a component.
+func marshalJSONNamedKey(named *types.Named, addr bool) string {
+	key, _ := namedSchemaIdentity(named)
+	if isLocalNamed(named) && named.Obj() != nil {
+		key += fmt.Sprintf("#local%p", named.Obj())
+	}
+	return key + marshalJSONCacheSuffix(addr)
+}
+
 // tryNamedMarshalJSON infers a JSON schema from T.MarshalJSON when the
 // method is user-defined and its returns can be understood offline.
 // A nil result means the caller should keep the struct-field schema.
@@ -37,8 +48,8 @@ func (p *Program) tryNamedMarshalJSON(named *types.Named, schemas map[string]*Sc
 	if fn == nil {
 		return nil
 	}
-	key, instName := namedSchemaIdentity(named)
-	encodeKey := key + marshalJSONCacheSuffix(addr)
+	_, instName := namedSchemaIdentity(named)
+	encodeKey := marshalJSONNamedKey(named, addr)
 	if visiting[encodeKey] {
 		if p.schemaKeys != nil {
 			if comp, ok := p.schemaKeys[encodeKey]; ok {
@@ -81,8 +92,20 @@ func (p *Program) tryNamedMarshalJSON(named *types.Named, schemas map[string]*Sc
 		if !refsOther {
 			delete(p.schemaKeys, encodeKey)
 			delete(schemas, comp)
+			return nil
 		}
-		return nil
+		// Another component already refs this placeholder (for example B
+		// embedding A while A.MarshalJSON encodes B on one branch). Fill
+		// the retained component with the struct-field fallback while
+		// visiting so a field of this type becomes a Ref, not a recursive
+		// MarshalJSON walk.
+		fallback := p.schemaOfVisited(named.Underlying(), schemas, visiting, "json", true, addr)
+		if fallback == nil {
+			fallback = &Schema{Type: "object"}
+		}
+		fallback.Name = comp
+		schemas[comp] = fallback
+		return &Schema{Ref: comp}
 	}
 	if !marshalSchemaNeedsComponent(inferred) && !refsInferred && !refsOther {
 		delete(p.schemaKeys, encodeKey)
@@ -443,6 +466,22 @@ func (p *Program) isJSONMarshalCall(pkg *packages.Package, call *ast.CallExpr) b
 	return sc.Name == "Marshal" && sc.PkgPath == pkgEncodingJSON && sc.Recv == ""
 }
 
+func isPredeclaredNil(pkg *packages.Package, expr ast.Expr) bool {
+	expr = unparen(expr)
+	id, ok := expr.(*ast.Ident)
+	if !ok || id.Name != "nil" {
+		return false
+	}
+	if pkg == nil || pkg.TypesInfo == nil {
+		return false
+	}
+	obj := pkg.TypesInfo.ObjectOf(id)
+	if obj == nil {
+		obj = pkg.TypesInfo.Uses[id]
+	}
+	return obj == types.Universe.Lookup("nil")
+}
+
 func (p *Program) schemaOfMarshalArg(st *marshalInfer, expr ast.Expr) *Schema {
 	if st == nil || expr == nil || st.depth > maxMarshalJSONDepth {
 		return &Schema{Type: "object"}
@@ -450,7 +489,7 @@ func (p *Program) schemaOfMarshalArg(st *marshalInfer, expr ast.Expr) *Schema {
 	st.depth++
 	defer func() { st.depth-- }()
 	expr = unparen(expr)
-	if isNilExpr(expr) {
+	if isPredeclaredNil(st.pkg, expr) {
 		return &Schema{Nullable: true}
 	}
 	if ident, ok := expr.(*ast.Ident); ok {

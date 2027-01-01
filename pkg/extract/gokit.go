@@ -1070,7 +1070,9 @@ func isConcreteResponseType(t types.Type) bool {
 func (p *Program) schemaFromEndpointTypes(ts []types.Type, schemas map[string]*Schema, readerText bool, jsonEncode bool) *Schema {
 	var parts []*Schema
 	for _, t := range uniqueTypes(ts) {
-		t = deref(types.Unalias(t))
+		orig := types.Unalias(t)
+		_, wasPtr := orig.(*types.Pointer)
+		t = deref(orig)
 		if readerText && implementsIOReader(t) {
 			parts = append(parts, &Schema{Type: "string"})
 			continue
@@ -1080,7 +1082,9 @@ func (p *Program) schemaFromEndpointTypes(ts []types.Type, schemas map[string]*S
 		}
 		var s *Schema
 		if jsonEncode {
-			s = p.schemaOfEncode(t, schemas)
+			// Pointer endpoint values are addressable for MarshalJSON, but
+			// the JSON body is the pointed-to shape (not nullable).
+			s = p.schemaOfEncodeAddr(t, schemas, wasPtr)
 		} else {
 			s = p.schemaOf(t, schemas)
 		}

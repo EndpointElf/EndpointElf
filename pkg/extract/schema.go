@@ -20,7 +20,14 @@ func (p *Program) schemaOfEncode(t types.Type, schemas map[string]*Schema) *Sche
 	// Top-level values passed through interface{} are not addressable, so a
 	// pointer-receiver MarshalJSON is not called. *T and later pointer
 	// steps mark the pointed-to value as addressable.
-	return p.schemaOfVisited(t, schemas, make(map[string]bool), "json", true, false)
+	return p.schemaOfEncodeAddr(t, schemas, false)
+}
+
+// schemaOfEncodeAddr is schemaOfEncode with an explicit addressability flag.
+// Callers that already dereferenced *T (so the schema is not nullable) pass
+// addr=true when the original value was a pointer.
+func (p *Program) schemaOfEncodeAddr(t types.Type, schemas map[string]*Schema, addr bool) *Schema {
+	return p.schemaOfVisited(t, schemas, make(map[string]bool), "json", true, addr)
 }
 
 func (p *Program) schemaOfTag(t types.Type, schemas map[string]*Schema, tagKey string) *Schema {
