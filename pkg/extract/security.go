@@ -1607,6 +1607,35 @@ func methodInSet(t types.Type, name string) *types.Func {
 	return fn
 }
 
+// readerFromMethod returns t's ReadFrom method only when it implements
+// io.ReaderFrom: ReadFrom(io.Reader) (int64, error).
+func readerFromMethod(t types.Type) *types.Func {
+	fn := methodInSet(t, "ReadFrom")
+	if fn == nil || !isIOReaderFromSig(fn) {
+		return nil
+	}
+	return fn
+}
+
+func isIOReaderFromSig(fn *types.Func) bool {
+	if fn == nil {
+		return false
+	}
+	sig, ok := fn.Type().(*types.Signature)
+	if !ok || sig.Params().Len() != 1 || sig.Results().Len() != 2 {
+		return false
+	}
+	if !isIOReaderType(types.Unalias(sig.Params().At(0).Type())) {
+		return false
+	}
+	res0 := types.Unalias(sig.Results().At(0).Type())
+	b, ok := res0.(*types.Basic)
+	if !ok || b.Kind() != types.Int64 {
+		return false
+	}
+	return isErrorType(types.Unalias(sig.Results().At(1).Type()))
+}
+
 func (p *Program) methodForwardsWriteHeader(pkg *packages.Package, fn *types.Func) bool {
 	return p.methodForwardsWriteHeaderAt(pkg, fn, nil)
 }
@@ -1673,10 +1702,10 @@ func (p *Program) computeMethodForwardsWriteHeader(pkg *packages.Package, fn *ty
 	if writeStringDispatch(st.hasWriteString[recv], st.writeString[recv], st.writes[recv]) {
 		st.wsDisp[recv] = true
 	}
-	if methodInSet(recv.Type(), "ReadFrom") != nil {
+	if readerFromMethod(recv.Type()) != nil {
 		st.hasReadFrom[recv] = true
 	}
-	if p.optionalMethodHitsLiveWriterAt(bodyPkg, recv.Type(), "ReadFrom", visiting) {
+	if p.readerFromHitsLiveWriterAt(bodyPkg, recv.Type(), visiting) {
 		st.readFrom[recv] = true
 	}
 	return p.stmtsWriteThrough(bodyPkg, decl.Body.List, st, visiting, 0)
@@ -2043,7 +2072,7 @@ func (p *Program) readFromFwdFrom(pkg *packages.Package, rhs ast.Expr, tracked b
 			return false
 		}
 	}
-	return p.optionalMethodHitsLiveWriterAt(pkg, p.typeOf(pkg, rhs), "ReadFrom", visiting)
+	return p.readerFromHitsLiveWriterAt(pkg, p.typeOf(pkg, rhs), visiting)
 }
 
 func (p *Program) readFromPresentFrom(pkg *packages.Package, rhs ast.Expr, tracked bool, st *recvWriteState) bool {
@@ -2059,7 +2088,14 @@ func (p *Program) readFromPresentFrom(pkg *packages.Package, rhs ast.Expr, track
 			return false
 		}
 	}
-	return methodInSet(p.typeOf(pkg, rhs), "ReadFrom") != nil
+	return readerFromMethod(p.typeOf(pkg, rhs)) != nil
+}
+
+func (p *Program) readerFromHitsLiveWriterAt(pkg *packages.Package, t types.Type, visiting map[*types.Func]bool) bool {
+	if readerFromMethod(t) == nil {
+		return false
+	}
+	return p.namedMethodHitsLiveWriterAt(pkg, t, "ReadFrom", visiting)
 }
 
 func (p *Program) optionalMethodHitsLiveWriterAt(pkg *packages.Package, t types.Type, name string, visiting map[*types.Func]bool) bool {
@@ -2580,15 +2616,21 @@ func (p *Program) destReadFromDispatch(pkg *packages.Package, dest ast.Expr, des
 	if dest != nil && st != nil {
 		if id, ok := unparen(dest).(*ast.Ident); ok {
 			obj := p.objectOf(pkg, id)
+			stale := p.ifaceAddrTakenBefore(obj, dest.Pos())
 			if st.readFrom[obj] {
 				return true, true
 			}
 			if st.hasReadFrom[obj] {
+				if stale {
+					// Address-taken interface dest may have been replaced;
+					// do not treat the original ReadFrom as exclusive.
+					return false, false
+				}
 				return false, true
 			}
 		}
 	}
-	if methodInSet(destType, "ReadFrom") != nil {
+	if readerFromMethod(destType) != nil {
 		return p.namedMethodHitsLiveWriterAt(pkg, destType, "ReadFrom", visiting), true
 	}
 	return false, false
@@ -2670,6 +2712,10 @@ func (p *Program) exprInitType(pkg *packages.Package, expr ast.Expr, seen map[ty
 			return obj.Type()
 		}
 		if p.sourceInitUnreliable(obj, expr.Pos()) {
+			t := obj.Type()
+			if t != nil && !types.IsInterface(types.Unalias(t)) {
+				return t
+			}
 			return nil
 		}
 		if init := p.uniqueLocalInitExpr(obj); init != nil && init != expr {

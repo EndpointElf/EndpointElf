@@ -30,6 +30,11 @@ func main() {
 	mux.HandleFunc("GET /paren-pipe", parenPipe)
 	mux.HandleFunc("GET /comp-pipe", compPipe)
 	mux.HandleFunc("GET /comp-mute", compMute)
+	mux.HandleFunc("GET /alias-odd", aliasOdd)
+	mux.HandleFunc("GET /alias-odd-mute", aliasOddMute)
+	mux.HandleFunc("GET /dest-ptr-echo", destPtrEcho)
+	mux.HandleFunc("GET /dest-ptr-mute", destPtrMute)
+	mux.HandleFunc("GET /field-src-echo", fieldSrcEcho)
 	http.ListenAndServe(":8080", mux)
 }
 
@@ -309,6 +314,127 @@ func compMute(w http.ResponseWriter, r *http.Request) {
 	needKey(compMuteSink{w}, r)
 	needToken(w, r)
 }
+
+type oddSink struct{ http.ResponseWriter }
+
+func (s oddSink) Write(b []byte) (int, error) {
+	return s.ResponseWriter.Write(b)
+}
+
+func (s oddSink) ReadFrom(r io.Reader) (int, error) {
+	return 0, nil
+}
+
+func (s oddSink) WriteHeader(int) {
+	var out io.Writer = s
+	_, _ = io.Copy(out, leafReader{})
+}
+
+func aliasOdd(w http.ResponseWriter, r *http.Request) {
+	needKey(oddSink{w}, r)
+	needToken(w, r)
+}
+
+type oddMuteSink struct{ http.ResponseWriter }
+
+func (s oddMuteSink) Write(b []byte) (int, error) {
+	return len(b), nil
+}
+
+func (s oddMuteSink) ReadFrom(r io.Reader) (int, error) {
+	return 0, nil
+}
+
+func (s oddMuteSink) WriteHeader(int) {
+	var out io.Writer = s
+	_, _ = io.Copy(out, leafReader{})
+}
+
+func aliasOddMute(w http.ResponseWriter, r *http.Request) {
+	needKey(oddMuteSink{w}, r)
+	needToken(w, r)
+}
+
+type destPtrEchoSink struct{ http.ResponseWriter }
+
+func (s destPtrEchoSink) Write(b []byte) (int, error) {
+	return s.ResponseWriter.Write(b)
+}
+
+func (s destPtrEchoSink) ReadFrom(r io.Reader) (int64, error) {
+	buf := make([]byte, 8)
+	n, err := r.Read(buf)
+	return int64(n), err
+}
+
+func (s destPtrEchoSink) WriteHeader(int) {
+	var out io.Writer = s
+	ptr := &out
+	*ptr = s.ResponseWriter
+	_, _ = io.Copy(out, leafReader{})
+}
+
+func destPtrEcho(w http.ResponseWriter, r *http.Request) {
+	needKey(destPtrEchoSink{w}, r)
+	needToken(w, r)
+}
+
+type destPtrMuteSink struct{ http.ResponseWriter }
+
+func (s destPtrMuteSink) Write(b []byte) (int, error) {
+	return len(b), nil
+}
+
+func (s destPtrMuteSink) ReadFrom(r io.Reader) (int64, error) {
+	buf := make([]byte, 8)
+	n, err := r.Read(buf)
+	return int64(n), err
+}
+
+func (s destPtrMuteSink) WriteHeader(int) {
+	var out io.Writer = s
+	ptr := &out
+	*ptr = s
+	_, _ = io.Copy(out, leafReader{})
+}
+
+func destPtrMute(w http.ResponseWriter, r *http.Request) {
+	needKey(destPtrMuteSink{w}, r)
+	needToken(w, r)
+}
+
+type spotReader struct{ n int }
+
+func (spotReader) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	p[0] = 'x'
+	return 1, io.EOF
+}
+
+type fieldSrcEchoSink struct{ http.ResponseWriter }
+
+func (s fieldSrcEchoSink) Write(b []byte) (int, error) {
+	return s.ResponseWriter.Write(b)
+}
+
+func (s fieldSrcEchoSink) ReadFrom(r io.Reader) (int64, error) {
+	buf := make([]byte, 8)
+	n, err := r.Read(buf)
+	return int64(n), err
+}
+
+func (s fieldSrcEchoSink) WriteHeader(int) {
+	src := spotReader{}
+	src.n = 1
+	_, _ = io.Copy(s, src)
+}
+
+func fieldSrcEcho(w http.ResponseWriter, r *http.Request) {
+	needKey(fieldSrcEchoSink{w}, r)
+	needToken(w, r)
+}
 `
 
 func TestExtract_Issue199CopyReadFromAliasAndPointerSource(t *testing.T) {
@@ -382,6 +508,39 @@ func TestExtract_Issue199CopyReadFromAliasAndPointerSource(t *testing.T) {
 		require.Contains(t, got, "GET /comp-mute")
 		r := got["GET /comp-mute"]
 		require.Equal(t, tokenOnly, r.Security, "composite-literal pointer replacement with discarding ReadFrom and Write must not AND apiKeyAuth")
+		require.False(t, hasSecurityScheme(r, "apiKeyAuth"))
+	})
+
+	t.Run("wrong_readfrom_signature_uses_write", func(t *testing.T) {
+		require.Contains(t, got, "GET /alias-odd")
+		r := got["GET /alias-odd"]
+		require.Equal(t, andKeyToken, r.Security, "ReadFrom with the wrong signature must not hide a forwarding Write")
+	})
+
+	t.Run("wrong_readfrom_signature_discards_write", func(t *testing.T) {
+		require.Contains(t, got, "GET /alias-odd-mute")
+		r := got["GET /alias-odd-mute"]
+		require.Equal(t, tokenOnly, r.Security, "wrong-signature ReadFrom with a discarding Write must not AND apiKeyAuth")
+		require.False(t, hasSecurityScheme(r, "apiKeyAuth"))
+	})
+
+	t.Run("dest_ptr_replace_uses_write", func(t *testing.T) {
+		require.Contains(t, got, "GET /dest-ptr-echo")
+		r := got["GET /dest-ptr-echo"]
+		require.Equal(t, andKeyToken, r.Security, "address-taken io.Writer dest may be replaced with a live writer")
+	})
+
+	t.Run("dest_ptr_replace_discards_all", func(t *testing.T) {
+		require.Contains(t, got, "GET /dest-ptr-mute")
+		r := got["GET /dest-ptr-mute"]
+		require.Equal(t, tokenOnly, r.Security, "address-taken dest that still discards ReadFrom and Write must not AND apiKeyAuth")
+		require.False(t, hasSecurityScheme(r, "apiKeyAuth"))
+	})
+
+	t.Run("concrete_source_field_write_keeps_readfrom", func(t *testing.T) {
+		require.Contains(t, got, "GET /field-src-echo")
+		r := got["GET /field-src-echo"]
+		require.Equal(t, tokenOnly, r.Security, "a field write on a concrete reader must not drop exclusive discarding ReadFrom")
 		require.False(t, hasSecurityScheme(r, "apiKeyAuth"))
 	})
 }
