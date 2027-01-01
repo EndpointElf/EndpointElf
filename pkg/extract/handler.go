@@ -40,9 +40,10 @@ type handlerInfo struct {
 	// wroteAll is true when every path that returns to the caller wrote a
 	// status. mergeChild uses it to decide whether the caller has written.
 	wroteAll bool
-	// sawBody is true when this function wrote a response body on a path
-	// that returns to the caller. Sequential writes on that path continue
-	// the committed representation.
+	// sawBody is true when every path that returns to the caller wrote a
+	// response body. Sequential writes on those paths continue the
+	// committed representation. Mixed return paths stay false so exclusive
+	// representations are not lost.
 	sawBody bool
 	// ginBindShadow400 is true when this helper discarded a Gin Bind error
 	// so a later write on the caller still describes the committed 400 body.
@@ -354,7 +355,14 @@ func (p *Program) inspectResolvedBoundIn(h resolvedHandler, schemas map[string]*
 	info.fallOpen = in.fallOpen
 	info.alwaysWrites = in.wroteDefinite && !in.fallOpen
 	info.wroteAll = in.mustWrite
-	info.sawBody = in.sawBody
+	if !in.returned && !in.unreachable {
+		in.noteReturnBody()
+	}
+	if in.retBodySet {
+		info.sawBody = in.retBody
+	} else {
+		info.sawBody = in.sawBody
+	}
 	info.ginBindShadow400 = in.ginBindShadow400
 	info.methodLive = in.snapshotMethodKnow()
 	info.methodOut = info.methodLive
@@ -679,6 +687,12 @@ type inspector struct {
 	// response body. A later write on this path continues that body;
 	// a path that has not written one is an exclusive branch.
 	sawBody bool
+	// retBodySet/retBody join sawBody over paths that return to the caller.
+	// Returning if/switch/loop arms leave sawBody at the continuation value
+	// so later statements in this function stay exclusive; the caller uses
+	// retBody so a sequential write after the helper continues.
+	retBodySet bool
+	retBody    bool
 	// activeStatus is the WriteHeader code on the current control-flow path.
 	// 0 means no status has been committed (implicit 200 on the next body write).
 	activeStatus int
@@ -817,6 +831,15 @@ func (in *inspector) definiteWrite() {
 	in.open = false
 	in.wroteDefinite = true
 	in.ginRelated = true
+}
+
+func (in *inspector) noteReturnBody() {
+	if !in.retBodySet {
+		in.retBody = in.sawBody
+		in.retBodySet = true
+		return
+	}
+	in.retBody = in.retBody && in.sawBody
 }
 
 func (in *inspector) ginHTTPWrite() {
@@ -974,6 +997,7 @@ func (in *inspector) walkStmt(stmt ast.Stmt) {
 			}
 		}
 		in.recordBodyReturn(s)
+		in.noteReturnBody()
 		if in.ginRelated && in.open {
 			in.fallOpen = true
 		}

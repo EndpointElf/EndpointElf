@@ -151,6 +151,131 @@ func TestExtract_Issue157Review_StoredLiteralThenXML(t *testing.T) {
 	require.Equal(t, "Reply", schemaRef(xmlBody))
 }
 
+const issue157ReviewReturnSrc = `package main
+
+import (
+	"encoding/json"
+	"io"
+	"net/http"
+)
+
+type Reply struct {
+	Result string
+}
+
+func writeJSON(w http.ResponseWriter, v string) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(Reply{Result: v})
+}
+
+func bothReturn(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("X-A") == "yes" {
+		writeJSON(w, "a")
+		return
+	} else {
+		writeJSON(w, "b")
+		return
+	}
+}
+
+func bothReturnOuter(w http.ResponseWriter, r *http.Request) {
+	bothReturn(w, r)
+	io.WriteString(w, "\n")
+}
+
+func singleIf(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("X-A") == "yes" {
+		writeJSON(w, "a")
+		return
+	}
+	writeJSON(w, "b")
+}
+
+func singleIfOuter(w http.ResponseWriter, r *http.Request) {
+	singleIf(w, r)
+	io.WriteString(w, "\n")
+}
+
+func switchReturn(w http.ResponseWriter, r *http.Request) {
+	switch r.Header.Get("X-A") {
+	case "yes":
+		writeJSON(w, "a")
+		return
+	default:
+		writeJSON(w, "b")
+		return
+	}
+}
+
+func switchReturnOuter(w http.ResponseWriter, r *http.Request) {
+	switchReturn(w, r)
+	io.WriteString(w, "\n")
+}
+
+func loopReturn(w http.ResponseWriter, r *http.Request) {
+	for {
+		writeJSON(w, "a")
+		return
+	}
+}
+
+func loopReturnOuter(w http.ResponseWriter, r *http.Request) {
+	loopReturn(w, r)
+	io.WriteString(w, "\n")
+}
+
+func mixedReturn(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("X-A") == "yes" {
+		writeJSON(w, "a")
+		return
+	}
+	return
+}
+
+func mixedReturnOuter(w http.ResponseWriter, r *http.Request) {
+	mixedReturn(w, r)
+	io.WriteString(w, "\n")
+}
+
+func main() {
+	http.HandleFunc("GET /both", bothReturnOuter)
+	http.HandleFunc("GET /single-if", singleIfOuter)
+	http.HandleFunc("GET /switch", switchReturnOuter)
+	http.HandleFunc("GET /loop", loopReturnOuter)
+	http.HandleFunc("GET /mixed", mixedReturnOuter)
+	http.ListenAndServe(":8080", nil)
+}
+`
+
+func TestExtract_Issue157Review_HelperBothBranchesReturn(t *testing.T) {
+	spec := extractStdlibSrc(t, issue157ReviewReturnSrc)
+	got := indexRoutes(spec)
+	requireJSONReplyOnly(t, responseByStatus(got["GET /both"], http.StatusOK))
+	requireNoPlainAlternate(t, got["GET /both"])
+}
+
+func TestExtract_Issue157Review_HelperSingleIfAndSwitchAndLoopReturn(t *testing.T) {
+	spec := extractStdlibSrc(t, issue157ReviewReturnSrc)
+	got := indexRoutes(spec)
+	for _, path := range []string{"GET /single-if", "GET /switch", "GET /loop"} {
+		require.Contains(t, got, path)
+		requireJSONReplyOnly(t, responseByStatus(got[path], http.StatusOK))
+		requireNoPlainAlternate(t, got[path])
+	}
+}
+
+func TestExtract_Issue157Review_HelperMixedReturnPathsStayExclusive(t *testing.T) {
+	spec := extractStdlibSrc(t, issue157ReviewReturnSrc)
+	got := indexRoutes(spec)
+	ok := responseByStatus(got["GET /mixed"], http.StatusOK)
+	require.NotNil(t, ok)
+	js := bodyForContentType(ok.Body, "application/json")
+	require.NotNil(t, js, "JSON return path must stay documented")
+	require.Equal(t, "Reply", schemaRef(js))
+	require.True(t, hasBodyContentType(ok.Body, "text/plain"),
+		"unwritten return path must keep the caller's sequential write exclusive")
+}
+
 func requireExclusiveJSONAndXML(t *testing.T, resp *extract.Response) {
 	t.Helper()
 	require.NotNil(t, resp)
