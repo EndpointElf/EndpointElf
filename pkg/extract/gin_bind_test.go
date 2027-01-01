@@ -111,6 +111,31 @@ func TestGinBodyRank(t *testing.T) {
 	require.Equal(t, 4, ginBodyRank("application/json"))
 }
 
+func TestGinRenderContentType(t *testing.T) {
+	t.Parallel()
+	cases := map[string]string{
+		"JSON":                    "application/json",
+		"IndentedJSON":            "application/json",
+		"PureJSON":                "application/json",
+		"SecureJSON":              "application/json",
+		"AsciiJSON":               "application/json",
+		"AbortWithStatusJSON":     "application/json",
+		"AbortWithStatusPureJSON": "application/json",
+		"JSONP":                   "application/json",
+		"XML":                     "application/xml",
+		"YAML":                    "application/yaml",
+		"TOML":                    "application/toml",
+		"ProtoBuf":                "application/x-protobuf",
+		"String":                  "",
+		"Data":                    "",
+		"BSON":                    "",
+		"":                        "",
+	}
+	for name, want := range cases {
+		require.Equal(t, want, ginRenderContentType(name), name)
+	}
+}
+
 func TestGinSchemaTag(t *testing.T) {
 	t.Parallel()
 	require.Equal(t, "form", ginSchemaTag("Form"))
