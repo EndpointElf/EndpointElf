@@ -773,7 +773,7 @@ func (p *Program) schemaFromEncodedExpr(pkg *packages.Package, expr ast.Expr, bo
 			return sch
 		}
 		if t := p.typeOf(pkg, lit); t != nil && !isEmptyInterface(t) {
-			if s := p.schemaOf(t, schemas); s != nil {
+			if s := p.schemaOfEncode(t, schemas); s != nil {
 				return s
 			}
 		}
@@ -793,7 +793,7 @@ func (p *Program) schemaFromEncodedExpr(pkg *packages.Package, expr ast.Expr, bo
 			return &Schema{Type: "object"}
 		}
 		if !isEmptyInterface(t) {
-			if s := p.schemaOf(t, schemas); s != nil {
+			if s := p.schemaOfEncode(t, schemas); s != nil {
 				return s
 			}
 		}
@@ -817,7 +817,7 @@ func (p *Program) schemaFromMapComposite(pkg *packages.Package, lit *ast.Composi
 			continue
 		}
 		seen[key] = true
-		valSch := p.schemaOf(p.typeOf(pkg, kv.Value), schemas)
+		valSch := p.schemaOfEncode(p.typeOf(pkg, kv.Value), schemas)
 		if valSch == nil {
 			valSch = &Schema{Type: "string"}
 		}
@@ -853,7 +853,7 @@ func (p *Program) mapAssignedProps(pkg *packages.Package, body *ast.BlockStmt, m
 				continue
 			}
 			seen[key] = true
-			valSch := p.schemaOf(p.typeOf(pkg, as.Rhs[i]), schemas)
+			valSch := p.schemaOfEncode(p.typeOf(pkg, as.Rhs[i]), schemas)
 			if valSch == nil {
 				valSch = &Schema{Type: "string"}
 			}

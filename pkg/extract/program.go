@@ -25,6 +25,10 @@ type Program struct {
 	loadErrors []packages.Error
 	// schemaKeys maps pkgPath.name to the OpenAPI component name we assigned.
 	schemaKeys map[string]string
+	// marshalJSONRecv is the stack of named types whose MarshalJSON bodies
+	// are being inferred. type Alias T (local or package-level) is expanded
+	// as T's underlying fields so json.Marshal(Alias(x)) cannot recurse.
+	marshalJSONRecv []*types.Named
 	// extraRouters holds additional gorilla router identities when a variable
 	// or function parameter is bound to more than one *mux.Router (e.g. a
 	// helper invoked with two different subrouters).

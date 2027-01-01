@@ -798,7 +798,7 @@ func (in *inspector) applyGinRender(sc staticCall, contentType string) {
 		arg := in.resolveValue(sc.Args[1])
 		body = in.finishBody(&Body{
 			ContentType: contentType,
-			Schema:      in.p.schemaOf(in.typeOfArg(sc.Args[1]), in.schemas),
+			Schema:      in.schemaOfEncodedType(in.typeOfArg(sc.Args[1]), contentType),
 			Example:     in.p.exampleFromExprTag(in.pkg, arg, "json"),
 		})
 		if sc.Name == "JSONP" && body != nil {
