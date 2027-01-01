@@ -121,7 +121,7 @@ func TestGinRenderContentType(t *testing.T) {
 		"AsciiJSON":               "application/json",
 		"AbortWithStatusJSON":     "application/json",
 		"AbortWithStatusPureJSON": "application/json",
-		"JSONP":                   "application/javascript",
+		"JSONP":                   "application/json",
 		"XML":                     "application/xml",
 		"YAML":                    "application/yaml",
 		"TOML":                    "application/toml",

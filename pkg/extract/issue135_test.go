@@ -25,7 +25,7 @@ func TestExtract_Issue135GinRenderHelpers(t *testing.T) {
 		{"GET /protobuf", http.StatusOK, "application/x-protobuf"},
 		{"GET /indented", http.StatusOK, "application/json"},
 		{"GET /secure", http.StatusOK, "application/json"},
-		{"GET /jsonp", http.StatusOK, "application/javascript"},
+		{"GET /jsonp", http.StatusOK, "application/json"},
 		{"GET /pure", http.StatusOK, "application/json"},
 		{"GET /ascii", http.StatusOK, "application/json"},
 	}
@@ -41,6 +41,15 @@ func TestExtract_Issue135GinRenderHelpers(t *testing.T) {
 			require.Contains(t, spec.Schemas, "Project")
 		})
 	}
+
+	jsonp := responseByStatus(got["GET /jsonp"], http.StatusOK)
+	require.NotNil(t, jsonp)
+	require.NotNil(t, jsonp.Body)
+	require.Equal(t, "application/json", jsonp.Body.ContentType)
+	require.Equal(t, "Project", schemaRef(jsonp.Body))
+	require.Len(t, jsonp.Body.Alternates, 1)
+	require.Equal(t, "application/javascript", jsonp.Body.Alternates[0].ContentType)
+	require.Equal(t, "Project", schemaRef(jsonp.Body.Alternates[0]))
 
 	user := got["GET /user-xml"]
 	require.Contains(t, got, "GET /user-xml")

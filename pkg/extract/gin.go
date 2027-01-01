@@ -760,6 +760,14 @@ func (in *inspector) applyGinRender(sc staticCall, contentType string) {
 			Schema:      in.p.schemaOf(in.typeOfArg(sc.Args[1]), in.schemas),
 			Example:     in.p.exampleFromExprTag(in.pkg, arg, "json"),
 		})
+		if sc.Name == "JSONP" && body != nil {
+			// Gin JSONP writes JSON when callback is empty, javascript when set.
+			body.Alternates = []*Body{{
+				ContentType: "application/javascript",
+				Schema:      body.Schema,
+				Example:     body.Example,
+			}}
+		}
 	}
 	wrote := false
 	in.addStatusCodes(codes, body)
@@ -904,12 +912,9 @@ func ginBindingContentType(kind string) string {
 // (charset parameters omitted, matching existing JSON/String recording).
 func ginRenderContentType(name string) string {
 	if name == "JSON" || name == "IndentedJSON" || name == "PureJSON" ||
-		name == "SecureJSON" || name == "AsciiJSON" ||
+		name == "SecureJSON" || name == "AsciiJSON" || name == "JSONP" ||
 		name == "AbortWithStatusJSON" || name == "AbortWithStatusPureJSON" {
 		return "application/json"
-	}
-	if name == "JSONP" {
-		return "application/javascript"
 	}
 	if name == "XML" {
 		return "application/xml"
