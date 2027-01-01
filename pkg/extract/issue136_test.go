@@ -152,12 +152,28 @@ func TestExtract_StdlibIssue136ReturnedStatus(t *testing.T) {
 	require.True(t, hasStatus(branchPrefix, http.StatusAccepted), "returning branch must not change continuation prefix")
 
 	swapPrefix := got["GET /swap-prefix"]
-	require.True(t, hasStatus(swapPrefix, http.StatusAccepted), "a,b=b,a must use pre-assignment RHS values")
-	require.False(t, hasStatus(swapPrefix, http.StatusNoContent), "swapped values are not equal")
+	require.True(t, hasStatus(swapPrefix, http.StatusAccepted), "swap must keep the unequal arm")
 
 	appendPrefix := got["GET /append-prefix"]
 	require.True(t, hasStatus(appendPrefix, http.StatusAccepted), "compound assign keeps the non-empty arm")
 	require.True(t, hasStatus(appendPrefix, http.StatusNoContent), "compound assign invalidates rather than storing the RHS")
+
+	fwdErr := got["GET /fwd-err"]
+	require.True(t, hasStatus(fwdErr, http.StatusCreated), "known nil return still writes 201")
+	require.True(t, hasStatus(fwdErr, http.StatusBadGateway), "unresolved forwarded tuple is possibly non-nil")
+
+	zeroMaybe := got["GET /zero-maybe"]
+	require.True(t, hasStatus(zeroMaybe, http.StatusBadRequest), "non-zero status is written")
+	require.True(t, hasStatus(zeroMaybe, http.StatusNoContent), "conditional later write still records 204")
+	require.True(t, hasStatus(zeroMaybe, http.StatusOK), "zero path that skips the later write stays implicit 200")
+
+	capturePrefix := got["GET /capture-prefix"]
+	require.True(t, hasStatus(capturePrefix, http.StatusNoContent), "inner closure assign must not prune the empty-prefix arm")
+	require.True(t, hasStatus(capturePrefix, http.StatusAccepted), "inner closure assign must not prune the non-empty arm")
+
+	resetPrefix := got["GET /reset-prefix"]
+	require.True(t, hasStatus(resetPrefix, http.StatusNoContent), "address-taken initializer must not prune the empty-prefix arm")
+	require.True(t, hasStatus(resetPrefix, http.StatusAccepted), "address-taken initializer must not prune the non-empty arm")
 }
 
 func responseHasJSON(r extract.Route, code int) bool {

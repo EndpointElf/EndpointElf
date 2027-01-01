@@ -1379,6 +1379,7 @@ func (in *inspector) walkIfStmt(s *ast.IfStmt) {
 	mustBefore := in.mustWrite
 	openBefore := in.open
 	retBefore := in.returned
+	pendingBefore := in.pendingZeroOK
 	hdrBefore := in.snapshotHeaders()
 	in.walkBlock(s.Body)
 	body := in.snapshotTrack()
@@ -1392,6 +1393,7 @@ func (in *inspector) walkIfStmt(s *ast.IfStmt) {
 	bodyMust := in.mustWrite
 	bodyOpen := in.open
 	bodyRet := in.returned
+	bodyPending := in.pendingZeroOK
 	hdrBody := in.snapshotHeaders()
 	in.unreachable = unreachBefore
 	in.sawWrite = sawBefore
@@ -1401,6 +1403,7 @@ func (in *inspector) walkIfStmt(s *ast.IfStmt) {
 	in.mustWrite = mustBefore
 	in.open = openBefore
 	in.returned = retBefore
+	in.pendingZeroOK = pendingBefore
 	in.restoreHeaders(hdrBefore)
 	in.restoreTrack(snap)
 	in.restoreMethodKnow(methodBefore)
@@ -1420,6 +1423,7 @@ func (in *inspector) walkIfStmt(s *ast.IfStmt) {
 	elseMust := in.mustWrite
 	elseOpen := in.open
 	elseRet := in.returned
+	elsePending := in.pendingZeroOK
 	hdrElse := in.snapshotHeaders()
 	elseArgs = in.snapshotArgs()
 	elseTrack := in.snapshotTrack()
@@ -1456,6 +1460,11 @@ func (in *inspector) walkIfStmt(s *ast.IfStmt) {
 		}
 		in.open = (bodyOpen && !bodyRet) || openBefore
 		in.returned = retBefore
+		if bodyUnreach {
+			in.pendingZeroOK = pendingBefore
+		} else {
+			in.pendingZeroOK = bodyPending || pendingBefore
+		}
 		joinWith := argBefore
 		if narrowed {
 			joinWith = elseArgs
@@ -1505,6 +1514,15 @@ func (in *inspector) walkIfStmt(s *ast.IfStmt) {
 		}
 		in.open = (bodyOpen && !bodyRet) || (elseOpen && !elseRet)
 		in.returned = bodyRet && elseRet
+		if thenCont && elseCont {
+			in.pendingZeroOK = bodyPending || elsePending
+		} else if thenCont {
+			in.pendingZeroOK = bodyPending
+		} else if elseCont {
+			in.pendingZeroOK = elsePending
+		} else {
+			in.pendingZeroOK = pendingBefore
+		}
 		if bodyUnreach && !elseUnreach {
 			in.restoreArgs(elseArgs)
 		} else if elseUnreach && !bodyUnreach {
@@ -9169,9 +9187,56 @@ func (p *Program) factoryReturns(pkg *packages.Package, body *ast.BlockStmt, dep
 	if body == nil {
 		return nil
 	}
+	p.dropMutatedFactoryStrs(pkg, body)
 	var out []resolvedHandler
 	p.walkFactoryStmts(pkg, body.List, depth, resultIdx, &out)
 	return out
+}
+
+func (p *Program) dropMutatedFactoryStrs(pkg *packages.Package, body ast.Node) {
+	if body == nil || pkg == nil || pkg.TypesInfo == nil || len(p.factoryStrStack) == 0 {
+		return
+	}
+	ast.Inspect(body, func(n ast.Node) bool {
+		if n == nil {
+			return false
+		}
+		switch e := n.(type) {
+		case *ast.UnaryExpr:
+			if e.Op == token.AND {
+				p.deleteFactoryStrAll(pkg, e.X)
+			}
+		case *ast.AssignStmt:
+			for _, lhs := range e.Lhs {
+				lhs = unparen(lhs)
+				if star, ok := lhs.(*ast.StarExpr); ok {
+					p.deleteFactoryStrAll(pkg, star.X)
+					continue
+				}
+				p.deleteFactoryStrAll(pkg, lhs)
+			}
+		case *ast.IncDecStmt:
+			p.deleteFactoryStrAll(pkg, e.X)
+		}
+		return true
+	})
+}
+
+func (p *Program) deleteFactoryStrAll(pkg *packages.Package, lhs ast.Expr) {
+	if pkg == nil || pkg.TypesInfo == nil {
+		return
+	}
+	id, ok := unparen(lhs).(*ast.Ident)
+	if !ok {
+		return
+	}
+	obj := pkg.TypesInfo.ObjectOf(id)
+	if obj == nil {
+		return
+	}
+	for _, frame := range p.factoryStrStack {
+		delete(frame, obj)
+	}
 }
 
 func (p *Program) walkFactoryStmts(pkg *packages.Package, stmts []ast.Stmt, depth int, resultIdx int, out *[]resolvedHandler) bool {
@@ -9215,7 +9280,7 @@ func (p *Program) applyFactoryStrAssign(pkg *packages.Package, as *ast.AssignStm
 	}
 	if as.Tok != token.ASSIGN && as.Tok != token.DEFINE {
 		for _, lhs := range as.Lhs {
-			p.deleteFactoryStr(pkg, cur, lhs)
+			p.deleteFactoryStrAll(pkg, lhs)
 		}
 		return
 	}
@@ -9249,22 +9314,10 @@ func (p *Program) applyFactoryStrAssign(pkg *packages.Package, as *ast.AssignStm
 		if item.ok {
 			cur[item.obj] = item.s
 		} else {
-			delete(cur, item.obj)
+			for _, frame := range p.factoryStrStack {
+				delete(frame, item.obj)
+			}
 		}
-	}
-}
-
-func (p *Program) deleteFactoryStr(pkg *packages.Package, cur map[types.Object]string, lhs ast.Expr) {
-	if cur == nil || pkg == nil || pkg.TypesInfo == nil {
-		return
-	}
-	id, ok := unparen(lhs).(*ast.Ident)
-	if !ok {
-		return
-	}
-	obj := pkg.TypesInfo.ObjectOf(id)
-	if obj != nil {
-		delete(cur, obj)
 	}
 }
 

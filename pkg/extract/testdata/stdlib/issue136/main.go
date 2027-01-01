@@ -50,6 +50,10 @@ func main() {
 	mux.Handle("GET /branch-prefix", wrapBranch("x", ""))
 	mux.Handle("GET /swap-prefix", wrapSwap("", "x"))
 	mux.Handle("GET /append-prefix", wrapAppend("pre"))
+	mux.Handle("GET /fwd-err", handleNamedErr(forwardTuple))
+	mux.Handle("GET /zero-maybe", handleZeroMaybe(zeroOK))
+	mux.Handle("GET /capture-prefix", wrapCapture("x"))
+	mux.Handle("GET /reset-prefix", wrapReset("x"))
 	_ = http.ListenAndServe(":8080", mux)
 }
 
@@ -295,6 +299,59 @@ func wrapAppend(prefix string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusAccepted)
 	})
+}
+
+type fwdKey struct{}
+
+func forwardTuple(w http.ResponseWriter, r *http.Request) (int, error) {
+	if r.URL.Query().Get("x") == "nil" {
+		return http.StatusCreated, nil
+	}
+	fn := r.Context().Value(fwdKey{}).(handleFunc)
+	return fn(w, r)
+}
+
+func handleZeroMaybe(fn handleFunc) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		status, _ := fn(w, r)
+		if status != 0 {
+			w.WriteHeader(status)
+			return
+		}
+		if r.URL.Query().Get("x") == "1" {
+			w.WriteHeader(http.StatusNoContent)
+		}
+	})
+}
+
+func wrapCapture(prefix string) http.Handler {
+	setEmpty := func() {
+		prefix = ""
+	}
+	setEmpty()
+	if prefix == "" {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusNoContent)
+		})
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusAccepted)
+	})
+}
+
+func wrapReset(prefix string) http.Handler {
+	if resetPrefix(&prefix); prefix == "" {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusNoContent)
+		})
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusAccepted)
+	})
+}
+
+func resetPrefix(p *string) {
+	*p = ""
 }
 
 func create(w http.ResponseWriter, r *http.Request) (int, error) {

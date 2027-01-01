@@ -1072,6 +1072,37 @@ func (p *Program) noteStatusReturnErr(pkg *packages.Package, s *ast.ReturnStmt, 
 	}
 }
 
+func (p *Program) returnForwardsError(pkg *packages.Package, s *ast.ReturnStmt) bool {
+	if s == nil || len(s.Results) != 1 {
+		return false
+	}
+	expr := unparen(s.Results[0])
+	call, isCall := expr.(*ast.CallExpr)
+	if !isCall {
+		return false
+	}
+	if p.isTypeConversion(pkg, call) {
+		return false
+	}
+	t := p.typeOf(pkg, expr)
+	if t == nil {
+		return true
+	}
+	if isErrorType(t) {
+		return true
+	}
+	tup, ok := t.(*types.Tuple)
+	if !ok {
+		return false
+	}
+	for i := 0; i < tup.Len(); i++ {
+		if isErrorType(tup.At(i).Type()) {
+			return true
+		}
+	}
+	return false
+}
+
 func (p *Program) statusFactsForCall(pkg *packages.Package, call *ast.CallExpr, facts map[types.Object]nilFact) map[types.Object]nilFact {
 	next := copyNilFacts(facts)
 	if call == nil {
@@ -1227,8 +1258,12 @@ func (p *Program) walkStatusStmt(pkg *packages.Package, stmt ast.Stmt, facts map
 			p.noteBareReturnErr(col, facts)
 			return
 		}
-		col.add(p.resolveStatusExpr(pkg, s.Results[0], facts, depth, seen))
+		res := p.resolveStatusExpr(pkg, s.Results[0], facts, depth, seen)
+		col.add(res)
 		p.noteStatusReturnErr(pkg, s, col)
+		if !res.errSeen && p.returnForwardsError(pkg, s) {
+			col.addErr(false)
+		}
 	case *ast.AssignStmt:
 		p.clearAssignedNilFacts(pkg, s, facts)
 	case *ast.IfStmt:
