@@ -32,9 +32,19 @@ else
 	COVER_THRESHOLD=25.0 ./lint-project.sh
 endif
 
+# Generate each example to a fresh path so the committed spec is not used as
+# an implicit merge base, then replace api.yaml contents (keep dest mode).
 .PHONY: examples
 examples:
-	go run ./cmd/endpointelf -debug -o ./docs/examples/gorilla/basic/api.yaml update ./docs/examples/gorilla/basic/
+	@set -e; \
+	tmp=$$(mktemp); \
+	trap 'rm -f "$$tmp"' EXIT; \
+	for spec in docs/examples/*/*/api.yaml; do \
+		dir=$$(dirname $$spec); \
+		rm -f $$tmp; \
+		go run ./cmd/endpointelf update -o $$tmp $$dir/; \
+		cat $$tmp > $$spec; \
+	done
 
 .PHONY: clean
 clean:

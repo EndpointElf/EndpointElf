@@ -5,9 +5,11 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -24,6 +26,43 @@ func TestAppHelp(t *testing.T) {
 func TestUpdateHelp(t *testing.T) {
 	err := newApp().Run([]string{"endpointelf", "update", "--help"})
 	require.NoError(t, err)
+}
+
+func TestCopyrightNotice(t *testing.T) {
+	year := time.Now().Year()
+	want := fmt.Sprintf("(c) 2024-%d EndpointElf LLC", year)
+	if year <= copyrightStartYear {
+		want = fmt.Sprintf("(c) %d EndpointElf LLC", copyrightStartYear)
+	}
+	require.Equal(t, want, copyrightNotice())
+}
+
+var copyrightYearRangeRe = regexp.MustCompile(`\(c\) 2024-\d+ EndpointElf LLC`)
+
+func normalizeHelpCopyright(s string) string {
+	return copyrightYearRangeRe.ReplaceAllString(s, "(c) 2024-YYYY EndpointElf LLC")
+}
+
+func TestAppHelp_MatchesInstallDoc(t *testing.T) {
+	help := captureStdout(t, func() {
+		require.NoError(t, newApp().Run([]string{"endpointelf", "--help"}))
+	})
+	updateHelp := captureStdout(t, func() {
+		require.NoError(t, newApp().Run([]string{"endpointelf", "update", "--help"}))
+	})
+	doc, err := os.ReadFile(filepath.Join("..", "..", "docs", "content", "docs", "introduction", "install.md"))
+	require.NoError(t, err)
+	text := normalizeHelpCopyright(string(doc))
+	require.Contains(t, text, normalizeHelpCopyright(strings.TrimSpace(help)), "install.md CLI Reference global --help is stale")
+	require.Contains(t, text, normalizeHelpCopyright(strings.TrimSpace(updateHelp)), "install.md CLI Reference update --help is stale")
+}
+
+func TestNormalizeHelpCopyright(t *testing.T) {
+	a := "COPYRIGHT:\n   (c) 2024-2026 EndpointElf LLC\n"
+	b := "COPYRIGHT:\n   (c) 2024-2027 EndpointElf LLC\n"
+	require.Equal(t, normalizeHelpCopyright(a), normalizeHelpCopyright(b))
+	require.Contains(t, normalizeHelpCopyright(a), "(c) 2024-YYYY EndpointElf LLC")
+	require.NotEqual(t, a, normalizeHelpCopyright(b))
 }
 
 func TestUpdate_StdlibAndGorilla(t *testing.T) {
