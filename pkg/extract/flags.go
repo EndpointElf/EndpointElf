@@ -87,6 +87,18 @@ func (p *Program) indexStringSources() {
 					}
 				case *ast.FuncLit:
 					p.funcRanges = append(p.funcRanges, funcRange{start: stmt.Pos(), end: stmt.End(), fn: stmt.Pos()})
+				case *ast.ForStmt:
+					p.loopRanges = append(p.loopRanges, loopRange{
+						start: stmt.Pos(),
+						end:   stmt.End(),
+						fn:    p.enclosingFunc(stmt.Pos()),
+					})
+				case *ast.RangeStmt:
+					p.loopRanges = append(p.loopRanges, loopRange{
+						start: stmt.Pos(),
+						end:   stmt.End(),
+						fn:    p.enclosingFunc(stmt.Pos()),
+					})
 				case *ast.AssignStmt:
 					p.indexStringAssign(pkg, stmt)
 					p.indexAggregateAssign(pkg, stmt)

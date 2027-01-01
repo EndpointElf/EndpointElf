@@ -959,3 +959,320 @@ func TestExtract_Issue199CopyReadFromSignatureJoinAndStaleAlias(t *testing.T) {
 		require.False(t, hasSecurityScheme(r, "apiKeyAuth"))
 	})
 }
+
+const issue199EarlyAliasLoopSrc = `package main
+
+import (
+	"io"
+	"net/http"
+	"strings"
+)
+
+func main() {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /early-alias-echo", earlyAliasEcho)
+	mux.HandleFunc("GET /early-alias-mute", earlyAliasMute)
+	mux.HandleFunc("GET /loop-src-echo", loopSrcEcho)
+	mux.HandleFunc("GET /loop-src-mute", loopSrcMute)
+	mux.HandleFunc("GET /range-src-echo", rangeSrcEcho)
+	mux.HandleFunc("GET /range-src-mute", rangeSrcMute)
+	mux.HandleFunc("GET /after-src-echo", afterSrcEcho)
+	mux.HandleFunc("GET /loop-plain-echo", loopPlainEcho)
+	http.ListenAndServe(":8080", mux)
+}
+
+func needKey(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("X-API-Key") == "" {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+}
+
+func needToken(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("Authorization") == "" {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	w.WriteHeader(http.StatusCreated)
+}
+
+type leafReader struct{}
+
+func (leafReader) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	p[0] = 'x'
+	return 1, io.EOF
+}
+
+type earlyAliasEchoSink struct{ http.ResponseWriter }
+
+func (s earlyAliasEchoSink) Write(b []byte) (int, error) {
+	return s.ResponseWriter.Write(b)
+}
+
+func (s earlyAliasEchoSink) ReadFrom(r io.Reader) (int64, error) {
+	buf := make([]byte, 8)
+	n, err := r.Read(buf)
+	return int64(n), err
+}
+
+func (s earlyAliasEchoSink) WriteHeader(int) {
+	var out io.Writer = s
+	alias := out
+	ptr := &out
+	*ptr = s.ResponseWriter
+	_, _ = io.Copy(alias, leafReader{})
+}
+
+func earlyAliasEcho(w http.ResponseWriter, r *http.Request) {
+	needKey(earlyAliasEchoSink{w}, r)
+	needToken(w, r)
+}
+
+type earlyAliasMuteSink struct{ http.ResponseWriter }
+
+func (s earlyAliasMuteSink) Write(b []byte) (int, error) {
+	return len(b), nil
+}
+
+func (s earlyAliasMuteSink) ReadFrom(r io.Reader) (int64, error) {
+	buf := make([]byte, 8)
+	n, err := r.Read(buf)
+	return int64(n), err
+}
+
+func (s earlyAliasMuteSink) WriteHeader(int) {
+	var out io.Writer = s
+	alias := out
+	ptr := &out
+	*ptr = s
+	_, _ = io.Copy(alias, leafReader{})
+}
+
+func earlyAliasMute(w http.ResponseWriter, r *http.Request) {
+	needKey(earlyAliasMuteSink{w}, r)
+	needToken(w, r)
+}
+
+type loopSrcEchoSink struct{ http.ResponseWriter }
+
+func (s loopSrcEchoSink) Write(b []byte) (int, error) {
+	return s.ResponseWriter.Write(b)
+}
+
+func (s loopSrcEchoSink) ReadFrom(r io.Reader) (int64, error) {
+	buf := make([]byte, 8)
+	n, err := r.Read(buf)
+	return int64(n), err
+}
+
+func (s loopSrcEchoSink) WriteHeader(int) {
+	var out io.Writer = s
+	var src io.Reader = leafReader{}
+	for i := 0; i < 2; i++ {
+		_, _ = io.Copy(out, src)
+		ptr := &src
+		*ptr = strings.NewReader("ok")
+	}
+}
+
+func loopSrcEcho(w http.ResponseWriter, r *http.Request) {
+	needKey(loopSrcEchoSink{w}, r)
+	needToken(w, r)
+}
+
+type loopSrcMuteSink struct{ http.ResponseWriter }
+
+func (s loopSrcMuteSink) Write(b []byte) (int, error) {
+	return len(b), nil
+}
+
+func (s loopSrcMuteSink) ReadFrom(r io.Reader) (int64, error) {
+	buf := make([]byte, 8)
+	n, err := r.Read(buf)
+	return int64(n), err
+}
+
+func (s loopSrcMuteSink) WriteHeader(int) {
+	var out io.Writer = s
+	var src io.Reader = leafReader{}
+	for i := 0; i < 2; i++ {
+		_, _ = io.Copy(out, src)
+		ptr := &src
+		*ptr = strings.NewReader("ok")
+	}
+}
+
+func loopSrcMute(w http.ResponseWriter, r *http.Request) {
+	needKey(loopSrcMuteSink{w}, r)
+	needToken(w, r)
+}
+
+type rangeSrcEchoSink struct{ http.ResponseWriter }
+
+func (s rangeSrcEchoSink) Write(b []byte) (int, error) {
+	return s.ResponseWriter.Write(b)
+}
+
+func (s rangeSrcEchoSink) ReadFrom(r io.Reader) (int64, error) {
+	buf := make([]byte, 8)
+	n, err := r.Read(buf)
+	return int64(n), err
+}
+
+func (s rangeSrcEchoSink) WriteHeader(int) {
+	var out io.Writer = s
+	var src io.Reader = leafReader{}
+	for range [2]struct{}{} {
+		_, _ = io.Copy(out, src)
+		ptr := &src
+		*ptr = strings.NewReader("ok")
+	}
+}
+
+func rangeSrcEcho(w http.ResponseWriter, r *http.Request) {
+	needKey(rangeSrcEchoSink{w}, r)
+	needToken(w, r)
+}
+
+type rangeSrcMuteSink struct{ http.ResponseWriter }
+
+func (s rangeSrcMuteSink) Write(b []byte) (int, error) {
+	return len(b), nil
+}
+
+func (s rangeSrcMuteSink) ReadFrom(r io.Reader) (int64, error) {
+	buf := make([]byte, 8)
+	n, err := r.Read(buf)
+	return int64(n), err
+}
+
+func (s rangeSrcMuteSink) WriteHeader(int) {
+	var out io.Writer = s
+	var src io.Reader = leafReader{}
+	for range [2]struct{}{} {
+		_, _ = io.Copy(out, src)
+		ptr := &src
+		*ptr = strings.NewReader("ok")
+	}
+}
+
+func rangeSrcMute(w http.ResponseWriter, r *http.Request) {
+	needKey(rangeSrcMuteSink{w}, r)
+	needToken(w, r)
+}
+
+type afterSrcEchoSink struct{ http.ResponseWriter }
+
+func (s afterSrcEchoSink) Write(b []byte) (int, error) {
+	return s.ResponseWriter.Write(b)
+}
+
+func (s afterSrcEchoSink) ReadFrom(r io.Reader) (int64, error) {
+	buf := make([]byte, 8)
+	n, err := r.Read(buf)
+	return int64(n), err
+}
+
+func (s afterSrcEchoSink) WriteHeader(int) {
+	var src io.Reader = leafReader{}
+	_, _ = io.Copy(s, src)
+	ptr := &src
+	*ptr = strings.NewReader("ok")
+}
+
+func afterSrcEcho(w http.ResponseWriter, r *http.Request) {
+	needKey(afterSrcEchoSink{w}, r)
+	needToken(w, r)
+}
+
+type loopPlainEchoSink struct{ http.ResponseWriter }
+
+func (s loopPlainEchoSink) Write(b []byte) (int, error) {
+	return s.ResponseWriter.Write(b)
+}
+
+func (s loopPlainEchoSink) ReadFrom(r io.Reader) (int64, error) {
+	buf := make([]byte, 8)
+	n, err := r.Read(buf)
+	return int64(n), err
+}
+
+func (s loopPlainEchoSink) WriteHeader(int) {
+	var src io.Reader = leafReader{}
+	for i := 0; i < 2; i++ {
+		_, _ = io.Copy(s, src)
+	}
+}
+
+func loopPlainEcho(w http.ResponseWriter, r *http.Request) {
+	needKey(loopPlainEchoSink{w}, r)
+	needToken(w, r)
+}
+`
+
+func TestExtract_Issue199EarlyAliasAndLoopSource(t *testing.T) {
+	spec := extractStdlibSrc(t, issue199EarlyAliasLoopSrc)
+	got := indexRoutes(spec)
+
+	andKeyToken := []extract.SecurityRequirement{
+		{"apiKeyAuth": {}, "bearerAuth": {}},
+	}
+	tokenOnly := []extract.SecurityRequirement{{"bearerAuth": {}}}
+
+	t.Run("early_dest_alias_keeps_readfrom", func(t *testing.T) {
+		require.Contains(t, got, "GET /early-alias-echo")
+		r := got["GET /early-alias-echo"]
+		require.Equal(t, tokenOnly, r.Security, "alias copied before dest replacement must keep exclusive discarding ReadFrom")
+		require.False(t, hasSecurityScheme(r, "apiKeyAuth"))
+	})
+
+	t.Run("early_dest_alias_discards_all", func(t *testing.T) {
+		require.Contains(t, got, "GET /early-alias-mute")
+		r := got["GET /early-alias-mute"]
+		require.Equal(t, tokenOnly, r.Security, "early dest alias that discards ReadFrom and Write must not AND apiKeyAuth")
+		require.False(t, hasSecurityScheme(r, "apiKeyAuth"))
+	})
+
+	t.Run("loop_source_replace_uses_writeto", func(t *testing.T) {
+		require.Contains(t, got, "GET /loop-src-echo")
+		r := got["GET /loop-src-echo"]
+		require.Equal(t, andKeyToken, r.Security, "source replacement on a for-loop backedge must not keep exclusive discarding ReadFrom")
+	})
+
+	t.Run("loop_source_replace_discards_all", func(t *testing.T) {
+		require.Contains(t, got, "GET /loop-src-mute")
+		r := got["GET /loop-src-mute"]
+		require.Equal(t, tokenOnly, r.Security, "loop-replaced source with discarding dest must not AND apiKeyAuth")
+		require.False(t, hasSecurityScheme(r, "apiKeyAuth"))
+	})
+
+	t.Run("range_source_replace_uses_writeto", func(t *testing.T) {
+		require.Contains(t, got, "GET /range-src-echo")
+		r := got["GET /range-src-echo"]
+		require.Equal(t, andKeyToken, r.Security, "source replacement on a range-loop backedge must not keep exclusive discarding ReadFrom")
+	})
+
+	t.Run("range_source_replace_discards_all", func(t *testing.T) {
+		require.Contains(t, got, "GET /range-src-mute")
+		r := got["GET /range-src-mute"]
+		require.Equal(t, tokenOnly, r.Security, "range-replaced source with discarding dest must not AND apiKeyAuth")
+		require.False(t, hasSecurityScheme(r, "apiKeyAuth"))
+	})
+
+	t.Run("straight_line_addr_after_copy_keeps_readfrom", func(t *testing.T) {
+		require.Contains(t, got, "GET /after-src-echo")
+		r := got["GET /after-src-echo"]
+		require.Equal(t, tokenOnly, r.Security, "address-taking after io.Copy in straight-line code must keep exclusive discarding ReadFrom")
+		require.False(t, hasSecurityScheme(r, "apiKeyAuth"))
+	})
+
+	t.Run("loop_without_replace_keeps_readfrom", func(t *testing.T) {
+		require.Contains(t, got, "GET /loop-plain-echo")
+		r := got["GET /loop-plain-echo"]
+		require.Equal(t, tokenOnly, r.Security, "a loop that does not replace the source must keep exclusive discarding ReadFrom")
+		require.False(t, hasSecurityScheme(r, "apiKeyAuth"))
+	})
+}

@@ -2671,7 +2671,14 @@ func (p *Program) destReadFromStale(pkg *packages.Package, obj types.Object, use
 	if !ok {
 		return false
 	}
-	return p.ifaceAddrTakenBefore(p.objectOf(pkg, id), use)
+	// Check the original variable at the alias initialization, not at the
+	// later io.Copy. Address-taking after the alias is copied must not
+	// invalidate the copy; taking it before the alias still does.
+	initPos := init.Pos()
+	if in, ok := p.varInitRecordAt(obj, use); ok {
+		initPos = in.pos
+	}
+	return p.ifaceAddrTakenBefore(p.objectOf(pkg, id), initPos)
 }
 
 func (p *Program) destWriteStringDispatch(pkg *packages.Package, dest ast.Expr, destType types.Type, st *recvWriteState, visiting map[*types.Func]bool) (hits, selected bool) {
@@ -2729,7 +2736,32 @@ func (p *Program) ifaceAddrTakenBefore(obj types.Object, use token.Pos) bool {
 		if m.fn != useFn {
 			return true
 		}
-		if m.pos > initPos && m.pos < use {
+		if m.pos <= initPos {
+			continue
+		}
+		if m.pos < use {
+			return true
+		}
+		if p.ifaceAddrTakenSharesLoop(m.pos, use, useFn) {
+			return true
+		}
+	}
+	return false
+}
+
+// ifaceAddrTakenSharesLoop reports whether pos and use sit in the same
+// for or range loop of fn, so a later address-of is still reachable
+// through the backedge. Straight-line address-taking after the use is
+// left unchanged.
+func (p *Program) ifaceAddrTakenSharesLoop(pos, use, fn token.Pos) bool {
+	if p == nil || !pos.IsValid() || !use.IsValid() {
+		return false
+	}
+	for _, r := range p.loopRanges {
+		if r.fn != fn {
+			continue
+		}
+		if pos >= r.start && pos <= r.end && use >= r.start && use <= r.end {
 			return true
 		}
 	}
