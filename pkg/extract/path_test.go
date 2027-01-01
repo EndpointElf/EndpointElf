@@ -387,6 +387,105 @@ func TestJoinGorillaPathsMatchesMux(t *testing.T) {
 			},
 			want: "/combo/tail/",
 		},
+		{
+			name: "Path assigned to another variable mutates original",
+			setup: func(r *mux.Router) {
+				rt := r.NewRoute()
+				alias := rt.Path("/alias")
+				_ = alias
+				rt.HandlerFunc(nop).Methods("POST")
+			},
+			want: "/alias",
+		},
+		{
+			name: "PathPrefix then Path assigned to another variable mutates original",
+			setup: func(r *mux.Router) {
+				a := r.PathPrefix("/other")
+				b := a.Path("/tail/")
+				_ = b
+				a.HandlerFunc(nop).Methods("GET")
+			},
+			want: "/other/tail/",
+		},
+		{
+			name: "chained PathPrefix Path assigned to another variable mutates original",
+			setup: func(r *mux.Router) {
+				c := r.PathPrefix("/link")
+				d := c.PathPrefix("/mid").Path("/end")
+				_ = d
+				c.HandlerFunc(nop).Methods("PUT")
+			},
+			want: "/link/mid/end",
+		},
+		{
+			name: "var declaration Path mutates original",
+			setup: func(r *mux.Router) {
+				var rt = r.NewRoute()
+				var alias = rt.Path("/decl/")
+				_ = alias
+				rt.HandlerFunc(nop).Methods("DELETE")
+			},
+			want: "/decl/",
+		},
+		{
+			name: "Path passed to function mutates original",
+			setup: func(r *mux.Router) {
+				hold := func(rt *mux.Route) { _ = rt }
+				rt := r.NewRoute()
+				hold(rt.Path("/via-arg"))
+				rt.HandlerFunc(nop).Methods("PATCH")
+			},
+			want: "/via-arg",
+		},
+		{
+			name: "self-assigned Path is applied once",
+			setup: func(r *mux.Router) {
+				rt := r.PathPrefix("/base")
+				rt = rt.Path("/tail")
+				rt.HandlerFunc(nop).Methods("GET")
+			},
+			want: "/base/tail",
+		},
+		{
+			name: "assigned Path then HandlerFunc keeps slash",
+			setup: func(r *mux.Router) {
+				rt := r.Path("/separate/")
+				rt.HandlerFunc(nop).Methods("GET")
+			},
+			want: "/separate/",
+		},
+		{
+			name: "helper Path keeps slash",
+			setup: func(r *mux.Router) {
+				register := func(rt *mux.Route) { rt.HandlerFunc(nop).Methods("GET") }
+				register(r.Path("/helper/"))
+			},
+			want: "/helper/",
+		},
+		{
+			name: "PathPrefix subrouter empty Path",
+			setup: func(r *mux.Router) {
+				s := r.PathPrefix("/prefix/").Subrouter()
+				s.Path("").HandlerFunc(nop).Methods("GET")
+			},
+			want: "/prefix",
+		},
+		{
+			name: "empty PathPrefix subrouter Handle child",
+			setup: func(r *mux.Router) {
+				z := r.PathPrefix("/zero/").Subrouter()
+				z.PathPrefix("").Subrouter().HandleFunc("/child", nop).Methods("GET")
+			},
+			want: "/zero/child",
+		},
+		{
+			name: "root PathPrefix child Handle",
+			setup: func(r *mux.Router) {
+				root := r.PathPrefix("/").Subrouter()
+				root.HandleFunc("/rootchild/", nop).Methods("GET")
+			},
+			want: "/rootchild/",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

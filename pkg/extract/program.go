@@ -52,12 +52,17 @@ type Program struct {
 	// not marked, so every call shares that router.
 	chiFactoryProto map[string]bool
 	// gorillaCallState is the first Path/PathPrefix state computed at a call
-	// position. Later index passes reuse it instead of joining the path onto
-	// a receiver that the mutation already updated.
+	// position (cached evaluation). Later index passes reuse it instead of
+	// joining the path onto a receiver that already holds this result.
 	gorillaCallState map[string]objectState
 	// gorillaCallRecv is the receiver state used for that first computation
 	// (the route as it was before the mutation wrote the template).
 	gorillaCallRecv map[string]objectState
+	// gorillaMutApplied marks Path/PathPrefix call keys whose mutation has
+	// already been applied to the original *mux.Route (or skipped as a
+	// self-assignment / later segment). Distinct from gorillaCallState, which
+	// only caches evaluation.
+	gorillaMutApplied map[string]bool
 	// gorillaPathMutated marks *mux.Route objects whose Path/PathPrefix was
 	// updated after the initializer so later index passes do not restore the
 	// pre-mutation template from the assignment unless that initializer
@@ -290,6 +295,7 @@ func LoadWithOptions(paths []string, opts Options) (*Program, error) {
 		extraCallStates:     make(map[string][]objectState),
 		gorillaCallState:    make(map[string]objectState),
 		gorillaCallRecv:     make(map[string]objectState),
+		gorillaMutApplied:   make(map[string]bool),
 		gorillaPathMutated:  make(map[types.Object]bool),
 		gorillaInit:         make(map[types.Object]string),
 		gorillaMutKeys:      make(map[types.Object][]string),
@@ -1251,13 +1257,16 @@ func (p *Program) stateFromCall(pkg *packages.Package, call *ast.CallExpr) (obje
 			// Reuse the first join for this call. Router.Path/PathPrefix
 			// (kindRouter) recompute so a later-bound parent is not frozen.
 			// The ident may already hold this call's result (self-assignment
-			// on a later pass). Recompute only when the receiver is neither
-			// the original snapshot nor that result (parent binding changed).
+			// on a later pass) or a later segment on the same route.
 			recvTmpl := templateOfState(recv)
-			if recvTmpl == templateOfState(cached) {
+			cachedTmpl := templateOfState(cached)
+			if recvTmpl == cachedTmpl {
 				return cached, true
 			}
 			if prev, ok := p.gorillaCallRecv[key]; ok && (prev == recv || templateOfState(prev) == recvTmpl) {
+				return cached, true
+			}
+			if gorillaPathExtends(cachedTmpl, recvTmpl) {
 				return cached, true
 			}
 			delete(p.gorillaCallState, key)
@@ -1277,8 +1286,8 @@ func (p *Program) stateFromCall(pkg *packages.Package, call *ast.CallExpr) (obje
 		} else {
 			st.path = joinGorillaPaths(parent, seg)
 		}
-		// Record before indexGorillaRouteMutation so rt = rt.Path("/tail")
-		// applies the join once (assignment) and the mutation skips.
+		// Cached evaluation is distinct from applying the mutation onto
+		// the original receiver; indexGorillaRouteMutation does that once.
 		if recv.kind == kindRoute {
 			p.recordGorillaPathCall(call, recv, st)
 		}
@@ -1491,9 +1500,11 @@ func isTrackedRouter(st objectState) bool {
 //
 // The joined template is stored as a path remainder when a subrouter prefix
 // is already on the route, so templateOfState still joins that prefix once.
-// stateFromCall is evaluated first (and cached by call position) from the
-// pre-mutation receiver; extraction uses that snapshot when the same call
-// also appears in the registration chain so the segment is not joined twice.
+// Cached evaluation (gorillaCallState) is distinct from applying that result
+// onto the original receiver. mux mutates the receiver and returns it, so
+// alias := rt.Path("/x") still changes rt. Each call is applied once
+// (gorillaMutApplied). Self-assignment already wrote the result via setState;
+// a later Path/PathPrefix on the same ident is left in place.
 func (p *Program) indexGorillaRouteMutation(pkg *packages.Package, call *ast.CallExpr) bool {
 	sc := p.resolveCall(pkg, call)
 	if sc.Name != "Path" && sc.Name != "PathPrefix" {
@@ -1505,7 +1516,17 @@ func (p *Program) indexGorillaRouteMutation(pkg *packages.Package, call *ast.Cal
 	if sc.RecvExpr == nil {
 		return false
 	}
+	if len(sc.Args) == 0 {
+		return false
+	}
+	key := p.gorillaCallKey(call)
+	if key != "" && p.gorillaMutApplied[key] {
+		return false
+	}
 	obj := p.objectOf(pkg, unparen(sc.RecvExpr))
+	if obj == nil {
+		obj = p.objectOf(pkg, p.muxChainRoot(pkg, call))
+	}
 	if obj == nil {
 		return false
 	}
@@ -1513,21 +1534,17 @@ func (p *Program) indexGorillaRouteMutation(pkg *packages.Package, call *ast.Cal
 	if cur == nil || cur.kind != kindRoute {
 		return false
 	}
-	if len(sc.Args) == 0 {
-		return false
-	}
-	key := p.gorillaCallKey(call)
-	if key != "" {
-		if _, ok := p.gorillaCallState[key]; ok {
-			return false
-		}
-	}
-	recvSnap := *cur
 	file := p.fileContaining(pkg, call.Pos())
 	env := localEnvAround(pkg, file, call.Pos())
 	seg, segOK := p.stringValueEnv(pkg, sc.Args[0], env)
 	if !segOK {
 		return false
+	}
+	recvSnap := *cur
+	if key != "" {
+		if prev, ok := p.gorillaCallRecv[key]; ok {
+			recvSnap = prev
+		}
 	}
 	st, ok := p.stateFromCall(pkg, call)
 	if !ok {
@@ -1540,10 +1557,15 @@ func (p *Program) indexGorillaRouteMutation(pkg *packages.Package, call *ast.Cal
 		}
 	}
 	p.recordGorillaPathCall(call, recvSnap, st)
-	if key != "" && p.gorillaMutKeys != nil {
-		p.gorillaMutKeys[obj] = append(p.gorillaMutKeys[obj], key)
+	p.markGorillaMutApplied(obj, key)
+	joined := templateOfState(st)
+	curTmpl := templateOfState(*cur)
+	if curTmpl == joined {
+		return false
 	}
-	joined := joinGorillaPaths(templateOfState(recvSnap), seg)
+	if gorillaPathExtends(joined, curTmpl) {
+		return false
+	}
 	changed := applyGorillaJoinedPath(cur, joined)
 	if p.gorillaPathMutated != nil {
 		p.gorillaPathMutated[obj] = true
@@ -1565,6 +1587,9 @@ func (p *Program) clearGorillaRouteMutations(obj types.Object) {
 		for _, key := range p.gorillaMutKeys[obj] {
 			delete(p.gorillaCallState, key)
 			delete(p.gorillaCallRecv, key)
+			if p.gorillaMutApplied != nil {
+				delete(p.gorillaMutApplied, key)
+			}
 		}
 		delete(p.gorillaMutKeys, obj)
 	}
@@ -1613,6 +1638,38 @@ func (p *Program) recordGorillaPathCall(call *ast.CallExpr, recv, st objectState
 	}
 	p.gorillaCallState[key] = st
 	p.gorillaCallRecv[key] = recv
+}
+
+func (p *Program) markGorillaMutApplied(obj types.Object, key string) {
+	if key == "" {
+		return
+	}
+	if p.gorillaMutApplied != nil {
+		p.gorillaMutApplied[key] = true
+	}
+	if obj == nil || p.gorillaMutKeys == nil {
+		return
+	}
+	for _, k := range p.gorillaMutKeys[obj] {
+		if k == key {
+			return
+		}
+	}
+	p.gorillaMutKeys[obj] = append(p.gorillaMutKeys[obj], key)
+}
+
+// gorillaPathExtends reports whether later is earlier or a gorilla join of
+// earlier with additional path segments. A trailing-slash-only difference
+// (Path("") trimming /trim/ to /trim) is not an extension.
+func gorillaPathExtends(earlier, later string) bool {
+	if later == earlier {
+		return true
+	}
+	if earlier == "" {
+		return later != "" && later != "/"
+	}
+	rest := gorillaPathAfterPrefix(earlier, later)
+	return rest != "" && rest != "/" && rest != later
 }
 
 // gorillaCallKey identifies a Path/PathPrefix CallExpr. CallExpr.Pos() is the

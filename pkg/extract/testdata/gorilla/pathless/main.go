@@ -77,9 +77,33 @@ func main() {
 	saved := savedRt.Path("/saved")
 	saved.HandlerFunc(ok)
 
+	aliasRt := r.NewRoute()
+	alias := aliasRt.Path("/alias")
+	_ = alias
+	aliasRt.HandlerFunc(ok)
+
 	bareRt := r.NewRoute()
 	bareRt.Path("/bare")
 	bareRt.HandlerFunc(ok)
+
+	baseOther := r.PathPrefix("/other")
+	otherTail := baseOther.Path("/tail/")
+	_ = otherTail
+	baseOther.HandlerFunc(ok)
+
+	linkRt := r.PathPrefix("/link")
+	linkEnd := linkRt.PathPrefix("/mid").Path("/end")
+	_ = linkEnd
+	linkRt.HandlerFunc(ok)
+
+	var declRt = r.NewRoute()
+	var declAlias = declRt.Path("/decl/")
+	_ = declAlias
+	declRt.HandlerFunc(ok)
+
+	argRt := r.NewRoute()
+	holdPathless(argRt.Path("/via-arg"))
+	argRt.HandlerFunc(ok)
 
 	subRt := sub.NewRoute()
 	subRt.Path("/subchain").HandlerFunc(ok)
@@ -100,6 +124,8 @@ func routeHandler(rt *mux.Route) {
 func attachHeld(rt *mux.Route) {
 	rt.Methods("PUT").HandlerFunc(ok)
 }
+
+func holdPathless(rt *mux.Route) { _ = rt }
 
 func ok(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)

@@ -54,9 +54,30 @@ func TestExtract_Issue137GorillaPrefixJoin(t *testing.T) {
 	require.NotContains(t, got, "POST /initial/initial/")
 	require.NotContains(t, got, "PUT /chain/mid/end/mid")
 	require.NotContains(t, got, "PUT /chain/mid/end")
+	require.NotContains(t, got, "POST /alias/alias")
+	require.NotContains(t, got, "GET /other")
+	require.NotContains(t, got, "GET /other/tail")
+	require.NotContains(t, got, "PUT /link")
+	require.NotContains(t, got, "PUT /link/mid")
+	require.NotContains(t, got, "PUT /link/mid/end/")
+	require.NotContains(t, got, "DELETE /decl")
+	require.NotContains(t, got, "PATCH /via-arg/via-arg")
+	require.NotContains(t, got, "GET /prefix/")
+	require.NotContains(t, got, "GET /zero//child")
+	require.Equal(t, 1, countRoutes(spec, "GET", "/separate/"))
+	require.Equal(t, 1, countRoutes(spec, "GET", "/helper/"))
+	require.Equal(t, 1, countRoutes(spec, "GET", "/prefix"))
+	require.Equal(t, 1, countRoutes(spec, "GET", "/zero/child"))
+	require.Equal(t, 1, countRoutes(spec, "DELETE", "/"))
+	require.Equal(t, 1, countRoutes(spec, "GET", "/rootchild/"))
 	require.Equal(t, 1, countRoutes(spec, "GET", "/base/tail"))
 	require.Equal(t, 1, countRoutes(spec, "POST", "/initial/"))
 	require.Equal(t, 1, countRoutes(spec, "PUT", "/chain/mid/end/"))
+	require.Equal(t, 1, countRoutes(spec, "POST", "/alias"))
+	require.Equal(t, 1, countRoutes(spec, "GET", "/other/tail/"))
+	require.Equal(t, 1, countRoutes(spec, "PUT", "/link/mid/end"))
+	require.Equal(t, 1, countRoutes(spec, "DELETE", "/decl/"))
+	require.Equal(t, 1, countRoutes(spec, "PATCH", "/via-arg"))
 
 	require.Equal(t, http.StatusNoContent, gorillaStatus(router, "GET", "/catalog/items"))
 	require.Equal(t, http.StatusNotFound, gorillaStatus(router, "GET", "/catalog/items/"))
@@ -87,6 +108,15 @@ func TestExtract_Issue137GorillaPrefixJoin(t *testing.T) {
 	require.Equal(t, http.StatusNoContent, gorillaStatus(router, "GET", "/base/tail"))
 	require.Equal(t, http.StatusNoContent, gorillaStatus(router, "POST", "/initial/"))
 	require.Equal(t, http.StatusNoContent, gorillaStatus(router, "PUT", "/chain/mid/end/"))
+	require.Equal(t, http.StatusNoContent, gorillaStatus(router, "POST", "/alias"))
+	require.Equal(t, http.StatusNoContent, gorillaStatus(router, "GET", "/other/tail/"))
+	require.Equal(t, http.StatusNoContent, gorillaStatus(router, "PUT", "/link/mid/end"))
+	require.Equal(t, http.StatusNoContent, gorillaStatus(router, "DELETE", "/decl/"))
+	require.Equal(t, http.StatusNoContent, gorillaStatus(router, "PATCH", "/via-arg"))
+	require.Equal(t, http.StatusNoContent, gorillaStatus(router, "GET", "/separate/"))
+	require.Equal(t, http.StatusNoContent, gorillaStatus(router, "GET", "/helper/"))
+	require.Equal(t, http.StatusNoContent, gorillaStatus(router, "GET", "/zero/child"))
+	require.Equal(t, http.StatusNoContent, gorillaStatus(router, "GET", "/rootchild/"))
 }
 
 func issue137GorillaWant() []string {
@@ -115,6 +145,17 @@ func issue137GorillaWant() []string {
 		"GET /base/tail",
 		"POST /initial/",
 		"PUT /chain/mid/end/",
+		"POST /alias",
+		"GET /other/tail/",
+		"PUT /link/mid/end",
+		"DELETE /decl/",
+		"PATCH /via-arg",
+		"GET /separate/",
+		"GET /helper/",
+		"GET /prefix",
+		"GET /zero/child",
+		"DELETE /",
+		"GET /rootchild/",
 	}
 }
 
@@ -197,8 +238,45 @@ func issue137GorillaRouter() *mux.Router {
 	chainRt := r.PathPrefix("/chain")
 	chainRt = chainRt.PathPrefix("/mid").Path("/end/")
 	chainRt.HandlerFunc(ok).Methods("PUT")
+
+	aliasRt := r.NewRoute()
+	alias := aliasRt.Path("/alias")
+	_ = alias
+	aliasRt.HandlerFunc(ok).Methods("POST")
+
+	baseOther := r.PathPrefix("/other")
+	otherTail := baseOther.Path("/tail/")
+	_ = otherTail
+	baseOther.HandlerFunc(ok).Methods("GET")
+
+	linkRt := r.PathPrefix("/link")
+	linkEnd := linkRt.PathPrefix("/mid").Path("/end")
+	_ = linkEnd
+	linkRt.HandlerFunc(ok).Methods("PUT")
+
+	var declRt = r.NewRoute()
+	var declAlias = declRt.Path("/decl/")
+	_ = declAlias
+	declRt.HandlerFunc(ok).Methods("DELETE")
+
+	argRt := r.NewRoute()
+	holdIssue137(argRt.Path("/via-arg"))
+	argRt.HandlerFunc(ok).Methods("PATCH")
+
+	sep := r.Path("/separate/")
+	sep.HandlerFunc(ok).Methods("GET")
+	registerIssue137(r.Path("/helper/"), ok)
+	pref := r.PathPrefix("/prefix/").Subrouter()
+	pref.Path("").HandlerFunc(ok).Methods("GET")
+	zero := r.PathPrefix("/zero/").Subrouter()
+	zero.PathPrefix("").Subrouter().HandleFunc("/child", ok).Methods("GET")
+	rootSlash := r.PathPrefix("/").Subrouter()
+	rootSlash.HandleFunc("", ok).Methods("DELETE")
+	rootSlash.HandleFunc("/rootchild/", ok).Methods("GET")
 	return r
 }
+
+func holdIssue137(rt *mux.Route) { _ = rt }
 
 func registerIssue137Tenants(api *mux.Router, ok func(http.ResponseWriter, *http.Request)) {
 	rt := api.PathPrefix("/base/")
@@ -222,6 +300,9 @@ func gorillaHandlerKeys(t *testing.T, r *mux.Router) []string {
 		tpl, err := route.GetPathTemplate()
 		if err != nil {
 			return err
+		}
+		if tpl == "" {
+			tpl = "/"
 		}
 		methods, err := route.GetMethods()
 		if err != nil || len(methods) == 0 {

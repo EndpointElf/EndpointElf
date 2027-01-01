@@ -94,7 +94,44 @@ func main() {
 	chainRt := r.PathPrefix("/chain")
 	chainRt = chainRt.PathPrefix("/mid").Path("/end/")
 	chainRt.HandlerFunc(ok).Methods("PUT")
+
+	aliasRt := r.NewRoute()
+	alias := aliasRt.Path("/alias")
+	_ = alias
+	aliasRt.HandlerFunc(ok).Methods("POST")
+
+	baseOther := r.PathPrefix("/other")
+	otherTail := baseOther.Path("/tail/")
+	_ = otherTail
+	baseOther.HandlerFunc(ok).Methods("GET")
+
+	linkRt := r.PathPrefix("/link")
+	linkEnd := linkRt.PathPrefix("/mid").Path("/end")
+	_ = linkEnd
+	linkRt.HandlerFunc(ok).Methods("PUT")
+
+	var declRt = r.NewRoute()
+	var declAlias = declRt.Path("/decl/")
+	_ = declAlias
+	declRt.HandlerFunc(ok).Methods("DELETE")
+
+	argRt := r.NewRoute()
+	holdIssue137(argRt.Path("/via-arg"))
+	argRt.HandlerFunc(ok).Methods("PATCH")
+
+	sep := r.Path("/separate/")
+	sep.HandlerFunc(ok).Methods("GET")
+	register(r.Path("/helper/"))
+	pref := r.PathPrefix("/prefix/").Subrouter()
+	pref.Path("").HandlerFunc(ok).Methods("GET")
+	zero := r.PathPrefix("/zero/").Subrouter()
+	zero.PathPrefix("").Subrouter().HandleFunc("/child", ok).Methods("GET")
+	rootSlash := r.PathPrefix("/").Subrouter()
+	rootSlash.HandleFunc("", ok).Methods("DELETE")
+	rootSlash.HandleFunc("/rootchild/", ok).Methods("GET")
 }
+
+func holdIssue137(rt *mux.Route) { _ = rt }
 
 func register(rt *mux.Route) {
 	rt.HandlerFunc(ok).Methods("GET")
