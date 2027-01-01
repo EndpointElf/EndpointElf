@@ -1622,10 +1622,10 @@ func isIOReaderFromSig(fn *types.Func) bool {
 		return false
 	}
 	sig, ok := fn.Type().(*types.Signature)
-	if !ok || sig.Params().Len() != 1 || sig.Results().Len() != 2 {
+	if !ok || sig.Variadic() || sig.Params().Len() != 1 || sig.Results().Len() != 2 {
 		return false
 	}
-	if !isIOReaderType(types.Unalias(sig.Params().At(0).Type())) {
+	if !isExactIOReaderType(sig.Params().At(0).Type()) {
 		return false
 	}
 	res0 := types.Unalias(sig.Results().At(0).Type())
@@ -1633,7 +1633,22 @@ func isIOReaderFromSig(fn *types.Func) bool {
 	if !ok || b.Kind() != types.Int64 {
 		return false
 	}
-	return isErrorType(types.Unalias(sig.Results().At(1).Type()))
+	errObj := types.Universe.Lookup("error")
+	if errObj == nil {
+		return false
+	}
+	return types.Identical(types.Unalias(sig.Results().At(1).Type()), errObj.Type())
+}
+
+func isExactIOReaderType(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	named, ok := types.Unalias(t).(*types.Named)
+	if !ok || named.Obj() == nil || named.Obj().Pkg() == nil {
+		return false
+	}
+	return named.Obj().Name() == "Reader" && named.Obj().Pkg().Path() == pkgIO
 }
 
 func (p *Program) methodForwardsWriteHeader(pkg *packages.Package, fn *types.Func) bool {
@@ -1848,7 +1863,12 @@ func joinRecvWriteState(a, b *recvWriteState) *recvWriteState {
 		}
 	}
 	for k, v := range a.readFrom {
-		if v && b.readFrom[k] {
+		if v {
+			out.readFrom[k] = true
+		}
+	}
+	for k, v := range b.readFrom {
+		if v {
 			out.readFrom[k] = true
 		}
 	}
@@ -2082,6 +2102,9 @@ func (p *Program) readFromPresentFrom(pkg *packages.Package, rhs ast.Expr, track
 	if id, ok := unparen(rhs).(*ast.Ident); ok {
 		obj := p.objectOf(pkg, id)
 		if st.hasReadFrom[obj] {
+			if p.ifaceAddrTakenBefore(obj, rhs.Pos()) && !st.readFrom[obj] {
+				return false
+			}
 			return true
 		}
 		if st.writers[obj] {
@@ -2616,7 +2639,7 @@ func (p *Program) destReadFromDispatch(pkg *packages.Package, dest ast.Expr, des
 	if dest != nil && st != nil {
 		if id, ok := unparen(dest).(*ast.Ident); ok {
 			obj := p.objectOf(pkg, id)
-			stale := p.ifaceAddrTakenBefore(obj, dest.Pos())
+			stale := p.destReadFromStale(pkg, obj, dest.Pos())
 			if st.readFrom[obj] {
 				return true, true
 			}
@@ -2634,6 +2657,21 @@ func (p *Program) destReadFromDispatch(pkg *packages.Package, dest ast.Expr, des
 		return p.namedMethodHitsLiveWriterAt(pkg, destType, "ReadFrom", visiting), true
 	}
 	return false, false
+}
+
+func (p *Program) destReadFromStale(pkg *packages.Package, obj types.Object, use token.Pos) bool {
+	if p.ifaceAddrTakenBefore(obj, use) {
+		return true
+	}
+	init := p.uniqueLocalInitExpr(obj)
+	if init == nil {
+		return false
+	}
+	id, ok := unparen(init).(*ast.Ident)
+	if !ok {
+		return false
+	}
+	return p.ifaceAddrTakenBefore(p.objectOf(pkg, id), use)
 }
 
 func (p *Program) destWriteStringDispatch(pkg *packages.Package, dest ast.Expr, destType types.Type, st *recvWriteState, visiting map[*types.Func]bool) (hits, selected bool) {

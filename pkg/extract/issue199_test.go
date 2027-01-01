@@ -544,3 +544,418 @@ func TestExtract_Issue199CopyReadFromAliasAndPointerSource(t *testing.T) {
 		require.False(t, hasSecurityScheme(r, "apiKeyAuth"))
 	})
 }
+
+const issue199SigJoinAliasSrc = `package main
+
+import (
+	"io"
+	"net/http"
+)
+
+func main() {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /err-rf", errRF)
+	mux.HandleFunc("GET /err-rf-mute", errRFMute)
+	mux.HandleFunc("GET /star-rf", starRF)
+	mux.HandleFunc("GET /alias-rf", aliasRF)
+	mux.HandleFunc("GET /variadic-rf", variadicRF)
+	mux.HandleFunc("GET /join-rf-mix", joinRFMix)
+	mux.HandleFunc("GET /join-rf-drop", joinRFDrop)
+	mux.HandleFunc("GET /dest-alias-echo", destAliasEcho)
+	mux.HandleFunc("GET /dest-alias-mute", destAliasMute)
+	mux.HandleFunc("GET /dest-help-echo", destHelpEcho)
+	mux.HandleFunc("GET /dest-help-mute", destHelpMute)
+	http.ListenAndServe(":8080", mux)
+}
+
+func needKey(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("X-API-Key") == "" {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+}
+
+func needToken(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("Authorization") == "" {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	w.WriteHeader(http.StatusCreated)
+}
+
+type leafReader struct{}
+
+func (leafReader) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	p[0] = 'x'
+	return 1, io.EOF
+}
+
+func pump(dst io.Writer, src io.Reader) (int64, error) {
+	return io.Copy(dst, src)
+}
+
+type ownErr struct{}
+
+func (ownErr) Error() string { return "e" }
+
+type errRFSink struct{ http.ResponseWriter }
+
+func (s errRFSink) Write(b []byte) (int, error) {
+	return s.ResponseWriter.Write(b)
+}
+
+func (s errRFSink) ReadFrom(r io.Reader) (int64, *ownErr) {
+	return 0, nil
+}
+
+func (s errRFSink) WriteHeader(int) {
+	var out io.Writer = s
+	_, _ = io.Copy(out, leafReader{})
+}
+
+func errRF(w http.ResponseWriter, r *http.Request) {
+	needKey(errRFSink{w}, r)
+	needToken(w, r)
+}
+
+type errRFMuteSink struct{ http.ResponseWriter }
+
+func (s errRFMuteSink) Write(b []byte) (int, error) {
+	return len(b), nil
+}
+
+func (s errRFMuteSink) ReadFrom(r io.Reader) (int64, *ownErr) {
+	return 0, nil
+}
+
+func (s errRFMuteSink) WriteHeader(int) {
+	var out io.Writer = s
+	_, _ = io.Copy(out, leafReader{})
+}
+
+func errRFMute(w http.ResponseWriter, r *http.Request) {
+	needKey(errRFMuteSink{w}, r)
+	needToken(w, r)
+}
+
+type starRFSink struct{ http.ResponseWriter }
+
+func (s starRFSink) Write(b []byte) (int, error) {
+	return s.ResponseWriter.Write(b)
+}
+
+func (s starRFSink) ReadFrom(r *io.Reader) (int64, error) {
+	return 0, nil
+}
+
+func (s starRFSink) WriteHeader(int) {
+	var out io.Writer = s
+	_, _ = io.Copy(out, leafReader{})
+}
+
+func starRF(w http.ResponseWriter, r *http.Request) {
+	needKey(starRFSink{w}, r)
+	needToken(w, r)
+}
+
+type readerAlias = io.Reader
+
+type aliasRFSink struct{ http.ResponseWriter }
+
+func (s aliasRFSink) Write(b []byte) (int, error) {
+	return len(b), nil
+}
+
+func (s aliasRFSink) ReadFrom(r readerAlias) (int64, error) {
+	buf := make([]byte, 8)
+	n, err := r.Read(buf)
+	if n > 0 {
+		wn, werr := s.ResponseWriter.Write(buf[:n])
+		return int64(wn), werr
+	}
+	return 0, err
+}
+
+func (s aliasRFSink) WriteHeader(int) {
+	var out io.Writer = s
+	_, _ = io.Copy(out, leafReader{})
+}
+
+func aliasRF(w http.ResponseWriter, r *http.Request) {
+	needKey(aliasRFSink{w}, r)
+	needToken(w, r)
+}
+
+type variadicRFSink struct{ http.ResponseWriter }
+
+func (s variadicRFSink) Write(b []byte) (int, error) {
+	return s.ResponseWriter.Write(b)
+}
+
+func (s variadicRFSink) ReadFrom(r ...io.Reader) (int64, error) {
+	return 0, nil
+}
+
+func (s variadicRFSink) WriteHeader(int) {
+	var out io.Writer = s
+	_, _ = io.Copy(out, leafReader{})
+}
+
+func variadicRF(w http.ResponseWriter, r *http.Request) {
+	needKey(variadicRFSink{w}, r)
+	needToken(w, r)
+}
+
+type joinDropSink struct{ http.ResponseWriter }
+
+func (s joinDropSink) Write(b []byte) (int, error) {
+	return len(b), nil
+}
+
+func (s joinDropSink) ReadFrom(r io.Reader) (int64, error) {
+	buf := make([]byte, 8)
+	n, err := r.Read(buf)
+	return int64(n), err
+}
+
+type joinMixSink struct {
+	http.ResponseWriter
+	drop joinDropSink
+}
+
+func (s joinMixSink) Write(b []byte) (int, error) {
+	return len(b), nil
+}
+
+func (s joinMixSink) ReadFrom(r io.Reader) (int64, error) {
+	buf := make([]byte, 8)
+	n, err := r.Read(buf)
+	if n > 0 {
+		wn, werr := s.ResponseWriter.Write(buf[:n])
+		return int64(wn), werr
+	}
+	return 0, err
+}
+
+func (s joinMixSink) WriteHeader(code int) {
+	var out io.Writer = s
+	if code > 0 {
+		out = s.drop
+	}
+	_, _ = io.Copy(out, leafReader{})
+}
+
+func joinRFMix(w http.ResponseWriter, r *http.Request) {
+	needKey(joinMixSink{ResponseWriter: w, drop: joinDropSink{w}}, r)
+	needToken(w, r)
+}
+
+type joinBothDropSink struct {
+	http.ResponseWriter
+	drop joinDropSink
+}
+
+func (s joinBothDropSink) Write(b []byte) (int, error) {
+	return len(b), nil
+}
+
+func (s joinBothDropSink) ReadFrom(r io.Reader) (int64, error) {
+	buf := make([]byte, 8)
+	n, err := r.Read(buf)
+	return int64(n), err
+}
+
+func (s joinBothDropSink) WriteHeader(code int) {
+	var out io.Writer = s
+	if code > 0 {
+		out = s.drop
+	}
+	_, _ = io.Copy(out, leafReader{})
+}
+
+func joinRFDrop(w http.ResponseWriter, r *http.Request) {
+	needKey(joinBothDropSink{ResponseWriter: w, drop: joinDropSink{w}}, r)
+	needToken(w, r)
+}
+
+type destAliasEchoSink struct{ http.ResponseWriter }
+
+func (s destAliasEchoSink) Write(b []byte) (int, error) {
+	return s.ResponseWriter.Write(b)
+}
+
+func (s destAliasEchoSink) ReadFrom(r io.Reader) (int64, error) {
+	buf := make([]byte, 8)
+	n, err := r.Read(buf)
+	return int64(n), err
+}
+
+func (s destAliasEchoSink) WriteHeader(int) {
+	var out io.Writer = s
+	ptr := &out
+	*ptr = s.ResponseWriter
+	alias := out
+	_, _ = io.Copy(alias, leafReader{})
+}
+
+func destAliasEcho(w http.ResponseWriter, r *http.Request) {
+	needKey(destAliasEchoSink{w}, r)
+	needToken(w, r)
+}
+
+type destAliasMuteSink struct{ http.ResponseWriter }
+
+func (s destAliasMuteSink) Write(b []byte) (int, error) {
+	return len(b), nil
+}
+
+func (s destAliasMuteSink) ReadFrom(r io.Reader) (int64, error) {
+	buf := make([]byte, 8)
+	n, err := r.Read(buf)
+	return int64(n), err
+}
+
+func (s destAliasMuteSink) WriteHeader(int) {
+	var out io.Writer = s
+	ptr := &out
+	*ptr = s
+	alias := out
+	_, _ = io.Copy(alias, leafReader{})
+}
+
+func destAliasMute(w http.ResponseWriter, r *http.Request) {
+	needKey(destAliasMuteSink{w}, r)
+	needToken(w, r)
+}
+
+type destHelpEchoSink struct{ http.ResponseWriter }
+
+func (s destHelpEchoSink) Write(b []byte) (int, error) {
+	return s.ResponseWriter.Write(b)
+}
+
+func (s destHelpEchoSink) ReadFrom(r io.Reader) (int64, error) {
+	buf := make([]byte, 8)
+	n, err := r.Read(buf)
+	return int64(n), err
+}
+
+func (s destHelpEchoSink) WriteHeader(int) {
+	var out io.Writer = s
+	ptr := &out
+	*ptr = s.ResponseWriter
+	_, _ = pump(out, leafReader{})
+}
+
+func destHelpEcho(w http.ResponseWriter, r *http.Request) {
+	needKey(destHelpEchoSink{w}, r)
+	needToken(w, r)
+}
+
+type destHelpMuteSink struct{ http.ResponseWriter }
+
+func (s destHelpMuteSink) Write(b []byte) (int, error) {
+	return len(b), nil
+}
+
+func (s destHelpMuteSink) ReadFrom(r io.Reader) (int64, error) {
+	buf := make([]byte, 8)
+	n, err := r.Read(buf)
+	return int64(n), err
+}
+
+func (s destHelpMuteSink) WriteHeader(int) {
+	var out io.Writer = s
+	ptr := &out
+	*ptr = s
+	_, _ = pump(out, leafReader{})
+}
+
+func destHelpMute(w http.ResponseWriter, r *http.Request) {
+	needKey(destHelpMuteSink{w}, r)
+	needToken(w, r)
+}
+`
+
+func TestExtract_Issue199CopyReadFromSignatureJoinAndStaleAlias(t *testing.T) {
+	spec := extractStdlibSrc(t, issue199SigJoinAliasSrc)
+	got := indexRoutes(spec)
+
+	andKeyToken := []extract.SecurityRequirement{
+		{"apiKeyAuth": {}, "bearerAuth": {}},
+	}
+	tokenOnly := []extract.SecurityRequirement{{"bearerAuth": {}}}
+
+	t.Run("concrete_error_result_uses_write", func(t *testing.T) {
+		require.Contains(t, got, "GET /err-rf")
+		r := got["GET /err-rf"]
+		require.Equal(t, andKeyToken, r.Security, "ReadFrom returning *ownErr must not implement io.ReaderFrom")
+	})
+
+	t.Run("concrete_error_result_discards_write", func(t *testing.T) {
+		require.Contains(t, got, "GET /err-rf-mute")
+		r := got["GET /err-rf-mute"]
+		require.Equal(t, tokenOnly, r.Security, "non-ReaderFrom ReadFrom with discarding Write must not AND apiKeyAuth")
+		require.False(t, hasSecurityScheme(r, "apiKeyAuth"))
+	})
+
+	t.Run("pointer_reader_param_uses_write", func(t *testing.T) {
+		require.Contains(t, got, "GET /star-rf")
+		r := got["GET /star-rf"]
+		require.Equal(t, andKeyToken, r.Security, "ReadFrom(*io.Reader) must not implement io.ReaderFrom")
+	})
+
+	t.Run("reader_type_alias_still_readfrom", func(t *testing.T) {
+		require.Contains(t, got, "GET /alias-rf")
+		r := got["GET /alias-rf"]
+		require.Equal(t, andKeyToken, r.Security, "ReadFrom with a type alias of io.Reader must still implement io.ReaderFrom")
+	})
+
+	t.Run("variadic_readfrom_uses_write", func(t *testing.T) {
+		require.Contains(t, got, "GET /variadic-rf")
+		r := got["GET /variadic-rf"]
+		require.Equal(t, andKeyToken, r.Security, "variadic ReadFrom must not implement io.ReaderFrom")
+	})
+
+	t.Run("join_preserves_forwarding_readfrom", func(t *testing.T) {
+		require.Contains(t, got, "GET /join-rf-mix")
+		r := got["GET /join-rf-mix"]
+		require.Equal(t, andKeyToken, r.Security, "joined dest must keep a forwarding ReadFrom branch even when Write discards")
+	})
+
+	t.Run("join_both_discard_readfrom", func(t *testing.T) {
+		require.Contains(t, got, "GET /join-rf-drop")
+		r := got["GET /join-rf-drop"]
+		require.Equal(t, tokenOnly, r.Security, "joined dest with two discarding ReadFrom methods must not AND apiKeyAuth")
+		require.False(t, hasSecurityScheme(r, "apiKeyAuth"))
+	})
+
+	t.Run("stale_dest_alias_uses_write", func(t *testing.T) {
+		require.Contains(t, got, "GET /dest-alias-echo")
+		r := got["GET /dest-alias-echo"]
+		require.Equal(t, andKeyToken, r.Security, "alias of an address-taken dest must not keep exclusive discarding ReadFrom")
+	})
+
+	t.Run("stale_dest_alias_discards_all", func(t *testing.T) {
+		require.Contains(t, got, "GET /dest-alias-mute")
+		r := got["GET /dest-alias-mute"]
+		require.Equal(t, tokenOnly, r.Security, "alias of a discarding dest must not AND apiKeyAuth")
+		require.False(t, hasSecurityScheme(r, "apiKeyAuth"))
+	})
+
+	t.Run("stale_dest_helper_uses_write", func(t *testing.T) {
+		require.Contains(t, got, "GET /dest-help-echo")
+		r := got["GET /dest-help-echo"]
+		require.Equal(t, andKeyToken, r.Security, "helper param of an address-taken dest must not keep exclusive discarding ReadFrom")
+	})
+
+	t.Run("stale_dest_helper_discards_all", func(t *testing.T) {
+		require.Contains(t, got, "GET /dest-help-mute")
+		r := got["GET /dest-help-mute"]
+		require.Equal(t, tokenOnly, r.Security, "helper param of a discarding dest must not AND apiKeyAuth")
+		require.False(t, hasSecurityScheme(r, "apiKeyAuth"))
+	})
+}
