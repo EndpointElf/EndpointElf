@@ -2361,7 +2361,6 @@ func (in *inspector) walkTypeSwitchStmt(s *ast.TypeSwitchStmt) {
 	mustAcc := true
 	var bufArms []bufferEncodeArm
 	payloads, payloadsKnown := in.payloadTypesOf(typeSwitchAssertExpr(s))
-	caseTypes := typeSwitchCaseTypes(in.p, in.pkg, s)
 	for _, stmt := range s.Body.List {
 		cc, ok := stmt.(*ast.CaseClause)
 		if !ok {
@@ -2371,7 +2370,7 @@ func (in *inspector) walkTypeSwitchStmt(s *ast.TypeSwitchStmt) {
 			hasDefault = true
 			join.hasDefault = true
 		}
-		skip, bindTypes := typeSwitchCasePayloads(in.p, in.pkg, cc, payloads, payloadsKnown, caseTypes)
+		skip, bindTypes := typeSwitchCasePayloads(in.p, in.pkg, s, cc, payloads, payloadsKnown)
 		if skip {
 			continue
 		}

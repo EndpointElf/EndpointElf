@@ -60,8 +60,7 @@ func (p *Program) collectPayloadTypes(pkg *packages.Package, expr ast.Expr, dept
 	if sel, ok := expr.(*ast.SelectorExpr); ok {
 		return p.collectPayloadSelector(pkg, sel, depth, seen)
 	}
-	t := p.concreteTypeOf(pkg, expr)
-	if isConcreteResponseType(t) {
+	if t := p.payloadTypeOf(pkg, expr); t != nil {
 		return payloadResolve{types: []types.Type{t}, complete: true}
 	}
 	return payloadResolve{}
@@ -72,6 +71,9 @@ func (p *Program) collectPayloadCall(pkg *packages.Package, call *ast.CallExpr, 
 		return payloadResolve{}
 	}
 	if p.isTypeConversion(pkg, call) && len(call.Args) == 1 {
+		if t := p.payloadTypeOf(pkg, call); t != nil {
+			return payloadResolve{types: []types.Type{t}, complete: true}
+		}
 		return p.collectPayloadTypes(pkg, call.Args[0], depth+1, seen)
 	}
 	if bind := p.boundStatusHandlerFun(pkg, call.Fun); bind.expr != nil {
@@ -93,8 +95,7 @@ func (p *Program) collectPayloadCall(pkg *packages.Package, call *ast.CallExpr, 
 			}
 		}
 	}
-	t := p.concreteTypeOf(pkg, call)
-	if isConcreteResponseType(t) {
+	if t := p.payloadTypeOf(pkg, call); t != nil {
 		return payloadResolve{types: []types.Type{t}, complete: true}
 	}
 	return payloadResolve{}
@@ -124,11 +125,10 @@ func (p *Program) collectPayloadIdent(pkg *packages.Package, id *ast.Ident, dept
 	if lit := p.uniqueLocalFuncLit(pkg, obj); lit != nil {
 		return p.payloadTypesFromFunc(pkg, lit, lit.Body, depth, seen)
 	}
-	if init := p.findObjAssign(pkg, obj, id); init != nil {
-		return p.collectPayloadTypes(pkg, init, depth+1, seen)
+	if inits := p.findObjAssigns(pkg, obj, id); len(inits) > 0 {
+		return p.mergePayloadExprs(pkg, inits, depth+1, seen)
 	}
-	t := p.concreteTypeOf(pkg, id)
-	if isConcreteResponseType(t) {
+	if t := p.payloadTypeOf(pkg, id); t != nil {
 		return payloadResolve{types: []types.Type{t}, complete: true}
 	}
 	return payloadResolve{}
@@ -145,11 +145,78 @@ func (p *Program) collectPayloadSelector(pkg *packages.Package, sel *ast.Selecto
 			return p.payloadTypesFromFunc(pkg2, decl, decl.Body, depth, seen)
 		}
 	}
-	t := p.concreteTypeOf(pkg, sel)
-	if isConcreteResponseType(t) {
+	if t := p.payloadTypeOf(pkg, sel); t != nil {
 		return payloadResolve{types: []types.Type{t}, complete: true}
 	}
 	return payloadResolve{}
+}
+
+func (p *Program) mergePayloadExprs(pkg *packages.Package, exprs []ast.Expr, depth int, seen map[token.Pos]bool) payloadResolve {
+	complete := true
+	var typesOut []types.Type
+	if len(exprs) == 0 {
+		return payloadResolve{}
+	}
+	for _, expr := range exprs {
+		got := p.collectPayloadTypes(pkg, expr, depth, seen)
+		if !got.complete {
+			complete = false
+		}
+		typesOut = append(typesOut, got.types...)
+	}
+	return payloadResolve{types: uniquePayloadTypes(typesOut), complete: complete}
+}
+
+func (p *Program) payloadTypeOf(pkg *packages.Package, expr ast.Expr) types.Type {
+	t := p.typeOf(pkg, expr)
+	if tuple, ok := t.(*types.Tuple); ok && tuple.Len() > 0 {
+		t = tuple.At(0).Type()
+	}
+	if isPayloadConcreteType(t) {
+		return t
+	}
+	return nil
+}
+
+func isPayloadConcreteType(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	t = types.Unalias(t)
+	switch u := t.(type) {
+	case *types.Pointer:
+		return isPayloadConcreteType(u.Elem())
+	case *types.Interface:
+		return false
+	case *types.Named:
+		if _, ok := u.Underlying().(*types.Interface); ok {
+			return false
+		}
+		return true
+	case *types.Struct, *types.Slice, *types.Array, *types.Map, *types.Basic:
+		return true
+	}
+	return false
+}
+
+func uniquePayloadTypes(ts []types.Type) []types.Type {
+	var out []types.Type
+	for _, t := range ts {
+		if t == nil {
+			continue
+		}
+		dup := false
+		for _, u := range out {
+			if types.Identical(t, u) {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			out = append(out, t)
+		}
+	}
+	return out
 }
 
 func (p *Program) payloadTypesFromFunc(pkg *packages.Package, fn ast.Node, body *ast.BlockStmt, depth int, seen map[token.Pos]bool) payloadResolve {
@@ -192,29 +259,12 @@ func (p *Program) payloadTypesFromFunc(pkg *packages.Package, fn ast.Node, body 
 		typesOut = append(typesOut, got.types...)
 		return true
 	})
-	return payloadResolve{types: uniqueTypes(typesOut), complete: complete}
+	return payloadResolve{types: uniquePayloadTypes(typesOut), complete: complete}
 }
 
 func (p *Program) payloadReturnExpr(pkg *packages.Package, ret *ast.ReturnStmt, sig *types.Signature) (expr ast.Expr, skip, known bool) {
 	if ret == nil || len(ret.Results) == 0 {
 		return nil, false, false
-	}
-	if sig != nil && sig.Results() != nil {
-		n := sig.Results().Len()
-		if n > len(ret.Results) {
-			n = len(ret.Results)
-		}
-		for i := 0; i < n; i++ {
-			if isErrorType(sig.Results().At(i).Type()) && p.errorExprNonNil(pkg, ret.Results[i]) {
-				return nil, true, true
-			}
-		}
-	} else {
-		for _, r := range ret.Results {
-			if p.errorExprNonNil(pkg, r) {
-				return nil, true, true
-			}
-		}
 	}
 	idx := 0
 	if sig != nil {
@@ -227,9 +277,46 @@ func (p *Program) payloadReturnExpr(pkg *packages.Package, ret *ast.ReturnStmt, 
 	}
 	expr = ret.Results[idx]
 	if isNilExpr(expr) {
-		return nil, true, true
+		if payloadReturnHasNonNilError(pkg, ret, sig) {
+			return nil, true, true
+		}
+		return nil, false, false
 	}
 	return expr, false, true
+}
+
+func payloadReturnHasNonNilError(pkg *packages.Package, ret *ast.ReturnStmt, sig *types.Signature) bool {
+	if ret == nil {
+		return false
+	}
+	if sig != nil && sig.Results() != nil {
+		n := sig.Results().Len()
+		if n > len(ret.Results) {
+			n = len(ret.Results)
+		}
+		for i := 0; i < n; i++ {
+			if isErrorType(sig.Results().At(i).Type()) && !isNilExpr(ret.Results[i]) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, r := range ret.Results {
+		if isErrorType(payloadExprType(pkg, r)) && !isNilExpr(r) {
+			return true
+		}
+	}
+	return false
+}
+
+func payloadExprType(pkg *packages.Package, expr ast.Expr) types.Type {
+	if pkg == nil || pkg.TypesInfo == nil || expr == nil {
+		return nil
+	}
+	if tv, ok := pkg.TypesInfo.Types[expr]; ok {
+		return tv.Type
+	}
+	return nil
 }
 
 func (in *inspector) callPayloadResultIndex(call *ast.CallExpr) int {
@@ -240,7 +327,7 @@ func (in *inspector) callPayloadResultIndex(call *ast.CallExpr) int {
 }
 
 func (in *inspector) setArgPayloads(obj types.Object, ts []types.Type) {
-	ts = uniqueTypes(ts)
+	ts = uniquePayloadTypes(ts)
 	if obj == nil || len(ts) == 0 {
 		return
 	}
@@ -313,67 +400,55 @@ func typeSwitchAssertExpr(s *ast.TypeSwitchStmt) ast.Expr {
 	return ta.X
 }
 
-func typeSwitchCaseTypes(p *Program, pkg *packages.Package, s *ast.TypeSwitchStmt) []types.Type {
-	if p == nil || s == nil || s.Body == nil {
-		return nil
-	}
-	var out []types.Type
-	for _, stmt := range s.Body.List {
-		cc, ok := stmt.(*ast.CaseClause)
-		if !ok || cc.List == nil {
-			continue
-		}
-		for _, te := range cc.List {
-			if t := p.typeOf(pkg, te); t != nil {
-				out = append(out, t)
-			}
-		}
-	}
-	return out
-}
-
-func typeSwitchCasePayloads(p *Program, pkg *packages.Package, cc *ast.CaseClause, payloads []types.Type, known bool, caseTypes []types.Type) (skip bool, bind []types.Type) {
+func typeSwitchCasePayloads(p *Program, pkg *packages.Package, s *ast.TypeSwitchStmt, cc *ast.CaseClause, payloads []types.Type, known bool) (skip bool, bind []types.Type) {
 	if p == nil || !known || len(payloads) == 0 || cc == nil {
 		return false, nil
 	}
-	if cc.List == nil {
-		remaining := payloadsNotMatchedByCases(payloads, caseTypes)
-		if len(remaining) == 0 {
-			return true, nil
-		}
-		return false, remaining
-	}
 	var matched []types.Type
-	for _, te := range cc.List {
-		ct := p.typeOf(pkg, te)
-		for _, t := range payloads {
-			if t != nil && ct != nil && types.AssignableTo(t, ct) {
-				matched = append(matched, t)
-			}
+	for _, t := range payloads {
+		if firstMatchingTypeSwitchCase(p, pkg, s, t) == cc {
+			matched = append(matched, t)
 		}
 	}
-	matched = uniqueTypes(matched)
+	matched = uniquePayloadTypes(matched)
 	if len(matched) == 0 {
 		return true, nil
 	}
 	return false, matched
 }
 
-func payloadsNotMatchedByCases(payloads, caseTypes []types.Type) []types.Type {
-	var out []types.Type
-	for _, t := range payloads {
-		matched := false
-		for _, ct := range caseTypes {
-			if t != nil && ct != nil && types.AssignableTo(t, ct) {
-				matched = true
-				break
+func firstMatchingTypeSwitchCase(p *Program, pkg *packages.Package, s *ast.TypeSwitchStmt, payload types.Type) *ast.CaseClause {
+	if p == nil || s == nil || s.Body == nil {
+		return nil
+	}
+	var def *ast.CaseClause
+	for _, stmt := range s.Body.List {
+		cc, ok := stmt.(*ast.CaseClause)
+		if !ok {
+			continue
+		}
+		if cc.List == nil {
+			def = cc
+			continue
+		}
+		for _, te := range cc.List {
+			if payloadMatchesTypeSwitchCase(payload, p.typeOf(pkg, te)) {
+				return cc
 			}
 		}
-		if !matched {
-			out = append(out, t)
-		}
 	}
-	return out
+	return def
+}
+
+func payloadMatchesTypeSwitchCase(payload, caseType types.Type) bool {
+	if payload == nil || caseType == nil {
+		return false
+	}
+	caseType = types.Unalias(caseType)
+	if _, ok := caseType.Underlying().(*types.Interface); ok {
+		return types.AssignableTo(payload, caseType)
+	}
+	return types.Identical(payload, caseType)
 }
 
 func (in *inspector) bindTypeSwitchVar(cc *ast.CaseClause, ts []types.Type) {
