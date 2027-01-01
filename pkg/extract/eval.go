@@ -194,8 +194,7 @@ func (p *Program) foldGinVarInits(pkg *packages.Package, obj types.Object, at to
 		if !ok {
 			return "", false, false
 		}
-		switch in.tok {
-		case token.ADD_ASSIGN:
+		if in.tok == token.ADD_ASSIGN {
 			if !have {
 				return "", false, false
 			}
@@ -204,9 +203,9 @@ func (p *Program) foldGinVarInits(pkg *packages.Package, obj types.Object, at to
 				return "", false, false
 			}
 			acc, approx, have = joined, ja, true
-		case token.ASSIGN, token.DEFINE, token.ILLEGAL:
+		} else if in.tok == token.ASSIGN || in.tok == token.DEFINE || in.tok == token.ILLEGAL {
 			acc, approx, have = s, a, true
-		default:
+		} else {
 			return "", false, false
 		}
 	}
