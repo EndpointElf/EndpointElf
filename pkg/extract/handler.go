@@ -1354,6 +1354,12 @@ type breakTarget struct {
 	breakEncSet  bool
 	breakEncVars map[types.Object]bool
 	breakEncObjs map[types.Object][]types.Object
+	// Wrapper associations at reachable breaks so wr = New(w); break
+	// still documents a later wr.Send() after the loop.
+	breakWriterWrap       map[types.Object][]string
+	breakReaderWrap       map[types.Object][]string
+	breakWriterWrapFields map[string]bool
+	breakReaderWrapFields map[string]bool
 }
 
 func (in *inspector) walkLabeledStmt(s *ast.LabeledStmt) {
@@ -1485,14 +1491,26 @@ func (in *inspector) recordBreakState(i int) {
 	}
 	vars := cloneObjBoolMap(in.encoderBufVars)
 	objs := cloneObjObjSliceMap(in.encoderBufObjs)
+	wWrap := cloneObjStrSliceMap(in.writerWrapVars)
+	rWrap := cloneObjStrSliceMap(in.readerWrapVars)
+	wFields := cloneStrBoolMap(in.writerWrapFields)
+	rFields := cloneStrBoolMap(in.readerWrapFields)
 	if !t.breakEncSet {
 		t.breakEncSet = true
 		t.breakEncVars = vars
 		t.breakEncObjs = objs
+		t.breakWriterWrap = wWrap
+		t.breakReaderWrap = rWrap
+		t.breakWriterWrapFields = wFields
+		t.breakReaderWrapFields = rFields
 		return
 	}
 	t.breakEncVars = joinEncoderBufVars(t.breakEncVars, vars)
 	t.breakEncObjs = joinEncoderBufObjMap(t.breakEncObjs, objs)
+	t.breakWriterWrap = unionObjStrSliceMap(t.breakWriterWrap, wWrap)
+	t.breakReaderWrap = unionObjStrSliceMap(t.breakReaderWrap, rWrap)
+	t.breakWriterWrapFields = unionStrBoolMap(t.breakWriterWrapFields, wFields)
+	t.breakReaderWrapFields = unionStrBoolMap(t.breakReaderWrapFields, rFields)
 }
 
 func (in *inspector) recordContinueState(i int) {
@@ -3137,6 +3155,7 @@ func (in *inspector) handleCall(call *ast.CallExpr) {
 	if in.clearBufferOnCall(sc, call) {
 		return
 	}
+	in.applyBufioWrapReset(sc)
 
 	// w.Header().Set / Add
 	if sc.Name == "Set" || sc.Name == "Add" {
@@ -3222,14 +3241,17 @@ func (in *inspector) handleCall(call *ast.CallExpr) {
 		}
 	}
 
-	// io.Copy(w, &buf)
-	if sc.Name == "Copy" && (sc.PkgPath == pkgIO || sc.PkgPath == "") && len(sc.Args) >= 2 && (in.isWriterRecv(sc.Args[0]) || in.isWrappedLiveWriter(sc.Args[0])) {
-		if in.emitBufferWrite(sc.Args[1]) {
-			return
-		}
-		if in.isWrappedLiveWriter(sc.Args[0]) {
-			in.emitWriterBody(in.finishBody(&Body{ContentType: in.preferredContentType("text/plain"), Schema: &Schema{Type: "string"}}))
-			return
+	// io.Copy(w, &buf). Wrapper destinations require a resolved io.Copy.
+	if sc.Name == "Copy" && (sc.PkgPath == pkgIO || sc.PkgPath == "") && len(sc.Args) >= 2 {
+		dest := sc.Args[0]
+		if in.isWriterRecv(dest) || (sc.PkgPath == pkgIO && in.isWrappedLiveWriter(dest)) {
+			if in.emitBufferWrite(sc.Args[1]) {
+				return
+			}
+			if in.isWrappedLiveWriter(dest) {
+				in.emitWriterBody(in.finishBody(&Body{ContentType: in.preferredContentType("text/plain"), Schema: &Schema{Type: "string"}}))
+				return
+			}
 		}
 	}
 
@@ -3374,9 +3396,11 @@ func (in *inspector) handleCall(call *ast.CallExpr) {
 		return
 	}
 
-	// fmt.Fprint/Fprintf/Fprintln to w → implicit 200
+	// fmt.Fprint/Fprintf/Fprintln to w → implicit 200.
+	// Wrapper destinations require a resolved fmt function; a local named
+	// Fprintf with an empty package path must not document a response.
 	if strings.HasPrefix(sc.Name, "Fprint") && (sc.PkgPath == pkgFmt || sc.PkgPath == "") {
-		if len(sc.Args) > 0 && (in.isWriterRecv(sc.Args[0]) || in.isWrappedLiveWriter(sc.Args[0])) {
+		if len(sc.Args) > 0 && (in.isWriterRecv(sc.Args[0]) || (sc.PkgPath == pkgFmt && in.isWrappedLiveWriter(sc.Args[0]))) {
 			body := in.bodyFromPrint(sc)
 			if !in.sawWrite {
 				in.addResponse(http.StatusOK, body)
@@ -4769,25 +4793,27 @@ const (
 )
 
 type objTrack struct {
-	query          map[types.Object]bool
-	url            map[types.Object]bool
-	req            map[types.Object]bool
-	method         map[types.Object]bool
-	path           map[types.Object]bool
-	methodSnap     map[types.Object]methodKnow
-	stringList     map[types.Object][]string
-	rangeList      map[types.Object][]string
-	listAlias      stringListStores
-	bodyReader     map[types.Object]bool
-	bodyBytes      map[types.Object]bool
-	bodyDirect     map[types.Object]bool
-	writerWrap     map[types.Object][]string
-	readerWrap     map[types.Object][]string
-	statusBinds    map[types.Object]int
-	bufferEncodes  map[types.Object][]*bufferEncode
-	encoderBufVars map[types.Object]bool
-	encoderBufObjs map[types.Object][]types.Object
-	queryValue     map[types.Object]string
+	query            map[types.Object]bool
+	url              map[types.Object]bool
+	req              map[types.Object]bool
+	method           map[types.Object]bool
+	path             map[types.Object]bool
+	methodSnap       map[types.Object]methodKnow
+	stringList       map[types.Object][]string
+	rangeList        map[types.Object][]string
+	listAlias        stringListStores
+	bodyReader       map[types.Object]bool
+	bodyBytes        map[types.Object]bool
+	bodyDirect       map[types.Object]bool
+	writerWrap       map[types.Object][]string
+	readerWrap       map[types.Object][]string
+	writerWrapFields map[string]bool
+	readerWrapFields map[string]bool
+	statusBinds      map[types.Object]int
+	bufferEncodes    map[types.Object][]*bufferEncode
+	encoderBufVars   map[types.Object]bool
+	encoderBufObjs   map[types.Object][]types.Object
+	queryValue       map[types.Object]string
 }
 
 func emptyTrack() objTrack {
@@ -4824,27 +4850,59 @@ func unionObjBoolMap(a, b map[types.Object]bool) map[types.Object]bool {
 	return out
 }
 
+func cloneStrBoolMap(m map[string]bool) map[string]bool {
+	if m == nil {
+		return nil
+	}
+	out := make(map[string]bool, len(m))
+	for k, v := range m {
+		if v {
+			out[k] = true
+		}
+	}
+	return out
+}
+
+func unionStrBoolMap(a, b map[string]bool) map[string]bool {
+	if a == nil && b == nil {
+		return nil
+	}
+	out := cloneStrBoolMap(a)
+	for k, v := range b {
+		if !v {
+			continue
+		}
+		if out == nil {
+			out = map[string]bool{}
+		}
+		out[k] = true
+	}
+	return out
+}
+
 func (in *inspector) snapshotTrack() objTrack {
 	return objTrack{
-		query:          cloneObjBoolMap(in.queryVars),
-		url:            cloneObjBoolMap(in.urlVars),
-		req:            cloneObjBoolMap(in.reqVars),
-		method:         cloneObjBoolMap(in.methodVars),
-		path:           cloneObjBoolMap(in.pathVars),
-		methodSnap:     cloneMethodKnowMap(in.methodSnapshots),
-		stringList:     cloneStringListMap(in.stringLists),
-		rangeList:      cloneStringListMap(in.rangeLists),
-		listAlias:      cloneStringListAliases(in.stringListStores),
-		bodyReader:     cloneObjBoolMap(in.bodyReaderVars),
-		bodyBytes:      cloneObjBoolMap(in.bodyBytesVars),
-		bodyDirect:     cloneObjBoolMap(in.bodyDirectVars),
-		writerWrap:     cloneObjStrSliceMap(in.writerWrapVars),
-		readerWrap:     cloneObjStrSliceMap(in.readerWrapVars),
-		statusBinds:    cloneStatusBinds(in.statusBinds),
-		bufferEncodes:  cloneBufferEncodeMap(in.bufferEncodeBodies),
-		encoderBufVars: cloneObjBoolMap(in.encoderBufVars),
-		encoderBufObjs: cloneObjObjSliceMap(in.encoderBufObjs),
-		queryValue:     cloneObjStrMap(in.queryValueVars),
+		query:            cloneObjBoolMap(in.queryVars),
+		url:              cloneObjBoolMap(in.urlVars),
+		req:              cloneObjBoolMap(in.reqVars),
+		method:           cloneObjBoolMap(in.methodVars),
+		path:             cloneObjBoolMap(in.pathVars),
+		methodSnap:       cloneMethodKnowMap(in.methodSnapshots),
+		stringList:       cloneStringListMap(in.stringLists),
+		rangeList:        cloneStringListMap(in.rangeLists),
+		listAlias:        cloneStringListAliases(in.stringListStores),
+		bodyReader:       cloneObjBoolMap(in.bodyReaderVars),
+		bodyBytes:        cloneObjBoolMap(in.bodyBytesVars),
+		bodyDirect:       cloneObjBoolMap(in.bodyDirectVars),
+		writerWrap:       cloneObjStrSliceMap(in.writerWrapVars),
+		readerWrap:       cloneObjStrSliceMap(in.readerWrapVars),
+		writerWrapFields: cloneStrBoolMap(in.writerWrapFields),
+		readerWrapFields: cloneStrBoolMap(in.readerWrapFields),
+		statusBinds:      cloneStatusBinds(in.statusBinds),
+		bufferEncodes:    cloneBufferEncodeMap(in.bufferEncodeBodies),
+		encoderBufVars:   cloneObjBoolMap(in.encoderBufVars),
+		encoderBufObjs:   cloneObjObjSliceMap(in.encoderBufObjs),
+		queryValue:       cloneObjStrMap(in.queryValueVars),
 	}
 }
 
@@ -5125,6 +5183,8 @@ func (in *inspector) restoreTrack(t objTrack) {
 	in.bodyDirectVars = cloneObjBoolMap(t.bodyDirect)
 	in.writerWrapVars = cloneObjStrSliceMap(t.writerWrap)
 	in.readerWrapVars = cloneObjStrSliceMap(t.readerWrap)
+	in.writerWrapFields = cloneStrBoolMap(t.writerWrapFields)
+	in.readerWrapFields = cloneStrBoolMap(t.readerWrapFields)
 	in.restoreStatusBinds(t.statusBinds)
 	in.bufferEncodeBodies = cloneBufferEncodeMap(t.bufferEncodes)
 	in.encoderBufVars = cloneObjBoolMap(t.encoderBufVars)
@@ -5135,25 +5195,27 @@ func (in *inspector) restoreTrack(t objTrack) {
 func unionTrack(a, b objTrack) objTrack {
 	joinedLists, joinedAliases := joinStringListState(a.stringList, b.stringList, a.listAlias, b.listAlias)
 	return objTrack{
-		query:          unionObjBoolMap(a.query, b.query),
-		url:            unionObjBoolMap(a.url, b.url),
-		req:            unionObjBoolMap(a.req, b.req),
-		method:         unionObjBoolMap(a.method, b.method),
-		path:           unionObjBoolMap(a.path, b.path),
-		methodSnap:     joinMethodKnowMap(a.methodSnap, b.methodSnap),
-		stringList:     joinedLists,
-		listAlias:      joinedAliases,
-		rangeList:      joinStringListMap(a.rangeList, b.rangeList),
-		bodyReader:     unionObjBoolMap(a.bodyReader, b.bodyReader),
-		bodyBytes:      unionObjBoolMap(a.bodyBytes, b.bodyBytes),
-		bodyDirect:     intersectObjBoolMap(a.bodyDirect, b.bodyDirect),
-		writerWrap:     unionObjStrSliceMap(a.writerWrap, b.writerWrap),
-		readerWrap:     unionObjStrSliceMap(a.readerWrap, b.readerWrap),
-		statusBinds:    joinStatusBinds(a.statusBinds, b.statusBinds),
-		bufferEncodes:  joinBufferEncodeMap(a.bufferEncodes, b.bufferEncodes),
-		encoderBufVars: unionObjBoolMap(a.encoderBufVars, b.encoderBufVars),
-		encoderBufObjs: joinEncoderBufObjMap(a.encoderBufObjs, b.encoderBufObjs),
-		queryValue:     joinQueryValueVars(a.queryValue, b.queryValue),
+		query:            unionObjBoolMap(a.query, b.query),
+		url:              unionObjBoolMap(a.url, b.url),
+		req:              unionObjBoolMap(a.req, b.req),
+		method:           unionObjBoolMap(a.method, b.method),
+		path:             unionObjBoolMap(a.path, b.path),
+		methodSnap:       joinMethodKnowMap(a.methodSnap, b.methodSnap),
+		stringList:       joinedLists,
+		listAlias:        joinedAliases,
+		rangeList:        joinStringListMap(a.rangeList, b.rangeList),
+		bodyReader:       unionObjBoolMap(a.bodyReader, b.bodyReader),
+		bodyBytes:        unionObjBoolMap(a.bodyBytes, b.bodyBytes),
+		bodyDirect:       intersectObjBoolMap(a.bodyDirect, b.bodyDirect),
+		writerWrap:       unionObjStrSliceMap(a.writerWrap, b.writerWrap),
+		readerWrap:       unionObjStrSliceMap(a.readerWrap, b.readerWrap),
+		writerWrapFields: unionStrBoolMap(a.writerWrapFields, b.writerWrapFields),
+		readerWrapFields: unionStrBoolMap(a.readerWrapFields, b.readerWrapFields),
+		statusBinds:      joinStatusBinds(a.statusBinds, b.statusBinds),
+		bufferEncodes:    joinBufferEncodeMap(a.bufferEncodes, b.bufferEncodes),
+		encoderBufVars:   unionObjBoolMap(a.encoderBufVars, b.encoderBufVars),
+		encoderBufObjs:   joinEncoderBufObjMap(a.encoderBufObjs, b.encoderBufObjs),
+		queryValue:       joinQueryValueVars(a.queryValue, b.queryValue),
 	}
 }
 
@@ -5161,22 +5223,26 @@ func unionTrack(a, b objTrack) objTrack {
 // destination, and wrapper-association metadata. cont is true when that
 // arm reaches the continuation.
 type bufferEncodeArm struct {
-	encodes        map[types.Object][]*bufferEncode
-	encoderBufVars map[types.Object]bool
-	encoderBufObjs map[types.Object][]types.Object
-	writerWrap     map[types.Object][]string
-	readerWrap     map[types.Object][]string
-	cont           bool
+	encodes          map[types.Object][]*bufferEncode
+	encoderBufVars   map[types.Object]bool
+	encoderBufObjs   map[types.Object][]types.Object
+	writerWrap       map[types.Object][]string
+	readerWrap       map[types.Object][]string
+	writerWrapFields map[string]bool
+	readerWrapFields map[string]bool
+	cont             bool
 }
 
 func trackEncodeArm(t objTrack, cont bool) bufferEncodeArm {
 	return bufferEncodeArm{
-		encodes:        t.bufferEncodes,
-		encoderBufVars: t.encoderBufVars,
-		encoderBufObjs: t.encoderBufObjs,
-		writerWrap:     t.writerWrap,
-		readerWrap:     t.readerWrap,
-		cont:           cont,
+		encodes:          t.bufferEncodes,
+		encoderBufVars:   t.encoderBufVars,
+		encoderBufObjs:   t.encoderBufObjs,
+		writerWrap:       t.writerWrap,
+		readerWrap:       t.readerWrap,
+		writerWrapFields: t.writerWrapFields,
+		readerWrapFields: t.readerWrapFields,
+		cont:             cont,
 	}
 }
 
@@ -5185,9 +5251,13 @@ func (t breakTarget) encodeArm() (bufferEncodeArm, bool) {
 		return bufferEncodeArm{}, false
 	}
 	return bufferEncodeArm{
-		encoderBufVars: t.breakEncVars,
-		encoderBufObjs: t.breakEncObjs,
-		cont:           true,
+		encoderBufVars:   t.breakEncVars,
+		encoderBufObjs:   t.breakEncObjs,
+		writerWrap:       t.breakWriterWrap,
+		readerWrap:       t.breakReaderWrap,
+		writerWrapFields: t.breakWriterWrapFields,
+		readerWrapFields: t.breakReaderWrapFields,
+		cont:             true,
 	}, true
 }
 
@@ -5209,6 +5279,7 @@ func applyContinuing(joined *objTrack, fallback objTrack, arms ...bufferEncodeAr
 	joined.bufferEncodes = continuingBufferEncodes(fallback.bufferEncodes, arms...)
 	joined.encoderBufVars, joined.encoderBufObjs = continuingEncoderBuf(fallback.encoderBufVars, fallback.encoderBufObjs, arms...)
 	joined.writerWrap, joined.readerWrap = continuingWrapMaps(fallback.writerWrap, fallback.readerWrap, arms...)
+	joined.writerWrapFields, joined.readerWrapFields = continuingWrapFieldMaps(fallback.writerWrapFields, fallback.readerWrapFields, arms...)
 }
 
 // continuingBufferEncodes merges buffer-encode lists from arms that reach
@@ -5287,6 +5358,31 @@ func continuingWrapMaps(fallbackW, fallbackR map[types.Object][]string, arms ...
 	return w, r
 }
 
+// continuingWrapFieldMaps merges receiver-field wrapper associations from
+// arms that reach the continuation. A branch that clears x.dst and returns
+// must not drop the association on the path that still writes through it.
+func continuingWrapFieldMaps(fallbackW, fallbackR map[string]bool, arms ...bufferEncodeArm) (map[string]bool, map[string]bool) {
+	var w, r map[string]bool
+	any := false
+	for _, arm := range arms {
+		if !arm.cont {
+			continue
+		}
+		if !any {
+			w = cloneStrBoolMap(arm.writerWrapFields)
+			r = cloneStrBoolMap(arm.readerWrapFields)
+			any = true
+			continue
+		}
+		w = unionStrBoolMap(w, arm.writerWrapFields)
+		r = unionStrBoolMap(r, arm.readerWrapFields)
+	}
+	if !any {
+		return cloneStrBoolMap(fallbackW), cloneStrBoolMap(fallbackR)
+	}
+	return w, r
+}
+
 // joinTrack merges object tracking for statements after a branch. Buffer
 // encode metadata is merged too; control-flow join sites overwrite it with
 // continuingBufferEncodes so payloads from returned arms are not attached
@@ -5294,25 +5390,27 @@ func continuingWrapMaps(fallbackW, fallbackR map[types.Object][]string, arms ...
 func joinTrack(a, b objTrack) objTrack {
 	joinedLists, joinedAliases := joinStringListState(a.stringList, b.stringList, a.listAlias, b.listAlias)
 	return objTrack{
-		query:          unionObjBoolMap(a.query, b.query),
-		url:            unionObjBoolMap(a.url, b.url),
-		req:            unionObjBoolMap(a.req, b.req),
-		method:         intersectObjBoolMap(a.method, b.method),
-		path:           intersectObjBoolMap(a.path, b.path),
-		methodSnap:     joinMethodKnowMap(a.methodSnap, b.methodSnap),
-		stringList:     joinedLists,
-		listAlias:      joinedAliases,
-		rangeList:      joinStringListMap(a.rangeList, b.rangeList),
-		bodyReader:     unionObjBoolMap(a.bodyReader, b.bodyReader),
-		bodyBytes:      unionObjBoolMap(a.bodyBytes, b.bodyBytes),
-		bodyDirect:     intersectObjBoolMap(a.bodyDirect, b.bodyDirect),
-		writerWrap:     unionObjStrSliceMap(a.writerWrap, b.writerWrap),
-		readerWrap:     unionObjStrSliceMap(a.readerWrap, b.readerWrap),
-		statusBinds:    joinStatusBinds(a.statusBinds, b.statusBinds),
-		bufferEncodes:  joinBufferEncodeMap(a.bufferEncodes, b.bufferEncodes),
-		encoderBufVars: joinEncoderBufVars(a.encoderBufVars, b.encoderBufVars),
-		encoderBufObjs: joinEncoderBufObjMap(a.encoderBufObjs, b.encoderBufObjs),
-		queryValue:     joinQueryValueVars(a.queryValue, b.queryValue),
+		query:            unionObjBoolMap(a.query, b.query),
+		url:              unionObjBoolMap(a.url, b.url),
+		req:              unionObjBoolMap(a.req, b.req),
+		method:           intersectObjBoolMap(a.method, b.method),
+		path:             intersectObjBoolMap(a.path, b.path),
+		methodSnap:       joinMethodKnowMap(a.methodSnap, b.methodSnap),
+		stringList:       joinedLists,
+		listAlias:        joinedAliases,
+		rangeList:        joinStringListMap(a.rangeList, b.rangeList),
+		bodyReader:       unionObjBoolMap(a.bodyReader, b.bodyReader),
+		bodyBytes:        unionObjBoolMap(a.bodyBytes, b.bodyBytes),
+		bodyDirect:       intersectObjBoolMap(a.bodyDirect, b.bodyDirect),
+		writerWrap:       unionObjStrSliceMap(a.writerWrap, b.writerWrap),
+		readerWrap:       unionObjStrSliceMap(a.readerWrap, b.readerWrap),
+		writerWrapFields: unionStrBoolMap(a.writerWrapFields, b.writerWrapFields),
+		readerWrapFields: unionStrBoolMap(a.readerWrapFields, b.readerWrapFields),
+		statusBinds:      joinStatusBinds(a.statusBinds, b.statusBinds),
+		bufferEncodes:    joinBufferEncodeMap(a.bufferEncodes, b.bufferEncodes),
+		encoderBufVars:   joinEncoderBufVars(a.encoderBufVars, b.encoderBufVars),
+		encoderBufObjs:   joinEncoderBufObjMap(a.encoderBufObjs, b.encoderBufObjs),
+		queryValue:       joinQueryValueVars(a.queryValue, b.queryValue),
 	}
 }
 
@@ -8684,13 +8782,18 @@ func (in *inspector) isImplicitOKWrite(sc staticCall) bool {
 			}
 		}
 	}
-	if strings.HasPrefix(sc.Name, "Fprint") && (sc.PkgPath == pkgFmt || sc.PkgPath == "") {
-		return len(sc.Args) > 0 && (in.isWriterRecv(sc.Args[0]) || in.isWrappedLiveWriter(sc.Args[0]))
+	if strings.HasPrefix(sc.Name, "Fprint") {
+		if len(sc.Args) > 0 && in.isWriterRecv(sc.Args[0]) && (sc.PkgPath == pkgFmt || sc.PkgPath == "") {
+			return true
+		}
+		if len(sc.Args) > 0 && in.isWrappedLiveWriter(sc.Args[0]) && sc.PkgPath == pkgFmt {
+			return true
+		}
 	}
 	if sc.Name == "WriteString" && (sc.PkgPath == pkgIO || sc.PkgPath == "") {
 		return len(sc.Args) > 0 && (in.isWriterRecv(sc.Args[0]) || in.isWrappedLiveWriter(sc.Args[0]))
 	}
-	if sc.Name == "Copy" && (sc.PkgPath == pkgIO || sc.PkgPath == "") {
+	if sc.Name == "Copy" && sc.PkgPath == pkgIO {
 		return len(sc.Args) > 0 && in.isWrappedLiveWriter(sc.Args[0])
 	}
 	if sc.Name == "WriteTo" && len(sc.Args) > 0 && in.isWrappedLiveWriter(sc.Args[0]) {

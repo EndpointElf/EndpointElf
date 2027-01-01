@@ -304,31 +304,172 @@ func (st *wrapCtorState) holds(expr ast.Expr) bool {
 	return false
 }
 
+type wrapCtorSnap struct {
+	wrap  map[types.Object]bool
+	alias map[types.Object]bool
+	local map[types.Object][]string
+}
+
+func (st *wrapCtorState) snapshot() wrapCtorSnap {
+	return wrapCtorSnap{
+		wrap:  cloneObjBoolMap(st.wrap),
+		alias: cloneObjBoolMap(st.alias),
+		local: cloneObjStrSliceMap(st.local),
+	}
+}
+
+func (st *wrapCtorState) restore(s wrapCtorSnap) {
+	st.wrap = cloneObjBoolMap(s.wrap)
+	st.alias = cloneObjBoolMap(s.alias)
+	st.local = cloneObjStrSliceMap(s.local)
+}
+
+func joinWrapCtorSnap(a, b wrapCtorSnap) wrapCtorSnap {
+	return wrapCtorSnap{
+		wrap:  unionObjBoolMap(a.wrap, b.wrap),
+		alias: unionObjBoolMap(a.alias, b.alias),
+		local: unionObjStrSliceMap(a.local, b.local),
+	}
+}
+
 func (st *wrapCtorState) walk(body *ast.BlockStmt) {
 	if body == nil {
 		return
 	}
-	ast.Inspect(body, func(n ast.Node) bool {
-		if n == nil {
-			return false
+	st.walkStmts(body.List)
+}
+
+func (st *wrapCtorState) walkStmts(stmts []ast.Stmt) {
+	for _, stmt := range stmts {
+		st.walkStmt(stmt)
+	}
+}
+
+func (st *wrapCtorState) walkStmt(stmt ast.Stmt) {
+	if stmt == nil {
+		return
+	}
+	switch s := stmt.(type) {
+	case *ast.AssignStmt:
+		st.noteAssign(s)
+	case *ast.DeclStmt:
+		st.walkDecl(s)
+	case *ast.ReturnStmt:
+		st.noteReturn(s)
+	case *ast.BlockStmt:
+		st.walkStmts(s.List)
+	case *ast.IfStmt:
+		st.walkIf(s)
+	case *ast.LabeledStmt:
+		st.walkStmt(s.Stmt)
+	case *ast.ForStmt:
+		if s.Init != nil {
+			st.walkStmt(s.Init)
 		}
-		if _, ok := n.(*ast.FuncLit); ok {
-			return false
+		st.walkSoft(s.Body, s.Post)
+	case *ast.RangeStmt:
+		st.walkSoft(s.Body)
+	case *ast.SwitchStmt:
+		if s.Init != nil {
+			st.walkStmt(s.Init)
 		}
-		if as, ok := n.(*ast.AssignStmt); ok {
+		st.walkSwitchBody(s.Body)
+	case *ast.TypeSwitchStmt:
+		if s.Init != nil {
+			st.walkStmt(s.Init)
+		}
+		st.walkSwitchBody(s.Body)
+	case *ast.SelectStmt:
+		st.walkSelect(s)
+	}
+}
+
+func (st *wrapCtorState) walkDecl(s *ast.DeclStmt) {
+	if s == nil || s.Decl == nil {
+		return
+	}
+	gd, ok := s.Decl.(*ast.GenDecl)
+	if !ok || gd.Tok != token.VAR {
+		return
+	}
+	for _, spec := range gd.Specs {
+		vs, ok := spec.(*ast.ValueSpec)
+		if !ok {
+			continue
+		}
+		st.noteValueSpec(vs)
+	}
+}
+
+func (st *wrapCtorState) walkIf(s *ast.IfStmt) {
+	if s == nil {
+		return
+	}
+	if s.Init != nil {
+		st.walkStmt(s.Init)
+	}
+	snap := st.snapshot()
+	if s.Body != nil {
+		st.walkStmts(s.Body.List)
+	}
+	thenSnap := st.snapshot()
+	st.restore(snap)
+	if s.Else != nil {
+		st.walkStmt(s.Else)
+	}
+	st.restore(joinWrapCtorSnap(thenSnap, st.snapshot()))
+}
+
+// walkSoft walks a loop/switch-like body and joins with the pre-body
+// snapshot so an assignment inside does not unconditionally drop a live
+// wrap that the skipped path still holds.
+func (st *wrapCtorState) walkSoft(body *ast.BlockStmt, extra ...ast.Stmt) {
+	snap := st.snapshot()
+	if body != nil {
+		st.walkStmts(body.List)
+	}
+	for _, s := range extra {
+		st.walkStmt(s)
+	}
+	st.restore(joinWrapCtorSnap(snap, st.snapshot()))
+}
+
+func (st *wrapCtorState) walkSwitchBody(body *ast.BlockStmt) {
+	snap := st.snapshot()
+	joined := snap
+	if body != nil {
+		for _, stmt := range body.List {
+			cc, ok := stmt.(*ast.CaseClause)
+			if !ok {
+				continue
+			}
+			st.restore(snap)
+			st.walkStmts(cc.Body)
+			joined = joinWrapCtorSnap(joined, st.snapshot())
+		}
+	}
+	st.restore(joined)
+}
+
+func (st *wrapCtorState) walkSelect(s *ast.SelectStmt) {
+	if s == nil || s.Body == nil {
+		return
+	}
+	snap := st.snapshot()
+	joined := snap
+	for _, stmt := range s.Body.List {
+		cc, ok := stmt.(*ast.CommClause)
+		if !ok {
+			continue
+		}
+		st.restore(snap)
+		if as, ok := cc.Comm.(*ast.AssignStmt); ok {
 			st.noteAssign(as)
-			return true
 		}
-		if vs, ok := n.(*ast.ValueSpec); ok {
-			st.noteValueSpec(vs)
-			return true
-		}
-		if ret, ok := n.(*ast.ReturnStmt); ok {
-			st.noteReturn(ret)
-			return true
-		}
-		return true
-	})
+		st.walkStmts(cc.Body)
+		joined = joinWrapCtorSnap(joined, st.snapshot())
+	}
+	st.restore(joined)
 }
 
 func (st *wrapCtorState) noteAssign(as *ast.AssignStmt) {
@@ -832,6 +973,65 @@ func (in *inspector) applyWrapFieldAssign(sel *ast.SelectorExpr, wFields, rField
 		if len(in.readerWrapVars[obj]) == 0 {
 			delete(in.readerWrapVars, obj)
 		}
+	}
+}
+
+func (in *inspector) applyBufioWrapReset(sc staticCall) {
+	if sc.Name != "Reset" || sc.PkgPath != pkgBufio || sc.RecvExpr == nil {
+		return
+	}
+	if sc.Recv != "Writer" && sc.Recv != "Reader" {
+		return
+	}
+	ident, ok := unparen(sc.RecvExpr).(*ast.Ident)
+	if !ok || ident.Name == "_" || in.pkg == nil || in.pkg.TypesInfo == nil {
+		return
+	}
+	obj := in.pkg.TypesInfo.ObjectOf(ident)
+	if obj == nil {
+		return
+	}
+	var dest ast.Expr
+	if len(sc.Args) > 0 {
+		dest = sc.Args[0]
+	}
+	switch sc.Recv {
+	case "Writer":
+		if !in.wrapVarHasField(ident, wrapSelfField, in.writerWrapVars) {
+			return
+		}
+		live := dest != nil && (in.isWriterRecv(dest) || in.isWrappedLiveWriter(dest))
+		in.setWrapSelfField(obj, true, live)
+	case "Reader":
+		if !in.wrapVarHasField(ident, wrapSelfField, in.readerWrapVars) {
+			return
+		}
+		live := dest != nil && (in.isBodyReaderExpr(dest) || in.isBodyBytesExpr(dest) || in.isWrappedBodyReader(dest))
+		in.setWrapSelfField(obj, false, live)
+	}
+}
+
+func (in *inspector) setWrapSelfField(obj types.Object, writer, live bool) {
+	if obj == nil {
+		return
+	}
+	vars := &in.writerWrapVars
+	if !writer {
+		vars = &in.readerWrapVars
+	}
+	if live {
+		if *vars == nil {
+			*vars = map[types.Object][]string{}
+		}
+		(*vars)[obj] = mergeWrapFieldNames((*vars)[obj], []string{wrapSelfField})
+		return
+	}
+	if *vars == nil {
+		return
+	}
+	(*vars)[obj] = removeWrapFieldName((*vars)[obj], wrapSelfField)
+	if len((*vars)[obj]) == 0 {
+		delete(*vars, obj)
 	}
 }
 

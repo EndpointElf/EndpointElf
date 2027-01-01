@@ -42,9 +42,39 @@ func NewReassignW(w io.Writer) *Box {
 	return &Box{dst: w}
 }
 
+func NewCondDrop(w io.Writer, drop bool) *Box {
+	if drop {
+		w = bytes.NewBuffer(nil)
+	}
+	return &Box{dst: w}
+}
+
+func NewSwitchDrop(w io.Writer, n int) *Box {
+	switch n {
+	case 1:
+		w = bytes.NewBuffer(nil)
+	}
+	return &Box{dst: w}
+}
+
+func NewLoopDrop(w io.Writer) *Box {
+	for i := 0; i < 0; i++ {
+		w = bytes.NewBuffer(nil)
+	}
+	return &Box{dst: w}
+}
+
 func (x *Box) Put() {
 	var s string
 	_, _ = x.dst.Write([]byte(s))
+}
+
+func (x *Box) DropIf(flag string) {
+	if flag == "1" {
+		x.dst = bytes.NewBuffer(nil)
+		return
+	}
+	_, _ = x.dst.Write([]byte("ok"))
 }
 
 func (x *Box) Print() { _, _ = fmt.Fprintf(x.dst, "hello") }
@@ -93,6 +123,10 @@ func NewSwapSink() *SwapW { return &SwapW{w: bytes.NewBuffer(nil)} }
 func (x *SwapW) Put() { _, _ = x.w.Write([]byte("x")) }
 
 var NewWriter = func(w io.Writer) io.Writer { return bytes.NewBuffer(nil) }
+
+var Fprintf = func(w io.Writer, format string, a ...any) (int, error) { return 0, nil }
+
+var Copy = func(dst io.Writer, src io.Reader) (int64, error) { return 0, nil }
 
 func put(w http.ResponseWriter, r *http.Request) {
 	NewBox(w).Put()
@@ -167,6 +201,60 @@ func reassignW(w http.ResponseWriter, r *http.Request) {
 	NewReassignW(w).Put()
 }
 
+func fakeFprintf(w http.ResponseWriter, r *http.Request) {
+	x := NewBox(w)
+	_, _ = Fprintf(x.dst, "hello")
+}
+
+func fakeFprintfDirect(w http.ResponseWriter, r *http.Request) {
+	_, _ = Fprintf(w, "hello")
+}
+
+func fakeCopy(w http.ResponseWriter, r *http.Request) {
+	x := NewBox(w)
+	_, _ = Copy(x.dst, strings.NewReader("hi"))
+}
+
+func breakWrap(w http.ResponseWriter, r *http.Request) {
+	wr := NewSinkBox()
+	for r.Header.Get("X") != "" {
+		if r.Header.Get("Y") == "1" {
+			wr = NewBox(w)
+			break
+		}
+		return
+	}
+	wr.Put()
+}
+
+func condCtor(w http.ResponseWriter, r *http.Request) {
+	NewCondDrop(w, r.Header.Get("X") == "1").Put()
+}
+
+func switchCtor(w http.ResponseWriter, r *http.Request) {
+	NewSwitchDrop(w, len(r.Header["X"])).Put()
+}
+
+func loopCtor(w http.ResponseWriter, r *http.Request) {
+	NewLoopDrop(w).Put()
+}
+
+func fieldCont(w http.ResponseWriter, r *http.Request) {
+	NewBox(w).DropIf(r.Header.Get("X"))
+}
+
+func bufioReset(w http.ResponseWriter, r *http.Request) {
+	b := bufio.NewWriter(w)
+	b.Reset(io.Discard)
+	_, _ = b.WriteString("x")
+}
+
+func bufioReaderReset(w http.ResponseWriter, r *http.Request) {
+	b := bufio.NewReader(r.Body)
+	b.Reset(bytes.NewBuffer(nil))
+	_, _ = io.ReadAll(b)
+}
+
 func main() {
 	http.HandleFunc("GET /put", put)
 	http.HandleFunc("GET /fprintf", fprintf)
@@ -183,6 +271,16 @@ func main() {
 	http.HandleFunc("GET /retarget", retarget)
 	http.HandleFunc("GET /ctor-drop", ctorDrop)
 	http.HandleFunc("GET /reassign-w", reassignW)
+	http.HandleFunc("GET /fake-fprintf", fakeFprintf)
+	http.HandleFunc("GET /fake-fprintf-direct", fakeFprintfDirect)
+	http.HandleFunc("GET /fake-copy", fakeCopy)
+	http.HandleFunc("GET /break-wrap", breakWrap)
+	http.HandleFunc("GET /cond-ctor", condCtor)
+	http.HandleFunc("GET /switch-ctor", switchCtor)
+	http.HandleFunc("GET /loop-ctor", loopCtor)
+	http.HandleFunc("GET /field-cont", fieldCont)
+	http.HandleFunc("GET /bufio-reset", bufioReset)
+	http.HandleFunc("POST /bufio-reader-reset", bufioReaderReset)
 	http.ListenAndServe(":8080", nil)
 }
 `
@@ -215,6 +313,12 @@ func TestExtract_Issue198ReviewFixes(t *testing.T) {
 	assertPlainOK(t, got["GET /fprintf"], "fmt.Fprintf to wrap field")
 	assertPlainOK(t, got["GET /copy"], "io.Copy to wrap field")
 	assertPlainOK(t, got["GET /swap"], "parallel assignment a, b = b, a")
+	assertPlainOK(t, got["GET /fake-fprintf-direct"], "function variable Fprintf to a direct writer")
+	assertPlainOK(t, got["GET /break-wrap"], "break-exit wrap assignment documents the body")
+	assertPlainOK(t, got["GET /cond-ctor"], "constructor if-drop keeps the skip-path writer")
+	assertPlainOK(t, got["GET /switch-ctor"], "constructor switch drop keeps the default-path writer")
+	assertPlainOK(t, got["GET /loop-ctor"], "constructor loop drop keeps the live writer")
+	assertPlainOK(t, got["GET /field-cont"], "returned field retarget must not clear the continuing path")
 
 	csv := got["GET /csv"]
 	require.True(t, hasStatus(csv, http.StatusOK), "csv: missing 200")
@@ -234,6 +338,7 @@ func TestExtract_Issue198ReviewFixes(t *testing.T) {
 	require.True(t, hasBodyContentType(both.RequestBody, "text/plain"),
 		"visit key must distinguish wrappers whose src field holds the body")
 
+	require.Contains(t, got, "POST /slot-other")
 	other := got["POST /slot-other"]
 	if other.RequestBody != nil {
 		require.False(t, hasBodyContentType(other.RequestBody, "text/plain"),
@@ -245,12 +350,35 @@ func TestExtract_Issue198ReviewFixes(t *testing.T) {
 	require.True(t, hasBodyContentType(scan.RequestBody, "text/plain"),
 		"bufio.Scanner over a wrapped body field must document the request body")
 
+	for _, key := range []string{
+		"GET /local-w",
+		"GET /fake-bufio",
+		"GET /leak",
+		"GET /retarget",
+		"GET /ctor-drop",
+		"GET /reassign-w",
+		"GET /fake-fprintf",
+		"GET /fake-copy",
+		"GET /bufio-reset",
+	} {
+		require.Contains(t, got, key)
+	}
 	assertNoPlainOK(t, got["GET /local-w"], "constructor-local buffer named w")
 	assertNoPlainOK(t, got["GET /fake-bufio"], "unresolved NewWriter is not bufio")
 	assertNoPlainOK(t, got["GET /leak"], "returned-arm wrap must not leak to continuation")
 	assertNoPlainOK(t, got["GET /retarget"], "reassigned wrap field")
 	assertNoPlainOK(t, got["GET /ctor-drop"], "constructor field reassignment")
 	assertNoPlainOK(t, got["GET /reassign-w"], "constructor param named w reassigned to a buffer")
+	assertNoPlainOK(t, got["GET /fake-fprintf"], "function variable Fprintf to a wrap field")
+	assertNoPlainOK(t, got["GET /fake-copy"], "function variable Copy to a wrap field")
+	assertNoPlainOK(t, got["GET /bufio-reset"], "bufio Writer.Reset to Discard")
+
+	require.Contains(t, got, "POST /bufio-reader-reset")
+	resetR := got["POST /bufio-reader-reset"]
+	if resetR.RequestBody != nil {
+		require.False(t, hasBodyContentType(resetR.RequestBody, "text/plain"),
+			"bufio Reader.Reset away from r.Body must not document text")
+	}
 }
 
 func TestExtract_Issue198NestedCtorOtherPackage(t *testing.T) {
