@@ -146,7 +146,21 @@ func (p *Program) isChiCall(pkg *packages.Package, sc staticCall) bool {
 }
 
 func (p *Program) routesFromChiCall(pkg *packages.Package, file *ast.File, call *ast.CallExpr, schemas map[string]*Schema, byChild map[string][]chiMount) []Route {
+	var routes []Route
+	for _, sub := range p.eachRangeSubst(pkg, file, call) {
+		routes = append(routes, p.routesFromChiCallSubst(pkg, file, call, schemas, byChild, sub)...)
+	}
+	return routes
+}
+
+func (p *Program) routesFromChiCallSubst(pkg *packages.Package, file *ast.File, call *ast.CallExpr, schemas map[string]*Schema, byChild map[string][]chiMount, sub rangeSubst) []Route {
 	sc := p.resolveCall(pkg, call)
+	origArgs := sc.Args
+	sc, bad := p.applyRangeSubst(pkg, sc, sub)
+	if bad != nil {
+		p.warnUnresolvedPath(call.Pos(), bad)
+		return nil
+	}
 	env := localEnvAround(pkg, file, call.Pos())
 
 	strArg := func(i int) (string, bool) {
@@ -174,7 +188,7 @@ func (p *Program) routesFromChiCall(pkg *packages.Package, file *ast.File, call 
 	case "Get", "Post", "Put", "Patch", "Delete", "Head", "Options", "Connect", "Trace":
 		relPath, ok = strArg(0)
 		if !ok {
-			if !p.skipUnresolvedWrapperPath(pkg, call.Pos(), pathArg(0)) {
+			if sub.active() || !p.skipUnresolvedWrapperPath(pkg, call.Pos(), pathArg(0)) {
 				p.warnUnresolvedPath(call.Pos(), pathArg(0))
 			}
 			return nil
@@ -190,12 +204,15 @@ func (p *Program) routesFromChiCall(pkg *packages.Package, file *ast.File, call 
 		method, mok := p.methodValue(pkg, sc.Args[0])
 		relPath, ok = strArg(1)
 		if !ok {
-			if !p.skipUnresolvedWrapperPath(pkg, call.Pos(), pathArg(1)) {
+			if sub.active() || !p.skipUnresolvedWrapperPath(pkg, call.Pos(), pathArg(1)) {
 				p.warnUnresolvedPath(call.Pos(), pathArg(1))
 			}
 			return nil
 		}
 		if !mok || method == "" {
+			if sub.active() {
+				p.warnUnresolvedPath(call.Pos(), sc.Args[0])
+			}
 			return nil
 		}
 		methods = []string{method}
@@ -206,7 +223,7 @@ func (p *Program) routesFromChiCall(pkg *packages.Package, file *ast.File, call 
 		}
 		relPath, ok = strArg(0)
 		if !ok {
-			if !p.skipUnresolvedWrapperPath(pkg, call.Pos(), pathArg(0)) {
+			if sub.active() || !p.skipUnresolvedWrapperPath(pkg, call.Pos(), pathArg(0)) {
 				p.warnUnresolvedPath(call.Pos(), pathArg(0))
 			}
 			return nil
@@ -223,10 +240,22 @@ func (p *Program) routesFromChiCall(pkg *packages.Package, file *ast.File, call 
 	}
 
 	if handler == nil {
+		if sub.active() {
+			p.warnUnresolvedPath(call.Pos(), handler)
+		}
+		return nil
+	}
+	handlerArg := 1
+	switch sc.Name {
+	case "Method", "MethodFunc":
+		handlerArg = 2
+	}
+	if p.skipUnknownTableHandlerArg(pkg, origArgs, handlerArg, handler, sub, call.Pos()) {
 		return nil
 	}
 
-	info := p.inspectHandler(pkg, handler, schemas)
+	hPkg := p.exprPkg(pkg, handler)
+	info := p.inspectHandler(hPkg, handler, schemas)
 	if allMethods {
 		if len(info.methods) > 0 {
 			methods = info.methods
@@ -252,7 +281,7 @@ func (p *Program) routesFromChiCall(pkg *packages.Package, file *ast.File, call 
 			full := joinPaths(site.prefix, joinPaths(templateOfState(ref), relPath))
 			path, pathParams := chiOpenAPIPath(full)
 			for _, method := range methods {
-				scoped := p.infoForMethod(pkg, handler, schemas, method, info)
+				scoped := p.infoForMethod(hPkg, handler, schemas, method, info)
 				refInfo := p.applyChiMiddleware(site.mwIDs, scoped, schemas, method)
 				params := mergeParams(pathParams, refInfo.params)
 				routes = append(routes, finishRoute(Route{

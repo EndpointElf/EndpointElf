@@ -161,22 +161,44 @@ func (p *Program) looksLikeMuxRecv(pkg *packages.Package, expr ast.Expr) bool {
 }
 
 type gorillaChain struct {
-	methods        []string
-	path           string
-	pathOK         bool
-	pathExpr       ast.Expr
-	headers        []Param
-	queries        []Param
-	name           string
-	handler        ast.Expr
-	isPrefix       bool
-	hasPathMatcher bool
+	methods          []string
+	path             string
+	pathOK           bool
+	pathExpr         ast.Expr
+	methodOK         bool
+	methodExpr       ast.Expr
+	headers          []Param
+	queries          []Param
+	name             string
+	handler          ast.Expr
+	handlerFromTable bool
+	isPrefix         bool
+	hasPathMatcher   bool
 }
 
 func (p *Program) routesFromGorillaCall(pkg *packages.Package, file *ast.File, call *ast.CallExpr, schemas map[string]*Schema) []Route {
-	chain := gorillaChain{pathOK: true}
-	p.fillGorillaChain(pkg, call, &chain)
+	var routes []Route
+	for _, sub := range p.eachRangeSubst(pkg, file, call) {
+		routes = append(routes, p.routesFromGorillaCallSubst(pkg, file, call, schemas, sub)...)
+	}
+	return routes
+}
+
+func (p *Program) routesFromGorillaCallSubst(pkg *packages.Package, file *ast.File, call *ast.CallExpr, schemas map[string]*Schema, sub rangeSubst) []Route {
+	chain := gorillaChain{pathOK: true, methodOK: true}
+	p.fillGorillaChain(pkg, call, &chain, sub)
 	if chain.handler == nil {
+		if sub.active() {
+			p.warnUnresolvedPath(call.Pos(), chain.handler)
+		}
+		return nil
+	}
+	if chain.handlerFromTable && !p.staticTableHandlerKnown(p.exprPkg(pkg, chain.handler), chain.handler) {
+		p.warnUnresolvedPath(call.Pos(), chain.handler)
+		return nil
+	}
+	if sub.active() && !chain.methodOK {
+		p.warnUnresolvedPath(call.Pos(), chain.methodExpr)
 		return nil
 	}
 	// Path-less gorilla routes (Methods/Handler without Path, PathPrefix, or
@@ -187,13 +209,13 @@ func (p *Program) routesFromGorillaCall(pkg *packages.Package, file *ast.File, c
 	// st.path is handled per-ref below. Unresolved Path arguments still warn
 	// and skip, including split registrations whose Path is not on this chain.
 	if chain.hasPathMatcher && !chain.pathOK {
-		if !p.skipUnresolvedWrapperPath(pkg, call.Pos(), chain.pathExpr) {
+		if sub.active() || !p.skipUnresolvedWrapperPath(pkg, call.Pos(), chain.pathExpr) {
 			p.warnUnresolvedPath(call.Pos(), chain.pathExpr)
 		}
 		return nil
 	}
 
-	info := p.inspectHandler(pkg, chain.handler, schemas)
+	info := p.inspectHandler(p.exprPkg(pkg, chain.handler), chain.handler, schemas)
 	summary := commentBefore(file, call.Pos(), p.fset)
 	src := p.position(call.Pos())
 
@@ -271,7 +293,8 @@ func (p *Program) routesFromGorillaCall(pkg *packages.Package, file *ast.File, c
 		}
 
 		for _, method := range methods {
-			scoped := applyMW(p.infoForMethod(pkg, chain.handler, schemas, method, info), method)
+			hPkg := p.exprPkg(pkg, chain.handler)
+			scoped := applyMW(p.infoForMethod(hPkg, chain.handler, schemas, method, info), method)
 			params := mergeParams(append([]Param(nil), pathParams...), chain.headers)
 			params = mergeParams(params, chain.queries)
 			params = mergeParams(params, scoped.params)
@@ -297,12 +320,12 @@ func (p *Program) routesFromGorillaCall(pkg *packages.Package, file *ast.File, c
 	return routes
 }
 
-func (p *Program) fillGorillaChain(pkg *packages.Package, expr ast.Expr, chain *gorillaChain) {
+func (p *Program) fillGorillaChain(pkg *packages.Package, expr ast.Expr, chain *gorillaChain, sub rangeSubst) {
 	if expr == nil {
 		return
 	}
 	if paren, ok := expr.(*ast.ParenExpr); ok {
-		p.fillGorillaChain(pkg, paren.X, chain)
+		p.fillGorillaChain(pkg, paren.X, chain, sub)
 		return
 	}
 	call, ok := expr.(*ast.CallExpr)
@@ -316,7 +339,19 @@ func (p *Program) fillGorillaChain(pkg *packages.Package, expr ast.Expr, chain *
 	}
 	sc := p.resolveCall(pkg, call)
 	if sc.RecvExpr != nil {
-		p.fillGorillaChain(pkg, sc.RecvExpr, chain)
+		p.fillGorillaChain(pkg, sc.RecvExpr, chain, sub)
+	}
+	origArgs := sc.Args
+	sc, bad := p.applyRangeSubst(pkg, sc, sub)
+	if bad != nil {
+		if sc.Name == "Methods" {
+			chain.methodOK = false
+			chain.methodExpr = bad
+		} else {
+			chain.pathOK = false
+			chain.pathExpr = bad
+		}
+		return
 	}
 
 	env := map[string]string{}
@@ -355,6 +390,11 @@ func (p *Program) fillGorillaChain(pkg *packages.Package, expr ast.Expr, chain *
 		for _, a := range sc.Args {
 			if m, ok := p.methodValue(pkg, a); ok {
 				chain.methods = append(chain.methods, m)
+				continue
+			}
+			if sub.active() && a != nil {
+				chain.methodOK = false
+				chain.methodExpr = a
 			}
 		}
 	case "Path", "PathPrefix":
@@ -388,12 +428,21 @@ func (p *Program) fillGorillaChain(pkg *packages.Package, expr ast.Expr, chain *
 				chain.pathExpr = sc.Args[0]
 			}
 			chain.handler = sc.Args[1]
+			if p.origArgUsesRange(pkg, origArgs, 1, sub) {
+				chain.handlerFromTable = true
+			}
 		} else if len(sc.Args) == 1 && chain.handler == nil {
 			chain.handler = sc.Args[0]
+			if p.origArgUsesRange(pkg, origArgs, 0, sub) {
+				chain.handlerFromTable = true
+			}
 		}
 	case "HandlerFunc", "Handler":
 		if len(sc.Args) >= 1 {
 			chain.handler = sc.Args[0]
+			if p.origArgUsesRange(pkg, origArgs, 0, sub) {
+				chain.handlerFromTable = true
+			}
 		}
 	case "Headers":
 		for i := 0; i+1 < len(sc.Args); i += 2 {

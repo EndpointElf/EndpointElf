@@ -112,36 +112,49 @@ func (p *Program) collectStdlibLeavesAndMounts() ([]stdlibLeaf, []stdlibMount) {
 				if !ok || !p.isStdlibRegistration(pkg, call) {
 					return true
 				}
-				sc := p.resolveCall(pkg, call)
-				if len(sc.Args) < 2 {
-					return true
-				}
-				pattern, ok := p.resolveRoutePath(pkg, file, sc.Args[0], call.Pos())
-				if !ok {
-					if !p.skipUnresolvedWrapperPath(pkg, call.Pos(), sc.Args[0]) {
-						p.warnUnresolvedPath(call.Pos(), sc.Args[0])
-					}
+				base := p.resolveCall(pkg, call)
+				if len(base.Args) < 2 {
 					return true
 				}
 				mux := p.stdlibMuxKey(pkg, call)
-				handler := sc.Args[1]
-				if child, strip := p.mountedServeMux(pkg, handler); child != "" {
-					mounts = append(mounts, stdlibMount{
-						parent: mux,
-						child:  child,
-						prefix: stdlibMountPrefix(pattern, strip),
-						strip:  strip,
+				for _, sub := range p.eachRangeSubst(pkg, file, call) {
+					sc, bad := p.applyRangeSubst(pkg, base, sub)
+					if bad != nil {
+						p.warnUnresolvedPath(call.Pos(), bad)
+						continue
+					}
+					if len(sc.Args) < 2 {
+						continue
+					}
+					pattern, ok := p.resolveRoutePath(pkg, file, sc.Args[0], call.Pos())
+					if !ok {
+						if sub.active() || !p.skipUnresolvedWrapperPath(pkg, call.Pos(), sc.Args[0]) {
+							p.warnUnresolvedPath(call.Pos(), sc.Args[0])
+						}
+						continue
+					}
+					handler := sc.Args[1]
+					if child, strip := p.mountedServeMux(pkg, handler); child != "" {
+						mounts = append(mounts, stdlibMount{
+							parent: mux,
+							child:  child,
+							prefix: stdlibMountPrefix(pattern, strip),
+							strip:  strip,
+						})
+						continue
+					}
+					if p.skipUnknownTableHandlerArg(pkg, base.Args, 1, handler, sub, call.Pos()) {
+						continue
+					}
+					leaves = append(leaves, stdlibLeaf{
+						pkg:     pkg,
+						file:    file,
+						call:    call,
+						mux:     mux,
+						pattern: pattern,
+						handler: handler,
 					})
-					return true
 				}
-				leaves = append(leaves, stdlibLeaf{
-					pkg:     pkg,
-					file:    file,
-					call:    call,
-					mux:     mux,
-					pattern: pattern,
-					handler: handler,
-				})
 				return true
 			})
 		}
@@ -209,7 +222,7 @@ func (p *Program) routesFromStdlibLeafPath(l stdlibLeaf, path string, mwIDs []st
 	method, _ := parsePattern(l.pattern)
 	path, pathParams := openAPIPath(path)
 
-	info := p.inspectHandler(l.pkg, l.handler, schemas)
+	info := p.inspectHandler(p.exprPkg(l.pkg, l.handler), l.handler, schemas)
 	applyMW := func(info handlerInfo, method string) handlerInfo {
 		if len(mwIDs) == 0 {
 			return info
@@ -255,7 +268,8 @@ func (p *Program) routesFromStdlibLeafPath(l stdlibLeaf, path string, mwIDs []st
 
 	var routes []Route
 	for _, m := range methods {
-		scoped := applyMW(p.infoForMethod(l.pkg, l.handler, schemas, m, info), m)
+		hPkg := p.exprPkg(l.pkg, l.handler)
+		scoped := applyMW(p.infoForMethod(hPkg, l.handler, schemas, m, info), m)
 		params := mergeParams(append([]Param(nil), pathParams...), scoped.params)
 		routes = append(routes, finishRoute(Route{
 			Method:          m,
