@@ -38,6 +38,7 @@ func (p *Program) Extract(opts Options) (*Spec, error) {
 	p.chiUsesCollected = false
 	p.wrappers = nil
 	p.wrapperDecl = nil
+	p.wrapperLit = nil
 	p.wrapperHitsCache = nil
 	p.wrapperHitsDone = false
 
