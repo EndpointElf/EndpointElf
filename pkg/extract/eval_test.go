@@ -229,6 +229,71 @@ func use(cfg *Cfg, param string) {
 	require.True(t, ginFound[`local=/localp`], "local var prefix must be followed, got %v", keys(ginFound))
 }
 
+func TestEvalGinPath_WildcardNameAndCompoundAssign(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/eval\n\ngo 1.22\n"), 0o644))
+	src := `package main
+
+type Cfg struct {
+	Base  string
+	Extra string
+	Name  string
+}
+
+func use(cfg *Cfg) {
+	_ = "/users/:" + cfg.Name + "/info"
+	_ = cfg.Base + "/api/:id"
+	_ = "/files/*" + cfg.Name
+	_ = cfg.Base + "/files/*filepath"
+	a := cfg.Base + "/first"
+	a += cfg.Extra + "/last"
+	_ = a
+	firstOnly := cfg.Base + "/firstonly"
+	_ = firstOnly
+	knownComp := "/kfirst"
+	knownComp += "/klast"
+	_ = knownComp
+}
+`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "main.go"), []byte(src), 0o644))
+	prog, err := Load([]string{dir})
+	require.NoError(t, err)
+	require.NotEmpty(t, prog.pkgs)
+	pkg := prog.pkgs[0]
+
+	ginFound := map[string]bool{}
+	ginUnresolved := map[string]bool{}
+	for _, file := range pkg.Syntax {
+		ast.Inspect(file, func(n ast.Node) bool {
+			as, ok := n.(*ast.AssignStmt)
+			if !ok || len(as.Lhs) != 1 || len(as.Rhs) != 1 {
+				return true
+			}
+			lhs, ok := as.Lhs[0].(*ast.Ident)
+			if !ok || lhs.Name != "_" {
+				return true
+			}
+			s, ok := prog.evalGinPath(pkg, as.Rhs[0], nil)
+			text := exprString(prog.fset, as.Rhs[0])
+			if ok {
+				ginFound[text+"="+s] = true
+			} else {
+				ginUnresolved[text] = true
+			}
+			return true
+		})
+	}
+
+	require.True(t, ginUnresolved[`"/users/:" + cfg.Name + "/info"`], "wildcard-name field must stay unresolved, got %v", keys(ginFound))
+	require.True(t, ginFound[`cfg.Base + "/api/:id"=/api/:id`], "got %v", keys(ginFound))
+	require.True(t, ginUnresolved[`"/files/*" + cfg.Name`], "catch-all name field must stay unresolved, got %v", keys(ginFound))
+	require.True(t, ginFound[`cfg.Base + "/files/*filepath"=/files/*filepath`], "got %v", keys(ginFound))
+	require.True(t, ginFound[`a=/first/last`], "compound += must preserve the preceding value, got %v unresolved %v", keys(ginFound), keys(ginUnresolved))
+	require.False(t, ginFound[`a=/last`], "+= must not keep only the RHS")
+	require.True(t, ginFound[`firstOnly=/firstonly`], "got %v", keys(ginFound))
+	require.True(t, ginFound[`knownComp=/kfirst/klast`], "got %v", keys(ginFound))
+}
+
 func keys(m map[string]bool) []string {
 	out := make([]string, 0, len(m))
 	for k := range m {

@@ -124,7 +124,7 @@ func (p *Program) indexStringAssign(pkg *packages.Package, stmt *ast.AssignStmt)
 		} else {
 			continue
 		}
-		p.recordStringInit(pkg, lhs, rhs)
+		p.recordStringInit(pkg, lhs, rhs, stmt.Tok)
 	}
 }
 
@@ -133,16 +133,16 @@ func (p *Program) indexStringValueSpec(pkg *packages.Package, spec *ast.ValueSpe
 		if i >= len(spec.Values) {
 			continue
 		}
-		p.recordStringInit(pkg, name, spec.Values[i])
+		p.recordStringInit(pkg, name, spec.Values[i], token.DEFINE)
 	}
 }
 
-func (p *Program) recordStringInit(pkg *packages.Package, lhs ast.Expr, rhs ast.Expr) {
+func (p *Program) recordStringInit(pkg *packages.Package, lhs ast.Expr, rhs ast.Expr, tok token.Token) {
 	obj := p.objectOf(pkg, lhs)
 	if obj == nil {
 		return
 	}
-	p.varInits[obj] = append(p.varInits[obj], varInit{expr: rhs, pos: lhs.Pos()})
+	p.varInits[obj] = append(p.varInits[obj], varInit{expr: rhs, pos: lhs.Pos(), tok: tok})
 	if !isStringOrStringPtr(obj.Type()) {
 		return
 	}

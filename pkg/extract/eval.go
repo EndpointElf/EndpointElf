@@ -83,14 +83,35 @@ func (p *Program) evalGinPath(pkg *packages.Package, expr ast.Expr, env map[stri
 	if evalPkg != pkg {
 		useEnv = nil
 	}
-	if s, ok := p.evalString(evalPkg, expr, useEnv, nil, 0); ok {
-		return s, true
+	if !p.ginPathSkipEvalString(evalPkg, expr) {
+		if s, ok := p.evalString(evalPkg, expr, useEnv, nil, 0); ok {
+			return s, true
+		}
 	}
 	s, ok, approx := p.evalGinConcatParts(evalPkg, expr, useEnv, nil, 0)
-	if !ok || (approx && s == "") {
+	if !ok || (approx && (s == "" || ginHasUnnamedWildcard(s))) {
 		return "", false
 	}
 	return s, true
+}
+
+// ginPathSkipEvalString reports whether expr is an ident whose latest
+// initializer is a compound assignment. evalString follows varInitAt (latest
+// RHS only), which drops the preceding value of +=.
+func (p *Program) ginPathSkipEvalString(pkg *packages.Package, expr ast.Expr) bool {
+	id, ok := unparen(expr).(*ast.Ident)
+	if !ok || pkg == nil {
+		return false
+	}
+	obj := p.objectOf(pkg, id)
+	if obj == nil {
+		return false
+	}
+	in, ok := p.varInitRecordAt(obj, id.Pos())
+	if !ok {
+		return false
+	}
+	return in.tok != token.ASSIGN && in.tok != token.DEFINE && in.tok != token.ILLEGAL
 }
 
 func (p *Program) evalGinConcatParts(pkg *packages.Package, expr ast.Expr, env map[string]string, visiting map[types.Object]bool, depth int) (string, bool, bool) {
@@ -104,10 +125,12 @@ func (p *Program) evalGinConcatParts(pkg *packages.Package, expr ast.Expr, env m
 		if !ok1 || !ok2 {
 			return "", false, false
 		}
-		return left + right, true, a1 || a2
+		return p.joinGinApproxParts(left, right, a1, a2)
 	}
-	if s, ok := p.evalString(pkg, expr, env, visiting, depth); ok {
-		return s, true, false
+	if !p.ginPathSkipEvalString(pkg, expr) {
+		if s, ok := p.evalString(pkg, expr, env, visiting, depth); ok {
+			return s, true, false
+		}
 	}
 	if p.isUnresolvedStringField(pkg, expr) {
 		return "", true, true
@@ -126,18 +149,71 @@ func (p *Program) evalGinConcatParts(pkg *packages.Package, expr ast.Expr, env m
 	if visiting[obj] {
 		return "", false, false
 	}
-	rhs, hasInit := p.varInitAt(obj, id.Pos())
-	if !hasInit {
+	visiting[obj] = true
+	s, ok, approx := p.foldGinVarInits(pkg, obj, id.Pos(), env, visiting, depth)
+	delete(visiting, obj)
+	return s, ok, approx
+}
+
+func (p *Program) joinGinApproxParts(left, right string, a1, a2 bool) (string, bool, bool) {
+	if ginWildcardNameEmpty(left) && (a1 || a2) && (right == "" || right[0] != '/') {
 		return "", false, false
 	}
-	visiting[obj] = true
+	joined := left + right
+	if (a1 || a2) && ginHasUnnamedWildcard(joined) {
+		return "", false, false
+	}
+	return joined, true, a1 || a2
+}
+
+// foldGinVarInits concatenates recorded initializers of obj up to at.
+// Compound += keeps the preceding value; if that value cannot be evaluated,
+// the ident stays unresolved instead of using only the += RHS.
+func (p *Program) foldGinVarInits(pkg *packages.Package, obj types.Object, at token.Pos, env map[string]string, visiting map[types.Object]bool, depth int) (string, bool, bool) {
+	if p == nil || obj == nil {
+		return "", false, false
+	}
+	inits := p.varInits[obj]
+	if len(inits) == 0 {
+		return "", false, false
+	}
 	initPkg := pkg
 	if op := p.pkgOf(obj); op != nil {
 		initPkg = op
 	}
-	s, ok, approx := p.evalGinConcatParts(initPkg, rhs, env, visiting, depth+1)
-	delete(visiting, obj)
-	return s, ok, approx
+	var (
+		acc    string
+		have   bool
+		approx bool
+	)
+	for _, in := range inits {
+		if at.IsValid() && in.pos >= at {
+			continue
+		}
+		s, ok, a := p.evalGinConcatParts(initPkg, in.expr, env, visiting, depth+1)
+		if !ok {
+			return "", false, false
+		}
+		switch in.tok {
+		case token.ADD_ASSIGN:
+			if !have {
+				return "", false, false
+			}
+			joined, jok, ja := p.joinGinApproxParts(acc, s, approx, a)
+			if !jok {
+				return "", false, false
+			}
+			acc, approx, have = joined, ja, true
+		case token.ASSIGN, token.DEFINE, token.ILLEGAL:
+			acc, approx, have = s, a, true
+		default:
+			return "", false, false
+		}
+	}
+	if !have {
+		return "", false, false
+	}
+	return acc, true, approx
 }
 
 func (p *Program) isUnresolvedStringField(pkg *packages.Package, expr ast.Expr) bool {

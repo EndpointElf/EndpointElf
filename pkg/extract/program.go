@@ -211,6 +211,7 @@ type chiWrapArgBind struct {
 type varInit struct {
 	expr ast.Expr
 	pos  token.Pos
+	tok  token.Token
 }
 
 type varMut struct {

@@ -11,6 +11,8 @@ import (
 type Cfg struct {
 	Base   string
 	Origin string
+	Extra  string
+	Name   string
 }
 
 type API struct{}
@@ -41,6 +43,17 @@ func (a *API) RegisterDynamic(r *gin.RouterGroup) {
 func mount(r *gin.RouterGroup) {
 	r.GET("/fn", ok)
 }
+
+func registerMixed(g *gin.Engine, s *http.ServeMux, p string) {
+	g.GET(p, ok)
+	s.HandleFunc("GET "+p, mixedOK)
+}
+
+func registerGinOnly(g *gin.Engine, p string) {
+	g.GET(p, ok)
+}
+
+func mixedOK(http.ResponseWriter, *http.Request) {}
 
 func NewServer(api *API, cfg *Cfg) *gin.Engine {
 	r := gin.New()
@@ -80,6 +93,24 @@ func NewServer(api *API, cfg *Cfg) *gin.Engine {
 
 	dyn := r.Group(os.Getenv("EE_BASE") + "/dyn")
 	api.RegisterDynamic(dyn)
+
+	r.GET("/users/:"+cfg.Name+"/info", ok)
+	r.GET(cfg.Base+"/api/:id", ok)
+	r.GET("/files/*"+cfg.Name, ok)
+	r.GET(cfg.Base+"/files/*filepath", ok)
+
+	a := cfg.Base + "/first"
+	a += cfg.Extra + "/last"
+	r.GET(a, ok)
+	firstOnly := cfg.Base + "/firstonly"
+	r.GET(firstOnly, ok)
+	knownComp := "/kfirst"
+	knownComp += "/klast"
+	r.GET(knownComp, ok)
+
+	mux := http.NewServeMux()
+	registerMixed(r, mux, cfg.Base+"/mixed")
+	registerGinOnly(r, cfg.Base+"/ginonly")
 
 	return r
 }

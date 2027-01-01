@@ -86,6 +86,7 @@ func (h wrapperHit) inspectPkg() *packages.Package {
 
 type wrapperBind struct {
 	env        map[string]string
+	ginEnv     map[string]string // gin-only approximated paths; not used by other engines
 	muxEnv     map[string]ast.Expr
 	handlerEnv map[types.Object]ast.Expr
 	methods    []string
@@ -1233,6 +1234,7 @@ func (p *Program) wrapperHits() []wrapperHit {
 func (p *Program) bindWrapperCall(pkg *packages.Package, file *ast.File, call *ast.CallExpr, w *routeWrapper, parent wrapperBind) wrapperBind {
 	out := wrapperBind{
 		env:        map[string]string{},
+		ginEnv:     map[string]string{},
 		muxEnv:     map[string]ast.Expr{},
 		handlerEnv: map[types.Object]ast.Expr{},
 		strByObj:   map[types.Object]string{},
@@ -1282,15 +1284,18 @@ func (p *Program) bindWrapperCall(pkg *packages.Package, file *ast.File, call *a
 			continue
 		}
 		s, ok := p.stringValueEnv(pkg, arg, env)
-		if !ok && p.ginWrapperPathParam(w, i) {
-			s, ok = p.evalGinPath(pkg, arg, env)
-		}
 		if ok {
 			out.env[name] = s
 			if i < len(w.params) {
 				out.strByObj[w.params[i]] = s
 			}
 			continue
+		}
+		if p.ginWrapperPathParam(w, i) {
+			if gs, gok := p.evalGinPath(pkg, arg, env); gok {
+				out.ginEnv[name] = gs
+				continue
+			}
 		}
 		if parent.handlerEnv != nil {
 			if subst := p.substHandlerArg(pkg, arg, parent); subst != arg {
@@ -1322,6 +1327,16 @@ func (p *Program) inheritCapturedBind(out *wrapperBind, w *routeWrapper, parent 
 					if _, ok := out.env[name]; !ok {
 						out.env[name] = s
 					}
+				}
+			}
+		}
+		if name := obj.Name(); name != "" && name != "_" {
+			if s, ok := parent.ginEnv[name]; ok {
+				if out.ginEnv == nil {
+					out.ginEnv = map[string]string{}
+				}
+				if _, exists := out.ginEnv[name]; !exists {
+					out.ginEnv[name] = s
 				}
 			}
 		}
@@ -1670,6 +1685,11 @@ func (p *Program) expandReg(w *routeWrapper, reg wrapperReg, site wrapperHit, bi
 	}
 	for k, v := range bind.env {
 		env[k] = v
+	}
+	if reg.kind == kindGin {
+		for k, v := range bind.ginEnv {
+			env[k] = v
+		}
 	}
 	pattern, ok := p.resolveRegPattern(w.pkg, reg, env)
 	if !ok {

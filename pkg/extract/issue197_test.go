@@ -70,4 +70,33 @@ func TestExtract_Issue197GinFieldConcatGroupPrefix(t *testing.T) {
 	require.NotRegexp(t, `(?m): r$`, joined)
 	require.Contains(t, joined, "cfg.Base")
 	require.Contains(t, joined, `os.Getenv("EE_BASE") + "/dyn"`)
+
+	require.NotContains(t, got, "GET /users//info")
+	require.NotContains(t, got, "GET /users/")
+	require.Contains(t, got, "GET /api/{id}")
+	require.NotContains(t, got, "GET /files/")
+	require.Contains(t, got, "GET /files/{filepath}")
+	require.NotContains(t, got, "GET /last")
+	require.Contains(t, got, "GET /first/last")
+	require.Contains(t, got, "GET /firstonly")
+	require.Contains(t, got, "GET /kfirst/klast")
+	require.Contains(t, got, "GET /ginonly")
+	require.Contains(t, joined, "cfg.Name")
+}
+
+func TestExtract_Issue197GinApproxRegressions(t *testing.T) {
+	spec := mustExtract(t, "gin/issue197", extract.Options{})
+	got := indexRoutes(spec)
+
+	require.NotContains(t, got, "GET /users//info", "unknown field must not empty a gin wildcard name")
+	require.Contains(t, got, "GET /api/{id}", "complete literal :id after a configurable prefix is kept")
+	require.NotContains(t, got, "GET /last", "+= must not drop the preceding assignment")
+	require.Contains(t, got, "GET /first/last")
+	require.Contains(t, got, "GET /firstonly")
+	require.Contains(t, got, "GET /kfirst/klast", "known += must preserve the preceding literal")
+	require.Contains(t, got, "GET /ginonly")
+	require.Contains(t, got, "GET /mixed")
+	require.Equal(t, 1, countRoutes(spec, "GET", "/mixed"), "stdlib registration must not reuse the gin-approximated path")
+	require.Equal(t, extract.FrameworkGin, got["GET /mixed"].Framework)
+	require.Equal(t, extract.FrameworkGin, got["GET /ginonly"].Framework)
 }
