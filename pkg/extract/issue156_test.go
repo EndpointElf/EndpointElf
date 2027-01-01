@@ -63,6 +63,7 @@ func TestExtract_StdlibIssue156WireValues(t *testing.T) {
 		{"/branch", map[string]any{"count": "new"}},
 		{"/number", map[string]any{"n": 3}},
 		{"/url", map[string]any{"url": map[string]any{"Scheme": "https", "Host": "example.org"}}},
+		{"/ambiguous", map[string]any{"data": map[string]any{}}},
 		{"/nested", map[string]any{"data": map[string]any{"Tags": nil}}},
 		{"/quoted", map[string]any{"data": map[string]any{"count": "0"}}},
 		{"/bytes", map[string]any{"data": []any{0, 0}}},

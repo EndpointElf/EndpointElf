@@ -31,6 +31,7 @@ func main() {
 	http.HandleFunc("GET /nested", nested)
 	http.HandleFunc("GET /quoted", quoted)
 	http.HandleFunc("GET /bytes", byteArray)
+	http.HandleFunc("GET /ambiguous", ambiguous)
 	http.ListenAndServe(":8080", nil)
 }
 
@@ -162,4 +163,14 @@ func byteArray(w http.ResponseWriter, r *http.Request) {
 	var buf bytes.Buffer
 	json.NewEncoder(&buf).Encode(map[string]any{"data": data})
 	w.Write(buf.Bytes())
+}
+
+func ambiguous(w http.ResponseWriter, r *http.Request) {
+	type A struct{ X int }
+	type B struct{ X int }
+	var d struct {
+		A
+		B
+	}
+	json.NewEncoder(w).Encode(map[string]any{"data": d})
 }

@@ -4296,7 +4296,7 @@ func (in *inspector) mapValueSchema(expr ast.Expr) *Schema {
 			return nil
 		}
 	}
-	if !jsonMapSchemaCompatible(t, true) {
+	if !jsonMapSchemaCompatible(t, true, make(map[*types.Struct]bool)) {
 		return nil
 	}
 	return in.p.schemaOf(t, in.schemas)
@@ -4304,7 +4304,7 @@ func (in *inspector) mapValueSchema(expr ast.Expr) *Schema {
 
 // Only narrow a map property when schemaOf describes its JSON representation.
 // The non-nil proof for the expression does not extend to its fields or elements.
-func jsonMapSchemaCompatible(t types.Type, nonNil bool) bool {
+func jsonMapSchemaCompatible(t types.Type, nonNil bool, checked map[*types.Struct]bool) bool {
 	t = types.Unalias(t)
 	if named, ok := t.(*types.Named); ok && named.Obj().Pkg() != nil {
 		obj := named.Obj()
@@ -4323,23 +4323,33 @@ func jsonMapSchemaCompatible(t types.Type, nonNil bool) bool {
 	case *types.Basic:
 		return true
 	case *types.Pointer:
-		return nonNil && jsonMapSchemaCompatible(u.Elem(), false)
+		return nonNil && jsonMapSchemaCompatible(u.Elem(), false, checked)
 	case *types.Slice:
 		if b, ok := jsonUnderlying(u.Elem()).(*types.Basic); ok && b.Kind() == types.Byte {
 			// schemaOf only recognizes direct byte elements.
 			_, direct := u.Elem().(*types.Basic)
 			return nonNil && direct
 		}
-		return nonNil && jsonMapSchemaCompatible(u.Elem(), false)
+		return nonNil && jsonMapSchemaCompatible(u.Elem(), false, checked)
 	case *types.Map:
-		return nonNil && jsonMapSchemaCompatible(u.Elem(), false)
+		return nonNil && jsonMapSchemaCompatible(u.Elem(), false, checked)
 	case *types.Array:
 		// Only byte slices are base64 strings in encoding/json.
 		if b, ok := jsonUnderlying(u.Elem()).(*types.Basic); ok && b.Kind() == types.Byte {
 			return false
 		}
-		return jsonMapSchemaCompatible(u.Elem(), false)
+		return jsonMapSchemaCompatible(u.Elem(), false, checked)
 	case *types.Struct:
+		// Only structs branch. Their fields never inherit nonNil, so a
+		// shared struct needs checking just once per map value.
+		if checked[u] {
+			return true
+		}
+		// encoding/json drops ambiguous promoted fields, but the inferred
+		// component can still require them.
+		if !notePromotedJSONNames(u, "json", make(map[string]int), 0, nil, newExampleBudget()) {
+			return false
+		}
 		for i := range u.NumFields() {
 			f := u.Field(i)
 			tag := reflect.StructTag(u.Tag(i)).Get("json")
@@ -4347,10 +4357,11 @@ func jsonMapSchemaCompatible(t types.Type, nonNil bool) bool {
 				continue
 			}
 			_, opts, _ := strings.Cut(tag, ",")
-			if slices.Contains(strings.Split(opts, ","), "string") || !jsonMapSchemaCompatible(f.Type(), false) {
+			if slices.Contains(strings.Split(opts, ","), "string") || !jsonMapSchemaCompatible(f.Type(), false, checked) {
 				return false
 			}
 		}
+		checked[u] = true
 		return true
 	}
 	return false
