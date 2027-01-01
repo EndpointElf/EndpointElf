@@ -581,6 +581,11 @@ func (in *inspector) handleGinCall(call *ast.CallExpr, sc staticCall) bool {
 		return false
 	}
 
+	if ct := ginRenderContentType(sc.Name); ct != "" {
+		in.applyGinRender(sc, ct)
+		return true
+	}
+
 	switch sc.Name {
 	case "Param":
 		if len(sc.Args) >= 1 {
@@ -662,33 +667,6 @@ func (in *inspector) handleGinCall(call *ast.CallExpr, sc staticCall) bool {
 			}
 		}
 		return true
-	case "JSON", "IndentedJSON", "PureJSON", "AbortWithStatusJSON", "AbortWithStatusPureJSON":
-		if len(sc.Args) >= 1 {
-			codes := in.intValues(sc.Args[0])
-			if len(codes) == 0 {
-				return true
-			}
-			var body *Body
-			if len(sc.Args) >= 2 {
-				arg := in.resolveValue(sc.Args[1])
-				body = in.finishBody(&Body{
-					ContentType: "application/json",
-					Schema:      in.p.schemaOf(in.typeOfArg(sc.Args[1]), in.schemas),
-					Example:     in.p.exampleFromExprTag(in.pkg, arg, "json"),
-				})
-			}
-			wrote := false
-			in.addStatusCodes(codes, body)
-			for _, code := range codes {
-				if code > 0 {
-					wrote = true
-				}
-			}
-			if wrote {
-				in.definiteWrite()
-			}
-		}
-		return true
 	case "String":
 		if len(sc.Args) >= 1 {
 			codes := in.intValues(sc.Args[0])
@@ -763,6 +741,36 @@ func (in *inspector) handleGinCall(call *ast.CallExpr, sc staticCall) bool {
 		return true
 	}
 	return false
+}
+
+// applyGinRender records gin Context render helpers that take (code, obj).
+func (in *inspector) applyGinRender(sc staticCall, contentType string) {
+	if len(sc.Args) < 1 {
+		return
+	}
+	codes := in.intValues(sc.Args[0])
+	if len(codes) == 0 {
+		return
+	}
+	var body *Body
+	if len(sc.Args) >= 2 {
+		arg := in.resolveValue(sc.Args[1])
+		body = in.finishBody(&Body{
+			ContentType: contentType,
+			Schema:      in.p.schemaOf(in.typeOfArg(sc.Args[1]), in.schemas),
+			Example:     in.p.exampleFromExprTag(in.pkg, arg, "json"),
+		})
+	}
+	wrote := false
+	in.addStatusCodes(codes, body)
+	for _, code := range codes {
+		if code > 0 {
+			wrote = true
+		}
+	}
+	if wrote {
+		in.definiteWrite()
+	}
 }
 
 func (in *inspector) isGinContext(expr ast.Expr) bool {
@@ -890,6 +898,32 @@ func ginBindingContentType(kind string) string {
 	default:
 		return ""
 	}
+}
+
+// ginRenderContentType is the media type gin writes for Context render helpers
+// (charset parameters omitted, matching existing JSON/String recording).
+func ginRenderContentType(name string) string {
+	if name == "JSON" || name == "IndentedJSON" || name == "PureJSON" ||
+		name == "SecureJSON" || name == "AsciiJSON" ||
+		name == "AbortWithStatusJSON" || name == "AbortWithStatusPureJSON" {
+		return "application/json"
+	}
+	if name == "JSONP" {
+		return "application/javascript"
+	}
+	if name == "XML" {
+		return "application/xml"
+	}
+	if name == "YAML" {
+		return "application/yaml"
+	}
+	if name == "TOML" {
+		return "application/toml"
+	}
+	if name == "ProtoBuf" {
+		return "application/x-protobuf"
+	}
+	return ""
 }
 
 // ginNegotiateBodyKinds is github.com/gin-gonic/gin/binding.Default for
