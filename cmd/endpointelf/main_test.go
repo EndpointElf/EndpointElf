@@ -40,6 +40,7 @@ func TestCopyrightNotice(t *testing.T) {
 var copyrightYearRangeRe = regexp.MustCompile(`\(c\) 2024-\d+ EndpointElf LLC`)
 
 func normalizeHelpCopyright(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", "\n")
 	return copyrightYearRangeRe.ReplaceAllString(s, "(c) 2024-YYYY EndpointElf LLC")
 }
 
@@ -63,6 +64,10 @@ func TestNormalizeHelpCopyright(t *testing.T) {
 	require.Equal(t, normalizeHelpCopyright(a), normalizeHelpCopyright(b))
 	require.Contains(t, normalizeHelpCopyright(a), "(c) 2024-YYYY EndpointElf LLC")
 	require.NotEqual(t, a, normalizeHelpCopyright(b))
+
+	crlf := "COPYRIGHT:\r\n   (c) 2024-2026 EndpointElf LLC\r\n"
+	require.Equal(t, normalizeHelpCopyright(a), normalizeHelpCopyright(crlf))
+	require.NotContains(t, normalizeHelpCopyright(crlf), "\r")
 }
 
 func TestUpdate_StdlibAndGorilla(t *testing.T) {
