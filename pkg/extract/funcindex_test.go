@@ -102,6 +102,12 @@ func TestInspectHandler_Cache(t *testing.T) {
 		prog.queryHelperCache = map[string]queryHelperResult{}
 	}
 	prog.queryHelperCache["SENTINEL"] = queryHelperResult{}
+	if prog.chiHandlerInitCache == nil {
+		prog.chiHandlerInitCache = map[types.Object]chiHandlerInitHit{}
+	}
+	pingObj := prog.objectOf(pkg, ident)
+	require.NotNil(t, pingObj)
+	prog.chiHandlerInitCache[pingObj] = chiHandlerInitHit{ok: true}
 
 	_, err = prog.Extract(Options{Engine: "stdlib"})
 	require.NoError(t, err)
@@ -109,6 +115,8 @@ func TestInspectHandler_Cache(t *testing.T) {
 	require.False(t, still, "Extract must drop the previous inspect cache")
 	_, stillQuery := prog.queryHelperCache["SENTINEL"]
 	require.False(t, stillQuery, "Extract must drop the previous query helper cache")
+	_, stillInit := prog.chiHandlerInitCache[pingObj]
+	require.False(t, stillInit, "Extract must drop the previous chi handler init cache")
 }
 
 func TestInspectHandler_SharedHelperCache(t *testing.T) {
@@ -124,6 +132,42 @@ func TestInspectHandler_SharedHelperCache(t *testing.T) {
 	pongInfo := prog.inspectHandler(pkg, pongIdent, schemas)
 	require.Equal(t, pingInfo.responses, pongInfo.responses)
 	require.True(t, handlerHasStatus(pongInfo, 204))
+}
+
+func TestInspectHandler_GenericInstantiationNotCached(t *testing.T) {
+	prog, err := LoadWithOptions([]string{filepath.Join("testdata", "chi", "genhandle")}, Options{})
+	require.NoError(t, err)
+
+	var pkg *packages.Package
+	var insts []*ast.IndexExpr
+	for _, pk := range prog.pkgs {
+		if pk == nil || pk.TypesInfo == nil {
+			continue
+		}
+		for _, file := range pk.Syntax {
+			ast.Inspect(file, func(n ast.Node) bool {
+				idx, ok := n.(*ast.IndexExpr)
+				if !ok {
+					return true
+				}
+				id, ok := unparen(idx.X).(*ast.Ident)
+				if !ok || id.Name != "handle" {
+					return true
+				}
+				pkg = pk
+				insts = append(insts, idx)
+				return true
+			})
+		}
+	}
+	require.GreaterOrEqual(t, len(insts), 2)
+	_, ok1 := prog.handlerInspectCacheKey(pkg, insts[0], "", methodKnow{})
+	_, ok2 := prog.handlerInspectCacheKey(pkg, insts[1], "", methodKnow{})
+	require.False(t, ok1, "handle[string] must not share an inspect cache key")
+	require.False(t, ok2, "handle[int] must not share an inspect cache key")
+
+	_, okOrigin := prog.handlerInspectCacheKey(pkg, insts[0].X, "", methodKnow{})
+	require.False(t, okOrigin, "unresolved generic handle must not be cached")
 }
 
 func TestInspectHandler_ReassignedVarKeys(t *testing.T) {

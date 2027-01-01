@@ -51,6 +51,7 @@ func (p *Program) Extract(opts Options) (*Spec, error) {
 	p.chiWrapsDone = false
 	p.handlerInspectCache = nil
 	p.queryHelperCache = nil
+	p.chiHandlerInitCache = nil
 
 	schemas := make(map[string]*Schema)
 	var routes []Route

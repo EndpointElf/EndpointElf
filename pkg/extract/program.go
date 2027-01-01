@@ -138,8 +138,9 @@ type Program struct {
 	// Extract. Reset each Extract because results embed Param schema
 	// pointers owned by that call's schemas map.
 	queryHelperCache map[string]queryHelperResult
-	// chiHandlerInitCache memoizes chiHandlerInitExpr lookups. Init
-	// expressions are stable for a loaded Program.
+	// chiHandlerInitCache memoizes chiHandlerInitExpr lookups within one
+	// Extract. Reset each Extract because misses search userPackages and
+	// therefore depend on the current package filters.
 	chiHandlerInitCache map[types.Object]chiHandlerInitHit
 	// importMeta indexes the initial load's import graph for module-path checks.
 	importMeta map[string]*packages.Package

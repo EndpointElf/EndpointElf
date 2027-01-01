@@ -1324,25 +1324,6 @@ func (p *Program) chiWrapSites(pkg *packages.Package, recv ast.Expr, byChild map
 	if len(sites) == 0 {
 		return []chiSite{{}}
 	}
-	return chiCollapseAmbiguousSites(sites)
-}
-
-func chiCollapseAmbiguousSites(sites []chiSite) []chiSite {
-	if len(sites) <= 1 {
-		return sites
-	}
-	seen := map[string]bool{}
-	n := 0
-	for _, s := range sites {
-		if seen[s.prefix] {
-			continue
-		}
-		seen[s.prefix] = true
-		n++
-		if n > 1 {
-			return []chiSite{{}}
-		}
-	}
 	return sites
 }
 
@@ -1447,7 +1428,69 @@ func (p *Program) chiWrapInnerMuxStates(pkg *packages.Package, expr ast.Expr, se
 	if mux == nil {
 		return nil
 	}
-	return p.routerRefsOf(pkg, mux)
+	refs := p.routerRefsOf(pkg, mux)
+	call := p.chiWrapFactoryCall(pkg, expr, nil)
+	if call == nil {
+		return refs
+	}
+	out := make([]objectState, 0, len(refs))
+	for _, st := range refs {
+		if st.kind != kindChi || st.routerID == "" {
+			out = append(out, st)
+			continue
+		}
+		if p.chiFactoryProto == nil {
+			p.chiFactoryProto = make(map[string]bool)
+		}
+		p.chiFactoryProto[st.routerID] = true
+		out = append(out, p.chiCallInstance(call, st))
+	}
+	return out
+}
+
+// chiWrapFactoryCall finds the wrap-returning CallExpr that created expr
+// (left := NewShell(), or NewShell() itself). Each such call site gets its
+// own inner-mux identity so mounts of left and right stay distinct. Composite
+// literals and reassigned variables are left as the shared inner mux.
+func (p *Program) chiWrapFactoryCall(pkg *packages.Package, expr ast.Expr, seen map[types.Object]bool) *ast.CallExpr {
+	if pkg == nil || expr == nil {
+		return nil
+	}
+	expr = unparen(expr)
+	if unary, ok := expr.(*ast.UnaryExpr); ok && unary.Op == token.AND {
+		expr = unparen(unary.X)
+	}
+	if sel, ok := expr.(*ast.SelectorExpr); ok && p.chiWrapFieldSel(pkg, sel) {
+		return p.chiWrapFactoryCall(pkg, sel.X, seen)
+	}
+	if call, ok := expr.(*ast.CallExpr); ok {
+		if p.funcReturnsChiWrap(p.calleeFunc(pkg, call)) {
+			return call
+		}
+		return nil
+	}
+	obj := p.objectOf(pkg, expr)
+	if obj == nil {
+		return nil
+	}
+	if seen[obj] {
+		return nil
+	}
+	if seen == nil {
+		seen = map[types.Object]bool{}
+	}
+	seen[obj] = true
+	if len(p.varInits[obj]) > 1 {
+		return nil
+	}
+	init, initPkg := p.chiHandlerInitExpr(pkg, expr)
+	if init == nil || unparen(init) == expr {
+		return nil
+	}
+	if initPkg == nil {
+		initPkg = pkg
+	}
+	return p.chiWrapFactoryCall(initPkg, init, seen)
 }
 
 func (p *Program) chiWrapMuxExpr(pkg *packages.Package, expr ast.Expr, seen map[types.Object]bool, depth int) ast.Expr {

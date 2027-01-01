@@ -2253,7 +2253,13 @@ func (p *Program) routesFromWrapperHit(hit wrapperHit, schemas map[string]*Schem
 
 	recv := hit.recv
 	var routes []Route
-	for _, ref := range p.routerRefsOf(hit.pkg, recv) {
+	refs := p.routerRefsOf(hit.pkg, recv)
+	if framework == FrameworkChi && p.chiRecvIsWrapMux(hit.pkg, recv) {
+		if wrapRefs := p.chiWrapInnerMuxStates(hit.pkg, recv, map[types.Object]bool{}, 0); len(wrapRefs) > 0 {
+			refs = wrapRefs
+		}
+	}
+	for _, ref := range refs {
 		if ref.unresolved {
 			continue
 		}
@@ -2266,9 +2272,6 @@ func (p *Program) routesFromWrapperHit(hit wrapperHit, schemas map[string]*Schem
 				for i := range sites {
 					sites[i].prefix = joinPaths(sites[i].prefix, templateOfState(ref))
 				}
-			}
-			if p.chiRecvIsWrapMux(hit.pkg, recv) {
-				sites = chiCollapseAmbiguousSites(sites)
 			}
 		} else if framework == FrameworkGin {
 			sites = []chiSite{{prefix: ginTemplateOfState(ref), mwIDs: nil}}

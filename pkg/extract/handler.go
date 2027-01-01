@@ -156,6 +156,9 @@ func (p *Program) handlerInspectCacheKey(pkg *packages.Package, expr ast.Expr, f
 		return zero, false
 	}
 	expr = unparen(expr)
+	if handlerExprIsGenericInst(pkg, expr) {
+		return zero, false
+	}
 	if lit, ok := expr.(*ast.FuncLit); ok {
 		if !lit.Pos().IsValid() {
 			return zero, false
@@ -175,6 +178,9 @@ func (p *Program) handlerInspectCacheKey(pkg *packages.Package, expr ast.Expr, f
 	if obj == nil {
 		return zero, false
 	}
+	if genericHandlerObj(obj) {
+		return zero, false
+	}
 	key := handlerInspectKey{
 		obj:     obj,
 		filter:  filterMethod,
@@ -192,11 +198,53 @@ func (p *Program) handlerInspectCacheKey(pkg *packages.Package, expr ast.Expr, f
 	return key, true
 }
 
+// handlerExprIsGenericInst reports an instantiated generic handler such as
+// handle[string]. objectOf strips the index syntax, so these must not share
+// a cache entry with handle[int]. Unresolved index expressions are treated
+// as generic so they are not cached incorrectly.
+func handlerExprIsGenericInst(pkg *packages.Package, expr ast.Expr) bool {
+	switch e := unparen(expr).(type) {
+	case *ast.IndexExpr, *ast.IndexListExpr:
+		if pkg == nil || pkg.TypesInfo == nil || pkg.TypesInfo.Instances == nil {
+			return true
+		}
+		return isGenericInstantiation(pkg, indexOperand(e))
+	}
+	return false
+}
+
+func genericHandlerObj(obj types.Object) bool {
+	fn, ok := obj.(*types.Func)
+	if !ok {
+		return false
+	}
+	if origin := fn.Origin(); origin != nil && origin != fn {
+		return true
+	}
+	sig, _ := fn.Type().(*types.Signature)
+	if sig == nil {
+		return false
+	}
+	if sig.TypeParams().Len() > 0 {
+		return true
+	}
+	recv := sig.Recv()
+	if recv == nil {
+		return false
+	}
+	t := recv.Type()
+	if ptr, ok := t.(*types.Pointer); ok {
+		t = ptr.Elem()
+	}
+	named, ok := t.(*types.Named)
+	return ok && named.TypeParams().Len() > 0
+}
+
 func (p *Program) inspectHandlerRawFilterIn(pkg *packages.Package, expr ast.Expr, schemas map[string]*Schema, filterMethod string, incoming methodKnow) handlerInfo {
 	if key, ok := p.handlerInspectCacheKey(pkg, expr, filterMethod, incoming); ok {
 		if p.handlerInspectCache != nil {
 			if cached, hit := p.handlerInspectCache[key]; hit {
-				return cached
+				return cloneHandlerInfo(cached)
 			}
 		}
 	}
@@ -205,9 +253,74 @@ func (p *Program) inspectHandlerRawFilterIn(pkg *packages.Package, expr ast.Expr
 		if p.handlerInspectCache == nil {
 			p.handlerInspectCache = map[handlerInspectKey]handlerInfo{}
 		}
-		p.handlerInspectCache[key] = info
+		p.handlerInspectCache[key] = cloneHandlerInfo(info)
 	}
 	return info
+}
+
+func cloneHandlerInfo(info handlerInfo) handlerInfo {
+	info.params = cloneParams(info.params)
+	info.body = cloneRequestBody(info.body)
+	info.responses = cloneResponses(info.responses)
+	if len(info.methods) > 0 {
+		info.methods = append([]string(nil), info.methods...)
+	}
+	info.resultInts = cloneInts(info.resultInts)
+	info.finalStatuses = cloneInts(info.finalStatuses)
+	if len(info.onPathHeaders) > 0 {
+		info.onPathHeaders = append([]string(nil), info.onPathHeaders...)
+	}
+	info.securityGates = cloneSecurityGates(info.securityGates)
+	return info
+}
+
+func cloneParams(ps []Param) []Param {
+	if len(ps) == 0 {
+		return nil
+	}
+	return append([]Param(nil), ps...)
+}
+
+func cloneResponses(rs []Response) []Response {
+	if len(rs) == 0 {
+		return nil
+	}
+	out := make([]Response, len(rs))
+	for i, r := range rs {
+		r.Body = cloneRequestBody(r.Body)
+		r.Headers = cloneHeaders(r.Headers)
+		out[i] = r
+	}
+	return out
+}
+
+func cloneSecurityGates(gates [][]SecurityRequirement) [][]SecurityRequirement {
+	if len(gates) == 0 {
+		return nil
+	}
+	out := make([][]SecurityRequirement, len(gates))
+	for i, gate := range gates {
+		if len(gate) == 0 {
+			continue
+		}
+		cp := make([]SecurityRequirement, len(gate))
+		for j, req := range gate {
+			if req == nil {
+				continue
+			}
+			m := make(SecurityRequirement, len(req))
+			for k, v := range req {
+				if v == nil {
+					m[k] = nil
+					continue
+				}
+				m[k] = append([]string{}, v...)
+			}
+			cp[j] = m
+		}
+		out[i] = cp
+	}
+	return out
 }
 
 func (p *Program) sharedHelperCacheOK() bool {
@@ -7720,6 +7833,7 @@ func (in *inspector) followQueryHelper(call *ast.CallExpr, sc staticCall) {
 		if in.p != nil && in.p.sharedHelperCacheOK() && in.p.queryHelperCache != nil {
 			if cached, ok := in.p.queryHelperCache[key]; ok {
 				in.applyQueryHelperResult(cached)
+				delete(in.queryVisited, key)
 				continue
 			}
 		}
@@ -7738,6 +7852,7 @@ func (in *inspector) followQueryHelper(call *ast.CallExpr, sc staticCall) {
 			in.p.queryHelperCache[key] = res
 		}
 		in.applyQueryHelperResult(res)
+		delete(in.queryVisited, key)
 	}
 }
 

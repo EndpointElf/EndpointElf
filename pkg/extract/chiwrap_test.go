@@ -118,15 +118,15 @@ func TestExtract_ChiWrapMix(t *testing.T) {
 			require.Contains(t, got, "GET /via")
 			require.Contains(t, got, "GET /kit")
 			require.Contains(t, got, "GET /nested/kit")
-			require.Contains(t, got, "GET /left")
-			require.Contains(t, got, "GET /right")
+			require.Contains(t, got, "GET /one/left")
+			require.Contains(t, got, "GET /two/right")
 
 			require.NotContains(t, got, "GET /shifted")
 			require.NotContains(t, got, "GET /bucket/peer")
-			require.NotContains(t, got, "GET /one/left")
+			require.NotContains(t, got, "GET /left")
+			require.NotContains(t, got, "GET /right")
 			require.NotContains(t, got, "GET /one/right")
 			require.NotContains(t, got, "GET /two/left")
-			require.NotContains(t, got, "GET /two/right")
 			require.NotContains(t, got, "GET /one/pair")
 			require.NotContains(t, got, "GET /two/pair")
 
@@ -142,6 +142,83 @@ func TestExtract_ChiWrapMix(t *testing.T) {
 			assertRouteOrder(t, spec)
 		})
 	}
+}
+
+func TestExtract_ChiWrapSameInstanceDualMount(t *testing.T) {
+	for _, engine := range []string{"auto", "chi"} {
+		t.Run(engine, func(t *testing.T) {
+			spec := mustExtract(t, "chi/wraptwice", extract.Options{Engine: engine})
+			got := indexRoutes(spec)
+
+			require.Contains(t, got, "GET /one/item")
+			require.Contains(t, got, "GET /two/item")
+			require.NotContains(t, got, "GET /item")
+			require.True(t, hasStatus(got["GET /one/item"], http.StatusNoContent))
+			require.True(t, hasStatus(got["GET /two/item"], http.StatusNoContent))
+
+			joined := strings.Join(spec.Warnings, "\n")
+			require.NotContains(t, joined, "could not resolve route path")
+			assertRouteOrder(t, spec)
+		})
+	}
+}
+
+func TestExtract_ChiHandlerInitCacheResetOnFilterChange(t *testing.T) {
+	dir := testdata(t, "chi/initcache")
+	prog, err := extract.LoadWithOptions([]string{dir}, extract.Options{})
+	require.NoError(t, err)
+
+	first, err := prog.Extract(extract.Options{Engine: "chi", ExcludePaths: []string{"sub"}})
+	require.NoError(t, err)
+	firstGot := indexRoutes(first)
+	require.NotContains(t, firstGot, "GET /api/item")
+
+	second, err := prog.Extract(extract.Options{Engine: "chi"})
+	require.NoError(t, err)
+	secondGot := indexRoutes(second)
+	require.Contains(t, secondGot, "GET /api/item")
+	require.NotContains(t, secondGot, "GET /item")
+	require.True(t, hasStatus(secondGot["GET /api/item"], http.StatusNoContent))
+}
+
+func TestExtract_ChiGenericHandlerInstantiations(t *testing.T) {
+	spec := mustExtract(t, "chi/genhandle", extract.Options{Engine: "chi"})
+	got := indexRoutes(spec)
+
+	require.Contains(t, got, "GET /label")
+	require.Contains(t, got, "GET /count")
+
+	label := responseByStatus(got["GET /label"], http.StatusOK)
+	require.NotNil(t, label)
+	require.NotNil(t, label.Body)
+	require.NotNil(t, label.Body.Schema)
+	require.Equal(t, "string", label.Body.Schema.Type)
+
+	count := responseByStatus(got["GET /count"], http.StatusOK)
+	require.NotNil(t, count)
+	require.NotNil(t, count.Body)
+	require.NotNil(t, count.Body.Schema)
+	require.Equal(t, "integer", count.Body.Schema.Type)
+}
+
+func TestExtract_ChiMiddlewareInspectCacheClone(t *testing.T) {
+	spec := mustExtract(t, "chi/mwcache", extract.Options{Engine: "chi"})
+	got := indexRoutes(spec)
+
+	require.Contains(t, got, "GET /both")
+	require.Contains(t, got, "GET /only-a")
+
+	both := responseByStatus(got["GET /both"], http.StatusBadRequest)
+	require.NotNil(t, both)
+	require.NotNil(t, both.Body)
+	require.True(t, hasBodyContentType(both.Body, "text/plain"))
+	require.True(t, hasBodyContentType(both.Body, "application/json"))
+
+	onlyA := responseByStatus(got["GET /only-a"], http.StatusBadRequest)
+	require.NotNil(t, onlyA)
+	require.NotNil(t, onlyA.Body)
+	require.Equal(t, "text/plain", onlyA.Body.ContentType)
+	require.False(t, hasBodyContentType(onlyA.Body, "application/json"))
 }
 
 func TestExtract_ChiWrapDualMountHelper(t *testing.T) {
