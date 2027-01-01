@@ -2,6 +2,7 @@ package extract
 
 import (
 	"go/ast"
+	"go/token"
 	"go/types"
 	"sort"
 	"strconv"
@@ -162,6 +163,48 @@ func inspectKeySuffix(h resolvedHandler) string {
 	}
 	if h.inheritedBody {
 		b.WriteString(":b")
+	}
+	if fp := handlerArgsFingerprint(h.handlerArgs); fp != "" {
+		b.WriteString(":h")
+		b.WriteString(fp)
+	}
+	return b.String()
+}
+
+func handlerArgsFingerprint(m map[types.Object]handlerArgBind) string {
+	if len(m) == 0 {
+		return ""
+	}
+	type pair struct {
+		param token.Pos
+		arg   token.Pos
+	}
+	pairs := make([]pair, 0, len(m))
+	for obj, b := range m {
+		var param token.Pos
+		if obj != nil {
+			param = obj.Pos()
+		}
+		var arg token.Pos
+		if b.expr != nil {
+			arg = b.expr.Pos()
+		}
+		pairs = append(pairs, pair{param: param, arg: arg})
+	}
+	sort.Slice(pairs, func(i, j int) bool {
+		if pairs[i].param != pairs[j].param {
+			return pairs[i].param < pairs[j].param
+		}
+		return pairs[i].arg < pairs[j].arg
+	})
+	var b strings.Builder
+	for i, p := range pairs {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(strconv.Itoa(int(p.param)))
+		b.WriteByte('=')
+		b.WriteString(strconv.Itoa(int(p.arg)))
 	}
 	return b.String()
 }

@@ -73,6 +73,13 @@ type Program struct {
 	// being inspected. intValue reads the top map so every status sink sees
 	// call-site constants passed into response helpers.
 	statusBindStack []map[types.Object]int
+	// statusHandlerArgStack binds factory handler parameters while walking
+	// returned statuses without inspecting those handlers for schemas.
+	statusHandlerArgStack []map[types.Object]handlerArgBind
+	// factoryStrStack binds string parameters of factories currently being
+	// unwrapped (monkey(fn, "") → handle's prefix → stripPrefix's prefix)
+	// so dead prefix-wrapper branches are not collected as handlers.
+	factoryStrStack []map[types.Object]string
 
 	opts         Options
 	skipped      map[*packages.Package]bool

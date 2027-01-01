@@ -1210,17 +1210,20 @@ func (p *Program) constructorCallBody(pkg *packages.Package, call *ast.CallExpr)
 		return pkg, lit.Body, lit.Type, lit
 	}
 	fnObj, ok := p.objectOf(pkg, call.Fun).(*types.Func)
-	if !ok {
-		return nil, nil, nil, nil
+	if ok {
+		fnPkg, decl := p.findFuncDecl(fnObj)
+		if decl != nil && decl.Body != nil {
+			if fnPkg == nil {
+				fnPkg = pkg
+			}
+			return fnPkg, decl.Body, decl.Type, decl
+		}
 	}
-	fnPkg, decl := p.findFuncDecl(fnObj)
-	if decl == nil || decl.Body == nil {
-		return nil, nil, nil, nil
+	// Local closure assigned once, e.g. monkey := func(fn, prefix) { return handle(fn, prefix, ...) }.
+	if lit := p.calleeLocalFuncLit(pkg, call); lit != nil && lit.Body != nil && isHandlerLikeType(p.typeOf(pkg, call)) {
+		return pkg, lit.Body, lit.Type, lit
 	}
-	if fnPkg == nil {
-		fnPkg = pkg
-	}
-	return fnPkg, decl.Body, decl.Type, decl
+	return nil, nil, nil, nil
 }
 
 // constructorReach is one assignment RHS that reaches a local, with an

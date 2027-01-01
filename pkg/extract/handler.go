@@ -23,6 +23,12 @@ type handlerInfo struct {
 	responses     []Response
 	methods       []string
 	unknownStatus bool
+	// resultInts are constant or typed HTTP statuses this handler-like
+	// function returns. They are not responses until a wrapper writes them.
+	resultInts []int
+	// resultIntsUnknown is true when some return path yields an int status
+	// that could not be resolved (a dynamic or non-constant value).
+	resultIntsUnknown bool
 	// finalStatus is the inspector's active WriteHeader code after walking
 	// this helper. mergeChild copies it onto the caller so a later body write
 	// attaches to the helper's status (WriteHeader(404) then caller Encode).
@@ -97,6 +103,18 @@ type resolvedHandler struct {
 	// inheritedBody is true when the caller already wrote a response body
 	// on this path, so a helper write continues that representation.
 	inheritedBody bool
+	// handlerArgs maps captured handler-like parameters of an enclosing
+	// factory to the expressions passed at the call site (handle(create)
+	// binds fn → create). Used so the returned closure can inspect the
+	// concrete callee and bind statuses it returns.
+	handlerArgs map[types.Object]handlerArgBind
+}
+
+// handlerArgBind is one factory-call argument that a captured handler
+// parameter refers to.
+type handlerArgBind struct {
+	pkg  *packages.Package
+	expr ast.Expr
 }
 
 func (p *Program) inspectHandler(pkg *packages.Package, expr ast.Expr, schemas map[string]*Schema) handlerInfo {
@@ -337,6 +355,7 @@ func (p *Program) inspectResolvedBoundIn(h resolvedHandler, schemas map[string]*
 		}
 	}
 	in.statusBinds = binds
+	in.handlerArgs = h.handlerArgs
 	in.seedIncomingRequest(h.fn)
 	in.seedNextHandlers(h.fn)
 	in.restoreMethodKnow(incoming)
@@ -349,6 +368,13 @@ func (p *Program) inspectResolvedBoundIn(h resolvedHandler, schemas map[string]*
 	info.responses = in.responses
 	info.methods = sortMethods(in.methods)
 	info.unknownStatus = in.unknownStatus
+	if in.recordsReturnedStatus() {
+		info.resultInts = uniqueInts(in.retCodes)
+		info.resultIntsUnknown = in.retUnknown
+		if !in.retHas {
+			info.resultIntsUnknown = true
+		}
+	}
 	info.finalStatus = in.activeStatus
 	info.finalStatuses = cloneInts(in.statusChoices)
 	in.finishOpen()
@@ -512,6 +538,7 @@ func (p *Program) newInspector(h resolvedHandler, schemas map[string]*Schema, vi
 		argBindKinds:       map[types.Object]string{},
 		argIntChoices:      map[types.Object][]int{},
 		intUnknown:         map[types.Object]bool{},
+		errAlwaysNil:       map[types.Object]bool{},
 		nextHandlers:       map[types.Object]bool{},
 		open:               true,
 		ginRelated:         cName != "",
@@ -804,6 +831,31 @@ type inspector struct {
 	// statusBinds maps helper parameter objects to call-site integer constants.
 	// Mutated in place so Program.intValue (via the bind stack) stays in sync.
 	statusBinds map[types.Object]int
+
+	// handlerArgs maps captured handler-like parameters to call-site
+	// expressions so fn(w, r) inside a factory closure inspects create.
+	handlerArgs map[types.Object]handlerArgBind
+
+	// retCodes / retUnknown / retHas collect integer statuses returned by
+	// this handler-like function. Wrappers that write those values bind them
+	// onto the assignment LHS.
+	retCodes   []int
+	retUnknown bool
+	retHas     bool
+
+	// lastCall is the CallExpr inspectCallee just walked. lastCallInts are
+	// handler-like statuses it returned; lastCallUnknown is set when some
+	// return path was unresolved.
+	lastCall        *ast.CallExpr
+	lastCallInts    []int
+	lastCallUnknown bool
+	// lastCallErrNil is true when the last handler-like call never returns a
+	// non-nil error. Wrappers that write a constant status on err != nil
+	// must not invent that status for this call.
+	lastCallErrNil bool
+	// errAlwaysNil marks error objects assigned from a handler that never
+	// returns a non-nil error.
+	errAlwaysNil map[types.Object]bool
 }
 
 // bufferEncode is a JSON/XML payload encoded into a client buffer. It is not
@@ -997,6 +1049,7 @@ func (in *inspector) walkStmt(stmt ast.Stmt) {
 			}
 		}
 		in.recordBodyReturn(s)
+		in.noteReturnedStatuses(s)
 		in.noteReturnBody()
 		if in.ginRelated && in.open {
 			in.fallOpen = true
@@ -1261,26 +1314,59 @@ func (in *inspector) walkIfStmt(s *ast.IfStmt) {
 	if s.Init != nil {
 		in.walkStmt(s.Init)
 	}
+	errReach := in.errorCondReachable(s.Cond)
+	if errReach == triTrue {
+		in.walkCondEffects(s.Cond)
+		in.walkBlock(s.Body)
+		return
+	}
+	if errReach == triFalse {
+		in.walkCondEffects(s.Cond)
+		if s.Else != nil {
+			in.walkStmt(s.Else)
+		}
+		return
+	}
 	if in.filterMethod != "" {
-		switch in.condReachable(s.Cond) {
-		case triTrue:
+		m := in.condReachable(s.Cond)
+		if m == triTrue {
 			in.walkCondEffects(s.Cond)
 			in.walkBlock(s.Body)
 			return
-		case triFalse:
+		}
+		if m == triFalse {
 			in.walkCondEffects(s.Cond)
 			if s.Else != nil {
 				in.walkStmt(s.Else)
 			}
 			return
-		case triUnknown:
-			// Method does not decide this condition; walk both branches.
 		}
 	}
+	thenSkip, elseSkip, thenArgs, elseArgs, narrowed := in.intCondNarrow(s.Cond)
+	if narrowed && thenSkip && !elseSkip {
+		in.walkCondEffects(s.Cond)
+		in.restoreArgs(elseArgs)
+		if s.Else != nil {
+			in.walkStmt(s.Else)
+		}
+		return
+	}
+	if narrowed && elseSkip && !thenSkip {
+		in.walkCondEffects(s.Cond)
+		in.restoreArgs(thenArgs)
+		in.walkBlock(s.Body)
+		return
+	}
 	in.walkCondEffects(s.Cond)
+	if in.condSkipsZeroWrite(s.Cond) {
+		in.recordResponse(http.StatusOK, nil)
+	}
 	snap := in.snapshotTrack()
 	methodBefore := in.snapshotMethodKnow()
 	argBefore := in.snapshotArgs()
+	if narrowed {
+		in.restoreArgs(thenArgs)
+	}
 	unreachBefore := in.unreachable
 	sawBefore := in.sawWrite
 	bodyBefore := in.sawBody
@@ -1314,7 +1400,11 @@ func (in *inspector) walkIfStmt(s *ast.IfStmt) {
 	in.restoreHeaders(hdrBefore)
 	in.restoreTrack(snap)
 	in.restoreMethodKnow(methodBefore)
-	in.restoreArgs(argBefore)
+	if narrowed {
+		in.restoreArgs(elseArgs)
+	} else {
+		in.restoreArgs(argBefore)
+	}
 	if s.Else != nil {
 		in.walkStmt(s.Else)
 	}
@@ -1327,7 +1417,7 @@ func (in *inspector) walkIfStmt(s *ast.IfStmt) {
 	elseOpen := in.open
 	elseRet := in.returned
 	hdrElse := in.snapshotHeaders()
-	elseArgs := in.snapshotArgs()
+	elseArgs = in.snapshotArgs()
 	elseTrack := in.snapshotTrack()
 	joined := joinTrack(body, elseTrack)
 	arms := []bufferEncodeArm{trackEncodeArm(body, !bodyUnreach)}
@@ -1362,7 +1452,11 @@ func (in *inspector) walkIfStmt(s *ast.IfStmt) {
 		}
 		in.open = (bodyOpen && !bodyRet) || openBefore
 		in.returned = retBefore
-		in.restoreArgs(joinArgs(bodyArgs, argBefore))
+		joinWith := argBefore
+		if narrowed {
+			joinWith = elseArgs
+		}
+		in.restoreArgs(joinArgs(bodyArgs, joinWith))
 		in.restoreHeaders(joinBranchHeaders(bodyUnreach, false, false, hdrBefore, hdrBody, nil))
 	} else {
 		in.sawWrite = (bodySaw && !bodyUnreach) || elseSaw
@@ -2577,12 +2671,13 @@ func (in *inspector) inspectNestedFuncLit(lit *ast.FuncLit) handlerInfo {
 	}
 	litBind.nextHandlers = in.nextHandlers
 	return in.p.inspectResolvedBoundIn(resolvedHandler{
-		pkg:   in.pkg,
-		file:  in.file,
-		body:  lit.Body,
-		fn:    lit,
-		name:  "funcLit",
-		subst: in.subst,
+		pkg:         in.pkg,
+		file:        in.file,
+		body:        lit.Body,
+		fn:          lit,
+		name:        "funcLit",
+		subst:       in.subst,
+		handlerArgs: in.handlerArgs,
 	}, in.schemas, in.visited, in.depth+1, in.filterMethod, litBind, in.snapshotMethodKnow())
 }
 
@@ -3021,9 +3116,14 @@ func (in *inspector) substForTarget(h resolvedHandler, call *ast.CallExpr) *type
 }
 
 func (in *inspector) inspectCallee(call *ast.CallExpr, sc staticCall) {
+	in.lastCall = call
+	in.lastCallInts = nil
+	in.lastCallUnknown = false
+	in.lastCallErrNil = false
 	if in.depth >= maxHandlerDepth {
 		return
 	}
+	in.noteBoundHandlerResults(call)
 	targets := in.calleeTargets(call, sc)
 	// Dedup by body position so a factory unwrap of the same function as a
 	// direct target is skipped. inspectResolvedBound still keys visited by
@@ -3089,6 +3189,7 @@ func (in *inspector) inspectCallee(call *ast.CallExpr, sc staticCall) {
 		h.inheritedStatuses = in.inheritedStatusChoices()
 		h.inheritedBody = in.sawBody
 		h.skipAdoptReturns = in.discardedResultCalls[call]
+		in.inheritHandlerArgs(&h)
 		child := in.p.inspectResolvedBoundIn(h, in.schemas, in.visited, in.depth+1, in.filterMethod, bind, in.snapshotMethodKnow())
 		if shared {
 			in.dropArgIntsInvalidatedIn(sharedBefore)
@@ -3100,6 +3201,7 @@ func (in *inspector) inspectCallee(call *ast.CallExpr, sc staticCall) {
 			child.securityGates = nil
 		}
 		in.mergeChild(child)
+		in.noteCalleeReturnedStatus(child)
 		if in.filterMethod != "" {
 			if !hadMethod {
 				out = child.methodLive
@@ -3130,8 +3232,10 @@ func (in *inspector) inspectCallee(call *ast.CallExpr, sc staticCall) {
 		h.inheritedStatus = in.inheritedWriteStatus()
 		h.inheritedStatuses = in.inheritedStatusChoices()
 		h.inheritedBody = in.sawBody
+		in.inheritHandlerArgs(&h)
 		child := in.p.inspectResolvedIn(h, in.schemas, in.visited, in.depth+1, in.filterMethod, in.snapshotMethodKnow())
 		in.mergeChild(child)
+		in.noteCalleeReturnedStatus(child)
 		if in.filterMethod != "" {
 			if !hadMethod {
 				out = child.methodLive
@@ -3310,11 +3414,20 @@ func (in *inspector) intValues(expr ast.Expr) []int {
 	if n, ok := in.p.intValue(in.pkg, expr); ok {
 		return []int{n}
 	}
+	if call, ok := unparen(expr).(*ast.CallExpr); ok && call == in.lastCall && in.callReturnsHandlerStatus(call) {
+		return uniqueInts(in.lastCallInts)
+	}
 	return nil
 }
 
 func (in *inspector) intUnknownOf(expr ast.Expr) bool {
-	if expr == nil || in.intUnknown == nil || in.pkg == nil || in.pkg.TypesInfo == nil {
+	if expr == nil {
+		return false
+	}
+	if call, ok := unparen(expr).(*ast.CallExpr); ok && call == in.lastCall && in.callReturnsHandlerStatus(call) {
+		return in.lastCallUnknown || len(in.lastCallInts) == 0
+	}
+	if in.intUnknown == nil || in.pkg == nil || in.pkg.TypesInfo == nil {
 		return false
 	}
 	ident, ok := unparen(expr).(*ast.Ident)
@@ -3358,7 +3471,444 @@ func (in *inspector) stringValue(expr ast.Expr) (string, bool) {
 	return in.p.stringValue(in.pkg, expr)
 }
 
+func (in *inspector) inheritHandlerArgs(h *resolvedHandler) {
+	if h == nil || len(in.handlerArgs) == 0 || len(h.handlerArgs) > 0 {
+		return
+	}
+	if _, ok := h.fn.(*ast.FuncLit); !ok {
+		return
+	}
+	h.handlerArgs = in.handlerArgs
+}
+
+func (in *inspector) noteCalleeReturnedStatus(child handlerInfo) {
+	in.lastCallInts = uniqueInts(append(in.lastCallInts, child.resultInts...))
+	if child.resultIntsUnknown {
+		in.lastCallUnknown = true
+	}
+}
+
+func (in *inspector) boundHandlerFun(fun ast.Expr) handlerArgBind {
+	if len(in.handlerArgs) == 0 || in.pkg == nil || in.pkg.TypesInfo == nil || fun == nil {
+		return handlerArgBind{}
+	}
+	id, ok := unparen(fun).(*ast.Ident)
+	if !ok {
+		return handlerArgBind{}
+	}
+	obj := in.pkg.TypesInfo.ObjectOf(id)
+	if obj == nil {
+		return handlerArgBind{}
+	}
+	if in.handlerParamReassigned(obj) {
+		return handlerArgBind{}
+	}
+	bind := in.handlerArgs[obj]
+	chased := chaseHandlerArgBind(in.pkg, in.handlerArgs, fun, 0)
+	if chased.expr != nil {
+		if nid, ok := unparen(chased.expr).(*ast.Ident); ok && in.pkg.TypesInfo != nil {
+			if nobj := in.pkg.TypesInfo.ObjectOf(nid); nobj != nil && in.handlerParamReassigned(nobj) {
+				return handlerArgBind{}
+			}
+		}
+		return chased
+	}
+	return bind
+}
+
+func (in *inspector) handlerParamReassigned(obj types.Object) bool {
+	if obj == nil || in.bodyHelperFn == nil || in.pkg == nil || in.pkg.TypesInfo == nil {
+		return false
+	}
+	body := funcBodyOf(in.bodyHelperFn)
+	if body == nil {
+		return false
+	}
+	found := false
+	ast.Inspect(body, func(n ast.Node) bool {
+		if found || n == nil {
+			return false
+		}
+		as, ok := n.(*ast.AssignStmt)
+		if !ok {
+			return true
+		}
+		for _, lhs := range as.Lhs {
+			id, ok := unparen(lhs).(*ast.Ident)
+			if !ok {
+				continue
+			}
+			if in.pkg.TypesInfo.ObjectOf(id) == obj {
+				found = true
+				return false
+			}
+		}
+		return true
+	})
+	return found
+}
+
+func (in *inspector) noteBoundHandlerResults(call *ast.CallExpr) {
+	if call == nil || !in.callReturnsHandlerStatus(call) {
+		return
+	}
+	bind := in.boundHandlerFun(call.Fun)
+	if bind.expr == nil {
+		return
+	}
+	pkg := bind.pkg
+	if pkg == nil {
+		pkg = in.pkg
+	}
+	res := in.p.handlerReturnStatus(pkg, bind.expr, in.handlerArgs)
+	in.lastCallInts = uniqueInts(append(in.lastCallInts, res.codes...))
+	if !res.complete {
+		in.lastCallUnknown = true
+	}
+	in.lastCallErrNil = res.errAlwaysNil
+}
+
+func (in *inspector) errorCondReachable(expr ast.Expr) tribool {
+	if expr == nil || in.pkg == nil || in.pkg.TypesInfo == nil {
+		return triUnknown
+	}
+	be, ok := unparen(expr).(*ast.BinaryExpr)
+	if !ok || (be.Op != token.NEQ && be.Op != token.EQL) {
+		return triUnknown
+	}
+	var id *ast.Ident
+	switch {
+	case isNilIdent(be.Y):
+		id, _ = unparen(be.X).(*ast.Ident)
+	case isNilIdent(be.X):
+		id, _ = unparen(be.Y).(*ast.Ident)
+	default:
+		return triUnknown
+	}
+	if id == nil {
+		return triUnknown
+	}
+	obj := in.pkg.TypesInfo.ObjectOf(id)
+	if obj == nil || in.errAlwaysNil == nil || !in.errAlwaysNil[obj] {
+		return triUnknown
+	}
+	if be.Op == token.NEQ {
+		return triFalse
+	}
+	return triTrue
+}
+
+func (in *inspector) intCondNarrow(cond ast.Expr) (thenSkip, elseSkip bool, thenArgs, elseArgs argSnap, ok bool) {
+	thenArgs = in.snapshotArgs()
+	elseArgs = in.snapshotArgs()
+	obj, eq, n, okCmp := in.intCompareCond(cond)
+	if !okCmp || obj == nil {
+		return false, false, thenArgs, elseArgs, false
+	}
+	if in.intUnknown != nil && in.intUnknown[obj] {
+		return false, false, thenArgs, elseArgs, false
+	}
+	choices := in.intChoicesOf(obj)
+	if len(choices) == 0 {
+		return false, false, thenArgs, elseArgs, false
+	}
+	var thenNs, elseNs []int
+	for _, c := range choices {
+		match := c == n
+		if eq {
+			if match {
+				thenNs = append(thenNs, c)
+			} else {
+				elseNs = append(elseNs, c)
+			}
+		} else if match {
+			elseNs = append(elseNs, c)
+		} else {
+			thenNs = append(thenNs, c)
+		}
+	}
+	applyIntNarrow(&thenArgs, obj, thenNs)
+	applyIntNarrow(&elseArgs, obj, elseNs)
+	return len(thenNs) == 0, len(elseNs) == 0, thenArgs, elseArgs, true
+}
+
+func applyIntNarrow(s *argSnap, obj types.Object, ns []int) {
+	if s == nil || obj == nil {
+		return
+	}
+	if s.ints != nil {
+		delete(s.ints, obj)
+	}
+	if s.intChoices != nil {
+		delete(s.intChoices, obj)
+	}
+	if len(ns) == 1 {
+		if s.ints == nil {
+			s.ints = map[types.Object]int{}
+		}
+		s.ints[obj] = ns[0]
+		return
+	}
+	if len(ns) > 1 {
+		if s.intChoices == nil {
+			s.intChoices = map[types.Object][]int{}
+		}
+		s.intChoices[obj] = uniqueInts(ns)
+	}
+}
+
+func (in *inspector) intChoicesOf(obj types.Object) []int {
+	if obj == nil {
+		return nil
+	}
+	if in.argIntChoices != nil {
+		if ns, ok := in.argIntChoices[obj]; ok && len(ns) > 0 {
+			return ns
+		}
+	}
+	if in.argInts != nil {
+		if n, ok := in.argInts[obj]; ok {
+			return []int{n}
+		}
+	}
+	return nil
+}
+
+func (in *inspector) intCompareCond(cond ast.Expr) (obj types.Object, eq bool, n int, ok bool) {
+	if cond == nil || in.pkg == nil || in.pkg.TypesInfo == nil {
+		return nil, false, 0, false
+	}
+	be, isBin := unparen(cond).(*ast.BinaryExpr)
+	if !isBin {
+		return nil, false, 0, false
+	}
+	if be.Op != token.EQL && be.Op != token.NEQ {
+		return nil, false, 0, false
+	}
+	eq = be.Op == token.EQL
+	obj, n, ok = in.identIntOperands(be)
+	return obj, eq, n, ok
+}
+
+func (in *inspector) identIntOperands(be *ast.BinaryExpr) (types.Object, int, bool) {
+	if be == nil {
+		return nil, 0, false
+	}
+	if id, isID := unparen(be.X).(*ast.Ident); isID {
+		if n, ok := in.p.intValue(in.pkg, be.Y); ok {
+			obj := in.pkg.TypesInfo.ObjectOf(id)
+			if obj != nil {
+				return obj, n, true
+			}
+		}
+	}
+	if id, isID := unparen(be.Y).(*ast.Ident); isID {
+		if n, ok := in.p.intValue(in.pkg, be.X); ok {
+			obj := in.pkg.TypesInfo.ObjectOf(id)
+			if obj != nil {
+				return obj, n, true
+			}
+		}
+	}
+	return nil, 0, false
+}
+
+func (in *inspector) condSkipsZeroWrite(cond ast.Expr) bool {
+	obj, eq, n, ok := in.intCompareCond(cond)
+	if !ok || eq || n != 0 || obj == nil {
+		return false
+	}
+	if in.intUnknown != nil && in.intUnknown[obj] {
+		return false
+	}
+	return containsInt(in.intChoicesOf(obj), 0)
+}
+
+func (in *inspector) callReturnsHandlerStatus(call *ast.CallExpr) bool {
+	if call == nil {
+		return false
+	}
+	if in.boundHandlerFun(call.Fun).expr != nil {
+		return true
+	}
+	t := in.p.typeOf(in.pkg, call.Fun)
+	if t == nil {
+		return false
+	}
+	sig, ok := types.Unalias(t).Underlying().(*types.Signature)
+	if !ok {
+		return false
+	}
+	return signatureHasHTTPIO(sig)
+}
+
+func (in *inspector) callIntResultIndex(call *ast.CallExpr) int {
+	if call == nil {
+		return -1
+	}
+	t := in.p.typeOf(in.pkg, call)
+	if t == nil {
+		return -1
+	}
+	if tuple, ok := t.(*types.Tuple); ok {
+		for i := 0; i < tuple.Len(); i++ {
+			if isIntLikeType(tuple.At(i).Type()) {
+				return i
+			}
+		}
+		return -1
+	}
+	if isIntLikeType(t) {
+		return 0
+	}
+	return -1
+}
+
+func (in *inspector) recordsReturnedStatus() bool {
+	sig := funcSignature(in.pkg, in.bodyHelperFn)
+	if sig == nil || sig.Results() == nil {
+		return false
+	}
+	if !signatureHasHTTPIO(sig) {
+		return false
+	}
+	for i := 0; i < sig.Results().Len(); i++ {
+		if isIntLikeType(sig.Results().At(i).Type()) {
+			return true
+		}
+	}
+	return false
+}
+
+func (in *inspector) noteReturnedStatuses(s *ast.ReturnStmt) {
+	if !in.recordsReturnedStatus() {
+		return
+	}
+	expr, ok := in.statusReturnExpr(s)
+	if !ok {
+		in.retHas = true
+		in.retUnknown = true
+		return
+	}
+	in.retHas = true
+	codes, unknown := in.intResultOf(expr)
+	in.retCodes = uniqueInts(append(in.retCodes, codes...))
+	if unknown {
+		in.retUnknown = true
+	}
+}
+
+func (in *inspector) statusReturnExpr(s *ast.ReturnStmt) (ast.Expr, bool) {
+	if s == nil {
+		return nil, false
+	}
+	if len(s.Results) == 0 {
+		return nil, false
+	}
+	if len(s.Results) == 1 {
+		return s.Results[0], true
+	}
+	for _, r := range s.Results {
+		if isIntLikeType(in.typeOfArg(r)) || len(in.intValues(r)) > 0 {
+			return r, true
+		}
+	}
+	return nil, false
+}
+
+func (in *inspector) intResultOf(expr ast.Expr) ([]int, bool) {
+	if expr == nil {
+		return nil, true
+	}
+	codes := in.intValues(expr)
+	unknown := in.intUnknownOf(expr)
+	if call, ok := unparen(expr).(*ast.CallExpr); ok && call == in.lastCall && in.callReturnsHandlerStatus(call) {
+		codes = uniqueInts(append(codes, in.lastCallInts...))
+		if in.lastCallUnknown || (len(in.lastCallInts) == 0 && len(codes) == 0) {
+			unknown = true
+		}
+		return codes, unknown
+	}
+	if len(codes) > 0 {
+		return codes, unknown
+	}
+	if isIntLikeType(in.typeOfArg(expr)) {
+		return nil, true
+	}
+	return nil, unknown
+}
+
+func (p *Program) callHandlerArgMap(pkg *packages.Package, call *ast.CallExpr) map[types.Object]handlerArgBind {
+	if pkg == nil || call == nil {
+		return nil
+	}
+	offset := methodExprArgOffset(pkg, call)
+	var params *types.Tuple
+	if fn := p.calleeFunc(pkg, call); fn != nil {
+		if sig, ok := fn.Type().(*types.Signature); ok {
+			params = sig.Params()
+		}
+	}
+	if params == nil {
+		if lit := p.calleeLocalFuncLit(pkg, call); lit != nil {
+			objs := astParamObjects(pkg, lit)
+			out := map[types.Object]handlerArgBind{}
+			for i, obj := range objs {
+				argIdx := i + offset
+				if argIdx >= len(call.Args) || obj == nil || !isHandlerLikeType(obj.Type()) {
+					continue
+				}
+				out[obj] = handlerArgBind{pkg: pkg, expr: call.Args[argIdx]}
+			}
+			if len(out) == 0 {
+				return nil
+			}
+			return out
+		}
+		return nil
+	}
+	out := map[types.Object]handlerArgBind{}
+	for i := 0; i < params.Len(); i++ {
+		argIdx := i + offset
+		if argIdx >= len(call.Args) {
+			break
+		}
+		param := params.At(i)
+		if param == nil || !isHandlerLikeType(param.Type()) {
+			continue
+		}
+		out[param] = handlerArgBind{pkg: pkg, expr: call.Args[argIdx]}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func mergeHandlerArgBinds(dst, src map[types.Object]handlerArgBind) map[types.Object]handlerArgBind {
+	if len(src) == 0 {
+		return dst
+	}
+	if len(dst) == 0 {
+		return src
+	}
+	out := make(map[types.Object]handlerArgBind, len(dst)+len(src))
+	for k, v := range dst {
+		out[k] = v
+	}
+	for k, v := range src {
+		if _, ok := out[k]; ok {
+			continue
+		}
+		out[k] = v
+	}
+	return out
+}
+
 func (in *inspector) calleeTargets(call *ast.CallExpr, sc staticCall) []resolvedHandler {
+	// Bound handler-like parameters are not fully inspected here: their
+	// returned statuses are collected by noteBoundHandlerResults without
+	// schemaOf, so first-seen component names stay stable.
 	// Don't follow well-known stdlib helpers we already handled, except
 	// ServeHTTP on a middleware factory result (c.x402HTTP(inner).ServeHTTP).
 	if sc.PkgPath == pkgNetHTTP {
@@ -3699,22 +4249,42 @@ func (in *inspector) recordArgBindingAssign(stmt *ast.AssignStmt) {
 		return
 	}
 	type rhsBind struct {
-		typ     types.Type
-		hasTyp  bool
-		n       int
-		hasN    bool
-		ns      []int
-		s       string
-		hasS    bool
-		kind    string
-		hasKind bool
-		unknown bool
+		typ       types.Type
+		hasTyp    bool
+		n         int
+		hasN      bool
+		ns        []int
+		s         string
+		hasS      bool
+		kind      string
+		hasKind   bool
+		unknown   bool
+		errNil    bool
+		hasErrNil bool
 	}
 	n := len(stmt.Lhs)
 	vals := make([]rhsBind, n)
 	tuple := len(stmt.Rhs) == 1 && n > 1
 	for i := 0; i < n; i++ {
 		if tuple {
+			call, ok := unparen(stmt.Rhs[0]).(*ast.CallExpr)
+			if !ok || call != in.lastCall || !in.callReturnsHandlerStatus(call) {
+				continue
+			}
+			idx := in.callIntResultIndex(call)
+			if idx >= 0 && i == idx {
+				if len(in.lastCallInts) == 1 {
+					vals[i].n = in.lastCallInts[0]
+					vals[i].hasN = true
+				} else if len(in.lastCallInts) > 1 {
+					vals[i].ns = uniqueInts(in.lastCallInts)
+				}
+				vals[i].unknown = in.lastCallUnknown || len(in.lastCallInts) == 0
+			}
+			if errIdx := in.callErrorResultIndex(call); errIdx >= 0 && i == errIdx {
+				vals[i].errNil = in.lastCallErrNil
+				vals[i].hasErrNil = true
+			}
 			continue
 		}
 		var rhs ast.Expr
@@ -3748,6 +4318,12 @@ func (in *inspector) recordArgBindingAssign(stmt *ast.AssignStmt) {
 			vals[i].kind = k
 			vals[i].hasKind = true
 		}
+		if call, ok := rhs.(*ast.CallExpr); ok && call == in.lastCall && in.callReturnsHandlerStatus(call) {
+			if in.callErrorResultIndex(call) == 0 || isErrorType(in.typeOfArg(rhs)) {
+				vals[i].errNil = in.lastCallErrNil
+				vals[i].hasErrNil = true
+			}
+		}
 	}
 	for i, lhs := range stmt.Lhs {
 		ident, ok := lhs.(*ast.Ident)
@@ -3776,8 +4352,8 @@ func (in *inspector) recordArgBindingAssign(stmt *ast.AssignStmt) {
 		if in.intUnknown != nil {
 			delete(in.intUnknown, obj)
 		}
-		if tuple {
-			continue
+		if in.errAlwaysNil != nil {
+			delete(in.errAlwaysNil, obj)
 		}
 		v := vals[i]
 		if v.hasTyp {
@@ -3815,7 +4391,35 @@ func (in *inspector) recordArgBindingAssign(stmt *ast.AssignStmt) {
 			}
 			in.argBindKinds[obj] = v.kind
 		}
+		if v.hasErrNil && v.errNil {
+			if in.errAlwaysNil == nil {
+				in.errAlwaysNil = map[types.Object]bool{}
+			}
+			in.errAlwaysNil[obj] = true
+		}
 	}
+}
+
+func (in *inspector) callErrorResultIndex(call *ast.CallExpr) int {
+	if call == nil {
+		return -1
+	}
+	t := in.p.typeOf(in.pkg, call)
+	if t == nil {
+		return -1
+	}
+	if tuple, ok := t.(*types.Tuple); ok {
+		for i := 0; i < tuple.Len(); i++ {
+			if isErrorType(tuple.At(i).Type()) {
+				return i
+			}
+		}
+		return -1
+	}
+	if isErrorType(t) {
+		return 0
+	}
+	return -1
 }
 
 type queryTrackKind int
@@ -3908,6 +4512,7 @@ type argSnap struct {
 	bindKinds  map[types.Object]string
 	intChoices map[types.Object][]int
 	intUnknown map[types.Object]bool
+	errNil     map[types.Object]bool
 }
 
 func (in *inspector) snapshotArgs() argSnap {
@@ -3918,6 +4523,7 @@ func (in *inspector) snapshotArgs() argSnap {
 		bindKinds:  cloneObjStrMap(in.argBindKinds),
 		intChoices: cloneObjIntSliceMap(in.argIntChoices),
 		intUnknown: cloneObjBoolMap(in.intUnknown),
+		errNil:     cloneObjBoolMap(in.errAlwaysNil),
 	}
 }
 
@@ -3928,6 +4534,7 @@ func (in *inspector) restoreArgs(s argSnap) {
 	in.argBindKinds = cloneObjStrMap(s.bindKinds)
 	in.argIntChoices = cloneObjIntSliceMap(s.intChoices)
 	in.intUnknown = cloneObjBoolMap(s.intUnknown)
+	in.errAlwaysNil = cloneObjBoolMap(s.errNil)
 }
 
 func joinArgs(a, b argSnap) argSnap {
@@ -3939,7 +4546,27 @@ func joinArgs(a, b argSnap) argSnap {
 		bindKinds:  joinObjStrMap(a.bindKinds, b.bindKinds),
 		intChoices: choices,
 		intUnknown: unknown,
+		errNil:     joinErrAlwaysNil(a.errNil, b.errNil),
 	}
+}
+
+func joinErrAlwaysNil(a, b map[types.Object]bool) map[types.Object]bool {
+	if len(a) == 0 {
+		return cloneObjBoolMap(b)
+	}
+	if len(b) == 0 {
+		return cloneObjBoolMap(a)
+	}
+	out := map[types.Object]bool{}
+	for k, va := range a {
+		if va && b[k] {
+			out[k] = true
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func cloneObjTypeMap(m map[types.Object]types.Type) map[types.Object]types.Type {
@@ -7136,13 +7763,11 @@ func triOr(a, b tribool) tribool {
 }
 
 func triNot(a tribool) tribool {
-	switch a {
-	case triTrue:
+	if a == triTrue {
 		return triFalse
-	case triFalse:
+	}
+	if a == triFalse {
 		return triTrue
-	case triUnknown:
-		return triUnknown
 	}
 	return triUnknown
 }
@@ -8295,50 +8920,251 @@ func (p *Program) resolveCallHandlerAt(pkg *packages.Package, call *ast.CallExpr
 		}
 	}
 
+	binds := p.callHandlerArgMap(pkg, call)
+	attachBinds := func(hs []resolvedHandler) []resolvedHandler {
+		if len(binds) == 0 {
+			return hs
+		}
+		for i := range hs {
+			hs[i].handlerArgs = mergeHandlerArgBinds(hs[i].handlerArgs, binds)
+		}
+		return hs
+	}
+
+	if strs := p.callFactoryStrMap(pkg, call); len(strs) > 0 {
+		p.pushFactoryStrs(strs)
+		defer p.popFactoryStrs()
+	}
+
 	// Unwrap middleware / stdlib wrappers (TimeoutHandler, StripPrefix, …)
 	// by resolving arguments the callee actually invokes.
 	for i, a := range sc.Args {
 		if !p.shouldFollowHandlerArg(pkg, call, i) {
 			continue
 		}
-		add(p.resolveHandler(pkg, a, depth+1))
+		add(attachBinds(p.resolveHandler(pkg, a, depth+1)))
 	}
 
 	// Factory: search() http.HandlerFunc { return func(...) { ... } }
 	// Immediately invoked function literals are constructors too.
 	if bodyPkg, body, _, fn := p.constructorCallBody(pkg, call); body != nil {
-		var fromRet []resolvedHandler
-		ast.Inspect(body, func(n ast.Node) bool {
-			if n == nil {
-				return false
-			}
-			if _, isLit := n.(*ast.FuncLit); isLit {
-				return false
-			}
-			ret, ok := n.(*ast.ReturnStmt)
-			if !ok {
-				return true
-			}
-			fromRet = append(fromRet, p.resolveFactoryReturn(bodyPkg, ret, depth+1, resultIdx)...)
-			return true
-		})
+		fromRet := p.factoryReturns(bodyPkg, body, depth+1, resultIdx)
 		if len(fromRet) > 0 {
-			add(fromRet)
+			add(attachBinds(fromRet))
 		} else if len(out) == 0 && resultIdx < 0 {
 			name := "funcLit"
 			if decl, ok := fn.(*ast.FuncDecl); ok && decl.Name != nil {
 				name = decl.Name.Name
 			}
 			add([]resolvedHandler{{
-				pkg:  bodyPkg,
-				file: p.fileContaining(bodyPkg, body.Pos()),
-				body: body,
-				fn:   fn,
-				name: name,
+				pkg:         bodyPkg,
+				file:        p.fileContaining(bodyPkg, body.Pos()),
+				body:        body,
+				fn:          fn,
+				name:        name,
+				handlerArgs: binds,
 			}})
 		}
 	}
 	return out
+}
+
+func (p *Program) pushFactoryStrs(m map[types.Object]string) {
+	p.factoryStrStack = append(p.factoryStrStack, m)
+}
+
+func (p *Program) popFactoryStrs() {
+	n := len(p.factoryStrStack)
+	if n == 0 {
+		return
+	}
+	p.factoryStrStack = p.factoryStrStack[:n-1]
+}
+
+func (p *Program) callFactoryStrMap(pkg *packages.Package, call *ast.CallExpr) map[types.Object]string {
+	if pkg == nil || call == nil {
+		return nil
+	}
+	offset := methodExprArgOffset(pkg, call)
+	var objs []types.Object
+	if fn := p.calleeFunc(pkg, call); fn != nil {
+		if sig, ok := fn.Type().(*types.Signature); ok {
+			params := sig.Params()
+			for i := 0; i < params.Len(); i++ {
+				objs = append(objs, params.At(i))
+			}
+		}
+	} else if lit := p.calleeLocalFuncLit(pkg, call); lit != nil {
+		objs = astParamObjects(pkg, lit)
+	}
+	if len(objs) == 0 {
+		return nil
+	}
+	out := map[types.Object]string{}
+	for i, obj := range objs {
+		argIdx := i + offset
+		if argIdx >= len(call.Args) || obj == nil || !isStringType(obj.Type()) {
+			continue
+		}
+		s, ok := p.factoryStringOf(pkg, call.Args[argIdx])
+		if !ok {
+			continue
+		}
+		out[obj] = s
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func (p *Program) factoryStringOf(pkg *packages.Package, expr ast.Expr) (string, bool) {
+	if s, ok := p.stringValue(pkg, expr); ok {
+		return s, true
+	}
+	if pkg == nil || pkg.TypesInfo == nil || expr == nil {
+		return "", false
+	}
+	id, ok := unparen(expr).(*ast.Ident)
+	if !ok {
+		return "", false
+	}
+	obj := pkg.TypesInfo.ObjectOf(id)
+	if obj == nil {
+		return "", false
+	}
+	for i := len(p.factoryStrStack) - 1; i >= 0; i-- {
+		if s, ok := p.factoryStrStack[i][obj]; ok {
+			return s, true
+		}
+	}
+	return "", false
+}
+
+func (p *Program) factoryCond(pkg *packages.Package, expr ast.Expr) tribool {
+	if expr == nil {
+		return triUnknown
+	}
+	expr = unparen(expr)
+	be, isBin := expr.(*ast.BinaryExpr)
+	if isBin {
+		if be.Op == token.LAND {
+			return triAnd(p.factoryCond(pkg, be.X), p.factoryCond(pkg, be.Y))
+		}
+		if be.Op == token.LOR {
+			return triOr(p.factoryCond(pkg, be.X), p.factoryCond(pkg, be.Y))
+		}
+		if be.Op == token.EQL || be.Op == token.NEQ {
+			left, lok := p.factoryStringOf(pkg, be.X)
+			right, rok := p.factoryStringOf(pkg, be.Y)
+			if !lok || !rok {
+				return triUnknown
+			}
+			eq := left == right
+			if be.Op == token.EQL {
+				if eq {
+					return triTrue
+				}
+				return triFalse
+			}
+			if eq {
+				return triFalse
+			}
+			return triTrue
+		}
+		return triUnknown
+	}
+	un, isUn := expr.(*ast.UnaryExpr)
+	if isUn && un.Op == token.NOT {
+		return triNot(p.factoryCond(pkg, un.X))
+	}
+	return triUnknown
+}
+
+func (p *Program) factoryReturns(pkg *packages.Package, body *ast.BlockStmt, depth int, resultIdx int) []resolvedHandler {
+	if body == nil {
+		return nil
+	}
+	var out []resolvedHandler
+	p.walkFactoryStmts(pkg, body.List, depth, resultIdx, &out)
+	return out
+}
+
+func (p *Program) walkFactoryStmts(pkg *packages.Package, stmts []ast.Stmt, depth int, resultIdx int, out *[]resolvedHandler) bool {
+	for _, stmt := range stmts {
+		if p.walkFactoryStmt(pkg, stmt, depth, resultIdx, out) {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *Program) walkFactoryStmt(pkg *packages.Package, stmt ast.Stmt, depth int, resultIdx int, out *[]resolvedHandler) bool {
+	if stmt == nil {
+		return false
+	}
+	switch s := stmt.(type) {
+	case *ast.ReturnStmt:
+		*out = append(*out, p.resolveFactoryReturn(pkg, s, depth, resultIdx)...)
+		return true
+	case *ast.BlockStmt:
+		return p.walkFactoryStmts(pkg, s.List, depth, resultIdx, out)
+	case *ast.LabeledStmt:
+		return p.walkFactoryStmt(pkg, s.Stmt, depth, resultIdx, out)
+	case *ast.IfStmt:
+		return p.walkFactoryIf(pkg, s, depth, resultIdx, out)
+	}
+	p.collectFactoryReturns(pkg, stmt, depth, resultIdx, out)
+	return false
+}
+
+func (p *Program) walkFactoryIf(pkg *packages.Package, s *ast.IfStmt, depth int, resultIdx int, out *[]resolvedHandler) bool {
+	if s == nil {
+		return false
+	}
+	if s.Init != nil {
+		p.collectFactoryReturns(pkg, s.Init, depth, resultIdx, out)
+		thenRet := p.walkFactoryStmts(pkg, blockStmts(s.Body), depth, resultIdx, out)
+		elseRet := p.walkFactoryStmt(pkg, s.Else, depth, resultIdx, out)
+		return thenRet && elseRet
+	}
+	reach := p.factoryCond(pkg, s.Cond)
+	if reach == triTrue {
+		return p.walkFactoryStmts(pkg, blockStmts(s.Body), depth, resultIdx, out)
+	}
+	if reach == triFalse {
+		return p.walkFactoryStmt(pkg, s.Else, depth, resultIdx, out)
+	}
+	thenRet := p.walkFactoryStmts(pkg, blockStmts(s.Body), depth, resultIdx, out)
+	elseRet := p.walkFactoryStmt(pkg, s.Else, depth, resultIdx, out)
+	return thenRet && elseRet
+}
+
+func blockStmts(b *ast.BlockStmt) []ast.Stmt {
+	if b == nil {
+		return nil
+	}
+	return b.List
+}
+
+func (p *Program) collectFactoryReturns(pkg *packages.Package, n ast.Node, depth int, resultIdx int, out *[]resolvedHandler) {
+	if n == nil {
+		return
+	}
+	ast.Inspect(n, func(node ast.Node) bool {
+		if node == nil {
+			return false
+		}
+		if _, isLit := node.(*ast.FuncLit); isLit {
+			return false
+		}
+		ret, ok := node.(*ast.ReturnStmt)
+		if !ok {
+			return true
+		}
+		*out = append(*out, p.resolveFactoryReturn(pkg, ret, depth, resultIdx)...)
+		return true
+	})
 }
 
 func (p *Program) resolveFactoryReturn(pkg *packages.Package, ret *ast.ReturnStmt, depth int, resultIdx int) []resolvedHandler {
