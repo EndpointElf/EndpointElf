@@ -19,8 +19,10 @@ const (
 )
 
 type statusResolve struct {
-	codes    []int
-	complete bool
+	codes        []int
+	complete     bool
+	errSeen      bool
+	errAlwaysNil bool
 }
 
 type goKitStatusBody struct {
@@ -881,6 +883,8 @@ func (p *Program) resolveStatusExpr(pkg *packages.Package, expr ast.Expr, facts 
 	switch e := expr.(type) {
 	case *ast.CallExpr:
 		return p.resolveStatusCall(pkg, e, facts, depth, seen)
+	case *ast.FuncLit:
+		return p.walkStatusFunc(pkg, e, e.Body, facts, depth+1, seen)
 	case *ast.Ident:
 		if pkg.TypesInfo == nil {
 			return statusResolve{}
@@ -889,8 +893,29 @@ func (p *Program) resolveStatusExpr(pkg *packages.Package, expr ast.Expr, facts 
 		if obj == nil {
 			return statusResolve{}
 		}
+		if bind := p.boundStatusHandlerFun(pkg, e); bind.expr != nil {
+			bpkg := bind.pkg
+			if bpkg == nil {
+				bpkg = pkg
+			}
+			return p.resolveStatusExpr(bpkg, bind.expr, facts, depth+1, seen)
+		}
 		if init := p.findObjAssign(pkg, obj, e); init != nil {
 			return p.resolveStatusExpr(pkg, init, facts, depth+1, seen)
+		}
+		if fn, ok := obj.(*types.Func); ok {
+			if sig, _ := fn.Type().(*types.Signature); sig != nil && signatureHasHTTPIO(sig) {
+				pkg2, decl := p.findFuncDecl(fn)
+				if decl != nil {
+					return p.walkStatusFunc(pkg2, decl, decl.Body, facts, depth+1, seen)
+				}
+			}
+		}
+		if init := findVarAssign(pkg, obj); init != nil {
+			return p.resolveStatusExpr(pkg, init, facts, depth+1, seen)
+		}
+		if lit := p.uniqueLocalFuncLit(pkg, obj); lit != nil {
+			return p.walkStatusFunc(pkg, lit, lit.Body, facts, depth+1, seen)
 		}
 	case *ast.SelectorExpr:
 		if pkg.TypesInfo == nil {
@@ -910,7 +935,18 @@ func (p *Program) resolveStatusCall(pkg *packages.Package, call *ast.CallExpr, f
 	if p.isTypeConversion(pkg, call) && len(call.Args) == 1 {
 		return p.resolveStatusExpr(pkg, call.Args[0], facts, depth+1, seen)
 	}
+	if binds := p.callHandlerArgMap(pkg, call); len(binds) > 0 {
+		p.pushStatusHandlerArgs(binds)
+		defer p.popStatusHandlerArgs()
+	}
 	nextFacts := p.statusFactsForCall(pkg, call, facts)
+	if bind := p.boundStatusHandlerFun(pkg, call.Fun); bind.expr != nil {
+		bpkg := bind.pkg
+		if bpkg == nil {
+			bpkg = pkg
+		}
+		return p.resolveStatusExpr(bpkg, bind.expr, nextFacts, depth+1, seen)
+	}
 	if lit, ok := unparen(call.Fun).(*ast.FuncLit); ok {
 		return p.walkStatusFunc(pkg, lit, lit.Body, nextFacts, depth+1, seen)
 	}
@@ -932,6 +968,139 @@ func (p *Program) resolveStatusCall(pkg *packages.Package, call *ast.CallExpr, f
 		return p.walkStatusFunc(h.pkg, h.fn, h.body, nextFacts, depth+1, seen)
 	}
 	return statusResolve{}
+}
+
+func (p *Program) handlerReturnStatus(pkg *packages.Package, expr ast.Expr, args map[types.Object]handlerArgBind) statusResolve {
+	if pkg == nil || expr == nil {
+		return statusResolve{}
+	}
+	if len(args) > 0 {
+		p.pushStatusHandlerArgs(args)
+		defer p.popStatusHandlerArgs()
+	}
+	return p.resolveStatusExpr(pkg, expr, nil, 0, nil)
+}
+
+func (p *Program) pushStatusHandlerArgs(m map[types.Object]handlerArgBind) {
+	p.statusHandlerArgStack = append(p.statusHandlerArgStack, mergeHandlerArgBinds(p.currentStatusHandlerArgs(), m))
+}
+
+func (p *Program) popStatusHandlerArgs() {
+	n := len(p.statusHandlerArgStack)
+	if n == 0 {
+		return
+	}
+	p.statusHandlerArgStack = p.statusHandlerArgStack[:n-1]
+}
+
+func (p *Program) currentStatusHandlerArgs() map[types.Object]handlerArgBind {
+	n := len(p.statusHandlerArgStack)
+	if n == 0 {
+		return nil
+	}
+	return p.statusHandlerArgStack[n-1]
+}
+
+func (p *Program) boundStatusHandlerFun(pkg *packages.Package, fun ast.Expr) handlerArgBind {
+	return chaseHandlerArgBind(pkg, p.currentStatusHandlerArgs(), fun, 0)
+}
+
+func chaseHandlerArgBind(pkg *packages.Package, args map[types.Object]handlerArgBind, fun ast.Expr, depth int) handlerArgBind {
+	if len(args) == 0 || pkg == nil || pkg.TypesInfo == nil || fun == nil || depth > maxHandlerDepth {
+		return handlerArgBind{}
+	}
+	id, ok := unparen(fun).(*ast.Ident)
+	if !ok {
+		return handlerArgBind{}
+	}
+	obj := pkg.TypesInfo.ObjectOf(id)
+	if obj == nil {
+		return handlerArgBind{}
+	}
+	bind, ok := args[obj]
+	if !ok || bind.expr == nil {
+		return handlerArgBind{}
+	}
+	if _, isID := unparen(bind.expr).(*ast.Ident); isID {
+		npkg := bind.pkg
+		if npkg == nil {
+			npkg = pkg
+		}
+		if next := chaseHandlerArgBind(npkg, args, bind.expr, depth+1); next.expr != nil {
+			return next
+		}
+	}
+	return bind
+}
+
+func (p *Program) noteBareReturnErr(col *statusCollector, facts map[types.Object]nilFact) {
+	if col == nil {
+		return
+	}
+	for _, obj := range col.namedErrs {
+		if obj == nil {
+			continue
+		}
+		fact, ok := facts[obj]
+		if !ok || fact == nilIsNil {
+			col.addErr(true)
+			continue
+		}
+		col.addErr(false)
+	}
+}
+
+func (p *Program) noteStatusReturnErr(pkg *packages.Package, s *ast.ReturnStmt, col *statusCollector) {
+	if s == nil || col == nil || len(s.Results) == 0 {
+		return
+	}
+	if len(s.Results) == 1 {
+		expr := unparen(s.Results[0])
+		if _, isCall := expr.(*ast.CallExpr); isCall {
+			return
+		}
+		if isNilIdent(expr) || isErrorType(p.typeOf(pkg, expr)) {
+			col.addErr(isNilIdent(expr))
+		}
+		return
+	}
+	for _, r := range s.Results {
+		if isNilIdent(r) || isErrorType(p.typeOf(pkg, r)) {
+			col.addErr(isNilIdent(r))
+			return
+		}
+	}
+}
+
+func (p *Program) returnForwardsError(pkg *packages.Package, s *ast.ReturnStmt) bool {
+	if s == nil || len(s.Results) != 1 {
+		return false
+	}
+	expr := unparen(s.Results[0])
+	call, isCall := expr.(*ast.CallExpr)
+	if !isCall {
+		return false
+	}
+	if p.isTypeConversion(pkg, call) {
+		return false
+	}
+	t := p.typeOf(pkg, expr)
+	if t == nil {
+		return true
+	}
+	if isErrorType(t) {
+		return true
+	}
+	tup, ok := t.(*types.Tuple)
+	if !ok {
+		return false
+	}
+	for i := 0; i < tup.Len(); i++ {
+		if isErrorType(tup.At(i).Type()) {
+			return true
+		}
+	}
+	return false
 }
 
 func (p *Program) statusFactsForCall(pkg *packages.Package, call *ast.CallExpr, facts map[types.Object]nilFact) map[types.Object]nilFact {
@@ -975,6 +1144,9 @@ func (p *Program) walkStatusFunc(pkg *packages.Package, fn ast.Node, body *ast.B
 	if body == nil || pkg == nil || depth > maxHandlerDepth {
 		return statusResolve{}
 	}
+	if facts == nil {
+		facts = map[types.Object]nilFact{}
+	}
 	if fn != nil && fn.Pos().IsValid() {
 		if seen[fn.Pos()] {
 			return statusResolve{}
@@ -985,14 +1157,46 @@ func (p *Program) walkStatusFunc(pkg *packages.Package, fn ast.Node, body *ast.B
 		seen = map[token.Pos]bool{}
 	}
 	col := &statusCollector{codes: map[int]bool{}, complete: true}
+	for _, obj := range namedResultVars(pkg, funcTypeOf(fn)) {
+		if obj != nil && isErrorType(obj.Type()) {
+			col.namedErrs = append(col.namedErrs, obj)
+		}
+	}
+	if len(col.namedErrs) > 0 && bodyHasDefer(body) {
+		col.addErr(false)
+	}
 	p.walkStatusStmts(pkg, body.List, facts, depth, seen, col, switchBreak{})
 	return col.result()
 }
 
+func bodyHasDefer(body *ast.BlockStmt) bool {
+	if body == nil {
+		return false
+	}
+	found := false
+	ast.Inspect(body, func(n ast.Node) bool {
+		if found || n == nil {
+			return false
+		}
+		if _, isLit := n.(*ast.FuncLit); isLit {
+			return false
+		}
+		if _, ok := n.(*ast.DeferStmt); ok {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
+}
+
 type statusCollector struct {
-	codes    map[int]bool
-	complete bool
-	hasRet   bool
+	codes     map[int]bool
+	complete  bool
+	hasRet    bool
+	errSeen   bool
+	errMaybe  bool
+	namedErrs []types.Object
 }
 
 func (c *statusCollector) add(r statusResolve) {
@@ -1002,6 +1206,19 @@ func (c *statusCollector) add(r statusResolve) {
 	}
 	if !r.complete {
 		c.complete = false
+	}
+	if r.errSeen {
+		c.errSeen = true
+		if !r.errAlwaysNil {
+			c.errMaybe = true
+		}
+	}
+}
+
+func (c *statusCollector) addErr(alwaysNil bool) {
+	c.errSeen = true
+	if !alwaysNil {
+		c.errMaybe = true
 	}
 }
 
@@ -1014,7 +1231,13 @@ func (c *statusCollector) result() statusResolve {
 		codes = append(codes, code)
 	}
 	sort.Ints(codes)
-	return statusResolve{codes: codes, complete: c.complete && c.hasRet && len(codes) > 0}
+	errAlwaysNil := c.errSeen && !c.errMaybe
+	return statusResolve{
+		codes:        codes,
+		complete:     c.complete && c.hasRet && len(codes) > 0,
+		errSeen:      c.errSeen,
+		errAlwaysNil: errAlwaysNil,
+	}
 }
 
 func (p *Program) walkStatusStmts(pkg *packages.Package, stmts []ast.Stmt, facts map[types.Object]nilFact, depth int, seen map[token.Pos]bool, col *statusCollector, br switchBreak) {
@@ -1032,9 +1255,15 @@ func (p *Program) walkStatusStmt(pkg *packages.Package, stmt ast.Stmt, facts map
 	case *ast.ReturnStmt:
 		if len(s.Results) == 0 {
 			col.add(statusResolve{})
+			p.noteBareReturnErr(col, facts)
 			return
 		}
-		col.add(p.resolveStatusExpr(pkg, s.Results[0], facts, depth, seen))
+		res := p.resolveStatusExpr(pkg, s.Results[0], facts, depth, seen)
+		col.add(res)
+		p.noteStatusReturnErr(pkg, s, col)
+		if !res.errSeen && p.returnForwardsError(pkg, s) {
+			col.addErr(false)
+		}
 	case *ast.AssignStmt:
 		p.clearAssignedNilFacts(pkg, s, facts)
 	case *ast.IfStmt:
