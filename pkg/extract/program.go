@@ -155,10 +155,10 @@ type Program struct {
 	// concurrent handler inspection cannot race on the cache.
 	httpCtxCache sync.Map // types.Type -> bool
 
-	// writeHeaderFwd caches whether a user WriteHeader method forwards to
-	// an embedded live writer. Only completed walks are stored; a truncated
-	// false from the depth limit is not cached. A negative that depends on
-	// a method-cycle cutoff is also left uncached.
+	// writeHeaderFwd caches whether a user WriteHeader or Write method
+	// forwards to an embedded live writer. Only completed walks are stored;
+	// a truncated false from the depth limit is not cached. A negative that
+	// depends on a method-cycle cutoff is also left uncached.
 	writeHeaderFwd map[*types.Func]bool
 	// writeHeaderCycleCut is set when methodForwardsWriteHeaderAt hits a
 	// method already on the visiting stack. Nested analyses save and restore
