@@ -57,6 +57,24 @@ func NewSwitchDrop(w io.Writer, n int) *Box {
 	return &Box{dst: w}
 }
 
+func NewSwitchDefaultDrop(w io.Writer, n int) *Box {
+	switch n {
+	case 1:
+		w = bytes.NewBuffer(nil)
+	default:
+		w = bytes.NewBuffer(nil)
+	}
+	return &Box{dst: w}
+}
+
+func NewSelectDrop(w io.Writer, ch <-chan int) *Box {
+	select {
+	case <-ch:
+		w = bytes.NewBuffer(nil)
+	}
+	return &Box{dst: w}
+}
+
 func NewLoopDrop(w io.Writer) *Box {
 	for i := 0; i < 0; i++ {
 		w = bytes.NewBuffer(nil)
@@ -78,6 +96,8 @@ func (x *Box) DropIf(flag string) {
 }
 
 func (x *Box) Print() { _, _ = fmt.Fprintf(x.dst, "hello") }
+
+func (x *Box) WriteStr() { _, _ = io.WriteString(x.dst, "hello") }
 
 func (x *Box) CopyFrom(r io.Reader) { _, _ = io.Copy(x.dst, r) }
 
@@ -126,6 +146,8 @@ var NewWriter = func(w io.Writer) io.Writer { return bytes.NewBuffer(nil) }
 
 var Fprintf = func(w io.Writer, format string, a ...any) (int, error) { return 0, nil }
 
+var WriteString = func(w io.Writer, s string) (int, error) { return 0, nil }
+
 var Copy = func(dst io.Writer, src io.Reader) (int64, error) { return 0, nil }
 
 func put(w http.ResponseWriter, r *http.Request) {
@@ -134,6 +156,10 @@ func put(w http.ResponseWriter, r *http.Request) {
 
 func fprintf(w http.ResponseWriter, r *http.Request) {
 	NewBox(w).Print()
+}
+
+func writeString(w http.ResponseWriter, r *http.Request) {
+	NewBox(w).WriteStr()
 }
 
 func copyW(w http.ResponseWriter, r *http.Request) {
@@ -206,8 +232,9 @@ func fakeFprintf(w http.ResponseWriter, r *http.Request) {
 	_, _ = Fprintf(x.dst, "hello")
 }
 
-func fakeFprintfDirect(w http.ResponseWriter, r *http.Request) {
-	_, _ = Fprintf(w, "hello")
+func fakeWriteString(w http.ResponseWriter, r *http.Request) {
+	x := NewBox(w)
+	_, _ = WriteString(x.dst, "hello")
 }
 
 func fakeCopy(w http.ResponseWriter, r *http.Request) {
@@ -227,12 +254,34 @@ func breakWrap(w http.ResponseWriter, r *http.Request) {
 	wr.Put()
 }
 
+func continueWrap(w http.ResponseWriter, r *http.Request) {
+	wr := NewSinkBox()
+	for range r.Header.Values("X") {
+		if r.Header.Get("Y") == "1" {
+			wr = NewBox(w)
+			continue
+		}
+		return
+	}
+	wr.Put()
+}
+
 func condCtor(w http.ResponseWriter, r *http.Request) {
 	NewCondDrop(w, r.Header.Get("X") == "1").Put()
 }
 
 func switchCtor(w http.ResponseWriter, r *http.Request) {
 	NewSwitchDrop(w, len(r.Header["X"])).Put()
+}
+
+func switchDefaultCtor(w http.ResponseWriter, r *http.Request) {
+	NewSwitchDefaultDrop(w, len(r.Header["X"])).Put()
+}
+
+func selectCtor(w http.ResponseWriter, r *http.Request) {
+	ch := make(chan int, 1)
+	ch <- 0
+	NewSelectDrop(w, ch).Put()
 }
 
 func loopCtor(w http.ResponseWriter, r *http.Request) {
@@ -255,9 +304,24 @@ func bufioReaderReset(w http.ResponseWriter, r *http.Request) {
 	_, _ = io.ReadAll(b)
 }
 
+func bufioResetBack(w http.ResponseWriter, r *http.Request) {
+	b := bufio.NewWriter(w)
+	b.Reset(io.Discard)
+	b.Reset(w)
+	_, _ = b.WriteString("x")
+}
+
+func bufioReaderResetBack(w http.ResponseWriter, r *http.Request) {
+	b := bufio.NewReader(r.Body)
+	b.Reset(bytes.NewBuffer(nil))
+	b.Reset(r.Body)
+	_, _ = io.ReadAll(b)
+}
+
 func main() {
 	http.HandleFunc("GET /put", put)
 	http.HandleFunc("GET /fprintf", fprintf)
+	http.HandleFunc("GET /writestring", writeString)
 	http.HandleFunc("GET /copy", copyW)
 	http.HandleFunc("GET /csv", csv)
 	http.HandleFunc("POST /prefetch", prefetch)
@@ -272,15 +336,20 @@ func main() {
 	http.HandleFunc("GET /ctor-drop", ctorDrop)
 	http.HandleFunc("GET /reassign-w", reassignW)
 	http.HandleFunc("GET /fake-fprintf", fakeFprintf)
-	http.HandleFunc("GET /fake-fprintf-direct", fakeFprintfDirect)
+	http.HandleFunc("GET /fake-writestring", fakeWriteString)
 	http.HandleFunc("GET /fake-copy", fakeCopy)
 	http.HandleFunc("GET /break-wrap", breakWrap)
+	http.HandleFunc("GET /continue-wrap", continueWrap)
 	http.HandleFunc("GET /cond-ctor", condCtor)
 	http.HandleFunc("GET /switch-ctor", switchCtor)
+	http.HandleFunc("GET /switch-default-ctor", switchDefaultCtor)
+	http.HandleFunc("GET /select-ctor", selectCtor)
 	http.HandleFunc("GET /loop-ctor", loopCtor)
 	http.HandleFunc("GET /field-cont", fieldCont)
 	http.HandleFunc("GET /bufio-reset", bufioReset)
 	http.HandleFunc("POST /bufio-reader-reset", bufioReaderReset)
+	http.HandleFunc("GET /bufio-reset-back", bufioResetBack)
+	http.HandleFunc("POST /bufio-reader-reset-back", bufioReaderResetBack)
 	http.ListenAndServe(":8080", nil)
 }
 `
@@ -311,14 +380,16 @@ func TestExtract_Issue198ReviewFixes(t *testing.T) {
 
 	assertPlainOK(t, got["GET /put"], "wrap field Write([]byte(s)) default body")
 	assertPlainOK(t, got["GET /fprintf"], "fmt.Fprintf to wrap field")
+	assertPlainOK(t, got["GET /writestring"], "io.WriteString to wrap field")
 	assertPlainOK(t, got["GET /copy"], "io.Copy to wrap field")
 	assertPlainOK(t, got["GET /swap"], "parallel assignment a, b = b, a")
-	assertPlainOK(t, got["GET /fake-fprintf-direct"], "function variable Fprintf to a direct writer")
 	assertPlainOK(t, got["GET /break-wrap"], "break-exit wrap assignment documents the body")
+	assertPlainOK(t, got["GET /continue-wrap"], "continue wrap assignment documents the body")
 	assertPlainOK(t, got["GET /cond-ctor"], "constructor if-drop keeps the skip-path writer")
-	assertPlainOK(t, got["GET /switch-ctor"], "constructor switch drop keeps the default-path writer")
+	assertPlainOK(t, got["GET /switch-ctor"], "constructor switch drop keeps the unmatched-path writer")
 	assertPlainOK(t, got["GET /loop-ctor"], "constructor loop drop keeps the live writer")
 	assertPlainOK(t, got["GET /field-cont"], "returned field retarget must not clear the continuing path")
+	assertPlainOK(t, got["GET /bufio-reset-back"], "bufio Writer.Reset back to the live writer")
 
 	csv := got["GET /csv"]
 	require.True(t, hasStatus(csv, http.StatusOK), "csv: missing 200")
@@ -358,8 +429,11 @@ func TestExtract_Issue198ReviewFixes(t *testing.T) {
 		"GET /ctor-drop",
 		"GET /reassign-w",
 		"GET /fake-fprintf",
+		"GET /fake-writestring",
 		"GET /fake-copy",
 		"GET /bufio-reset",
+		"GET /switch-default-ctor",
+		"GET /select-ctor",
 	} {
 		require.Contains(t, got, key)
 	}
@@ -370,8 +444,11 @@ func TestExtract_Issue198ReviewFixes(t *testing.T) {
 	assertNoPlainOK(t, got["GET /ctor-drop"], "constructor field reassignment")
 	assertNoPlainOK(t, got["GET /reassign-w"], "constructor param named w reassigned to a buffer")
 	assertNoPlainOK(t, got["GET /fake-fprintf"], "function variable Fprintf to a wrap field")
+	assertNoPlainOK(t, got["GET /fake-writestring"], "function variable WriteString to a wrap field")
 	assertNoPlainOK(t, got["GET /fake-copy"], "function variable Copy to a wrap field")
 	assertNoPlainOK(t, got["GET /bufio-reset"], "bufio Writer.Reset to Discard")
+	assertNoPlainOK(t, got["GET /switch-default-ctor"], "constructor switch with default drop has no live path")
+	assertNoPlainOK(t, got["GET /select-ctor"], "constructor select clause drop has no live path")
 
 	require.Contains(t, got, "POST /bufio-reader-reset")
 	resetR := got["POST /bufio-reader-reset"]
@@ -379,6 +456,12 @@ func TestExtract_Issue198ReviewFixes(t *testing.T) {
 		require.False(t, hasBodyContentType(resetR.RequestBody, "text/plain"),
 			"bufio Reader.Reset away from r.Body must not document text")
 	}
+
+	require.Contains(t, got, "POST /bufio-reader-reset-back")
+	resetBack := got["POST /bufio-reader-reset-back"]
+	require.NotNil(t, resetBack.RequestBody)
+	require.True(t, hasBodyContentType(resetBack.RequestBody, "text/plain"),
+		"bufio Reader.Reset back to r.Body must document the request body")
 }
 
 func TestExtract_Issue198NestedCtorOtherPackage(t *testing.T) {

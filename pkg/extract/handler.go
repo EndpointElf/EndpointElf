@@ -1349,6 +1349,12 @@ type breakTarget struct {
 	// iteration or loop exit still sees headers from `continue` paths.
 	continueSet bool
 	continueHdr []Header
+	// Wrapper associations at reachable continues so wr = New(w); continue
+	// still documents a later wr.Send() after the loop (and on the backedge).
+	continueWriterWrap       map[types.Object][]string
+	continueReaderWrap       map[types.Object][]string
+	continueWriterWrapFields map[string]bool
+	continueReaderWrapFields map[string]bool
 	// breakEncVars/Objs join encoder destinations at reachable breaks so a
 	// later Encode after the loop still sees a writer dest from `break`.
 	breakEncSet  bool
@@ -1516,12 +1522,24 @@ func (in *inspector) recordBreakState(i int) {
 func (in *inspector) recordContinueState(i int) {
 	t := &in.breakTargets[i]
 	hdr := in.snapshotHeaders()
+	wWrap := cloneObjStrSliceMap(in.writerWrapVars)
+	rWrap := cloneObjStrSliceMap(in.readerWrapVars)
+	wFields := cloneStrBoolMap(in.writerWrapFields)
+	rFields := cloneStrBoolMap(in.readerWrapFields)
 	if !t.continueSet {
 		t.continueSet = true
 		t.continueHdr = hdr
+		t.continueWriterWrap = wWrap
+		t.continueReaderWrap = rWrap
+		t.continueWriterWrapFields = wFields
+		t.continueReaderWrapFields = rFields
 		return
 	}
 	t.continueHdr = joinHeaders(t.continueHdr, hdr)
+	t.continueWriterWrap = unionObjStrSliceMap(t.continueWriterWrap, wWrap)
+	t.continueReaderWrap = unionObjStrSliceMap(t.continueReaderWrap, rWrap)
+	t.continueWriterWrapFields = unionStrBoolMap(t.continueWriterWrapFields, wFields)
+	t.continueReaderWrapFields = unionStrBoolMap(t.continueReaderWrapFields, rFields)
 }
 
 func (t breakTarget) isBreakable() bool {
@@ -2749,6 +2767,7 @@ func (in *inspector) walkRangeStmt(s *ast.RangeStmt) {
 	joined := joinTrack(body, snap)
 	applyContinuing(&joined, snap, loopContinuingEncodeArms(body, !bodyUnreach, snap, rangeBreak)...)
 	in.restoreTrack(joined)
+	in.applyContinueWrap(rangeBreak)
 	in.restoreMethodKnow(joinMethodKnow(bodyMethod, methodBefore))
 	in.unbindRangeStringList(rangeObj)
 	in.restoreArgs(joinArgs(bodyArgs, argBefore))
@@ -2815,6 +2834,7 @@ func (in *inspector) walkForStmt(s *ast.ForStmt) {
 		joined := joinTrack(body, snap)
 		applyContinuing(&joined, snap, loopContinuingEncodeArms(body, !bodyUnreach, snap, loopBreak)...)
 		in.restoreTrack(joined)
+		in.applyContinueWrap(loopBreak)
 		in.restoreMethodKnow(joinMethodKnow(bodyMethod, methodBefore))
 		in.restoreArgs(joinArgs(bodyArgs, argBefore))
 		in.open = (bodyOpen && !bodyRet) || (openBefore && !retBefore)
@@ -2840,6 +2860,7 @@ func (in *inspector) walkForStmt(s *ast.ForStmt) {
 	}
 	backedge := loopBackedgeHeaders(hdrBody, bodyUnreach, loopBreak)
 	in.joinResponseHeadersTouched(touch, backedge)
+	in.applyContinueWrap(loopBreak)
 	if loopBreak.breakSet {
 		// Only breaks leave a condition-less loop; the status after the loop
 		// is the status at those breaks, not at a return inside the body.
@@ -3413,8 +3434,10 @@ func (in *inspector) handleCall(call *ast.CallExpr) {
 	}
 
 	// io.WriteString(w, ...) including a wrapper field that stores w.
+	// Wrapper destinations require a resolved io.WriteString; a local named
+	// WriteString with an empty package path must not document a response.
 	if sc.Name == "WriteString" && (sc.PkgPath == pkgIO || sc.PkgPath == "") {
-		if len(sc.Args) > 0 && (in.isWriterRecv(sc.Args[0]) || in.isWrappedLiveWriter(sc.Args[0])) {
+		if len(sc.Args) > 0 && (in.isWriterRecv(sc.Args[0]) || (sc.PkgPath == pkgIO && in.isWrappedLiveWriter(sc.Args[0]))) {
 			if len(sc.Args) > 1 && in.emitBufferWrite(sc.Args[1]) {
 				return
 			}
@@ -5259,6 +5282,20 @@ func (t breakTarget) encodeArm() (bufferEncodeArm, bool) {
 		readerWrapFields: t.breakReaderWrapFields,
 		cont:             true,
 	}, true
+}
+
+// applyContinueWrap unions wrapper associations from reachable continues
+// into the inspector. Returning arms are omitted because they never call
+// recordContinueState. The result is the loop backedge and the post-loop
+// exit state, matching continueHdr in loopBackedgeHeaders / joinLoopHeaders.
+func (in *inspector) applyContinueWrap(brk breakTarget) {
+	if !brk.continueSet {
+		return
+	}
+	in.writerWrapVars = unionObjStrSliceMap(in.writerWrapVars, brk.continueWriterWrap)
+	in.readerWrapVars = unionObjStrSliceMap(in.readerWrapVars, brk.continueReaderWrap)
+	in.writerWrapFields = unionStrBoolMap(in.writerWrapFields, brk.continueWriterWrapFields)
+	in.readerWrapFields = unionStrBoolMap(in.readerWrapFields, brk.continueReaderWrapFields)
 }
 
 func loopContinuingEncodeArms(body objTrack, bodyCont bool, snap objTrack, brk breakTarget) []bufferEncodeArm {
@@ -8790,8 +8827,13 @@ func (in *inspector) isImplicitOKWrite(sc staticCall) bool {
 			return true
 		}
 	}
-	if sc.Name == "WriteString" && (sc.PkgPath == pkgIO || sc.PkgPath == "") {
-		return len(sc.Args) > 0 && (in.isWriterRecv(sc.Args[0]) || in.isWrappedLiveWriter(sc.Args[0]))
+	if sc.Name == "WriteString" {
+		if len(sc.Args) > 0 && in.isWriterRecv(sc.Args[0]) && (sc.PkgPath == pkgIO || sc.PkgPath == "") {
+			return true
+		}
+		if len(sc.Args) > 0 && in.isWrappedLiveWriter(sc.Args[0]) && sc.PkgPath == pkgIO {
+			return true
+		}
 	}
 	if sc.Name == "Copy" && sc.PkgPath == pkgIO {
 		return len(sc.Args) > 0 && in.isWrappedLiveWriter(sc.Args[0])

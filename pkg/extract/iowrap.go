@@ -436,17 +436,35 @@ func (st *wrapCtorState) walkSoft(body *ast.BlockStmt, extra ...ast.Stmt) {
 
 func (st *wrapCtorState) walkSwitchBody(body *ast.BlockStmt) {
 	snap := st.snapshot()
-	joined := snap
+	var joined wrapCtorSnap
+	any := false
+	hasDefault := false
 	if body != nil {
 		for _, stmt := range body.List {
 			cc, ok := stmt.(*ast.CaseClause)
 			if !ok {
 				continue
 			}
+			if cc.List == nil {
+				hasDefault = true
+			}
 			st.restore(snap)
 			st.walkStmts(cc.Body)
-			joined = joinWrapCtorSnap(joined, st.snapshot())
+			if !any {
+				joined = st.snapshot()
+				any = true
+			} else {
+				joined = joinWrapCtorSnap(joined, st.snapshot())
+			}
 		}
+	}
+	if !any {
+		return
+	}
+	// A default clause always runs some case. Entry is a possible path
+	// only when the tag can match none of the cases.
+	if !hasDefault {
+		joined = joinWrapCtorSnap(joined, snap)
 	}
 	st.restore(joined)
 }
@@ -456,7 +474,8 @@ func (st *wrapCtorState) walkSelect(s *ast.SelectStmt) {
 		return
 	}
 	snap := st.snapshot()
-	joined := snap
+	var joined wrapCtorSnap
+	any := false
 	for _, stmt := range s.Body.List {
 		cc, ok := stmt.(*ast.CommClause)
 		if !ok {
@@ -467,7 +486,16 @@ func (st *wrapCtorState) walkSelect(s *ast.SelectStmt) {
 			st.noteAssign(as)
 		}
 		st.walkStmts(cc.Body)
-		joined = joinWrapCtorSnap(joined, st.snapshot())
+		if !any {
+			joined = st.snapshot()
+			any = true
+		} else {
+			joined = joinWrapCtorSnap(joined, st.snapshot())
+		}
+	}
+	if !any {
+		// Empty select blocks; do not treat entry as a continuing path.
+		return
 	}
 	st.restore(joined)
 }
@@ -997,17 +1025,17 @@ func (in *inspector) applyBufioWrapReset(sc staticCall) {
 	}
 	switch sc.Recv {
 	case "Writer":
-		if !in.wrapVarHasField(ident, wrapSelfField, in.writerWrapVars) {
-			return
-		}
 		live := dest != nil && (in.isWriterRecv(dest) || in.isWrappedLiveWriter(dest))
-		in.setWrapSelfField(obj, true, live)
-	case "Reader":
-		if !in.wrapVarHasField(ident, wrapSelfField, in.readerWrapVars) {
-			return
+		tracked := in.wrapVarHasField(ident, wrapSelfField, in.writerWrapVars)
+		if live || tracked {
+			in.setWrapSelfField(obj, true, live)
 		}
+	case "Reader":
 		live := dest != nil && (in.isBodyReaderExpr(dest) || in.isBodyBytesExpr(dest) || in.isWrappedBodyReader(dest))
-		in.setWrapSelfField(obj, false, live)
+		tracked := in.wrapVarHasField(ident, wrapSelfField, in.readerWrapVars)
+		if live || tracked {
+			in.setWrapSelfField(obj, false, live)
+		}
 	}
 }
 
