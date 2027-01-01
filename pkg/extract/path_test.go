@@ -204,6 +204,38 @@ func TestTemplateOfState(t *testing.T) {
 	require.Equal(t, "/chi/", templateOfState(objectState{kind: kindChi, prefix: "/chi/"}))
 }
 
+func TestGorillaPathAfterPrefix(t *testing.T) {
+	t.Parallel()
+	require.Equal(t, "/reassign", gorillaPathAfterPrefix("/api", "/api/reassign"))
+	require.Equal(t, "/second/", gorillaPathAfterPrefix("/layers/", "/layers/second/"))
+	require.Equal(t, "", gorillaPathAfterPrefix("/trim/", "/trim"))
+	require.Equal(t, "", gorillaPathAfterPrefix("/api", "/api"))
+	require.Equal(t, "/leaf/", gorillaPathAfterPrefix("", "/leaf/"))
+}
+
+func TestApplyGorillaJoinedPath(t *testing.T) {
+	t.Parallel()
+	cur := objectState{path: "/trim/"}
+	require.True(t, applyGorillaJoinedPath(&cur, joinGorillaPaths("/trim/", "")))
+	require.Equal(t, "/trim", cur.path)
+
+	cur = objectState{path: "/layers/"}
+	require.True(t, applyGorillaJoinedPath(&cur, joinGorillaPaths("/layers/", "/leaf/")))
+	require.Equal(t, "/layers/leaf/", cur.path)
+
+	cur = objectState{prefix: "/grp", path: ""}
+	require.True(t, applyGorillaJoinedPath(&cur, joinGorillaPaths("/grp", "/item/")))
+	require.Equal(t, "/grp", cur.prefix)
+	require.Equal(t, "/item/", cur.path)
+	require.Equal(t, "/grp/item/", templateOfState(cur))
+
+	cur = objectState{prefix: "/grp/", path: ""}
+	require.True(t, applyGorillaJoinedPath(&cur, joinGorillaPaths("/grp/", "")))
+	require.Equal(t, "/grp", cur.prefix)
+	require.Equal(t, "", cur.path)
+	require.Equal(t, "/grp", templateOfState(cur))
+}
+
 func TestJoinPaths(t *testing.T) {
 	t.Parallel()
 	require.Equal(t, "/api/users", joinPaths("/api", "/users"))
@@ -308,6 +340,32 @@ func TestJoinGorillaPathsMatchesMux(t *testing.T) {
 				q.HandlerFunc(nop).Methods("PUT")
 			},
 			want: "/stack/leaf/",
+		},
+		{
+			name: "split Path then empty Path trims slash",
+			setup: func(r *mux.Router) {
+				rt := r.Path("/trim/")
+				rt.Path("")
+				rt.HandlerFunc(nop).Methods("GET")
+			},
+			want: "/trim",
+		},
+		{
+			name: "split PathPrefix then Path joins slash",
+			setup: func(r *mux.Router) {
+				x := r.PathPrefix("/layers/")
+				x.Path("/leaf/")
+				x.HandlerFunc(nop).Methods("GET")
+			},
+			want: "/layers/leaf/",
+		},
+		{
+			name: "Path mutation in handler chain does not double-join",
+			setup: func(r *mux.Router) {
+				x := r.PathPrefix("/combo/")
+				x.Path("/tail/").HandlerFunc(nop).Methods("PATCH")
+			},
+			want: "/combo/tail/",
 		},
 	}
 	for _, tc := range cases {

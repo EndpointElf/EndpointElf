@@ -279,6 +279,23 @@ func joinGorillaPaths(prefix, path string) string {
 	return strings.TrimRight(prefix, "/") + path
 }
 
+// gorillaPathAfterPrefix is the Path/PathPrefix remainder to store on a
+// *mux.Route that already has an inherited subrouter prefix, so
+// templateOfState(prefix, remainder) equals joined.
+func gorillaPathAfterPrefix(prefix, joined string) string {
+	if prefix == "" {
+		return joined
+	}
+	head := strings.TrimRight(prefix, "/")
+	if head == "" || joined == head || joined == prefix {
+		return ""
+	}
+	if strings.HasPrefix(joined, head) && len(joined) > len(head) && joined[len(head)] == '/' {
+		return joined[len(head):]
+	}
+	return joined
+}
+
 // filterParamsToPathTemplate drops in:path parameters whose names are not
 // placeholders in path. Query, header, and other locations are unchanged.
 func filterParamsToPathTemplate(params []Param, path string) []Param {

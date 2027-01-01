@@ -45,6 +45,22 @@ func main() {
 	q.HandlerFunc(ok).Methods("PUT")
 
 	r.PathPrefix("/direct/").HandlerFunc(ok).Methods("POST")
+
+	trim := r.Path("/trim/")
+	trim.Path("")
+	trim.HandlerFunc(ok).Methods("GET")
+
+	layers := r.PathPrefix("/layers/")
+	layers.Path("/leaf/")
+	layers.HandlerFunc(ok).Methods("GET")
+
+	combo := r.PathPrefix("/combo/")
+	combo.Path("/tail/").HandlerFunc(ok).Methods("PATCH")
+
+	grp := r.PathPrefix("/grp").Subrouter()
+	item := grp.NewRoute()
+	item.Path("/item/")
+	item.HandlerFunc(ok).Methods("GET")
 }
 
 func register(rt *mux.Route) {

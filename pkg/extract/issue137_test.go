@@ -37,6 +37,13 @@ func TestExtract_Issue137GorillaPrefixJoin(t *testing.T) {
 	require.NotContains(t, got, "GET /accounts")
 	require.NotContains(t, got, "PUT /stack/leaf")
 	require.NotContains(t, got, "POST /direct")
+	require.NotContains(t, got, "GET /trim/")
+	require.NotContains(t, got, "GET /layers/")
+	require.NotContains(t, got, "GET /layers/leaf")
+	require.NotContains(t, got, "PATCH /combo/")
+	require.NotContains(t, got, "PATCH /combo/tail")
+	require.NotContains(t, got, "GET /item/")
+	require.NotContains(t, got, "GET /grp/item")
 
 	require.Equal(t, http.StatusNoContent, gorillaStatus(router, "GET", "/catalog/items"))
 	require.Equal(t, http.StatusNotFound, gorillaStatus(router, "GET", "/catalog/items/"))
@@ -56,6 +63,10 @@ func TestExtract_Issue137GorillaPrefixJoin(t *testing.T) {
 	require.Equal(t, http.StatusNoContent, gorillaStatus(router, "PUT", "/stack/leaf/"))
 	require.Equal(t, http.StatusNotFound, gorillaStatus(router, "PUT", "/stack/leaf"))
 	require.Equal(t, http.StatusNoContent, gorillaStatus(router, "POST", "/direct/"))
+	require.Equal(t, http.StatusNoContent, gorillaStatus(router, "GET", "/layers/leaf/"))
+	require.Equal(t, http.StatusNotFound, gorillaStatus(router, "GET", "/layers/"))
+	require.Equal(t, http.StatusNoContent, gorillaStatus(router, "PATCH", "/combo/tail/"))
+	require.Equal(t, http.StatusNoContent, gorillaStatus(router, "GET", "/grp/item/"))
 }
 
 func issue137GorillaWant() []string {
@@ -73,6 +84,10 @@ func issue137GorillaWant() []string {
 		"GET /accounts/",
 		"PUT /stack/leaf/",
 		"POST /direct/",
+		"GET /trim",
+		"GET /layers/leaf/",
+		"PATCH /combo/tail/",
+		"GET /grp/item/",
 	}
 }
 
@@ -114,6 +129,22 @@ func issue137GorillaRouter() *mux.Router {
 	q.HandlerFunc(ok).Methods("PUT")
 
 	r.PathPrefix("/direct/").HandlerFunc(ok).Methods("POST")
+
+	trim := r.Path("/trim/")
+	trim.Path("")
+	trim.HandlerFunc(ok).Methods("GET")
+
+	layers := r.PathPrefix("/layers/")
+	layers.Path("/leaf/")
+	layers.HandlerFunc(ok).Methods("GET")
+
+	combo := r.PathPrefix("/combo/")
+	combo.Path("/tail/").HandlerFunc(ok).Methods("PATCH")
+
+	grp := r.PathPrefix("/grp").Subrouter()
+	item := grp.NewRoute()
+	item.Path("/item/")
+	item.HandlerFunc(ok).Methods("GET")
 	return r
 }
 
