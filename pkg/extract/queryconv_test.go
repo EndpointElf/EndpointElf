@@ -61,10 +61,30 @@ func TestMergeQueryParamSchema_PreservesPatternBothOrders(t *testing.T) {
 	conflictDest := mergeQueryParamSchema(&Schema{Type: "integer", Pattern: pat}, &Schema{Type: "boolean"})
 	require.Equal(t, "string", conflictDest.Type)
 	require.Equal(t, pat, conflictDest.Pattern)
+	require.True(t, conflictDest.queryConvConflict)
 
 	conflictSrc := mergeQueryParamSchema(&Schema{Type: "integer"}, &Schema{Type: "boolean", Pattern: pat})
 	require.Equal(t, "string", conflictSrc.Type)
 	require.Equal(t, pat, conflictSrc.Pattern)
+	require.True(t, conflictSrc.queryConvConflict)
+}
+
+func TestMergeQueryParamSchema_ConflictNotOverridden(t *testing.T) {
+	conflict := mergeQueryParamSchema(&Schema{Type: "integer"}, &Schema{Type: "boolean"})
+	require.Equal(t, "string", conflict.Type)
+	require.True(t, conflict.queryConvConflict)
+
+	again := mergeQueryParamSchema(conflict, &Schema{Type: "integer"})
+	require.Equal(t, "string", again.Type)
+	require.True(t, again.queryConvConflict)
+
+	fromSrc := mergeQueryParamSchema(&Schema{Type: "integer"}, conflict)
+	require.Equal(t, "string", fromSrc.Type)
+	require.True(t, fromSrc.queryConvConflict)
+
+	plain := mergeQueryParamSchema(conflict, &Schema{Type: "string"})
+	require.Equal(t, "string", plain.Type)
+	require.True(t, plain.queryConvConflict)
 }
 
 func TestMergeParams_PreservesQuerySchemaPatternBothOrders(t *testing.T) {
@@ -110,6 +130,12 @@ func TestMergeParamsPrefersConvertedQueryType(t *testing.T) {
 	got = mergeParams(intLimit, boolLimit)
 	require.Len(t, got, 1)
 	require.Equal(t, "string", got[0].Schema.Type)
+	require.True(t, got[0].Schema.queryConvConflict)
+
+	got = mergeParams(got, intLimit)
+	require.Len(t, got, 1)
+	require.Equal(t, "string", got[0].Schema.Type, "later integer conversion must not override a conflict")
+	require.True(t, got[0].Schema.queryConvConflict)
 
 	hdr := []Param{{Name: "X-Count", In: InHeader, Schema: &Schema{Type: "string"}}}
 	hdrInt := []Param{{Name: "X-Count", In: InHeader, Schema: &Schema{Type: "integer"}}}

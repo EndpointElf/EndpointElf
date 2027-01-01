@@ -226,6 +226,71 @@ func paramSchemaType(r extract.Route, in, name string) string {
 	return ""
 }
 
+const issue147ReviewSrc = `package main
+
+import (
+	"net/http"
+	"net/url"
+	"strconv"
+)
+
+func parseQ(q url.Values, s string) {
+	n, _ := strconv.Atoi(s)
+	_ = n
+}
+
+func helpers(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	a := q.Get("alpha")
+	b := q.Get("beta")
+	parseQ(q, a)
+	parseQ(q, b)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func conflictAgain(w http.ResponseWriter, r *http.Request) {
+	v := r.URL.Query().Get("mixed")
+	_, _ = strconv.Atoi(v)
+	_, _ = strconv.ParseBool(v)
+	_, _ = strconv.Atoi(v)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func rangeAssign(w http.ResponseWriter, r *http.Request) {
+	s := r.URL.Query().Get("x")
+	for _, s = range []string{"12"} {
+		_, _ = strconv.Atoi(s)
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func main() {
+	m := http.NewServeMux()
+	m.HandleFunc("GET /helpers", helpers)
+	m.HandleFunc("GET /conflict", conflictAgain)
+	m.HandleFunc("GET /range", rangeAssign)
+	http.ListenAndServe(":8080", m)
+}
+`
+
+func TestExtract_Issue147ReviewFixes(t *testing.T) {
+	spec := extractStdlibSrc(t, issue147ReviewSrc)
+	got := indexRoutes(spec)
+
+	helpers := got["GET /helpers"]
+	require.Equal(t, "integer", paramSchemaType(helpers, extract.InQuery, "alpha"))
+	require.Equal(t, "integer", paramSchemaType(helpers, extract.InQuery, "beta"),
+		"distinct query values passed to the same helper must both convert")
+
+	conflict := got["GET /conflict"]
+	require.Equal(t, "string", paramSchemaType(conflict, extract.InQuery, "mixed"),
+		"Atoi then ParseBool then Atoi must stay a conversion conflict")
+
+	rangeAssign := got["GET /range"]
+	require.Equal(t, "string", paramSchemaType(rangeAssign, extract.InQuery, "x"),
+		"range assignment must clear the query-value binding before the loop body")
+}
+
 func TestExtract_Issue147QueryWrapLimitIsInteger(t *testing.T) {
 	spec := mustExtract(t, "stdlib/querywrap", extract.Options{Engine: "stdlib"})
 	got := indexRoutes(spec)

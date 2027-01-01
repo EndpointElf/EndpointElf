@@ -133,6 +133,10 @@ type Schema struct {
 	Example     any
 	OneOf       []*Schema
 	AnyOf       []*Schema
+	// queryConvConflict is set when strconv conversions of a query
+	// parameter disagreed. Type stays "string" in emitted specs; later
+	// conversions must not treat it as an unconverted string.
+	queryConvConflict bool
 }
 
 // Prop is a named field of an object schema.

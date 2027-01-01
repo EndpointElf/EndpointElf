@@ -39,10 +39,20 @@ func mergeQueryParamSchema(dst, src *Schema) *Schema {
 		return dst
 	}
 	sch := *dst
+	if dst.queryConvConflict || src.queryConvConflict {
+		sch.Type = queryTypeString
+		sch.queryConvConflict = true
+		if sch.Pattern == "" && src.Pattern != "" {
+			sch.Pattern = src.Pattern
+		}
+		return &sch
+	}
 	dt := queryScalarType(dst)
 	st := queryScalarType(src)
 	if dt != "" && st != "" {
-		sch.Type = mergedQueryScalarType(dt, st)
+		typ, conflict := mergedQueryScalarType(dt, st)
+		sch.Type = typ
+		sch.queryConvConflict = conflict
 	}
 	if sch.Pattern == "" && src.Pattern != "" {
 		sch.Pattern = src.Pattern
@@ -50,20 +60,20 @@ func mergeQueryParamSchema(dst, src *Schema) *Schema {
 	return &sch
 }
 
-func mergedQueryScalarType(dt, st string) string {
+func mergedQueryScalarType(dt, st string) (string, bool) {
 	if dt == st {
-		return dt
+		return dt, false
 	}
 	if dt == queryTypeString && isConvertedQueryType(st) {
-		return st
+		return st, false
 	}
 	if st == queryTypeString && isConvertedQueryType(dt) {
-		return dt
+		return dt, false
 	}
 	if isConvertedQueryType(dt) && isConvertedQueryType(st) {
-		return queryTypeString
+		return queryTypeString, true
 	}
-	return dt
+	return dt, false
 }
 
 func (in *inspector) noteStrconvQueryConv(call *ast.CallExpr) {

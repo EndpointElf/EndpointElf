@@ -2487,6 +2487,8 @@ func (in *inspector) walkRangeStmt(s *ast.RangeStmt) {
 		// resolved. bindRangeStringList replaces the nil entry if it can.
 		in.invalidateRangeListExpr(s.Key)
 		in.invalidateRangeListExpr(s.Value)
+		in.invalidateQueryValueVar(s.Key)
+		in.invalidateQueryValueVar(s.Value)
 	}
 	unreachBefore := in.unreachable
 	snap := in.snapshotTrack()
@@ -7704,6 +7706,13 @@ func (in *inspector) queryHelperVisitKey(h resolvedHandler, call *ast.CallExpr, 
 			b.WriteByte('R')
 		default:
 			if arg != nil {
+				if name, ok := in.queryValueName(arg); ok && name != "" {
+					b.WriteByte('V')
+					b.WriteString(strconv.Itoa(len(name)))
+					b.WriteByte(':')
+					b.WriteString(name)
+					break
+				}
 				if s, ok := in.queryArgString(arg); ok {
 					b.WriteByte('S')
 					b.WriteString(strconv.Itoa(len(s)))
