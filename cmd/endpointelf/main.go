@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"text/tabwriter"
+	"time"
 
 	"github.com/EndpointElf/EndpointElf"
 	"github.com/EndpointElf/EndpointElf/cmd/endpointelf/update"
@@ -94,7 +95,7 @@ func newApp() *cli.App {
 		Authors: []*cli.Author{
 			{Name: "EndpointElf Team", Email: "support@endpointelf.com"},
 		},
-		Copyright: "(c) 2024-2026 EndpointElf LLC",
+		Copyright: copyrightNotice(),
 		Flags: []cli.Flag{
 			flagVerbose,
 			flagDebug,
@@ -127,6 +128,16 @@ func newApp() *cli.App {
 		Suggest: true,
 		Version: EndpointElf.Version(),
 	}
+}
+
+const copyrightStartYear = 2024
+
+func copyrightNotice() string {
+	year := time.Now().Year()
+	if year <= copyrightStartYear {
+		return fmt.Sprintf("(c) %d EndpointElf LLC", copyrightStartYear)
+	}
+	return fmt.Sprintf("(c) %d-%d EndpointElf LLC", copyrightStartYear, year)
 }
 
 func runUpdate(ctx *cli.Context) error {

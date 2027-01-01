@@ -192,7 +192,7 @@ GLOBAL OPTIONS:
    --version, -v  print the version
 
 COPYRIGHT:
-   (c) 2024-2026 EndpointElf LLC
+   (c) 2024-2027 EndpointElf LLC
 ```
 
 ```
@@ -206,16 +206,16 @@ USAGE:
    endpointelf update [options] <source-dir> [source-dir...]
 
 OPTIONS:
-   --base value, -b value                 Existing OpenAPI document to merge into (preserves summary, description, tags, info)
-   --output value, -o value               Filepath to write the spec (default: openapi.yaml, or main.tsp for TypeSpec)
-   --output.format value, --format value  Output format: openapi (default) or typespec (default: openapi)
-   --config value, -c value               Path to an EndpointElf config file (endpointelf.yaml)
-   --engine value                         Route detector: auto, stdlib, gorilla, gin, chi, or httprouter (default: auto)
-   --openapi-version value                OpenAPI version to emit: 3.0.3 (default) or 3.1.1; aliases 3.0 and 3.1 (default: 3.0.3)
-   --include-route value                  Keep only routes matching PATH or "METHOD PATH" (repeatable). Overrides config includeRoutes
-   --exclude-route value                  Drop routes matching PATH or "METHOD PATH" (repeatable). Overrides config excludeRoutes
-   --license-key value                    Offline license key (overrides config license.key; ENDPOINTELF_LICENSE_KEY is also honored)
-   --help, -h                             show help
+   --base value, -b value                           Existing OpenAPI document to merge into (preserves summary, description, tags, info)
+   --output value, -o value                         Filepath to write the spec (default: openapi.yaml, or main.tsp for TypeSpec)
+   --output.format value, --format value            Output format: openapi (default) or typespec (default: openapi)
+   --config value, -c value                         Path to an EndpointElf config file (endpointelf.yaml)
+   --engine value                                   Route detector: auto, stdlib, gorilla, gin, chi, or httprouter (default: auto)
+   --openapi-version value                          OpenAPI version to emit: 3.0.3 (default) or 3.1.1; aliases 3.0 and 3.1 (default: 3.0.3)
+   --include-route value [ --include-route value ]  Keep only routes matching PATH or "METHOD PATH" (repeatable). Overrides config includeRoutes
+   --exclude-route value [ --exclude-route value ]  Drop routes matching PATH or "METHOD PATH" (repeatable). Overrides config excludeRoutes
+   --license-key value                              Offline license key (overrides config license.key; ENDPOINTELF_LICENSE_KEY is also honored)
+   --help, -h                                       show help
 ```
 
 `--verbose` is a global flag and goes before the command, for example `endpointelf --verbose update ./pkg/api/`.

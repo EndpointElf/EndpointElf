@@ -1,17 +1,11 @@
 openapi: 3.0.3
 info:
-  title: path
+  title: basic
   version: 1.0.0
 paths:
   /search:
     get:
       operationId: getSearch
-      parameters:
-        - name: name
-          in: path
-          required: true
-          schema:
-            type: string
       responses:
         "200":
           description: OK
@@ -26,8 +20,6 @@ paths:
                 $ref: "#/components/schemas/SearchResponse"
         "400":
           description: Bad Request
-        default:
-          description: ""
 components:
   schemas:
     Product:
