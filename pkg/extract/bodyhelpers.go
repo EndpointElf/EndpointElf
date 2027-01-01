@@ -500,6 +500,16 @@ func (in *inspector) bodyHelperVisitKey(h resolvedHandler, call *ast.CallExpr, s
 	} else {
 		b.WriteByte('-')
 	}
+	if recvExpr != nil {
+		if fp := wrapFieldsKey(in.bodyReaderWrapFields(recvExpr)); fp != "" {
+			b.WriteString(":rw")
+			b.WriteString(fp)
+		}
+		if fp := wrapFieldsKey(in.liveWriterWrapFields(recvExpr)); fp != "" {
+			b.WriteString(":ww")
+			b.WriteString(fp)
+		}
+	}
 	mapped := args
 	if argOffset > 0 && argOffset <= len(args) {
 		mapped = args[argOffset:]

@@ -3145,7 +3145,11 @@ func (in *inspector) handleCall(call *ast.CallExpr) {
 				key, ok := in.p.stringValue(in.pkg, sc.Args[0])
 				if ok {
 					val, _ := in.p.stringValue(in.pkg, sc.Args[1])
-					in.addHeader(key, val)
+					if sc.Name == "Set" && strings.EqualFold(key, "Content-Type") && len(in.writerWrapFields) > 0 {
+						in.setHeader(key, val)
+					} else {
+						in.addHeader(key, val)
+					}
 				}
 			}
 			return
@@ -3200,20 +3204,31 @@ func (in *inspector) handleCall(call *ast.CallExpr) {
 			}
 			body = in.finishBody(&Body{ContentType: in.preferredContentType("text/plain"), Schema: &Schema{Type: "string"}, Example: ex})
 		}
+		if body == nil {
+			body = in.finishBody(&Body{ContentType: in.preferredContentType("text/plain"), Schema: &Schema{Type: "string"}})
+		}
 		in.emitWriterBody(body)
 		return
 	}
 
 	// buf.WriteTo(w)
-	if sc.Name == "WriteTo" && len(sc.Args) > 0 && in.isWriterRecv(sc.Args[0]) {
+	if sc.Name == "WriteTo" && len(sc.Args) > 0 && (in.isWriterRecv(sc.Args[0]) || in.isWrappedLiveWriter(sc.Args[0])) {
 		if in.emitBufferWrite(sc.RecvExpr) {
+			return
+		}
+		if in.isWrappedLiveWriter(sc.Args[0]) {
+			in.emitWriterBody(in.finishBody(&Body{ContentType: in.preferredContentType("text/plain"), Schema: &Schema{Type: "string"}}))
 			return
 		}
 	}
 
 	// io.Copy(w, &buf)
-	if sc.Name == "Copy" && (sc.PkgPath == pkgIO || sc.PkgPath == "") && len(sc.Args) >= 2 && in.isWriterRecv(sc.Args[0]) {
+	if sc.Name == "Copy" && (sc.PkgPath == pkgIO || sc.PkgPath == "") && len(sc.Args) >= 2 && (in.isWriterRecv(sc.Args[0]) || in.isWrappedLiveWriter(sc.Args[0])) {
 		if in.emitBufferWrite(sc.Args[1]) {
+			return
+		}
+		if in.isWrappedLiveWriter(sc.Args[0]) {
+			in.emitWriterBody(in.finishBody(&Body{ContentType: in.preferredContentType("text/plain"), Schema: &Schema{Type: "string"}}))
 			return
 		}
 	}
@@ -3361,7 +3376,7 @@ func (in *inspector) handleCall(call *ast.CallExpr) {
 
 	// fmt.Fprint/Fprintf/Fprintln to w → implicit 200
 	if strings.HasPrefix(sc.Name, "Fprint") && (sc.PkgPath == pkgFmt || sc.PkgPath == "") {
-		if len(sc.Args) > 0 && in.isWriterRecv(sc.Args[0]) {
+		if len(sc.Args) > 0 && (in.isWriterRecv(sc.Args[0]) || in.isWrappedLiveWriter(sc.Args[0])) {
 			body := in.bodyFromPrint(sc)
 			if !in.sawWrite {
 				in.addResponse(http.StatusOK, body)
@@ -5142,12 +5157,15 @@ func unionTrack(a, b objTrack) objTrack {
 	}
 }
 
-// bufferEncodeArm is one control-flow arm's buffer-encode and encoder
-// destination metadata. cont is true when that arm reaches the continuation.
+// bufferEncodeArm is one control-flow arm's buffer-encode, encoder
+// destination, and wrapper-association metadata. cont is true when that
+// arm reaches the continuation.
 type bufferEncodeArm struct {
 	encodes        map[types.Object][]*bufferEncode
 	encoderBufVars map[types.Object]bool
 	encoderBufObjs map[types.Object][]types.Object
+	writerWrap     map[types.Object][]string
+	readerWrap     map[types.Object][]string
 	cont           bool
 }
 
@@ -5156,6 +5174,8 @@ func trackEncodeArm(t objTrack, cont bool) bufferEncodeArm {
 		encodes:        t.bufferEncodes,
 		encoderBufVars: t.encoderBufVars,
 		encoderBufObjs: t.encoderBufObjs,
+		writerWrap:     t.writerWrap,
+		readerWrap:     t.readerWrap,
 		cont:           cont,
 	}
 }
@@ -5188,6 +5208,7 @@ func applyContinuing(joined *objTrack, fallback objTrack, arms ...bufferEncodeAr
 	}
 	joined.bufferEncodes = continuingBufferEncodes(fallback.bufferEncodes, arms...)
 	joined.encoderBufVars, joined.encoderBufObjs = continuingEncoderBuf(fallback.encoderBufVars, fallback.encoderBufObjs, arms...)
+	joined.writerWrap, joined.readerWrap = continuingWrapMaps(fallback.writerWrap, fallback.readerWrap, arms...)
 }
 
 // continuingBufferEncodes merges buffer-encode lists from arms that reach
@@ -5239,6 +5260,31 @@ func continuingEncoderBuf(fallbackVars map[types.Object]bool, fallbackObjs map[t
 		return cloneObjBoolMap(fallbackVars), cloneObjObjSliceMap(fallbackObjs)
 	}
 	return vars, objs
+}
+
+// continuingWrapMaps merges wrapper associations from arms that reach the
+// continuation. A wrap assigned on a returned path must not make a later
+// write through that variable look live.
+func continuingWrapMaps(fallbackW, fallbackR map[types.Object][]string, arms ...bufferEncodeArm) (map[types.Object][]string, map[types.Object][]string) {
+	var w, r map[types.Object][]string
+	any := false
+	for _, arm := range arms {
+		if !arm.cont {
+			continue
+		}
+		if !any {
+			w = cloneObjStrSliceMap(arm.writerWrap)
+			r = cloneObjStrSliceMap(arm.readerWrap)
+			any = true
+			continue
+		}
+		w = unionObjStrSliceMap(w, arm.writerWrap)
+		r = unionObjStrSliceMap(r, arm.readerWrap)
+	}
+	if !any {
+		return cloneObjStrSliceMap(fallbackW), cloneObjStrSliceMap(fallbackR)
+	}
+	return w, r
 }
 
 // joinTrack merges object tracking for statements after a branch. Buffer
@@ -6318,13 +6364,21 @@ func nonempty(s string) any {
 }
 
 func (in *inspector) addHeader(key, value string) {
+	in.addHeaderAt(key, value, false)
+}
+
+func (in *inspector) setHeader(key, value string) {
+	in.addHeaderAt(key, value, true)
+}
+
+func (in *inspector) addHeaderAt(key, value string, replace bool) {
 	key = http.CanonicalHeaderKey(key)
 	if key == "" {
 		return
 	}
 	for i, h := range in.headers {
 		if strings.EqualFold(h.Name, key) {
-			if value != "" && h.Description == "" {
+			if value != "" && (replace || h.Description == "") {
 				in.headers[i].Description = value
 			}
 			return
@@ -7088,7 +7142,7 @@ func (in *inspector) isHeaderSet(call *ast.CallExpr) bool {
 	// w.Header().Set
 	if inner, ok := sel.X.(*ast.CallExpr); ok {
 		innerSel, ok := inner.Fun.(*ast.SelectorExpr)
-		if ok && innerSel.Sel.Name == "Header" && in.isWriterRecv(innerSel.X) {
+		if ok && innerSel.Sel.Name == "Header" && (in.isWriterRecv(innerSel.X) || in.isWrappedLiveWriter(innerSel.X)) {
 			return true
 		}
 	}
@@ -8631,10 +8685,16 @@ func (in *inspector) isImplicitOKWrite(sc staticCall) bool {
 		}
 	}
 	if strings.HasPrefix(sc.Name, "Fprint") && (sc.PkgPath == pkgFmt || sc.PkgPath == "") {
-		return len(sc.Args) > 0 && in.isWriterRecv(sc.Args[0])
+		return len(sc.Args) > 0 && (in.isWriterRecv(sc.Args[0]) || in.isWrappedLiveWriter(sc.Args[0]))
 	}
 	if sc.Name == "WriteString" && (sc.PkgPath == pkgIO || sc.PkgPath == "") {
 		return len(sc.Args) > 0 && (in.isWriterRecv(sc.Args[0]) || in.isWrappedLiveWriter(sc.Args[0]))
+	}
+	if sc.Name == "Copy" && (sc.PkgPath == pkgIO || sc.PkgPath == "") {
+		return len(sc.Args) > 0 && in.isWrappedLiveWriter(sc.Args[0])
+	}
+	if sc.Name == "WriteTo" && len(sc.Args) > 0 && in.isWrappedLiveWriter(sc.Args[0]) {
+		return true
 	}
 	return false
 }
