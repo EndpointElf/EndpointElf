@@ -80,6 +80,16 @@ func TestExtract_GorillaBasic(t *testing.T) {
 	require.True(t, hasStatus(r, http.StatusOK))
 	require.True(t, hasStatus(r, http.StatusTemporaryRedirect))
 	require.True(t, hasStatus(r, http.StatusNoContent))
+
+	ok := responseByStatus(r, http.StatusOK)
+	redir := responseByStatus(r, http.StatusTemporaryRedirect)
+	noc := responseByStatus(r, http.StatusNoContent)
+	require.True(t, hasRespHeader(ok, "Content-Type"))
+	require.False(t, hasRespHeader(ok, "Location"))
+	require.True(t, hasRespHeader(redir, "Location"))
+	require.False(t, hasRespHeader(redir, "Content-Type"))
+	require.False(t, hasRespHeader(noc, "Location"))
+	require.False(t, hasRespHeader(noc, "Content-Type"))
 }
 
 func TestExtract_GorillaMultifile(t *testing.T) {

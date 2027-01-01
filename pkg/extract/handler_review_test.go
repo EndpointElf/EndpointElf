@@ -31,6 +31,100 @@ func TestInspectVisitKey_SkipAdoptReturns(t *testing.T) {
 	require.Equal(t, without, inspectVisitKey(h, nil, methodKnow{}, "GET"))
 }
 
+func TestJoinHeadersUnionAndFill(t *testing.T) {
+	t.Parallel()
+	a := []Header{{Name: "Location", Description: "/a", Schema: &Schema{Type: "string"}}}
+	b := []Header{{Name: "X-Trace", Description: "t", Schema: &Schema{Type: "string"}}}
+	got := joinHeaders(a, b)
+	require.Len(t, got, 2)
+	require.Equal(t, "Location", got[0].Name)
+	require.Equal(t, "/a", got[0].Description)
+	require.Equal(t, "X-Trace", got[1].Name)
+
+	filled := joinHeaders(
+		[]Header{{Name: "Location", Schema: &Schema{Type: "string"}}},
+		[]Header{{Name: "Location", Description: "/b", Schema: &Schema{Type: "string"}}},
+	)
+	require.Len(t, filled, 1)
+	require.Equal(t, "/b", filled[0].Description)
+
+	before := []Header{{Name: "X-Trace", Description: "t", Schema: &Schema{Type: "string"}}}
+	body := []Header{
+		{Name: "X-Trace", Description: "t", Schema: &Schema{Type: "string"}},
+		{Name: "Location", Description: "/x", Schema: &Schema{Type: "string"}},
+	}
+	joined := joinBranchHeaders(true, false, false, before, body, nil)
+	require.Len(t, joined, 1)
+	require.Equal(t, "X-Trace", joined[0].Name)
+	joined = joinBranchHeaders(false, false, false, before, body, nil)
+	require.Len(t, joined, 2)
+}
+
+func TestJoinLoopHeadersContinueAndBackedge(t *testing.T) {
+	t.Parallel()
+	before := []Header{{Name: "X-Trace", Description: "t", Schema: &Schema{Type: "string"}}}
+	body := []Header{
+		{Name: "X-Trace", Description: "t", Schema: &Schema{Type: "string"}},
+		{Name: "X-Probe", Description: "v", Schema: &Schema{Type: "string"}},
+	}
+	cont := breakTarget{
+		continueSet: true,
+		continueHdr: []Header{{Name: "X-Probe", Description: "v", Schema: &Schema{Type: "string"}}},
+	}
+
+	joined := joinLoopHeaders(before, body, true, cont)
+	require.Len(t, joined, 2)
+	require.Equal(t, "X-Trace", joined[0].Name)
+	require.Equal(t, "X-Probe", joined[1].Name)
+
+	back := loopBackedgeHeaders(body, true, cont)
+	require.Len(t, back, 1)
+	require.Equal(t, "X-Probe", back[0].Name)
+
+	back = loopBackedgeHeaders(body, false, breakTarget{})
+	require.Len(t, back, 2)
+}
+
+func TestJoinResponseHeadersTouchedMergedIndex(t *testing.T) {
+	t.Parallel()
+	in := &inspector{
+		responses: []Response{
+			{Status: http.StatusNoContent},
+			{Status: http.StatusOK},
+		},
+	}
+	extra := []Header{{Name: "X-Probe", Description: "v", Schema: &Schema{Type: "string"}}}
+	in.joinResponseHeadersTouched(map[int]bool{0: true}, extra)
+	require.Len(t, in.responses[0].Headers, 1)
+	require.Equal(t, "X-Probe", in.responses[0].Headers[0].Name)
+	require.Empty(t, in.responses[1].Headers)
+}
+
+func TestStatusJoinRecordBreakHeadersOnly(t *testing.T) {
+	t.Parallel()
+	j := statusJoin{
+		sawBefore:     false,
+		statusBefore:  0,
+		choicesBefore: nil,
+		hdrBefore:     nil,
+		hasDefault:    true,
+		fallSet:       true,
+		fallSaw:       true,
+		fall:          statusState{status: http.StatusNoContent},
+		fallHdr:       nil,
+	}
+	j.recordBreak(breakTarget{
+		breakSet:   true,
+		breakSaw:   true,
+		breakState: statusState{status: http.StatusNotFound},
+		breakHdr:   []Header{{Name: "X-Probe", Description: "v", Schema: &Schema{Type: "string"}}},
+	})
+	require.Equal(t, http.StatusNoContent, j.fall.status)
+	require.True(t, j.fallSaw)
+	require.Len(t, j.fallHdr, 1)
+	require.Equal(t, "X-Probe", j.fallHdr[0].Name)
+}
+
 func TestJoinIntBindsUnknownBranch(t *testing.T) {
 	t.Parallel()
 	a := types.NewVar(token.NoPos, nil, "a", types.Typ[types.Int])
