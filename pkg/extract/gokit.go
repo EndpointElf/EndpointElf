@@ -1978,8 +1978,44 @@ type objAssign struct {
 }
 
 func (p *Program) findObjAssign(pkg *packages.Package, obj types.Object, use ast.Expr) ast.Expr {
+	same, pkgLevel := p.collectObjAssigns(pkg, obj, use)
+	if len(same) > 0 {
+		return latestObjAssign(same).rhs
+	}
+	if len(pkgLevel) > 0 {
+		return latestObjAssign(pkgLevel).rhs
+	}
+	return nil
+}
+
+func (p *Program) findObjAssigns(pkg *packages.Package, obj types.Object, use ast.Expr) []ast.Expr {
+	same, pkgLevel := p.collectObjAssigns(pkg, obj, use)
+	chosen := same
+	if len(chosen) == 0 {
+		chosen = pkgLevel
+	}
+	var out []ast.Expr
+	for _, c := range chosen {
+		if c.rhs != nil {
+			out = append(out, c.rhs)
+		}
+	}
+	return out
+}
+
+func latestObjAssign(cands []objAssign) objAssign {
+	best := cands[0]
+	for _, c := range cands[1:] {
+		if !best.pos.IsValid() || (c.pos.IsValid() && c.pos >= best.pos) {
+			best = c
+		}
+	}
+	return best
+}
+
+func (p *Program) collectObjAssigns(pkg *packages.Package, obj types.Object, use ast.Expr) (sameFn, pkgLevel []objAssign) {
 	if obj == nil || pkg == nil {
-		return nil
+		return nil, nil
 	}
 	usePos := token.NoPos
 	if use != nil {
@@ -1992,7 +2028,7 @@ func (p *Program) findObjAssign(pkg *packages.Package, obj types.Object, use ast
 	if useIsSel {
 		useRecv, useRecvOK = selectorRecvObj(pkg, useSel)
 		if !useRecvOK {
-			return nil
+			return nil, nil
 		}
 	}
 
@@ -2022,34 +2058,19 @@ func (p *Program) findObjAssign(pkg *packages.Package, obj types.Object, use ast
 		})
 	}
 
-	var bestSame, bestPkg objAssign
-	foundSame, foundPkg := false, false
 	for _, c := range cands {
 		if usePos.IsValid() && c.pos.IsValid() && c.pos >= usePos {
 			continue
 		}
-		sameFn := useFn != nil && c.fn != nil && useFn == c.fn
-		if sameFn {
-			if !foundSame || !bestSame.pos.IsValid() || (c.pos.IsValid() && c.pos >= bestSame.pos) {
-				bestSame = c
-				foundSame = true
-			}
+		if useFn != nil && c.fn != nil && useFn == c.fn {
+			sameFn = append(sameFn, c)
 			continue
 		}
 		if c.fn == nil {
-			if !foundPkg || !bestPkg.pos.IsValid() || (c.pos.IsValid() && c.pos >= bestPkg.pos) {
-				bestPkg = c
-				foundPkg = true
-			}
+			pkgLevel = append(pkgLevel, c)
 		}
 	}
-	if foundSame {
-		return bestSame.rhs
-	}
-	if foundPkg {
-		return bestPkg.rhs
-	}
-	return nil
+	return sameFn, pkgLevel
 }
 
 func collectAssigns(pkg *packages.Package, n ast.Node, obj types.Object, useIsSel bool, useRecv types.Object, useRecvOK bool, fn ast.Node, cands *[]objAssign) bool {

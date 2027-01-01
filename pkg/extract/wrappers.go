@@ -2337,6 +2337,46 @@ func isMuxLikeType(t types.Type) bool {
 	return isServeMux(t) || isMuxRouter(t) || isChiRouter(t) || isGinRouter(t) || isHttpRouter(t)
 }
 
+func isBindableHandlerParam(t types.Type) bool {
+	return isHandlerLikeType(t) || isPayloadCallbackType(t)
+}
+
+// isPayloadCallbackType reports whether t is a function that takes an
+// *http.Request (or HTTP context) and returns a non-status payload. Wrappers
+// such as wrap(h func(*http.Request) (any, error)) bind these parameters so
+// the concrete value returned by the call-site handler can be recovered when
+// the wrapper encodes it.
+func isPayloadCallbackType(t types.Type) bool {
+	sig := signatureOf(t)
+	if sig == nil || payloadResultIndex(sig) < 0 {
+		return false
+	}
+	if sig.Params() == nil {
+		return false
+	}
+	for i := 0; i < sig.Params().Len(); i++ {
+		pt := sig.Params().At(i).Type()
+		if isHTTPRequestType(deref(pt)) || isHTTPContextType(pt) {
+			return true
+		}
+	}
+	return false
+}
+
+func payloadResultIndex(sig *types.Signature) int {
+	if sig == nil || sig.Results() == nil {
+		return -1
+	}
+	for i := 0; i < sig.Results().Len(); i++ {
+		t := sig.Results().At(i).Type()
+		if isErrorType(t) || isIntLikeType(t) {
+			continue
+		}
+		return i
+	}
+	return -1
+}
+
 func isHandlerLikeType(t types.Type) bool {
 	if t == nil {
 		return false
