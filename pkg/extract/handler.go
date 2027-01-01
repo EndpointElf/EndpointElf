@@ -536,6 +536,7 @@ func (p *Program) newInspector(h resolvedHandler, schemas map[string]*Schema, vi
 		bodyInProgress:     map[string]bool{},
 		bodyHelperCache:    map[string]bodyHelperResult{},
 		argTypes:           map[types.Object]types.Type{},
+		argPayloads:        map[types.Object][]types.Type{},
 		argInts:            map[types.Object]int{},
 		argStrs:            map[types.Object]string{},
 		argBindKinds:       map[types.Object]string{},
@@ -799,6 +800,7 @@ type inspector struct {
 	// bind(ctx, &req) and successOrAbort(ctx, 404, err) resolve the
 	// caller's type and constants inside the followed function.
 	argTypes     map[types.Object]types.Type
+	argPayloads  map[types.Object][]types.Type
 	argInts      map[types.Object]int
 	argStrs      map[types.Object]string
 	argBindKinds map[types.Object]string
@@ -858,6 +860,10 @@ type inspector struct {
 	lastCall        *ast.CallExpr
 	lastCallInts    []int
 	lastCallUnknown bool
+	// lastCallPayloads are concrete types returned by a bound payload
+	// callback (wrap(get) → h(r) yields Widget). Empty when the return
+	// could not be resolved; encoding then keeps the declared any type.
+	lastCallPayloads []types.Type
 	// lastCallErrNil is true when the last handler-like call never returns a
 	// non-nil error. Wrappers that write a constant status on err != nil
 	// must not invent that status for this call.
@@ -2354,6 +2360,8 @@ func (in *inspector) walkTypeSwitchStmt(s *ast.TypeSwitchStmt) {
 	join := statusJoin{sawBefore: sawBefore, bodyBefore: bodyBefore, statusBefore: statusBefore, choicesBefore: choicesBefore, hdrBefore: hdrBefore}
 	mustAcc := true
 	var bufArms []bufferEncodeArm
+	payloads, payloadsKnown := in.payloadTypesOf(typeSwitchAssertExpr(s))
+	caseTypes := typeSwitchCaseTypes(in.p, in.pkg, s)
 	for _, stmt := range s.Body.List {
 		cc, ok := stmt.(*ast.CaseClause)
 		if !ok {
@@ -2362,6 +2370,10 @@ func (in *inspector) walkTypeSwitchStmt(s *ast.TypeSwitchStmt) {
 		if cc.List == nil {
 			hasDefault = true
 			join.hasDefault = true
+		}
+		skip, bindTypes := typeSwitchCasePayloads(in.p, in.pkg, cc, payloads, payloadsKnown, caseTypes)
+		if skip {
+			continue
 		}
 		in.restoreTrack(snap)
 		in.restoreMethodKnow(methodBefore)
@@ -2375,6 +2387,7 @@ func (in *inspector) walkTypeSwitchStmt(s *ast.TypeSwitchStmt) {
 		in.open = openBefore
 		in.returned = retBefore
 		in.restoreHeaders(hdrBefore)
+		in.bindTypeSwitchVar(cc, bindTypes)
 		for _, b := range cc.Body {
 			in.walkStmt(b)
 		}
@@ -3165,10 +3178,12 @@ func (in *inspector) inspectCallee(call *ast.CallExpr, sc staticCall) {
 	in.lastCallInts = nil
 	in.lastCallUnknown = false
 	in.lastCallErrNil = false
+	in.lastCallPayloads = nil
 	if in.depth >= maxHandlerDepth {
 		return
 	}
 	in.noteBoundHandlerResults(call)
+	in.noteBoundHandlerPayloads(call)
 	targets := in.calleeTargets(call, sc)
 	// Dedup by body position so a factory unwrap of the same function as a
 	// direct target is skipped. inspectResolvedBound still keys visited by
@@ -3900,7 +3915,7 @@ func (p *Program) callHandlerArgMap(pkg *packages.Package, call *ast.CallExpr) m
 			out := map[types.Object]handlerArgBind{}
 			for i, obj := range objs {
 				argIdx := i + offset
-				if argIdx >= len(call.Args) || obj == nil || !isHandlerLikeType(obj.Type()) {
+				if argIdx >= len(call.Args) || obj == nil || !isBindableHandlerParam(obj.Type()) {
 					continue
 				}
 				out[obj] = handlerArgBind{pkg: pkg, expr: call.Args[argIdx]}
@@ -3919,7 +3934,7 @@ func (p *Program) callHandlerArgMap(pkg *packages.Package, call *ast.CallExpr) m
 			break
 		}
 		param := params.At(i)
-		if param == nil || !isHandlerLikeType(param.Type()) {
+		if param == nil || !isBindableHandlerParam(param.Type()) {
 			continue
 		}
 		out[param] = handlerArgBind{pkg: pkg, expr: call.Args[argIdx]}
@@ -4306,6 +4321,7 @@ func (in *inspector) recordArgBindingAssign(stmt *ast.AssignStmt) {
 		unknown   bool
 		errNil    bool
 		hasErrNil bool
+		payloads  []types.Type
 	}
 	n := len(stmt.Lhs)
 	vals := make([]rhsBind, n)
@@ -4313,22 +4329,27 @@ func (in *inspector) recordArgBindingAssign(stmt *ast.AssignStmt) {
 	for i := 0; i < n; i++ {
 		if tuple {
 			call, ok := unparen(stmt.Rhs[0]).(*ast.CallExpr)
-			if !ok || call != in.lastCall || !in.callReturnsHandlerStatus(call) {
+			if !ok || call != in.lastCall {
 				continue
 			}
-			idx := in.callIntResultIndex(call)
-			if idx >= 0 && i == idx {
-				if len(in.lastCallInts) == 1 {
-					vals[i].n = in.lastCallInts[0]
-					vals[i].hasN = true
-				} else if len(in.lastCallInts) > 1 {
-					vals[i].ns = uniqueInts(in.lastCallInts)
+			if in.callReturnsHandlerStatus(call) {
+				idx := in.callIntResultIndex(call)
+				if idx >= 0 && i == idx {
+					if len(in.lastCallInts) == 1 {
+						vals[i].n = in.lastCallInts[0]
+						vals[i].hasN = true
+					} else if len(in.lastCallInts) > 1 {
+						vals[i].ns = uniqueInts(in.lastCallInts)
+					}
+					vals[i].unknown = in.lastCallUnknown || len(in.lastCallInts) == 0
 				}
-				vals[i].unknown = in.lastCallUnknown || len(in.lastCallInts) == 0
+				if errIdx := in.callErrorResultIndex(call); errIdx >= 0 && i == errIdx {
+					vals[i].errNil = in.lastCallErrNil
+					vals[i].hasErrNil = true
+				}
 			}
-			if errIdx := in.callErrorResultIndex(call); errIdx >= 0 && i == errIdx {
-				vals[i].errNil = in.lastCallErrNil
-				vals[i].hasErrNil = true
+			if payloadIdx := in.callPayloadResultIndex(call); payloadIdx >= 0 && i == payloadIdx && len(in.lastCallPayloads) > 0 {
+				vals[i].payloads = in.lastCallPayloads
 			}
 			continue
 		}
@@ -4363,10 +4384,15 @@ func (in *inspector) recordArgBindingAssign(stmt *ast.AssignStmt) {
 			vals[i].kind = k
 			vals[i].hasKind = true
 		}
-		if call, ok := rhs.(*ast.CallExpr); ok && call == in.lastCall && in.callReturnsHandlerStatus(call) {
-			if in.callErrorResultIndex(call) == 0 || isErrorType(in.typeOfArg(rhs)) {
-				vals[i].errNil = in.lastCallErrNil
-				vals[i].hasErrNil = true
+		if call, ok := rhs.(*ast.CallExpr); ok && call == in.lastCall {
+			if in.callReturnsHandlerStatus(call) {
+				if in.callErrorResultIndex(call) == 0 || isErrorType(in.typeOfArg(rhs)) {
+					vals[i].errNil = in.lastCallErrNil
+					vals[i].hasErrNil = true
+				}
+			}
+			if in.callPayloadResultIndex(call) == 0 && len(in.lastCallPayloads) > 0 {
+				vals[i].payloads = in.lastCallPayloads
 			}
 		}
 	}
@@ -4381,6 +4407,9 @@ func (in *inspector) recordArgBindingAssign(stmt *ast.AssignStmt) {
 		}
 		if in.argTypes != nil {
 			delete(in.argTypes, obj)
+		}
+		if in.argPayloads != nil {
+			delete(in.argPayloads, obj)
 		}
 		if in.argInts != nil {
 			delete(in.argInts, obj)
@@ -4401,7 +4430,9 @@ func (in *inspector) recordArgBindingAssign(stmt *ast.AssignStmt) {
 			delete(in.errAlwaysNil, obj)
 		}
 		v := vals[i]
-		if v.hasTyp {
+		if len(v.payloads) > 0 {
+			in.setArgPayloads(obj, v.payloads)
+		} else if v.hasTyp {
 			if in.argTypes == nil {
 				in.argTypes = map[types.Object]types.Type{}
 			}
@@ -4552,6 +4583,7 @@ func (in *inspector) snapshotTrack() objTrack {
 
 type argSnap struct {
 	types      map[types.Object]types.Type
+	payloads   map[types.Object][]types.Type
 	ints       map[types.Object]int
 	strs       map[types.Object]string
 	bindKinds  map[types.Object]string
@@ -4563,6 +4595,7 @@ type argSnap struct {
 func (in *inspector) snapshotArgs() argSnap {
 	return argSnap{
 		types:      cloneObjTypeMap(in.argTypes),
+		payloads:   cloneObjTypeSliceMap(in.argPayloads),
 		ints:       cloneObjIntMap(in.argInts),
 		strs:       cloneObjStrMap(in.argStrs),
 		bindKinds:  cloneObjStrMap(in.argBindKinds),
@@ -4574,6 +4607,7 @@ func (in *inspector) snapshotArgs() argSnap {
 
 func (in *inspector) restoreArgs(s argSnap) {
 	in.argTypes = cloneObjTypeMap(s.types)
+	in.argPayloads = cloneObjTypeSliceMap(s.payloads)
 	in.argInts = cloneObjIntMap(s.ints)
 	in.argStrs = cloneObjStrMap(s.strs)
 	in.argBindKinds = cloneObjStrMap(s.bindKinds)
@@ -4586,6 +4620,7 @@ func joinArgs(a, b argSnap) argSnap {
 	ints, choices, unknown := joinIntBinds(a.ints, a.intChoices, a.intUnknown, b.ints, b.intChoices, b.intUnknown)
 	return argSnap{
 		types:      joinObjTypeMap(a.types, b.types),
+		payloads:   joinObjTypeSliceMap(a.payloads, b.payloads),
 		ints:       ints,
 		strs:       joinObjStrMap(a.strs, b.strs),
 		bindKinds:  joinObjStrMap(a.bindKinds, b.bindKinds),
@@ -4618,6 +4653,35 @@ func cloneObjTypeMap(m map[types.Object]types.Type) map[types.Object]types.Type 
 	out := make(map[types.Object]types.Type, len(m))
 	for k, v := range m {
 		out[k] = v
+	}
+	return out
+}
+
+func cloneObjTypeSliceMap(m map[types.Object][]types.Type) map[types.Object][]types.Type {
+	if m == nil {
+		return nil
+	}
+	out := make(map[types.Object][]types.Type, len(m))
+	for k, v := range m {
+		out[k] = append([]types.Type(nil), v...)
+	}
+	return out
+}
+
+func joinObjTypeSliceMap(a, b map[types.Object][]types.Type) map[types.Object][]types.Type {
+	if a == nil || b == nil {
+		return nil
+	}
+	var out map[types.Object][]types.Type
+	for k, va := range a {
+		vb, ok := b[k]
+		if !ok || !payloadTypesIdentical(va, vb) {
+			continue
+		}
+		if out == nil {
+			out = map[types.Object][]types.Type{}
+		}
+		out[k] = append([]types.Type(nil), va...)
 	}
 	return out
 }
@@ -5208,7 +5272,7 @@ func (in *inspector) bodyFromEncode(call *ast.CallExpr, sc staticCall) *Body {
 	tag := tagForContentType(ct)
 	body := in.finishBody(&Body{
 		ContentType: in.preferredContentType(ct),
-		Schema:      in.schemaOfType(in.typeOfArg(call.Args[0])),
+		Schema:      in.schemaOfEncodedArg(call.Args[0]),
 		Example:     in.p.exampleFromExprTag(in.pkg, arg, tag),
 	})
 	// Mixed writer + buffer destinations: the writer arm is a response, but
@@ -5867,7 +5931,7 @@ func (in *inspector) bodyFromMarshal(call *ast.CallExpr, sc staticCall) *Body {
 	arg := call.Args[0]
 	return in.finishBody(&Body{
 		ContentType: ct,
-		Schema:      in.schemaOfType(in.typeOfArg(arg)),
+		Schema:      in.schemaOfEncodedArg(arg),
 		Example:     in.p.exampleFromExprTag(in.pkg, in.resolveValue(arg), tagForContentType(ct)),
 	})
 }
