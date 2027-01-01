@@ -184,6 +184,9 @@ type fieldInit struct {
 	// inst is the variable assigned into for x.field = rhs. Nil for
 	// composite-literal keys, which are type-wide.
 	inst types.Object
+	// field is the *types.Var of the struct field, used to resolve by
+	// typed identity rather than field name alone.
+	field types.Object
 }
 
 type fieldInitKey struct {
@@ -197,6 +200,14 @@ func fieldInitKeyOf(t types.Type, field string) (fieldInitKey, bool) {
 		return fieldInitKey{}, false
 	}
 	return fieldInitKey{obj: n.Obj(), field: field}, true
+}
+
+func fieldVarKey(field types.Object) (fieldInitKey, bool) {
+	v, ok := field.(*types.Var)
+	if !ok || v == nil || !v.IsField() || v.Name() == "" {
+		return fieldInitKey{}, false
+	}
+	return fieldInitKey{obj: v, field: v.Name()}, true
 }
 
 // resolveFuncFieldInit follows a func(http.Handler) http.Handler struct
@@ -764,6 +775,76 @@ func (p *Program) fieldInitsOf(t types.Type, field string) []fieldInit {
 	return p.fieldInits[key]
 }
 
+func (p *Program) fieldInitsOfVar(field types.Object) []fieldInit {
+	key, ok := fieldVarKey(field)
+	if !ok {
+		return nil
+	}
+	p.ensureFieldInits()
+	return p.fieldInits[key]
+}
+
+func (p *Program) addFieldInit(t types.Type, fieldName string, field types.Object, init fieldInit) {
+	init.field = field
+	if key, ok := fieldInitKeyOf(t, fieldName); ok {
+		p.fieldInits[key] = append(p.fieldInits[key], init)
+	}
+	p.addFieldInitByVar(field, init)
+}
+
+func (p *Program) addFieldInitByVar(field types.Object, init fieldInit) {
+	init.field = field
+	key, ok := fieldVarKey(field)
+	if !ok {
+		return
+	}
+	p.fieldInits[key] = append(p.fieldInits[key], init)
+}
+
+func (p *Program) selectorFieldVar(pkg *packages.Package, expr ast.Expr) *types.Var {
+	sel, ok := unparen(expr).(*ast.SelectorExpr)
+	if !ok || pkg == nil || pkg.TypesInfo == nil || sel == nil || sel.Sel == nil {
+		return nil
+	}
+	if seln, ok := pkg.TypesInfo.Selections[sel]; ok && seln.Kind() == types.FieldVal {
+		if f, ok := seln.Obj().(*types.Var); ok {
+			return f
+		}
+	}
+	obj := pkg.TypesInfo.ObjectOf(sel.Sel)
+	f, _ := obj.(*types.Var)
+	if f == nil || !f.IsField() {
+		return nil
+	}
+	return f
+}
+
+func (p *Program) markSelectorFieldUnknown(pkg *packages.Package, expr ast.Expr) {
+	field := p.selectorFieldVar(pkg, expr)
+	if field == nil || !isSignatureType(field.Type()) {
+		return
+	}
+	p.addFieldInitByVar(field, fieldInit{field: field})
+}
+
+func (p *Program) addPositionalStructFieldInits(pkg *packages.Package, t types.Type, lit *ast.CompositeLit) {
+	st := structOf(t)
+	if st == nil || lit == nil {
+		return
+	}
+	n := st.NumFields()
+	for i, elt := range lit.Elts {
+		if i >= n {
+			return
+		}
+		field := st.Field(i)
+		if field == nil || !isSignatureType(field.Type()) {
+			continue
+		}
+		p.addFieldInitByVar(field, fieldInit{pkg: pkg, expr: elt, field: field})
+	}
+}
+
 func (p *Program) ensureFieldInits() {
 	if p.fieldInits != nil {
 		return
@@ -775,44 +856,51 @@ func (p *Program) ensureFieldInits() {
 		}
 		for _, file := range pkg.Syntax {
 			ast.Inspect(file, func(n ast.Node) bool {
-				switch e := n.(type) {
-				case *ast.CompositeLit:
-					t := p.typeOf(pkg, e)
-					for _, elt := range e.Elts {
+				if lit, ok := n.(*ast.CompositeLit); ok {
+					t := p.typeOf(pkg, lit)
+					keyed := false
+					for _, elt := range lit.Elts {
 						kv, ok := elt.(*ast.KeyValueExpr)
 						if !ok {
 							continue
 						}
+						keyed = true
 						ident, ok := kv.Key.(*ast.Ident)
 						if !ok {
 							continue
 						}
-						key, ok := fieldInitKeyOf(t, ident.Name)
-						if !ok {
-							continue
-						}
-						p.fieldInits[key] = append(p.fieldInits[key], fieldInit{pkg: pkg, expr: kv.Value})
+						p.addFieldInit(t, ident.Name, pkg.TypesInfo.ObjectOf(ident), fieldInit{pkg: pkg, expr: kv.Value})
 					}
-				case *ast.AssignStmt:
-					for i, lhs := range e.Lhs {
+					if !keyed {
+						p.addPositionalStructFieldInits(pkg, t, lit)
+					}
+					return true
+				}
+				if as, ok := n.(*ast.AssignStmt); ok {
+					for i, lhs := range as.Lhs {
 						sel, ok := unparen(lhs).(*ast.SelectorExpr)
 						if !ok || sel.Sel == nil {
 							continue
 						}
-						key, ok := fieldInitKeyOf(p.typeOf(pkg, sel.X), sel.Sel.Name)
-						if !ok {
-							continue
-						}
-						rhs := e.Rhs[0]
-						if len(e.Rhs) > 1 && i < len(e.Rhs) {
-							rhs = e.Rhs[i]
+						rhs := as.Rhs[0]
+						if len(as.Rhs) > 1 && i < len(as.Rhs) {
+							rhs = as.Rhs[i]
 						}
 						var inst types.Object
 						if id, ok := unparen(sel.X).(*ast.Ident); ok {
 							inst = p.objectOf(pkg, id)
 						}
-						p.fieldInits[key] = append(p.fieldInits[key], fieldInit{pkg: pkg, expr: rhs, inst: inst})
+						p.addFieldInit(p.typeOf(pkg, sel.X), sel.Sel.Name, pkg.TypesInfo.ObjectOf(sel.Sel), fieldInit{pkg: pkg, expr: rhs, inst: inst})
 					}
+					return true
+				}
+				if rng, ok := n.(*ast.RangeStmt); ok {
+					p.markSelectorFieldUnknown(pkg, rng.Key)
+					p.markSelectorFieldUnknown(pkg, rng.Value)
+					return true
+				}
+				if un, ok := n.(*ast.UnaryExpr); ok && un.Op == token.AND {
+					p.markSelectorFieldUnknown(pkg, un.X)
 				}
 				return true
 			})

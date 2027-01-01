@@ -8891,10 +8891,99 @@ func (p *Program) resolveSelectorHandler(pkg *packages.Package, sel *ast.Selecto
 	if len(out) > 0 {
 		return out
 	}
+	if hs := p.resolveUniqueFuncFieldHandler(pkg, sel, depth); len(hs) > 0 {
+		return hs
+	}
 	if hs := p.resolveFuncFieldInit(pkg, sel); len(hs) > 0 {
 		return hs
 	}
 	return nil
+}
+
+func isSignatureType(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	_, ok := types.Unalias(t).Underlying().(*types.Signature)
+	return ok
+}
+
+func (p *Program) selectedFuncField(pkg *packages.Package, sel *ast.SelectorExpr) *types.Var {
+	if pkg == nil || pkg.TypesInfo == nil || sel == nil || sel.Sel == nil {
+		return nil
+	}
+	var field *types.Var
+	if seln, ok := pkg.TypesInfo.Selections[sel]; ok && seln.Kind() == types.FieldVal {
+		field, _ = seln.Obj().(*types.Var)
+	}
+	if field == nil {
+		obj := pkg.TypesInfo.ObjectOf(sel.Sel)
+		field, _ = obj.(*types.Var)
+	}
+	if field == nil || !field.IsField() || !isSignatureType(field.Type()) {
+		return nil
+	}
+	return field
+}
+
+// resolveUniqueFuncFieldHandler follows a function-typed struct field when
+// that field's typed identity is assigned a single known function or method
+// value (composite-literal key or straightforward assignment). Several
+// possible values, or any unknown value, leave the call generic.
+func (p *Program) resolveUniqueFuncFieldHandler(pkg *packages.Package, sel *ast.SelectorExpr, depth int) []resolvedHandler {
+	if sel == nil || sel.Sel == nil || depth > maxHandlerDepth {
+		return nil
+	}
+	field := p.selectedFuncField(pkg, sel)
+	if field == nil {
+		return nil
+	}
+	inits, ok := p.funcFieldInits(field)
+	if !ok || len(inits) == 0 {
+		return nil
+	}
+	var out []resolvedHandler
+	seen := map[token.Pos]bool{}
+	for _, init := range inits {
+		if init.field != nil && init.field != field {
+			continue
+		}
+		if init.expr == nil || init.pkg == nil {
+			return nil
+		}
+		hs := p.resolveHandler(init.pkg, init.expr, depth+1)
+		if len(hs) == 0 {
+			return nil
+		}
+		for _, h := range hs {
+			if h.body == nil {
+				return nil
+			}
+			if seen[h.body.Pos()] {
+				continue
+			}
+			seen[h.body.Pos()] = true
+			out = append(out, h)
+			if len(out) > 1 {
+				return nil
+			}
+		}
+	}
+	if len(out) != 1 {
+		return nil
+	}
+	return out
+}
+
+func (p *Program) funcFieldInits(field *types.Var) ([]fieldInit, bool) {
+	if field == nil {
+		return nil, false
+	}
+	inits := p.fieldInitsOfVar(field)
+	if len(inits) == 0 {
+		return nil, false
+	}
+	return inits, true
 }
 
 func lookupMethod(t types.Type, name string) *types.Func {
@@ -9470,6 +9559,15 @@ func (p *Program) resolveObjHandler(pkg *packages.Package, obj types.Object, nam
 		// Package-level var assigned a handler.
 		if decl := findVarAssign(pkg, obj); decl != nil {
 			return p.resolveHandler(pkg, decl, depth+1)
+		}
+		if !obj.IsField() {
+			if expr := p.uniqueLocalInitExpr(obj); expr != nil {
+				if _, ok := unparen(expr).(*ast.SelectorExpr); ok {
+					if hs := p.resolveHandler(pkg, expr, depth+1); len(hs) > 0 {
+						return hs
+					}
+				}
+			}
 		}
 		if lit := p.uniqueLocalFuncLit(pkg, obj); lit != nil {
 			return p.resolveHandler(pkg, lit, depth+1)
