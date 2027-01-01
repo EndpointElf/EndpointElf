@@ -75,6 +75,19 @@ func NewSelectDrop(w io.Writer, ch <-chan int) *Box {
 	return &Box{dst: w}
 }
 
+func NewFallthrough(w io.Writer, n int) *Box {
+	tmp := io.Discard
+	switch n {
+	case 1:
+		tmp = w
+		w = io.Discard
+		fallthrough
+	default:
+		w = tmp
+	}
+	return &Box{dst: w}
+}
+
 func NewLoopDrop(w io.Writer) *Box {
 	for i := 0; i < 0; i++ {
 		w = bytes.NewBuffer(nil)
@@ -266,6 +279,40 @@ func continueWrap(w http.ResponseWriter, r *http.Request) {
 	wr.Put()
 }
 
+func infContinueBreak(w http.ResponseWriter, r *http.Request) {
+	wr := NewSinkBox()
+	for {
+		if r.Header.Get("Y") == "1" {
+			wr = NewBox(w)
+			continue
+		}
+		wr = NewSinkBox()
+		break
+	}
+	wr.Put()
+}
+
+func continuePostDrop(w http.ResponseWriter, r *http.Request) {
+	wr := NewSinkBox()
+	i := 0
+	for ; i < 1; wr = NewBox(io.Discard) {
+		wr = NewBox(w)
+		i++
+		continue
+	}
+	wr.Put()
+}
+
+func continuePostKeep(w http.ResponseWriter, r *http.Request) {
+	wr := NewSinkBox()
+	i := 0
+	for ; i < 1; i++ {
+		wr = NewBox(w)
+		continue
+	}
+	wr.Put()
+}
+
 func condCtor(w http.ResponseWriter, r *http.Request) {
 	NewCondDrop(w, r.Header.Get("X") == "1").Put()
 }
@@ -282,6 +329,10 @@ func selectCtor(w http.ResponseWriter, r *http.Request) {
 	ch := make(chan int, 1)
 	ch <- 0
 	NewSelectDrop(w, ch).Put()
+}
+
+func fallthroughCtor(w http.ResponseWriter, r *http.Request) {
+	NewFallthrough(w, len(r.Header["X"])).Put()
 }
 
 func loopCtor(w http.ResponseWriter, r *http.Request) {
@@ -340,10 +391,14 @@ func main() {
 	http.HandleFunc("GET /fake-copy", fakeCopy)
 	http.HandleFunc("GET /break-wrap", breakWrap)
 	http.HandleFunc("GET /continue-wrap", continueWrap)
+	http.HandleFunc("GET /inf-continue-break", infContinueBreak)
+	http.HandleFunc("GET /continue-post-drop", continuePostDrop)
+	http.HandleFunc("GET /continue-post-keep", continuePostKeep)
 	http.HandleFunc("GET /cond-ctor", condCtor)
 	http.HandleFunc("GET /switch-ctor", switchCtor)
 	http.HandleFunc("GET /switch-default-ctor", switchDefaultCtor)
 	http.HandleFunc("GET /select-ctor", selectCtor)
+	http.HandleFunc("GET /fallthrough-ctor", fallthroughCtor)
 	http.HandleFunc("GET /loop-ctor", loopCtor)
 	http.HandleFunc("GET /field-cont", fieldCont)
 	http.HandleFunc("GET /bufio-reset", bufioReset)
@@ -385,8 +440,10 @@ func TestExtract_Issue198ReviewFixes(t *testing.T) {
 	assertPlainOK(t, got["GET /swap"], "parallel assignment a, b = b, a")
 	assertPlainOK(t, got["GET /break-wrap"], "break-exit wrap assignment documents the body")
 	assertPlainOK(t, got["GET /continue-wrap"], "continue wrap assignment documents the body")
+	assertPlainOK(t, got["GET /continue-post-keep"], "for-post that does not replace the writer keeps continue wrap")
 	assertPlainOK(t, got["GET /cond-ctor"], "constructor if-drop keeps the skip-path writer")
 	assertPlainOK(t, got["GET /switch-ctor"], "constructor switch drop keeps the unmatched-path writer")
+	assertPlainOK(t, got["GET /fallthrough-ctor"], "constructor fallthrough restores writer from tmp")
 	assertPlainOK(t, got["GET /loop-ctor"], "constructor loop drop keeps the live writer")
 	assertPlainOK(t, got["GET /field-cont"], "returned field retarget must not clear the continuing path")
 	assertPlainOK(t, got["GET /bufio-reset-back"], "bufio Writer.Reset back to the live writer")
@@ -434,6 +491,8 @@ func TestExtract_Issue198ReviewFixes(t *testing.T) {
 		"GET /bufio-reset",
 		"GET /switch-default-ctor",
 		"GET /select-ctor",
+		"GET /inf-continue-break",
+		"GET /continue-post-drop",
 	} {
 		require.Contains(t, got, key)
 	}
@@ -449,6 +508,8 @@ func TestExtract_Issue198ReviewFixes(t *testing.T) {
 	assertNoPlainOK(t, got["GET /bufio-reset"], "bufio Writer.Reset to Discard")
 	assertNoPlainOK(t, got["GET /switch-default-ctor"], "constructor switch with default drop has no live path")
 	assertNoPlainOK(t, got["GET /select-ctor"], "constructor select clause drop has no live path")
+	assertNoPlainOK(t, got["GET /inf-continue-break"], "condition-less for continue wrap must not become the break-exit writer")
+	assertNoPlainOK(t, got["GET /continue-post-drop"], "for-post that replaces the writer drops continue wrap")
 
 	require.Contains(t, got, "POST /bufio-reader-reset")
 	resetR := got["POST /bufio-reader-reset"]

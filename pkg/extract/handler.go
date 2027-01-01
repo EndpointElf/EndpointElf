@@ -2831,6 +2831,7 @@ func (in *inspector) walkForStmt(s *ast.ForStmt) {
 	bodyRet := in.returned
 	hdrBody := in.snapshotHeaders()
 	if s.Cond != nil {
+		in.applyPostToContinueWrap(s.Post, &loopBreak)
 		joined := joinTrack(body, snap)
 		applyContinuing(&joined, snap, loopContinuingEncodeArms(body, !bodyUnreach, snap, loopBreak)...)
 		in.restoreTrack(joined)
@@ -2860,7 +2861,6 @@ func (in *inspector) walkForStmt(s *ast.ForStmt) {
 	}
 	backedge := loopBackedgeHeaders(hdrBody, bodyUnreach, loopBreak)
 	in.joinResponseHeadersTouched(touch, backedge)
-	in.applyContinueWrap(loopBreak)
 	if loopBreak.breakSet {
 		// Only breaks leave a condition-less loop; the status after the loop
 		// is the status at those breaks, not at a return inside the body.
@@ -5286,8 +5286,8 @@ func (t breakTarget) encodeArm() (bufferEncodeArm, bool) {
 
 // applyContinueWrap unions wrapper associations from reachable continues
 // into the inspector. Returning arms are omitted because they never call
-// recordContinueState. The result is the loop backedge and the post-loop
-// exit state, matching continueHdr in loopBackedgeHeaders / joinLoopHeaders.
+// recordContinueState. Used for range loops and conditional for loops,
+// where a continue is a backedge that can still leave the loop later.
 func (in *inspector) applyContinueWrap(brk breakTarget) {
 	if !brk.continueSet {
 		return
@@ -5296,6 +5296,37 @@ func (in *inspector) applyContinueWrap(brk breakTarget) {
 	in.readerWrapVars = unionObjStrSliceMap(in.readerWrapVars, brk.continueReaderWrap)
 	in.writerWrapFields = unionStrBoolMap(in.writerWrapFields, brk.continueWriterWrapFields)
 	in.readerWrapFields = unionStrBoolMap(in.readerWrapFields, brk.continueReaderWrapFields)
+}
+
+// applyPostToContinueWrap replays a for-loop post assignment against the
+// wrap maps captured at continue. continue skips the rest of the body but
+// still runs the post, so wr = New(w); continue with post wr = New(discard)
+// must not look live after the loop.
+func (in *inspector) applyPostToContinueWrap(post ast.Stmt, brk *breakTarget) {
+	if brk == nil || !brk.continueSet || post == nil {
+		return
+	}
+	as, ok := post.(*ast.AssignStmt)
+	if !ok {
+		return
+	}
+	savedW := in.writerWrapVars
+	savedR := in.readerWrapVars
+	savedWF := in.writerWrapFields
+	savedRF := in.readerWrapFields
+	in.writerWrapVars = cloneObjStrSliceMap(brk.continueWriterWrap)
+	in.readerWrapVars = cloneObjStrSliceMap(brk.continueReaderWrap)
+	in.writerWrapFields = cloneStrBoolMap(brk.continueWriterWrapFields)
+	in.readerWrapFields = cloneStrBoolMap(brk.continueReaderWrapFields)
+	in.recordWrapAssign(as)
+	brk.continueWriterWrap = in.writerWrapVars
+	brk.continueReaderWrap = in.readerWrapVars
+	brk.continueWriterWrapFields = in.writerWrapFields
+	brk.continueReaderWrapFields = in.readerWrapFields
+	in.writerWrapVars = savedW
+	in.readerWrapVars = savedR
+	in.writerWrapFields = savedWF
+	in.readerWrapFields = savedRF
 }
 
 func loopContinuingEncodeArms(body objTrack, bodyCont bool, snap objTrack, brk breakTarget) []bufferEncodeArm {

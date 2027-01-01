@@ -439,6 +439,8 @@ func (st *wrapCtorState) walkSwitchBody(body *ast.BlockStmt) {
 	var joined wrapCtorSnap
 	any := false
 	hasDefault := false
+	var fallthroughState wrapCtorSnap
+	fallthroughPending := false
 	if body != nil {
 		for _, stmt := range body.List {
 			cc, ok := stmt.(*ast.CaseClause)
@@ -448,13 +450,24 @@ func (st *wrapCtorState) walkSwitchBody(body *ast.BlockStmt) {
 			if cc.List == nil {
 				hasDefault = true
 			}
-			st.restore(snap)
+			start := snap
+			if fallthroughPending {
+				start = joinWrapCtorSnap(snap, fallthroughState)
+			}
+			st.restore(start)
 			st.walkStmts(cc.Body)
+			result := st.snapshot()
+			if clauseFallsThrough(cc) {
+				fallthroughPending = true
+				fallthroughState = result
+				continue
+			}
+			fallthroughPending = false
 			if !any {
-				joined = st.snapshot()
+				joined = result
 				any = true
 			} else {
-				joined = joinWrapCtorSnap(joined, st.snapshot())
+				joined = joinWrapCtorSnap(joined, result)
 			}
 		}
 	}
@@ -467,6 +480,22 @@ func (st *wrapCtorState) walkSwitchBody(body *ast.BlockStmt) {
 		joined = joinWrapCtorSnap(joined, snap)
 	}
 	st.restore(joined)
+}
+
+func clauseFallsThrough(cc *ast.CaseClause) bool {
+	if cc == nil || len(cc.Body) == 0 {
+		return false
+	}
+	stmt := cc.Body[len(cc.Body)-1]
+	for {
+		ls, ok := stmt.(*ast.LabeledStmt)
+		if !ok || ls.Stmt == nil {
+			break
+		}
+		stmt = ls.Stmt
+	}
+	br, ok := stmt.(*ast.BranchStmt)
+	return ok && br.Tok == token.FALLTHROUGH
 }
 
 func (st *wrapCtorState) walkSelect(s *ast.SelectStmt) {
