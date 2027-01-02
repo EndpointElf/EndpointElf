@@ -289,7 +289,7 @@ func (p *Program) routesFromGorillaCallSubst(pkg *packages.Package, file *ast.Fi
 		}
 		defaulted := false
 		if len(methods) == 0 {
-			methods = []string{http.MethodGet}
+			methods = p.defaultRouteMethods(hPkg, chain.handler)
 			defaulted = true
 		}
 

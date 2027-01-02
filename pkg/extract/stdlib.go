@@ -262,7 +262,7 @@ func (p *Program) routesFromStdlibLeafPath(l stdlibLeaf, path string, mwIDs []st
 	}
 	defaulted := false
 	if len(methods) == 0 {
-		methods = []string{http.MethodGet}
+		methods = p.defaultRouteMethods(hPkg, l.handler)
 		defaulted = true
 	}
 	methods = sortMethods(methods)

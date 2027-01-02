@@ -198,7 +198,11 @@ func addRoute(doc *openapi3.T, route extract.Route) {
 		op.Summary = route.Name
 	}
 	if route.MethodDefaulted {
-		note := "HTTP method was not specified in source; defaulted to GET."
+		method := route.Method
+		if method == "" {
+			method = http.MethodGet
+		}
+		note := fmt.Sprintf("HTTP method was not specified in source; defaulted to %s.", method)
 		if op.Description == "" {
 			op.Description = note
 		} else {
