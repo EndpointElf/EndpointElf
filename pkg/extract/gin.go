@@ -1385,6 +1385,47 @@ func ginBindingHasStructOnly(tag string) bool {
 	return false
 }
 
+func ginBindingSkipsDescendants(tag string, ft types.Type) bool {
+	return ginBindingSkipped(tag) || ginBindingHasStructOnly(tag) || ginCollectionDepth(ft) > ginBindingDiveCount(tag) || ginBindingOmitAfterDive(tag)
+}
+
+func ginBindingOmitsWhenEmpty(tag string, ft types.Type) bool {
+	rules, ok := ginBindingTagValue(tag)
+	if !ok || rules == "-" {
+		return false
+	}
+	for _, p := range strings.Split(rules, ",") {
+		if p == "dive" {
+			break
+		}
+		if p == "omitempty" || p == "omitzero" {
+			return true
+		}
+		if p == "omitnil" && ginOmitNilApplies(ft) {
+			return true
+		}
+	}
+	return false
+}
+
+func ginBindingOmitAfterDive(tag string) bool {
+	rules, ok := ginBindingTagValue(tag)
+	if !ok || rules == "-" {
+		return false
+	}
+	after := false
+	for _, p := range strings.Split(rules, ",") {
+		if p == "dive" {
+			after = true
+			continue
+		}
+		if after && (p == "omitempty" || p == "omitzero" || p == "omitnil") {
+			return true
+		}
+	}
+	return false
+}
+
 // ginBindingFieldRequired reports whether a Gin request-body field is
 // unconditionally required by binding validation.
 func ginBindingFieldRequired(tag string, ft types.Type) bool {
@@ -1489,7 +1530,22 @@ func ginIsTimeType(t types.Type) bool {
 	if named.Obj().Pkg() != nil {
 		pkgPath = named.Obj().Pkg().Path()
 	}
-	return pkgPath == "time" && named.Obj().Name() == "Time"
+	if pkgPath == "time" && named.Obj().Name() == "Time" {
+		return true
+	}
+	// type Date time.Time is convertible to time.Time; validator treats it
+	// as time, not as a nested struct. Underlying() is time.Time's struct.
+	st, ok := named.Underlying().(*types.Struct)
+	if !ok {
+		return false
+	}
+	for i := 0; i < st.NumFields(); i++ {
+		f := st.Field(i)
+		if f.Name() == "wall" && f.Pkg() != nil && f.Pkg().Path() == "time" {
+			return true
+		}
+	}
+	return false
 }
 
 func ginIsNonPointerStruct(t types.Type) bool {
@@ -1544,6 +1600,9 @@ func ginStructEnforcesRequired(t types.Type, tagKey string, seen map[string]bool
 			continue
 		}
 		if schemaFlattenEmbedded(field, tag, jsonName, tagKey, opts) {
+			if ginBindingOmitsWhenEmpty(tag, field.Type()) || ginBindingHasStructOnly(tag) {
+				continue
+			}
 			if ginEmbedPromotesRequired(field, tag) && ginStructEnforcesRequired(field.Type(), tagKey, seen) {
 				return true
 			}
@@ -1555,7 +1614,7 @@ func ginStructEnforcesRequired(t types.Type, tagKey string, seen map[string]bool
 		if ginBindingFieldRequiredSeen(tag, field.Type(), tagKey, seen) {
 			return true
 		}
-		if ginBindingHasStructOnly(tag) {
+		if ginBindingHasStructOnly(tag) || ginBindingOmitsWhenEmpty(tag, field.Type()) {
 			continue
 		}
 		if ginIsNonPointerStruct(field.Type()) {
@@ -1598,6 +1657,16 @@ func ginIsPointerType(t types.Type) bool {
 }
 
 func ginIsMapKind(t types.Type) bool {
+	return ginDefaultValidatorSkipsMap(t, false)
+}
+
+// ginDefaultValidatorSkips reports types Gin's ValidateStruct does not
+// validate: maps, and slices/arrays/pointers that unwrap to a map.
+func ginDefaultValidatorSkips(t types.Type) bool {
+	return ginDefaultValidatorSkipsMap(t, true)
+}
+
+func ginDefaultValidatorSkipsMap(t types.Type, walkCollections bool) bool {
 	seen := map[types.Type]bool{}
 	for t != nil {
 		t = types.Unalias(t)
@@ -1612,6 +1681,22 @@ func ginIsMapKind(t types.Type) bool {
 			t = x.Elem()
 		case *types.Named:
 			t = x.Underlying()
+		case *types.Slice:
+			if !walkCollections {
+				return false
+			}
+			if b, ok := x.Elem().(*types.Basic); ok && b.Kind() == types.Byte {
+				return false
+			}
+			t = x.Elem()
+		case *types.Array:
+			if !walkCollections {
+				return false
+			}
+			if b, ok := x.Elem().(*types.Basic); ok && b.Kind() == types.Byte {
+				return false
+			}
+			t = x.Elem()
 		default:
 			return false
 		}

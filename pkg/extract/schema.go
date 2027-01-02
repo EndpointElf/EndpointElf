@@ -41,14 +41,15 @@ func (p *Program) schemaOfTag(t types.Type, schemas map[string]*Schema, tagKey s
 // schemaOfGinRequest is schemaOfTag using Gin's binding validation for
 // required properties: a field is required only when binding:"required"
 // unconditionally requires it. Nested request structs use the same rule.
-// Top-level maps (including pointers and aliases) are not validated by
-// Gin's default validator, so binding requirements are skipped there.
+// Top-level maps (including pointers, aliases, and slices/arrays of maps)
+// are not validated by Gin's default validator, so binding requirements
+// are skipped there.
 func (p *Program) schemaOfGinRequest(t types.Type, schemas map[string]*Schema, tagKey string) *Schema {
 	if tagKey == "" {
 		tagKey = "json"
 	}
 	bindReq, skipBind := true, false
-	if ginIsMapKind(t) {
+	if ginDefaultValidatorSkips(t) {
 		bindReq, skipBind = false, true
 	}
 	return p.schemaOfVisited(t, schemas, make(map[string]bool), tagKey, false, false, bindReq, skipBind)
@@ -277,6 +278,13 @@ func (p *Program) recordGinRequestComp(comp, orig, pkgPath, key string) {
 	p.ginRequestComps[comp] = ginRequestComp{orig: orig, pkgPath: pkgPath, key: key}
 }
 
+func (p *Program) recordGinSkipComp(comp, orig, pkgPath, key string) {
+	if p.ginSkipComps == nil {
+		p.ginSkipComps = map[string]ginRequestComp{}
+	}
+	p.ginSkipComps[comp] = ginRequestComp{orig: orig, pkgPath: pkgPath, key: key}
+}
+
 // schemaNamedGinRequest builds a JSON component for a Gin request body.
 // Binding-required properties can differ from the omitempty/omitzero
 // response rule. When they do, the request uses a separate component so
@@ -355,6 +363,7 @@ func (p *Program) schemaNamedGinSkip(named *types.Named, schemas map[string]*Sch
 	if visiting[cacheKey] {
 		comp := componentName(pkgPath, name, schemas)
 		p.schemaKeys[cacheKey] = comp
+		p.recordGinSkipComp(comp, name, pkgPath, key)
 		if _, ok := schemas[comp]; !ok {
 			schemas[comp] = &Schema{Name: comp, Type: "object"}
 		}
@@ -453,7 +462,10 @@ func (p *Program) ginSkipStructRequiredDiffers(st *types.Struct, tagKey string, 
 // keep that name, dual-use splits use TypeRequest when free, and newly created
 // request-only components that no route reaches are dropped.
 func (p *Program) finalizeGinRequestSchemas(schemas map[string]*Schema, routes []Route) {
-	if p == nil || len(p.ginRequestComps) == 0 || len(schemas) == 0 {
+	if p == nil || len(schemas) == 0 {
+		return
+	}
+	if len(p.ginRequestComps) == 0 && len(p.ginSkipComps) == 0 {
 		return
 	}
 	used := reachableSchemaNames(schemas, routes)
@@ -494,6 +506,8 @@ func (p *Program) finalizeGinRequestSchemas(schemas map[string]*Schema, routes [
 	}
 
 	renames := map[string]string{}
+	p.relocateGinSkipComps(schemas, renames)
+
 	defKeys := make([]string, 0, len(p.schemaKeys))
 	for k := range p.schemaKeys {
 		if ginAuxSchemaCacheKey(k) {
@@ -550,6 +564,47 @@ func (p *Program) finalizeGinRequestSchemas(schemas map[string]*Schema, routes [
 
 	if len(renames) > 0 {
 		rewriteSchemaNames(schemas, routes, renames)
+	}
+}
+
+// relocateGinSkipComps moves recursive skip components off a type's display
+// name so the response/default schema can reclaim Type regardless of walk order.
+func (p *Program) relocateGinSkipComps(schemas map[string]*Schema, renames map[string]string) {
+	if len(p.ginSkipComps) == 0 {
+		return
+	}
+	comps := make([]string, 0, len(p.ginSkipComps))
+	for comp := range p.ginSkipComps {
+		comps = append(comps, comp)
+	}
+	sort.Strings(comps)
+	for _, comp := range comps {
+		inf := p.ginSkipComps[comp]
+		desired := inf.orig
+		if p.schemaDisplay != nil && p.schemaDisplay[inf.key] != "" {
+			desired = p.schemaDisplay[inf.key]
+		}
+		defComp := ""
+		if p.schemaKeys != nil {
+			defComp = p.schemaKeys[inf.key]
+		}
+		if defComp == "" || defComp == comp || comp != desired {
+			continue
+		}
+		sch := schemas[comp]
+		if sch == nil {
+			continue
+		}
+		newName := componentName(inf.pkgPath, inf.orig+"Skip", schemas)
+		sch.Name = newName
+		schemas[newName] = sch
+		delete(schemas, comp)
+		renames[comp] = newName
+		if p.schemaKeys != nil {
+			p.schemaKeys[inf.key+ginSkipCacheSuffix] = newName
+		}
+		delete(p.ginSkipComps, comp)
+		p.ginSkipComps[newName] = inf
 	}
 }
 
@@ -649,9 +704,6 @@ func rewriteSchemaRefMap(s *Schema, renames map[string]string, seen map[*Schema]
 	if next, ok := renames[s.Ref]; ok {
 		s.Ref = next
 	}
-	if next, ok := renames[s.Name]; ok {
-		s.Name = next
-	}
 	for i := range s.Properties {
 		rewriteSchemaRefMap(s.Properties[i].Schema, renames, seen)
 	}
@@ -731,7 +783,7 @@ func (p *Program) ginRequestStructRequiredDiffers(st *types.Struct, tagKey strin
 			continue
 		}
 		if schemaFlattenEmbedded(field, tag, jsonName, tagKey, opts) {
-			if !ginEmbedPromotesRequired(field, tag) {
+			if ginBindingSkipsDescendants(tag, field.Type()) || !ginEmbedPromotesRequired(field, tag) {
 				if p.ginSkipRequiredDiffers(field.Type(), tagKey, seen) {
 					return true
 				}
@@ -752,7 +804,7 @@ func (p *Program) ginRequestStructRequiredDiffers(st *types.Struct, tagKey strin
 				return true
 			}
 		}
-		if ginBindingSkipped(tag) || ginBindingHasStructOnly(tag) || ginCollectionDepth(field.Type()) > ginBindingDiveCount(tag) {
+		if ginBindingSkipsDescendants(tag, field.Type()) {
 			if p.ginSkipRequiredDiffers(field.Type(), tagKey, seen) {
 				return true
 			}
@@ -800,7 +852,7 @@ func (p *Program) schemaStruct(st *types.Struct, name string, schemas map[string
 			continue
 		}
 		fieldBind, fieldSkip := bindReq, skipBind
-		if skipBind || (bindReq && (ginBindingSkipped(tag) || ginBindingHasStructOnly(tag) || ginCollectionDepth(field.Type()) > ginBindingDiveCount(tag))) {
+		if skipBind || (bindReq && ginBindingSkipsDescendants(tag, field.Type())) {
 			fieldSkip = true
 			fieldBind = false
 		}

@@ -30,6 +30,9 @@ type Program struct {
 	// ginRequestComps records JSON components built for Gin request bodies
 	// whose required set differs from the default/response schema.
 	ginRequestComps map[string]ginRequestComp
+	// ginSkipComps records recursive skip-mode components (binding:"-") so
+	// finalization can move them off Type names used by response schemas.
+	ginSkipComps map[string]ginRequestComp
 	// marshalJSONRecv is the stack of named types whose MarshalJSON bodies
 	// are being inferred. type Alias T (local or package-level) is expanded
 	// as T's underlying fields so json.Marshal(Alias(x)) cannot recurse.

@@ -111,6 +111,39 @@ type Envelope struct {
 
 type ChildMap map[string]Child
 
+// Date is a defined time.Time; required applies like time.Time.
+type Date time.Time
+
+type Dated struct {
+	Day Date `json:"day" binding:"required"`
+}
+
+type Middle struct {
+	Leaf Leaf `json:"leaf,omitempty" binding:"omitzero"`
+}
+
+type Root struct {
+	Middle Middle `json:"middle"`
+}
+
+type EmbedSkip struct {
+	Child `binding:"-"`
+}
+
+type DiveOmit struct {
+	Items []Leaf `json:"items" binding:"dive,omitzero"`
+	Keep  Leaf   `json:"keep"`
+}
+
+type Cycle struct {
+	Next *Cycle `json:"next"`
+	Code string `json:"code" binding:"required"`
+}
+
+type CycleWrap struct {
+	Skip Cycle `json:"skip" binding:"-"`
+}
+
 func main() {
 	r := gin.New()
 	r.POST("/note", note)
@@ -136,6 +169,12 @@ func main() {
 	r.POST("/named-map", namedMap)
 	r.POST("/ptr-map", ptrMap)
 	r.POST("/slice", sliceBody)
+	r.POST("/map-slice", mapSlice)
+	r.POST("/root", root)
+	r.POST("/dated", dated)
+	r.POST("/embed-skip", embedSkip)
+	r.POST("/dive-omit", diveOmit)
+	r.POST("/cycle-skip", cycleSkip)
 }
 
 func note(c *gin.Context) {
@@ -272,4 +311,40 @@ func sliceBody(c *gin.Context) {
 	var in []Child
 	_ = c.ShouldBindJSON(&in)
 	c.Status(http.StatusOK)
+}
+
+func mapSlice(c *gin.Context) {
+	var in []map[string]Child
+	_ = c.ShouldBindJSON(&in)
+	c.Status(http.StatusOK)
+}
+
+func root(c *gin.Context) {
+	var in Root
+	_ = c.ShouldBindJSON(&in)
+	c.Status(http.StatusOK)
+}
+
+func dated(c *gin.Context) {
+	var in Dated
+	_ = c.ShouldBindJSON(&in)
+	c.Status(http.StatusOK)
+}
+
+func embedSkip(c *gin.Context) {
+	var in EmbedSkip
+	_ = c.ShouldBindJSON(&in)
+	c.Status(http.StatusOK)
+}
+
+func diveOmit(c *gin.Context) {
+	var in DiveOmit
+	_ = c.ShouldBindJSON(&in)
+	c.Status(http.StatusOK)
+}
+
+func cycleSkip(c *gin.Context) {
+	var in CycleWrap
+	_ = c.ShouldBindJSON(&in)
+	c.JSON(http.StatusOK, Cycle{})
 }

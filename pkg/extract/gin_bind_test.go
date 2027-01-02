@@ -340,6 +340,64 @@ func TestGinIsMapKind(t *testing.T) {
 	require.False(t, ginIsMapKind(nil))
 }
 
+func TestGinDefaultValidatorSkips(t *testing.T) {
+	t.Parallel()
+	m := types.NewMap(types.Typ[types.String], types.Typ[types.String])
+	st := types.NewStruct(nil, nil)
+	require.True(t, ginDefaultValidatorSkips(m))
+	require.True(t, ginDefaultValidatorSkips(types.NewSlice(m)))
+	require.True(t, ginDefaultValidatorSkips(types.NewPointer(types.NewSlice(m))))
+	require.False(t, ginDefaultValidatorSkips(types.NewSlice(st)))
+	require.False(t, ginDefaultValidatorSkips(st))
+	require.False(t, ginIsMapKind(types.NewSlice(m)))
+}
+
+func TestGinBindingOmitsWhenEmptyAndAfterDive(t *testing.T) {
+	t.Parallel()
+	st := types.NewStruct(nil, nil)
+	require.True(t, ginBindingOmitsWhenEmpty(`binding:"omitzero"`, st))
+	require.True(t, ginBindingOmitsWhenEmpty(`binding:"omitempty"`, st))
+	require.False(t, ginBindingOmitsWhenEmpty(`binding:"required"`, st))
+	require.False(t, ginBindingOmitsWhenEmpty(`binding:"dive,omitzero"`, st))
+	require.True(t, ginBindingOmitAfterDive(`binding:"dive,omitzero"`))
+	require.True(t, ginBindingOmitAfterDive(`binding:"dive,omitempty"`))
+	require.False(t, ginBindingOmitAfterDive(`binding:"omitzero,dive"`))
+	require.False(t, ginBindingOmitAfterDive(`binding:"dive"`))
+}
+
+func TestGinStructEnforcesRequiredHonorsOmitZero(t *testing.T) {
+	t.Parallel()
+	leaf := types.NewStruct([]*types.Var{
+		types.NewField(token.NoPos, nil, "Code", types.Typ[types.String], false),
+	}, []string{`json:"code" binding:"required"`})
+	middle := types.NewStruct([]*types.Var{
+		types.NewField(token.NoPos, nil, "Leaf", leaf, false),
+	}, []string{`json:"leaf,omitempty" binding:"omitzero"`})
+	root := types.NewStruct([]*types.Var{
+		types.NewField(token.NoPos, nil, "Middle", middle, false),
+	}, []string{`json:"middle"`})
+	require.False(t, ginBindingFieldRequired("", root))
+	require.True(t, ginBindingFieldRequired("", leaf))
+}
+
+func TestGinIsTimeTypeDefinedType(t *testing.T) {
+	t.Parallel()
+	timePkg := types.NewPackage("time", "time")
+	loc := types.NewNamed(types.NewTypeName(token.NoPos, timePkg, "Location", nil), types.NewStruct(nil, nil), nil)
+	timeStruct := types.NewStruct([]*types.Var{
+		types.NewField(token.NoPos, timePkg, "wall", types.Typ[types.Uint64], false),
+		types.NewField(token.NoPos, timePkg, "ext", types.Typ[types.Int64], false),
+		types.NewField(token.NoPos, timePkg, "loc", types.NewPointer(loc), false),
+	}, nil)
+	timeNamed := types.NewNamed(types.NewTypeName(token.NoPos, timePkg, "Time", nil), timeStruct, nil)
+	require.True(t, ginIsTimeType(timeNamed))
+	pkg := types.NewPackage("p", "p")
+	date := types.NewNamed(types.NewTypeName(token.NoPos, pkg, "Date", nil), timeNamed.Underlying(), nil)
+	require.True(t, ginIsTimeType(date))
+	require.True(t, ginBindingFieldRequired(`binding:"required"`, date))
+	require.False(t, ginIsNonPointerStruct(date))
+}
+
 func TestGinEmbedPromotesRequired(t *testing.T) {
 	t.Parallel()
 	child := types.NewStruct([]*types.Var{
@@ -738,6 +796,44 @@ func TestFinalizeGinRequestSchemasPreservesRealTypeRequest(t *testing.T) {
 	require.Equal(t, "ForcedRequest", routes[1].Responses[0].Body.Schema.Ref)
 	require.NotEqual(t, "ForcedRequest", routes[0].RequestBody.Schema.Ref)
 	require.Equal(t, []string{"title"}, schemas[routes[0].RequestBody.Schema.Ref].Required)
+}
+
+func TestFinalizeGinSkipPreservesResponseName(t *testing.T) {
+	t.Parallel()
+	p := &Program{
+		schemaKeys: map[string]string{
+			"example.Cycle":         "ExampleCycle",
+			"example.Cycle#ginskip": "Cycle",
+		},
+		schemaDisplay: map[string]string{
+			"example.Cycle": "Cycle",
+		},
+		ginSkipComps: map[string]ginRequestComp{
+			"Cycle": {orig: "Cycle", pkgPath: "example", key: "example.Cycle"},
+		},
+	}
+	schemas := map[string]*Schema{
+		"Cycle":        {Name: "Cycle", Type: "object"},
+		"ExampleCycle": {Name: "ExampleCycle", Type: "object", Required: []string{"code"}},
+	}
+	routes := []Route{
+		{RequestBody: &Body{Schema: &Schema{Ref: "Cycle"}}},
+		{Responses: []Response{{Body: &Body{Schema: &Schema{Ref: "ExampleCycle"}}}}},
+	}
+	p.finalizeGinRequestSchemas(schemas, routes)
+	require.Contains(t, schemas, "Cycle")
+	require.Equal(t, []string{"code"}, schemas["Cycle"].Required)
+	require.Equal(t, "Cycle", routes[1].Responses[0].Body.Schema.Ref)
+	require.NotEqual(t, "Cycle", routes[0].RequestBody.Schema.Ref)
+	require.NotContains(t, schemas[routes[0].RequestBody.Schema.Ref].Required, "code")
+}
+
+func TestRewriteSchemaRefMapRewritesOnlyRef(t *testing.T) {
+	t.Parallel()
+	s := &Schema{Name: "Note", Ref: "NoteRequest"}
+	rewriteSchemaRefMap(s, map[string]string{"NoteRequest": "Note", "Note": "NoteSkip"}, map[*Schema]bool{})
+	require.Equal(t, "Note", s.Ref)
+	require.Equal(t, "Note", s.Name)
 }
 
 func TestSchemaStructGinRequestRequiredFromBinding(t *testing.T) {

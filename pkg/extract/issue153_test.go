@@ -265,6 +265,80 @@ func TestExtract_GinRequestRequiredRound2(t *testing.T) {
 	require.Contains(t, slElem.Required, "code", "top-level slices are validated")
 }
 
+func TestExtract_GinRequestRequiredRound3(t *testing.T) {
+	spec := mustExtract(t, "gin/bindrequired", extract.Options{Engine: "gin"})
+	got := indexRoutes(spec)
+
+	root := got["POST /root"]
+	require.NotNil(t, root.RequestBody)
+	rootSch := bodySchema(spec, root.RequestBody)
+	require.NotNil(t, rootSch)
+	require.NotContains(t, rootSch.Required, "middle", "omitzero nested field does not make ancestors required")
+	middle := schemaProp(rootSch, spec, "middle")
+	require.NotNil(t, middle)
+	require.NotContains(t, middle.Required, "leaf")
+
+	dated := got["POST /dated"]
+	require.NotNil(t, dated.RequestBody)
+	datedSch := bodySchema(spec, dated.RequestBody)
+	require.NotNil(t, datedSch)
+	require.Contains(t, datedSch.Required, "day", "defined time.Time types honor binding:required")
+
+	emb := got["POST /embed-skip"]
+	require.NotNil(t, emb.RequestBody)
+	embSch := bodySchema(spec, emb.RequestBody)
+	require.NotNil(t, embSch)
+	require.True(t, hasProp(embSch, "code"))
+	require.NotContains(t, embSch.Required, "code", "binding:\"-\" on an embedded struct skips descendant required")
+
+	dive := got["POST /dive-omit"]
+	require.NotNil(t, dive.RequestBody)
+	diveSch := bodySchema(spec, dive.RequestBody)
+	require.NotNil(t, diveSch)
+	items := schemaProp(diveSch, spec, "items")
+	require.NotNil(t, items)
+	require.NotNil(t, items.Items)
+	itemElem := items.Items
+	if itemElem.Ref != "" {
+		itemElem = spec.Schemas[itemElem.Ref]
+	}
+	require.NotNil(t, itemElem)
+	require.NotContains(t, itemElem.Required, "code", "dive,omitzero does not unconditionally require element fields")
+	keep := schemaProp(diveSch, spec, "keep")
+	require.NotNil(t, keep)
+	require.Contains(t, keep.Required, "code", "normally validated Leaf stays required")
+	if items.Items != nil && items.Items.Ref != "" && keep.Ref != "" {
+		require.NotEqual(t, items.Items.Ref, keep.Ref, "conditional dive elements must not reuse the validated Leaf component")
+	}
+
+	ms := got["POST /map-slice"]
+	require.NotNil(t, ms.RequestBody)
+	msSch := bodySchema(spec, ms.RequestBody)
+	require.NotNil(t, msSch)
+	require.NotNil(t, msSch.Items)
+	msMap := msSch.Items
+	if msMap.Ref != "" {
+		msMap = spec.Schemas[msMap.Ref]
+	}
+	require.NotNil(t, msMap)
+	msElem := schemaAdditional(msMap, spec)
+	require.NotNil(t, msElem)
+	require.NotContains(t, msElem.Required, "code", "Gin does not validate maps inside top-level slices")
+
+	cyc := got["POST /cycle-skip"]
+	require.NotNil(t, cyc.RequestBody)
+	cycOK := responseByStatus(cyc, 200)
+	require.NotNil(t, cycOK)
+	require.NotNil(t, cycOK.Body)
+	require.Equal(t, "Cycle", cycOK.Body.Schema.Ref, "response keeps Cycle even if skip walked first")
+	require.Contains(t, spec.Schemas["Cycle"].Required, "code")
+	wrap := bodySchema(spec, cyc.RequestBody)
+	require.NotNil(t, wrap)
+	skip := schemaProp(wrap, spec, "skip")
+	require.NotNil(t, skip)
+	require.NotContains(t, skip.Required, "code")
+}
+
 func nestedArrayElem(t *testing.T, parent *extract.Schema, spec *extract.Spec, name string) *extract.Schema {
 	t.Helper()
 	arr := schemaProp(parent, spec, name)
