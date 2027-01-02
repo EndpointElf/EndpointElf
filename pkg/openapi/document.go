@@ -169,14 +169,15 @@ func applyYAMLMerge(out map[string]*yaml.Node, val *yaml.Node, seen map[*yaml.No
 	if val == nil {
 		return
 	}
-	switch val.Kind {
-	case yaml.MappingNode:
+	if val.Kind == yaml.MappingNode {
 		for k, v := range resolveYAMLMapping(val, seen) {
 			if _, exists := out[k]; !exists {
 				out[k] = v
 			}
 		}
-	case yaml.SequenceNode:
+		return
+	}
+	if val.Kind == yaml.SequenceNode {
 		for _, item := range val.Content {
 			applyYAMLMerge(out, item, seen)
 		}
