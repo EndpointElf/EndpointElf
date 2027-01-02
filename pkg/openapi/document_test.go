@@ -25,7 +25,15 @@ func TestFromReader_RejectsSwagger20(t *testing.T) {
 		{"json string", `{"swagger":"2.0","info":{"title":"API","version":"1.0.0"},"paths":{}}`},
 		{"json number", `{"swagger":2.0,"info":{"title":"API","version":"1.0.0"},"paths":{}}`},
 		{"json pretty", "{\n  \"swagger\": \"2.0\",\n  \"info\": {\"title\": \"API\", \"version\": \"1.0.0\"},\n  \"paths\": {}\n}\n"},
+		{"json escaped slash", `{"swagger":"2.0","info":{"title":"API","version":"1.0.0","description":"https:\/\/example.com"},"paths":{}}`},
+		{"json surrogate pair", `{"swagger":"2.0","info":{"title":"API","version":"1.0.0","description":"\uD83D\uDE00"},"paths":{}}`},
 		{"swagger after info", "info:\n  title: API\n  version: 1.0.0\nswagger: \"2.0\"\npaths: {}\n"},
+		{"yaml merge mapping", "<<: {swagger: '2.0'}\ninfo:\n  title: API\n  version: 1.0.0\npaths: {}\n"},
+		{"yaml merge sequence", "<<:\n  - {swagger: '2.0'}\ninfo:\n  title: API\n  version: 1.0.0\npaths: {}\n"},
+		{"yaml alias", "x-version: &version '2.0'\nswagger: *version\ninfo:\n  title: API\n  version: 1.0.0\npaths: {}\n"},
+		{"yaml merge alias", "x-fields: &fields\n  swagger: '2.0'\n<<: *fields\ninfo:\n  title: API\n  version: 1.0.0\npaths: {}\n"},
+		{"yaml merge then alias value", "x-version: &version '2.0'\n<<: {swagger: *version}\ninfo:\n  title: API\n  version: 1.0.0\npaths: {}\n"},
+		{"yaml cyclic merge still explicit", "x: &cycle\n  <<: *cycle\nswagger: '2.0'\ninfo:\n  title: API\n  version: 1.0.0\npaths: {}\n"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -98,6 +106,84 @@ func TestFromReader_OpenAPI3JSONWithNestedSwaggerIsAccepted(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, doc)
 	require.Equal(t, "3.0.3", doc.OpenAPI)
+}
+
+func TestFromReader_OpenAPI3JSONEncodingsYAMLRejectsAreAccepted(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		in   string
+	}{
+		{"escaped slash", `{"openapi":"3.0.3","info":{"title":"API","version":"1.0.0","description":"https:\/\/example.com"},"paths":{}}`},
+		{"surrogate pair", `{"openapi":"3.0.3","info":{"title":"API","version":"1.0.0","description":"\uD83D\uDE00"},"paths":{}}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			doc, err := FromReader(strings.NewReader(tc.in))
+			require.NoError(t, err)
+			require.NotNil(t, doc)
+			require.Equal(t, "3.0.3", doc.OpenAPI)
+		})
+	}
+}
+
+func TestFromReader_OpenAPI3NestedYAMLMergeAndAliasAreAccepted(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		in   string
+	}{
+		{"nested example merge", `openapi: 3.0.3
+info:
+  title: API
+  version: 1.0.0
+paths:
+  /x:
+    get:
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              example:
+                <<: {swagger: '2.0'}
+`},
+		{"nested alias", `openapi: 3.0.3
+info:
+  title: API
+  version: 1.0.0
+x-version: &version '2.0'
+paths: {}
+components:
+  schemas:
+    Note:
+      type: string
+      example: *version
+`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			doc, err := FromReader(strings.NewReader(tc.in))
+			require.NoError(t, err)
+			require.NotNil(t, doc)
+			require.Equal(t, "3.0.3", doc.OpenAPI)
+		})
+	}
+}
+
+func TestRejectSwagger20YAML_CyclicMergeIsNotSwagger(t *testing.T) {
+	t.Parallel()
+	in := []byte(`openapi: 3.0.3
+info:
+  title: API
+  version: 1.0.0
+x-cycle: &cycle
+  <<: *cycle
+paths: {}
+`)
+	require.NoError(t, rejectSwagger20Document(in))
 }
 
 func TestGenerateWithOptions_Swagger20Base(t *testing.T) {
