@@ -25,10 +25,10 @@ func FromSpec(spec *extract.Spec) *openapi3.T {
 // Route include/exclude filters live on GenerateOptions and are applied by
 // GenerateWithOptions, not this function.
 func FromSpecWithOptions(spec *extract.Spec, maxOperations int) GenerateResult {
-	return fromSpec(spec, maxOperations, nil, nil)
+	return fromSpec(spec, maxOperations, nil, nil, nil)
 }
 
-func fromSpec(spec *extract.Spec, maxOperations int, include, exclude []routePattern) GenerateResult {
+func fromSpec(spec *extract.Spec, maxOperations int, include, exclude []routePattern, baseByShape map[string][]string) GenerateResult {
 	if spec == nil {
 		spec = &extract.Spec{}
 	}
@@ -73,7 +73,7 @@ func fromSpec(spec *extract.Spec, maxOperations int, include, exclude []routePat
 	routes := spec.Routes
 	filteredOut := false
 	if len(include) > 0 || len(exclude) > 0 {
-		kept := filterRoutes(routes, include, exclude)
+		kept := filterRoutes(routes, include, exclude, baseByShape)
 		filteredOut = len(kept) != len(routes)
 		routes = kept
 	}
@@ -84,7 +84,7 @@ func fromSpec(spec *extract.Spec, maxOperations int, include, exclude []routePat
 	if filtering {
 		kept := make([]uniqueOperation, 0, len(unique))
 		for _, op := range unique {
-			if routeAllowed(op.route.Method, op.canonical, include, exclude) {
+			if routeAllowedIdentities(op.route.Method, identitiesWithBase(op.canonical, baseByShape), include, exclude) {
 				kept = append(kept, op)
 				continue
 			}

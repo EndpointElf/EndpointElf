@@ -32,12 +32,14 @@ type GenerateOptions struct {
 	// include filter. Applied to extracted routes before MaxOperations, to
 	// each operation's canonical path after deduplication, to original
 	// base paths for base-only operations, and to the merged document.
+	// When merging, extracted routes also match equivalent base path keys.
 	IncludeRoutes []string
 	// ExcludeRoutes drops operations matching any pattern. Exclude wins
 	// over IncludeRoutes. Empty means no exclude filter. Applied to
 	// extracted routes before MaxOperations, to each operation's canonical
 	// path after deduplication, to original base paths for base-only
 	// operations, and to the merged document.
+	// When merging, extracted routes also match equivalent base path keys.
 	ExcludeRoutes []string
 }
 
@@ -87,9 +89,11 @@ func Generate(sourceDirs []string, opts extract.Options, baseFilename string) (*
 // merge, filters are applied to original base paths for base-only
 // operations and again to the merged document. Equivalent templates match
 // include/exclude against both the stored path key and dropped keys so a
-// pattern written for either name still applies. Operations preserved from
-// a base document by the merge are retained and not refreshed unless a
-// filter drops them.
+// pattern written for either name still applies. When merging with a base,
+// the base is opened before fromSpec so pre-merge source filtering can
+// match each route against its own path and the equivalent base path.
+// Operations preserved from a base document by the merge are retained and
+// not refreshed unless a filter drops them.
 func GenerateWithOptions(sourceDirs []string, opts GenerateOptions) (GenerateResult, error) {
 	target, specified, err := ParseOpenAPIVersion(opts.OpenAPIVersion)
 	if err != nil {
@@ -107,13 +111,19 @@ func GenerateWithOptions(sourceDirs []string, opts GenerateOptions) (GenerateRes
 	if err != nil {
 		return GenerateResult{}, err
 	}
-	res := fromSpec(spec, opts.MaxOperations, include, exclude)
 	var base *openapi3.T
 	if opts.BaseFilename != "" {
 		base, err = OpenDocument(opts.BaseFilename)
 		if err != nil {
 			return GenerateResult{}, fmt.Errorf("opening base document: %w", err)
 		}
+	}
+	var baseByShape map[string][]string
+	if base != nil && (len(include) > 0 || len(exclude) > 0) {
+		baseByShape = basePathKeysByShape(base)
+	}
+	res := fromSpec(spec, opts.MaxOperations, include, exclude, baseByShape)
+	if base != nil {
 		generated := res.Document
 		mergeBase, droppedBase := filterBaseOnlyOperations(base, generated, include, exclude)
 		res.Document = MergePreserving(mergeBase, generated)

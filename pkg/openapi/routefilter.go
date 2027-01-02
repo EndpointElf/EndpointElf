@@ -209,6 +209,44 @@ func pathIdentities(path string, aliases map[string][]string) []string {
 	return out
 }
 
+// basePathKeysByShape maps templatedPathShape(path) to the path keys in
+// base that share that shape. Pre-merge include/exclude uses this so a
+// pattern written for the base spelling still matches the source route.
+func basePathKeysByShape(base *openapi3.T) map[string][]string {
+	if base == nil || base.Paths == nil {
+		return nil
+	}
+	out := make(map[string][]string)
+	for _, key := range base.Paths.Keys() {
+		shape := templatedPathShape(key)
+		if shape == "" {
+			continue
+		}
+		out[shape] = append(out[shape], key)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// identitiesWithBase is the source path plus equivalent base path keys of
+// the same templated shape. Without a base it is just path.
+func identitiesWithBase(path string, baseByShape map[string][]string) []string {
+	extras := baseByShape[templatedPathShape(path)]
+	if len(extras) == 0 {
+		return []string{path}
+	}
+	out := make([]string, 0, 1+len(extras))
+	out = append(out, path)
+	for _, extra := range extras {
+		if extra != path {
+			out = append(out, extra)
+		}
+	}
+	return out
+}
+
 func aliasesFromPathRemaps(remaps map[string]string) map[string][]string {
 	if len(remaps) == 0 {
 		return nil
@@ -223,13 +261,13 @@ func aliasesFromPathRemaps(remaps map[string]string) map[string][]string {
 	return out
 }
 
-func filterRoutes(routes []extract.Route, include, exclude []routePattern) []extract.Route {
+func filterRoutes(routes []extract.Route, include, exclude []routePattern, baseByShape map[string][]string) []extract.Route {
 	if len(include) == 0 && len(exclude) == 0 {
 		return routes
 	}
 	out := make([]extract.Route, 0, len(routes))
 	for _, r := range routes {
-		if routeAllowed(r.Method, r.Path, include, exclude) {
+		if routeAllowedIdentities(r.Method, identitiesWithBase(r.Path, baseByShape), include, exclude) {
 			out = append(out, r)
 		}
 	}
