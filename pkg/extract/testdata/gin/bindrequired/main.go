@@ -76,6 +76,41 @@ type BSONForced struct {
 	Title string `bson:"title,omitempty" json:"title,omitempty" binding:"required"`
 }
 
+// Leaf is used for skip-before-keep, optional embeds, structonly, and dive depth.
+type Leaf struct {
+	Code string `json:"code,omitempty" binding:"required"`
+}
+
+// Recurse embeds itself. Flattening must not recurse without a visit guard.
+type Recurse struct {
+	*Recurse
+	Text string `json:"text" binding:"required"`
+}
+
+// SkipKeep walks a skipped *Leaf before a validated *Leaf of the same type.
+type SkipKeep struct {
+	Skip *Leaf `json:"skip,omitempty" binding:"-"`
+	Keep *Leaf `json:"keep,omitempty"`
+}
+
+type Holder struct {
+	Inner Leaf            `json:"inner" binding:"structonly"`
+	Ptr   *Leaf           `json:"ptr" binding:"required,structonly"`
+	One   [][]Leaf        `json:"one" binding:"dive"`
+	Two   [][]Leaf        `json:"two" binding:"dive,dive"`
+	Dived map[string]Leaf `json:"dived" binding:"dive"`
+	Plain map[string]Leaf `json:"plain"`
+}
+
+// Envelope flattens an optional pointer embed; {} is accepted for the
+// promoted code field. Extra forces a request-specific required list.
+type Envelope struct {
+	*Leaf
+	Extra string `json:"extra,omitempty" binding:"required"`
+}
+
+type ChildMap map[string]Child
+
 func main() {
 	r := gin.New()
 	r.POST("/note", note)
@@ -93,6 +128,14 @@ func main() {
 	r.GET("/forced-request", forcedRequest)
 	r.POST("/review", review)
 	r.POST("/bson-forced", bsonForced)
+	r.POST("/recurse", recurse)
+	r.POST("/skip-keep", skipKeep)
+	r.POST("/holder", holder)
+	r.POST("/envelope", envelope)
+	r.POST("/map", mapBody)
+	r.POST("/named-map", namedMap)
+	r.POST("/ptr-map", ptrMap)
+	r.POST("/slice", sliceBody)
 }
 
 func note(c *gin.Context) {
@@ -180,5 +223,53 @@ func review(c *gin.Context) {
 func bsonForced(c *gin.Context) {
 	var in BSONForced
 	_ = c.MustBindWith(&in, binding.BSON)
+	c.Status(http.StatusOK)
+}
+
+func recurse(c *gin.Context) {
+	var in Recurse
+	_ = c.ShouldBindJSON(&in)
+	c.Status(http.StatusOK)
+}
+
+func skipKeep(c *gin.Context) {
+	var in SkipKeep
+	_ = c.ShouldBindJSON(&in)
+	c.Status(http.StatusOK)
+}
+
+func holder(c *gin.Context) {
+	var in Holder
+	_ = c.ShouldBindJSON(&in)
+	c.Status(http.StatusOK)
+}
+
+func envelope(c *gin.Context) {
+	var in Envelope
+	_ = c.ShouldBindJSON(&in)
+	c.Status(http.StatusOK)
+}
+
+func mapBody(c *gin.Context) {
+	var in map[string]Child
+	_ = c.ShouldBindJSON(&in)
+	c.Status(http.StatusOK)
+}
+
+func namedMap(c *gin.Context) {
+	var in ChildMap
+	_ = c.ShouldBindJSON(&in)
+	c.Status(http.StatusOK)
+}
+
+func ptrMap(c *gin.Context) {
+	var in *map[string]Child
+	_ = c.ShouldBindJSON(&in)
+	c.Status(http.StatusOK)
+}
+
+func sliceBody(c *gin.Context) {
+	var in []Child
+	_ = c.ShouldBindJSON(&in)
 	c.Status(http.StatusOK)
 }

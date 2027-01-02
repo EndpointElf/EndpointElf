@@ -1355,12 +1355,30 @@ func ginBindingSkipped(tag string) bool {
 }
 
 func ginBindingHasDive(tag string) bool {
+	return ginBindingDiveCount(tag) > 0
+}
+
+func ginBindingDiveCount(tag string) int {
+	rules, ok := ginBindingTagValue(tag)
+	if !ok || rules == "-" {
+		return 0
+	}
+	n := 0
+	for _, p := range strings.Split(rules, ",") {
+		if p == "dive" {
+			n++
+		}
+	}
+	return n
+}
+
+func ginBindingHasStructOnly(tag string) bool {
 	rules, ok := ginBindingTagValue(tag)
 	if !ok || rules == "-" {
 		return false
 	}
 	for _, p := range strings.Split(rules, ",") {
-		if p == "dive" {
+		if p == "structonly" {
 			return true
 		}
 	}
@@ -1375,7 +1393,16 @@ func ginBindingFieldRequired(tag string, ft types.Type) bool {
 
 func ginBindingFieldRequiredSeen(tag string, ft types.Type, tagKey string, seen map[string]bool) bool {
 	rules, ok := ginBindingTagValue(tag)
-	if !ok || rules == "-" {
+	if ok && rules == "-" {
+		return false
+	}
+	if tagKey == "" {
+		tagKey = "json"
+	}
+	if !ok || rules == "" {
+		if ginIsNonPointerStruct(ft) {
+			return ginStructEnforcesRequired(ft, tagKey, seen)
+		}
 		return false
 	}
 	skipRest := false
@@ -1404,12 +1431,20 @@ func ginBindingFieldRequiredSeen(tag string, ft types.Type, tagKey string, seen 
 	if !hasRequired {
 		return false
 	}
+	if ginBindingHasStructOnly(tag) && ginIsNonPointerStruct(ft) {
+		return false
+	}
 	return ginRequiredAppliesToType(ft, tagKey, seen)
 }
 
 func ginOmitNilApplies(t types.Type) bool {
+	seen := map[types.Type]bool{}
 	for t != nil {
 		t = types.Unalias(t)
+		if t == nil || seen[t] {
+			return false
+		}
+		seen[t] = true
 		switch x := t.(type) {
 		case *types.Pointer, *types.Slice, *types.Map, *types.Chan, *types.Signature:
 			return true
@@ -1509,7 +1544,7 @@ func ginStructEnforcesRequired(t types.Type, tagKey string, seen map[string]bool
 			continue
 		}
 		if schemaFlattenEmbedded(field, tag, jsonName, tagKey, opts) {
-			if ginStructEnforcesRequired(field.Type(), tagKey, seen) {
+			if ginEmbedPromotesRequired(field, tag) && ginStructEnforcesRequired(field.Type(), tagKey, seen) {
 				return true
 			}
 			continue
@@ -1520,6 +1555,9 @@ func ginStructEnforcesRequired(t types.Type, tagKey string, seen map[string]bool
 		if ginBindingFieldRequiredSeen(tag, field.Type(), tagKey, seen) {
 			return true
 		}
+		if ginBindingHasStructOnly(tag) {
+			continue
+		}
 		if ginIsNonPointerStruct(field.Type()) {
 			if ginStructEnforcesRequired(field.Type(), tagKey, seen) {
 				return true
@@ -1529,9 +1567,67 @@ func ginStructEnforcesRequired(t types.Type, tagKey string, seen map[string]bool
 	return false
 }
 
-func ginIsNestedCollection(t types.Type) bool {
+func ginEmbedPromotesRequired(field *types.Var, tag string) bool {
+	if field == nil {
+		return false
+	}
+	if !ginIsPointerType(field.Type()) {
+		return true
+	}
+	return ginBindingFieldRequired(tag, field.Type())
+}
+
+func ginIsPointerType(t types.Type) bool {
+	seen := map[types.Type]bool{}
 	for t != nil {
 		t = types.Unalias(t)
+		if t == nil || seen[t] {
+			return false
+		}
+		seen[t] = true
+		switch x := t.(type) {
+		case *types.Pointer:
+			return true
+		case *types.Named:
+			t = x.Underlying()
+		default:
+			return false
+		}
+	}
+	return false
+}
+
+func ginIsMapKind(t types.Type) bool {
+	seen := map[types.Type]bool{}
+	for t != nil {
+		t = types.Unalias(t)
+		if t == nil || seen[t] {
+			return false
+		}
+		seen[t] = true
+		switch x := t.(type) {
+		case *types.Map:
+			return true
+		case *types.Pointer:
+			t = x.Elem()
+		case *types.Named:
+			t = x.Underlying()
+		default:
+			return false
+		}
+	}
+	return false
+}
+
+func ginCollectionDepth(t types.Type) int {
+	depth := 0
+	seen := map[types.Type]bool{}
+	for t != nil {
+		t = types.Unalias(t)
+		if t == nil || seen[t] {
+			return depth
+		}
+		seen[t] = true
 		switch x := t.(type) {
 		case *types.Pointer:
 			t = x.Elem()
@@ -1539,19 +1635,22 @@ func ginIsNestedCollection(t types.Type) bool {
 			t = x.Underlying()
 		case *types.Slice:
 			if b, ok := x.Elem().(*types.Basic); ok && b.Kind() == types.Byte {
-				return false
+				return depth
 			}
-			return true
+			depth++
+			t = x.Elem()
 		case *types.Array:
 			if b, ok := x.Elem().(*types.Basic); ok && b.Kind() == types.Byte {
-				return false
+				return depth
 			}
-			return true
+			depth++
+			t = x.Elem()
 		case *types.Map:
-			return true
+			depth++
+			t = x.Elem()
 		default:
-			return false
+			return depth
 		}
 	}
-	return false
+	return depth
 }

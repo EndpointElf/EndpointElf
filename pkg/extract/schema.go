@@ -41,11 +41,17 @@ func (p *Program) schemaOfTag(t types.Type, schemas map[string]*Schema, tagKey s
 // schemaOfGinRequest is schemaOfTag using Gin's binding validation for
 // required properties: a field is required only when binding:"required"
 // unconditionally requires it. Nested request structs use the same rule.
+// Top-level maps (including pointers and aliases) are not validated by
+// Gin's default validator, so binding requirements are skipped there.
 func (p *Program) schemaOfGinRequest(t types.Type, schemas map[string]*Schema, tagKey string) *Schema {
 	if tagKey == "" {
 		tagKey = "json"
 	}
-	return p.schemaOfVisited(t, schemas, make(map[string]bool), tagKey, false, false, true, false)
+	bindReq, skipBind := true, false
+	if ginIsMapKind(t) {
+		bindReq, skipBind = false, true
+	}
+	return p.schemaOfVisited(t, schemas, make(map[string]bool), tagKey, false, false, bindReq, skipBind)
 }
 
 func (p *Program) schemaOfVisited(t types.Type, schemas map[string]*Schema, visiting map[string]bool, tagKey string, encode, addr, bindReq, skipBind bool) *Schema {
@@ -222,6 +228,27 @@ func (p *Program) schemaNamed(named *types.Named, schemas map[string]*Schema, vi
 const ginRequestCacheSuffix = "#ginreq"
 const ginSkipCacheSuffix = "#ginskip"
 
+func ginNamedVisitKey(named *types.Named, tagKey string, bindReq, skipBind bool) string {
+	key, _ := namedSchemaIdentity(named)
+	if tagKey != "" && tagKey != "json" {
+		key += "#" + tagKey
+	}
+	if skipBind {
+		return key + ginSkipCacheSuffix
+	}
+	if bindReq {
+		return key + ginRequestCacheSuffix
+	}
+	return key
+}
+
+func ginDiffSeenKey(id string, skip bool) string {
+	if skip {
+		return id + ginSkipCacheSuffix
+	}
+	return id + ginRequestCacheSuffix
+}
+
 type ginRequestComp struct {
 	orig    string
 	pkgPath string
@@ -373,10 +400,11 @@ func (p *Program) ginSkipRequiredDiffers(t types.Type, tagKey string, seen map[s
 			return false
 		}
 		key, _ := namedSchemaIdentity(t)
-		if seen[key] {
+		seenKey := ginDiffSeenKey(key, true)
+		if seen[seenKey] {
 			return false
 		}
-		seen[key] = true
+		seen[seenKey] = true
 		st, ok := t.Underlying().(*types.Struct)
 		if !ok {
 			return p.ginSkipRequiredDiffers(t.Underlying(), tagKey, seen)
@@ -663,10 +691,11 @@ func (p *Program) ginRequestRequiredDiffers(t types.Type, tagKey string, seen ma
 			return false
 		}
 		key, _ := namedSchemaIdentity(t)
-		if seen[key] {
+		seenKey := ginDiffSeenKey(key, false)
+		if seen[seenKey] {
 			return false
 		}
-		seen[key] = true
+		seen[seenKey] = true
 		switch u := t.Underlying().(type) {
 		case *types.Struct:
 			return p.ginRequestStructRequiredDiffers(u, tagKey, seen)
@@ -675,7 +704,7 @@ func (p *Program) ginRequestRequiredDiffers(t types.Type, tagKey string, seen ma
 		}
 		return false
 	case *types.Struct:
-		structKey := "struct:" + fmt.Sprintf("%p", t)
+		structKey := ginDiffSeenKey("struct:"+fmt.Sprintf("%p", t), false)
 		if seen[structKey] {
 			return false
 		}
@@ -702,6 +731,12 @@ func (p *Program) ginRequestStructRequiredDiffers(st *types.Struct, tagKey strin
 			continue
 		}
 		if schemaFlattenEmbedded(field, tag, jsonName, tagKey, opts) {
+			if !ginEmbedPromotesRequired(field, tag) {
+				if p.ginSkipRequiredDiffers(field.Type(), tagKey, seen) {
+					return true
+				}
+				continue
+			}
 			if p.ginRequestRequiredDiffers(field.Type(), tagKey, seen) {
 				return true
 			}
@@ -717,13 +752,7 @@ func (p *Program) ginRequestStructRequiredDiffers(st *types.Struct, tagKey strin
 				return true
 			}
 		}
-		if ginBindingSkipped(tag) {
-			if p.ginSkipRequiredDiffers(field.Type(), tagKey, seen) {
-				return true
-			}
-			continue
-		}
-		if ginIsNestedCollection(field.Type()) && !ginBindingHasDive(tag) {
+		if ginBindingSkipped(tag) || ginBindingHasStructOnly(tag) || ginCollectionDepth(field.Type()) > ginBindingDiveCount(tag) {
 			if p.ginSkipRequiredDiffers(field.Type(), tagKey, seen) {
 				return true
 			}
@@ -771,10 +800,7 @@ func (p *Program) schemaStruct(st *types.Struct, name string, schemas map[string
 			continue
 		}
 		fieldBind, fieldSkip := bindReq, skipBind
-		if skipBind || (bindReq && ginBindingSkipped(tag)) {
-			fieldSkip = true
-			fieldBind = false
-		} else if bindReq && ginIsNestedCollection(field.Type()) && !ginBindingHasDive(tag) {
+		if skipBind || (bindReq && (ginBindingSkipped(tag) || ginBindingHasStructOnly(tag) || ginCollectionDepth(field.Type()) > ginBindingDiveCount(tag))) {
 			fieldSkip = true
 			fieldBind = false
 		}
@@ -793,7 +819,13 @@ func (p *Program) schemaStruct(st *types.Struct, name string, schemas map[string
 				// Expand named embeds in request walks so a TypeRequest
 				// component is not created only to be flattened away.
 				if named, ok := types.Unalias(fieldT).(*types.Named); ok {
+					visitKey := ginNamedVisitKey(named, tagKey, fieldBind, fieldSkip)
+					if visiting[visitKey] {
+						continue
+					}
+					visiting[visitKey] = true
 					emb = p.schemaOfVisited(named.Underlying(), schemas, visiting, tagKey, encode, addr, fieldBind, fieldSkip)
+					delete(visiting, visitKey)
 				}
 			}
 			if emb == nil {
@@ -806,7 +838,9 @@ func (p *Program) schemaStruct(st *types.Struct, name string, schemas map[string
 			}
 			if emb != nil && emb.Type == "object" {
 				s.Properties = append(s.Properties, emb.Properties...)
-				required = append(required, emb.Required...)
+				if !bindReq || skipBind || ginEmbedPromotesRequired(field, tag) {
+					required = append(required, emb.Required...)
+				}
 				continue
 			}
 		}

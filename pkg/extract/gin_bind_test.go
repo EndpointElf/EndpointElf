@@ -271,6 +271,88 @@ func TestGinBindingFieldRequired(t *testing.T) {
 	require.False(t, ginOmitNilApplies(str))
 }
 
+func TestGinBindingDiveCountAndCollectionDepth(t *testing.T) {
+	t.Parallel()
+	require.Equal(t, 0, ginBindingDiveCount(""))
+	require.Equal(t, 0, ginBindingDiveCount(`binding:"required"`))
+	require.Equal(t, 0, ginBindingDiveCount(`binding:"-"`))
+	require.Equal(t, 1, ginBindingDiveCount(`binding:"dive"`))
+	require.Equal(t, 1, ginBindingDiveCount(`binding:"required,dive"`))
+	require.Equal(t, 2, ginBindingDiveCount(`binding:"dive,dive"`))
+	require.Equal(t, 2, ginBindingDiveCount(`binding:"dive,required,dive"`))
+
+	child := types.NewStruct([]*types.Var{
+		types.NewVar(token.NoPos, nil, "Code", types.Typ[types.String]),
+	}, []string{`json:"code" binding:"required"`})
+	sl := types.NewSlice(child)
+	sl2 := types.NewSlice(sl)
+	require.Equal(t, 0, ginCollectionDepth(child))
+	require.Equal(t, 1, ginCollectionDepth(sl))
+	require.Equal(t, 2, ginCollectionDepth(sl2))
+	require.Equal(t, 1, ginCollectionDepth(types.NewPointer(sl)))
+	require.Equal(t, 1, ginCollectionDepth(types.NewMap(types.Typ[types.String], child)))
+	require.Equal(t, 0, ginCollectionDepth(types.NewSlice(types.Typ[types.Byte])))
+	require.Equal(t, 0, ginCollectionDepth(types.Typ[types.String]))
+}
+
+func TestGinCollectionDepthRecursiveNamedSlice(t *testing.T) {
+	t.Parallel()
+	pkg := types.NewPackage("p", "p")
+	obj := types.NewTypeName(token.NoPos, pkg, "Tree", nil)
+	named := types.NewNamed(obj, nil, nil)
+	named.SetUnderlying(types.NewSlice(named))
+	require.Equal(t, 1, ginCollectionDepth(named))
+}
+
+func TestGinBindingHasStructOnly(t *testing.T) {
+	t.Parallel()
+	require.False(t, ginBindingHasStructOnly(""))
+	require.False(t, ginBindingHasStructOnly(`binding:"required"`))
+	require.False(t, ginBindingHasStructOnly(`binding:"-"`))
+	require.True(t, ginBindingHasStructOnly(`binding:"structonly"`))
+	require.True(t, ginBindingHasStructOnly(`binding:"required,structonly"`))
+	require.True(t, ginBindingHasStructOnly(`binding:"dive,structonly"`))
+}
+
+func TestGinBindingFieldRequiredUntaggedStruct(t *testing.T) {
+	t.Parallel()
+	child := types.NewStruct([]*types.Var{
+		types.NewField(token.NoPos, nil, "Code", types.Typ[types.String], false),
+	}, []string{`json:"code" binding:"required"`})
+	require.True(t, ginBindingFieldRequired("", child), "untagged value struct with inner required is required")
+	require.False(t, ginBindingFieldRequired("", types.NewPointer(child)), "pointer fields stay optional")
+	require.False(t, ginBindingFieldRequired(`binding:"structonly"`, child))
+	require.False(t, ginBindingFieldRequired(`binding:"required,structonly"`, child), "structonly does not validate value-struct descendants")
+	require.True(t, ginBindingFieldRequired(`binding:"required,structonly"`, types.NewPointer(child)))
+	empty := types.NewStruct([]*types.Var{
+		types.NewField(token.NoPos, nil, "Meta", types.Typ[types.String], false),
+	}, []string{`json:"meta"`})
+	require.False(t, ginBindingFieldRequired("", empty))
+}
+
+func TestGinIsMapKind(t *testing.T) {
+	t.Parallel()
+	m := types.NewMap(types.Typ[types.String], types.Typ[types.String])
+	require.True(t, ginIsMapKind(m))
+	require.True(t, ginIsMapKind(types.NewPointer(m)))
+	require.False(t, ginIsMapKind(types.NewSlice(types.Typ[types.String])))
+	require.False(t, ginIsMapKind(types.Typ[types.String]))
+	require.False(t, ginIsMapKind(nil))
+}
+
+func TestGinEmbedPromotesRequired(t *testing.T) {
+	t.Parallel()
+	child := types.NewStruct([]*types.Var{
+		types.NewField(token.NoPos, nil, "Code", types.Typ[types.String], false),
+	}, []string{`json:"code,omitempty" binding:"required"`})
+	val := types.NewField(token.NoPos, nil, "Leaf", child, true)
+	ptr := types.NewField(token.NoPos, nil, "Leaf", types.NewPointer(child), true)
+	require.True(t, ginEmbedPromotesRequired(val, ""))
+	require.False(t, ginEmbedPromotesRequired(ptr, ""))
+	require.True(t, ginEmbedPromotesRequired(ptr, `binding:"required"`))
+	require.False(t, ginEmbedPromotesRequired(nil, ""))
+}
+
 func TestIsGinContextTypeExpr(t *testing.T) {
 	t.Parallel()
 	require.False(t, isGinContextTypeExpr(nil))

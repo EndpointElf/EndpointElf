@@ -91,7 +91,7 @@ func TestExtract_GinRequestRequiredFromBinding(t *testing.T) {
 	require.NotNil(t, nested.RequestBody)
 	parentReq := bodySchema(spec, nested.RequestBody)
 	require.NotNil(t, parentReq)
-	require.NotContains(t, parentReq.Required, "child")
+	require.Contains(t, parentReq.Required, "child", "untagged value struct with inner required fields is required")
 	childReq := schemaProp(parentReq, spec, "child")
 	require.NotNil(t, childReq)
 	require.Contains(t, childReq.Required, "code")
@@ -184,6 +184,114 @@ func TestExtract_GinRequestRequiredFromBinding(t *testing.T) {
 	formAlt := contentTypeBody(neg.RequestBody, "application/x-www-form-urlencoded")
 	require.NotNil(t, formAlt)
 	require.Empty(t, bodySchema(spec, formAlt).Required)
+}
+
+func TestExtract_GinRequestRequiredRound2(t *testing.T) {
+	spec := mustExtract(t, "gin/bindrequired", extract.Options{Engine: "gin"})
+	got := indexRoutes(spec)
+
+	rec := got["POST /recurse"]
+	require.NotNil(t, rec.RequestBody)
+	recSch := bodySchema(spec, rec.RequestBody)
+	require.NotNil(t, recSch)
+	require.True(t, hasProp(recSch, "text"))
+	require.Contains(t, recSch.Required, "text")
+
+	sk := got["POST /skip-keep"]
+	require.NotNil(t, sk.RequestBody)
+	skSch := bodySchema(spec, sk.RequestBody)
+	require.NotNil(t, skSch)
+	skip := schemaProp(skSch, spec, "skip")
+	require.NotNil(t, skip)
+	require.NotContains(t, skip.Required, "code", "binding:\"-\" must not keep nested required")
+	keep := schemaProp(skSch, spec, "keep")
+	require.NotNil(t, keep)
+	require.Contains(t, keep.Required, "code", "validated *Leaf after a skipped *Leaf must keep nested required")
+
+	hold := got["POST /holder"]
+	require.NotNil(t, hold.RequestBody)
+	holdSch := bodySchema(spec, hold.RequestBody)
+	require.NotNil(t, holdSch)
+	require.NotContains(t, holdSch.Required, "inner", "structonly does not validate descendants")
+	require.Contains(t, holdSch.Required, "ptr")
+	inner := schemaProp(holdSch, spec, "inner")
+	require.NotNil(t, inner)
+	require.NotContains(t, inner.Required, "code")
+	ptr := schemaProp(holdSch, spec, "ptr")
+	require.NotNil(t, ptr)
+	require.NotContains(t, ptr.Required, "code", "structonly stops descendant required")
+	require.NotContains(t, nestedArrayElem(t, holdSch, spec, "one").Required, "code", "one dive does not reach [][] element structs")
+	require.Contains(t, nestedArrayElem(t, holdSch, spec, "two").Required, "code", "two dives validate [][] element structs")
+	dived := schemaProp(holdSch, spec, "dived")
+	require.NotNil(t, dived)
+	divedElem := schemaAdditional(dived, spec)
+	require.NotNil(t, divedElem)
+	require.Contains(t, divedElem.Required, "code", "dive validates map values")
+	plain := schemaProp(holdSch, spec, "plain")
+	require.NotNil(t, plain)
+	plainElem := schemaAdditional(plain, spec)
+	require.NotNil(t, plainElem)
+	require.NotContains(t, plainElem.Required, "code", "map fields without dive do not validate values")
+
+	env := got["POST /envelope"]
+	require.NotNil(t, env.RequestBody)
+	envSch := bodySchema(spec, env.RequestBody)
+	require.NotNil(t, envSch)
+	require.True(t, hasProp(envSch, "code"))
+	require.True(t, hasProp(envSch, "extra"))
+	require.Contains(t, envSch.Required, "extra")
+	require.NotContains(t, envSch.Required, "code", "optional pointer embed does not promote descendant required")
+
+	for _, key := range []string{"POST /map", "POST /named-map", "POST /ptr-map"} {
+		r := got[key]
+		require.NotNil(t, r.RequestBody, key)
+		sch := bodySchema(spec, r.RequestBody)
+		require.NotNil(t, sch, key)
+		elem := schemaAdditional(sch, spec)
+		require.NotNil(t, elem, key)
+		require.NotContains(t, elem.Required, "code", "%s: Gin does not validate top-level maps", key)
+	}
+
+	sl := got["POST /slice"]
+	require.NotNil(t, sl.RequestBody)
+	slSch := bodySchema(spec, sl.RequestBody)
+	require.NotNil(t, slSch)
+	require.NotNil(t, slSch.Items)
+	slElem := slSch.Items
+	if slElem.Ref != "" {
+		slElem = spec.Schemas[slElem.Ref]
+	}
+	require.NotNil(t, slElem)
+	require.Contains(t, slElem.Required, "code", "top-level slices are validated")
+}
+
+func nestedArrayElem(t *testing.T, parent *extract.Schema, spec *extract.Spec, name string) *extract.Schema {
+	t.Helper()
+	arr := schemaProp(parent, spec, name)
+	require.NotNil(t, arr, name)
+	require.NotNil(t, arr.Items, name)
+	inner := arr.Items
+	if inner.Ref != "" {
+		inner = spec.Schemas[inner.Ref]
+	}
+	require.NotNil(t, inner, name)
+	require.NotNil(t, inner.Items, name)
+	elem := inner.Items
+	if elem.Ref != "" {
+		elem = spec.Schemas[elem.Ref]
+	}
+	require.NotNil(t, elem, name)
+	return elem
+}
+
+func schemaAdditional(s *extract.Schema, spec *extract.Spec) *extract.Schema {
+	if s == nil || s.Additional == nil {
+		return nil
+	}
+	if s.Additional.Ref != "" && spec != nil {
+		return spec.Schemas[s.Additional.Ref]
+	}
+	return s.Additional
 }
 
 func schemaProp(s *extract.Schema, spec *extract.Spec, name string) *extract.Schema {
