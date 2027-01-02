@@ -11,47 +11,37 @@ paths:
         content:
           application/json:
             schema:
-              $ref: "#/components/schemas/Note"
+              $ref: "#/components/schemas/NoteRequest"
           application/toml:
             schema:
               type: object
               properties:
                 Text:
                   type: string
-              required:
-                - Text
           application/x-www-form-urlencoded:
             schema:
               type: object
               properties:
                 text:
                   type: string
-              required:
-                - text
           application/xml:
             schema:
               type: object
               properties:
                 Text:
                   type: string
-              required:
-                - Text
           application/yaml:
             schema:
               type: object
               properties:
                 text:
                   type: string
-              required:
-                - text
           multipart/form-data:
             schema:
               type: object
               properties:
                 text:
                   type: string
-              required:
-                - text
       responses:
         "200":
           description: OK
@@ -74,47 +64,37 @@ paths:
         content:
           application/json:
             schema:
-              $ref: "#/components/schemas/Note"
+              $ref: "#/components/schemas/NoteRequest"
           application/toml:
             schema:
               type: object
               properties:
                 Text:
                   type: string
-              required:
-                - Text
           application/x-www-form-urlencoded:
             schema:
               type: object
               properties:
                 text:
                   type: string
-              required:
-                - text
           application/xml:
             schema:
               type: object
               properties:
                 Text:
                   type: string
-              required:
-                - Text
           application/yaml:
             schema:
               type: object
               properties:
                 text:
                   type: string
-              required:
-                - text
           multipart/form-data:
             schema:
               type: object
               properties:
                 text:
                   type: string
-              required:
-                - text
       responses:
         "202":
           description: Accepted
@@ -151,3 +131,8 @@ components:
           type: string
       required:
         - text
+    NoteRequest:
+      type: object
+      properties:
+        text:
+          type: string

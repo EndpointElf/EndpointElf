@@ -32,47 +32,37 @@ paths:
         content:
           application/json:
             schema:
-              $ref: "#/components/schemas/Payload"
+              $ref: "#/components/schemas/PayloadRequest"
           application/toml:
             schema:
               type: object
               properties:
                 Name:
                   type: string
-              required:
-                - Name
           application/x-www-form-urlencoded:
             schema:
               type: object
               properties:
                 name:
                   type: string
-              required:
-                - name
           application/xml:
             schema:
               type: object
               properties:
                 Name:
                   type: string
-              required:
-                - Name
           application/yaml:
             schema:
               type: object
               properties:
                 name:
                   type: string
-              required:
-                - name
           multipart/form-data:
             schema:
               type: object
               properties:
                 name:
                   type: string
-              required:
-                - name
       responses:
         "200":
           description: OK
@@ -94,47 +84,37 @@ paths:
         content:
           application/json:
             schema:
-              $ref: "#/components/schemas/Payload"
+              $ref: "#/components/schemas/PayloadRequest"
           application/toml:
             schema:
               type: object
               properties:
                 Name:
                   type: string
-              required:
-                - Name
           application/x-www-form-urlencoded:
             schema:
               type: object
               properties:
                 name:
                   type: string
-              required:
-                - name
           application/xml:
             schema:
               type: object
               properties:
                 Name:
                   type: string
-              required:
-                - Name
           application/yaml:
             schema:
               type: object
               properties:
                 name:
                   type: string
-              required:
-                - name
           multipart/form-data:
             schema:
               type: object
               properties:
                 name:
                   type: string
-              required:
-                - name
       responses:
         "200":
           description: OK
@@ -156,47 +136,37 @@ paths:
         content:
           application/json:
             schema:
-              $ref: "#/components/schemas/Payload"
+              $ref: "#/components/schemas/PayloadRequest"
           application/toml:
             schema:
               type: object
               properties:
                 Name:
                   type: string
-              required:
-                - Name
           application/x-www-form-urlencoded:
             schema:
               type: object
               properties:
                 name:
                   type: string
-              required:
-                - name
           application/xml:
             schema:
               type: object
               properties:
                 Name:
                   type: string
-              required:
-                - Name
           application/yaml:
             schema:
               type: object
               properties:
                 name:
                   type: string
-              required:
-                - name
           multipart/form-data:
             schema:
               type: object
               properties:
                 name:
                   type: string
-              required:
-                - name
       responses:
         "200":
           description: OK
@@ -218,47 +188,37 @@ paths:
         content:
           application/json:
             schema:
-              $ref: "#/components/schemas/Payload"
+              $ref: "#/components/schemas/PayloadRequest"
           application/toml:
             schema:
               type: object
               properties:
                 Name:
                   type: string
-              required:
-                - Name
           application/x-www-form-urlencoded:
             schema:
               type: object
               properties:
                 name:
                   type: string
-              required:
-                - name
           application/xml:
             schema:
               type: object
               properties:
                 Name:
                   type: string
-              required:
-                - Name
           application/yaml:
             schema:
               type: object
               properties:
                 name:
                   type: string
-              required:
-                - name
           multipart/form-data:
             schema:
               type: object
               properties:
                 name:
                   type: string
-              required:
-                - name
       responses:
         "200":
           description: OK
@@ -301,47 +261,37 @@ paths:
         content:
           application/json:
             schema:
-              $ref: "#/components/schemas/Payload"
+              $ref: "#/components/schemas/PayloadRequest"
           application/toml:
             schema:
               type: object
               properties:
                 Name:
                   type: string
-              required:
-                - Name
           application/x-www-form-urlencoded:
             schema:
               type: object
               properties:
                 name:
                   type: string
-              required:
-                - name
           application/xml:
             schema:
               type: object
               properties:
                 Name:
                   type: string
-              required:
-                - Name
           application/yaml:
             schema:
               type: object
               properties:
                 name:
                   type: string
-              required:
-                - name
           multipart/form-data:
             schema:
               type: object
               properties:
                 name:
                   type: string
-              required:
-                - name
       responses:
         "200":
           description: OK
@@ -363,47 +313,37 @@ paths:
         content:
           application/json:
             schema:
-              $ref: "#/components/schemas/Payload"
+              $ref: "#/components/schemas/PayloadRequest"
           application/toml:
             schema:
               type: object
               properties:
                 Name:
                   type: string
-              required:
-                - Name
           application/x-www-form-urlencoded:
             schema:
               type: object
               properties:
                 name:
                   type: string
-              required:
-                - name
           application/xml:
             schema:
               type: object
               properties:
                 Name:
                   type: string
-              required:
-                - Name
           application/yaml:
             schema:
               type: object
               properties:
                 name:
                   type: string
-              required:
-                - name
           multipart/form-data:
             schema:
               type: object
               properties:
                 name:
                   type: string
-              required:
-                - name
       responses:
         "200":
           description: OK
@@ -427,3 +367,8 @@ components:
           type: string
       required:
         - name
+    PayloadRequest:
+      type: object
+      properties:
+        name:
+          type: string

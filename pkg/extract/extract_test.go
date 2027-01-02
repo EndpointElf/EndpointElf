@@ -1229,6 +1229,7 @@ func TestExtract_GinBindings(t *testing.T) {
 	require.Equal(t, "Item", shouldAccepted.Body.Schema.Ref)
 	require.Contains(t, spec.Schemas, "CreateItem")
 	require.Contains(t, spec.Schemas, "Item")
+	require.NotContains(t, spec.Schemas["CreateItem"].Required, "name")
 
 	indented := got["GET /indented/{id}"]
 	require.True(t, hasParam(indented, extract.InPath, "id"))
@@ -1273,8 +1274,12 @@ func TestExtract_GinIssue37(t *testing.T) {
 	require.NotNil(t, create.RequestBody, "bind() helper must yield a requestBody")
 	require.Equal(t, "application/json", create.RequestBody.ContentType)
 	require.NotNil(t, create.RequestBody.Schema)
-	require.Equal(t, "CreateAppRequest", create.RequestBody.Schema.Ref)
+	require.Equal(t, "CreateAppRequestRequest", create.RequestBody.Schema.Ref)
 	require.Contains(t, spec.Schemas, "CreateAppRequest")
+	require.Contains(t, spec.Schemas, "CreateAppRequestRequest")
+	require.Equal(t, []string{"name"}, spec.Schemas["CreateAppRequestRequest"].Required)
+	require.Contains(t, spec.Schemas["CreateAppRequest"].Required, "name")
+	require.Contains(t, spec.Schemas["CreateAppRequest"].Required, "description")
 	require.True(t, hasStatus(create, http.StatusBadRequest), "MustBindWith aborts with 400")
 	require.True(t, hasStatus(create, http.StatusOK))
 
@@ -1290,7 +1295,7 @@ func TestExtract_GinIssue37(t *testing.T) {
 	mustJSON := got["POST /must-json"]
 	require.NotNil(t, mustJSON.RequestBody)
 	require.Equal(t, "application/json", mustJSON.RequestBody.ContentType)
-	require.Equal(t, "CreateAppRequest", mustJSON.RequestBody.Schema.Ref)
+	require.Equal(t, "CreateAppRequestRequest", mustJSON.RequestBody.Schema.Ref)
 	require.True(t, hasStatus(mustJSON, http.StatusBadRequest))
 	require.True(t, hasStatus(mustJSON, http.StatusCreated))
 
@@ -1343,16 +1348,16 @@ func TestExtract_GinIssue37(t *testing.T) {
 	ptr := got["POST /ptr-bind"]
 	require.NotNil(t, ptr.RequestBody)
 	require.Equal(t, "application/json", ptr.RequestBody.ContentType)
-	require.Equal(t, "CreateAppRequest", ptr.RequestBody.Schema.Ref)
+	require.Equal(t, "CreateAppRequestRequest", ptr.RequestBody.Schema.Ref)
 
 	star := got["POST /star-bind"]
 	require.NotNil(t, star.RequestBody)
 	require.Equal(t, "application/json", star.RequestBody.ContentType)
-	require.Equal(t, "CreateAppRequest", star.RequestBody.Schema.Ref)
+	require.Equal(t, "CreateAppRequestRequest", star.RequestBody.Schema.Ref)
 
 	leakA := got["POST /leak-a"]
 	require.NotNil(t, leakA.RequestBody)
-	require.Equal(t, "CreateAppRequest", leakA.RequestBody.Schema.Ref)
+	require.Equal(t, "CreateAppRequestRequest", leakA.RequestBody.Schema.Ref)
 	leakB := got["POST /leak-b"]
 	require.NotNil(t, leakB.RequestBody)
 	require.Equal(t, "NoteReq", leakB.RequestBody.Schema.Ref)

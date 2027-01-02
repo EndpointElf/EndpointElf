@@ -11,47 +11,37 @@ paths:
         content:
           application/json:
             schema:
-              $ref: "#/components/schemas/Agent"
+              $ref: "#/components/schemas/AgentRequest"
           application/toml:
             schema:
               type: object
               properties:
                 Name:
                   type: string
-              required:
-                - Name
           application/x-www-form-urlencoded:
             schema:
               type: object
               properties:
                 name:
                   type: string
-              required:
-                - name
           application/xml:
             schema:
               type: object
               properties:
                 Name:
                   type: string
-              required:
-                - Name
           application/yaml:
             schema:
               type: object
               properties:
                 name:
                   type: string
-              required:
-                - name
           multipart/form-data:
             schema:
               type: object
               properties:
                 name:
                   type: string
-              required:
-                - name
       responses:
         "200":
           description: OK
@@ -83,7 +73,7 @@ paths:
         content:
           application/json:
             schema:
-              $ref: "#/components/schemas/Agent"
+              $ref: "#/components/schemas/AgentRequest"
       responses:
         "200":
           description: OK
@@ -116,3 +106,8 @@ components:
           type: string
       required:
         - name
+    AgentRequest:
+      type: object
+      properties:
+        name:
+          type: string

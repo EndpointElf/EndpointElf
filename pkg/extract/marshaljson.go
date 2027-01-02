@@ -99,7 +99,7 @@ func (p *Program) tryNamedMarshalJSON(named *types.Named, schemas map[string]*Sc
 		// the retained component with the struct-field fallback while
 		// visiting so a field of this type becomes a Ref, not a recursive
 		// MarshalJSON walk.
-		fallback := p.schemaOfVisited(named.Underlying(), schemas, visiting, "json", true, addr)
+		fallback := p.schemaOfVisited(named.Underlying(), schemas, visiting, "json", true, addr, false, false)
 		if fallback == nil {
 			fallback = &Schema{Type: "object"}
 		}
@@ -217,7 +217,7 @@ func namedWellKnown(named *types.Named) bool {
 	return wellKnownSchema(pkgPath, name) != nil || isRawJSONType(pkgPath, name)
 }
 
-func (p *Program) schemaOfLocalNamed(named *types.Named, schemas map[string]*Schema, visiting map[string]bool, tagKey string, encode, addr bool) *Schema {
+func (p *Program) schemaOfLocalNamed(named *types.Named, schemas map[string]*Schema, visiting map[string]bool, tagKey string, encode, addr, bindReq, skipBind bool) *Schema {
 	if named == nil {
 		return &Schema{Type: "object"}
 	}
@@ -227,7 +227,7 @@ func (p *Program) schemaOfLocalNamed(named *types.Named, schemas map[string]*Sch
 	}
 	visiting[visitKey] = true
 	defer delete(visiting, visitKey)
-	s := p.schemaOfVisited(named.Underlying(), schemas, visiting, tagKey, encode, addr)
+	s := p.schemaOfVisited(named.Underlying(), schemas, visiting, tagKey, encode, addr, bindReq, skipBind)
 	if s == nil {
 		return &Schema{Type: "object"}
 	}
@@ -540,7 +540,7 @@ func (p *Program) schemaOfMarshalValue(st *marshalInfer, t types.Type, addr bool
 		return &Schema{Type: "object"}
 	}
 	t = substMarshalRecvType(t, st.recv)
-	s := p.schemaOfVisited(t, st.schemas, st.visiting, "json", true, addr)
+	s := p.schemaOfVisited(t, st.schemas, st.visiting, "json", true, addr, false, false)
 	if s == nil {
 		return &Schema{Type: "object"}
 	}
@@ -582,7 +582,7 @@ func (p *Program) schemaFromMarshalMapLit(st *marshalInfer, lit *ast.CompositeLi
 	if named, ok := keyType.(*types.Named); ok {
 		keyType = named.Underlying()
 	}
-	elemSch := p.schemaOfVisited(m.Elem(), st.schemas, st.visiting, "json", true, false)
+	elemSch := p.schemaOfVisited(m.Elem(), st.schemas, st.visiting, "json", true, false, false, false)
 	if b, ok := keyType.(*types.Basic); !ok || (b.Kind() != types.String && b.Kind() != types.UntypedString) {
 		return &Schema{Type: "object", Additional: elemSch}
 	}

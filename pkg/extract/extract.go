@@ -80,6 +80,8 @@ func (p *Program) Extract(opts Options) (*Spec, error) {
 		}
 	}
 
+	p.finalizeGinRequestSchemas(schemas, routes)
+
 	deduped, mergeWarns := dedupRoutes(routes, schemas)
 	if len(mergeWarns) > 0 {
 		p.warnings = append(p.warnings, mergeWarns...)
