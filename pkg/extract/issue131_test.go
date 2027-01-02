@@ -158,6 +158,139 @@ func makeHandler() http.Handler {
 	requireIssue131Both(t, spec, "loop-carried h = x = y = z = b must reach return h")
 }
 
+func issue131TenSiblingLoops() string {
+	var siblings strings.Builder
+	for i := 0; i < 10; i++ {
+		fmt.Fprintf(&siblings, `
+			dummy = v
+			for s%d := 0; s%d < 2; s%d = s%d + 1 {
+				dummy = http.HandlerFunc(a)
+			}
+`, i, i, i, i)
+	}
+	return siblings.String()
+}
+
+func TestExtract_Issue131SiblingLoopExtraPassBudget(t *testing.T) {
+	t.Run("loop_carried_return", func(t *testing.T) {
+		spec := extractStdlibSrc(t, issue131Listen(fmt.Sprintf(`
+func makeHandler() http.Handler {
+	v := http.HandlerFunc(b)
+	h := http.HandlerFunc(a)
+	dummy := v
+	for i := 0; i < 2; i = i + 1 {
+		for j := 0; j < 2; j = j + 1 {
+%s
+			for k := 0; k < 10; k = k + 1 {
+				if k == 1 {
+					return h
+				}
+				h = v
+			}
+		}
+	}
+	return http.HandlerFunc(a)
+}
+`, issue131TenSiblingLoops())))
+		requireIssue131Both(t, spec, "after earlier sibling loops exhaust extra passes, return h must still see loop-carried b")
+	})
+
+	t.Run("terminating_assign_stays_off_exit", func(t *testing.T) {
+		spec := extractStdlibSrc(t, issue131Listen(fmt.Sprintf(`
+func makeHandler() http.Handler {
+	v := http.HandlerFunc(b)
+	h := http.HandlerFunc(a)
+	dummy := v
+	for i := 0; i < 2; i = i + 1 {
+		for j := 0; j < 2; j = j + 1 {
+%s
+			for k := 0; k < 10; k = k + 1 {
+				if k == 1 {
+					h = v
+					return http.HandlerFunc(a)
+				}
+				h = http.HandlerFunc(a)
+			}
+		}
+	}
+	return h
+}
+`, issue131TenSiblingLoops())))
+		requireIssue131OnlyA(t, spec, "budget fallback must not leak terminating h = b into return h")
+	})
+}
+
+func TestExtract_Issue131LabeledContinueNextPass(t *testing.T) {
+	t.Run("same_loop", func(t *testing.T) {
+		spec := extractStdlibSrc(t, issue131Listen(`
+func makeHandler() http.Handler {
+	v := http.HandlerFunc(b)
+	h := http.HandlerFunc(a)
+	for i := 0; i < 2; i = i + 1 {
+	inner:
+		for k := 0; k < 10; k = k + 1 {
+			if k == 1 {
+				return h
+			}
+			if k == 0 {
+				h = v
+				continue inner
+			}
+		}
+	}
+	return http.HandlerFunc(a)
+}
+`))
+		requireIssue131Both(t, spec, "labeled continue must feed h = v into the next iteration return h")
+	})
+
+	t.Run("nested_loop", func(t *testing.T) {
+		spec := extractStdlibSrc(t, issue131Listen(`
+func makeHandler() http.Handler {
+	v := http.HandlerFunc(b)
+	h := http.HandlerFunc(a)
+	for i := 0; i < 2; i = i + 1 {
+	inner:
+		for k := 0; k < 10; k = k + 1 {
+			if k == 1 {
+				return h
+			}
+			for j := 0; j < 2; j = j + 1 {
+				if k == 0 {
+					h = v
+					continue inner
+				}
+			}
+		}
+	}
+	return http.HandlerFunc(a)
+}
+`))
+		requireIssue131Both(t, spec, "labeled continue from a deeper nested loop must reach the next inner iteration")
+	})
+
+	t.Run("all_return_except_labeled_continue", func(t *testing.T) {
+		spec := extractStdlibSrc(t, issue131Listen(`
+func makeHandler() http.Handler {
+	v := http.HandlerFunc(b)
+	h := http.HandlerFunc(a)
+	for i := 0; i < 2; i = i + 1 {
+	inner:
+		for k := 0; k < 10; k = k + 1 {
+			if k == 1 {
+				return http.HandlerFunc(a)
+			}
+			h = v
+			continue inner
+		}
+	}
+	return h
+}
+`))
+		requireIssue131Both(t, spec, "labeled continue on an all-return summarized loop must keep h = b at loop exit")
+	})
+}
+
 func TestExtract_Issue131LabeledBreakContinueGoto(t *testing.T) {
 	t.Run("labeled_break", func(t *testing.T) {
 		spec := extractStdlibSrc(t, issue131Listen(`
