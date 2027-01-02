@@ -431,6 +431,12 @@ func (p *Program) fieldInitsFromReturnExpr(pkg *packages.Package, expr ast.Expr,
 			}
 		}
 	}
+	if !determined {
+		for _, rhs := range p.identFieldAssignRHSs(pkg, obj, field) {
+			out = append(out, fieldInit{pkg: pkg, expr: rhs, inst: obj})
+			determined = true
+		}
+	}
 	// Keep the composite-literal initializer alongside instance-specific
 	// assignments (a := &API{mw: bearer}; if cond { a.mw = pass }). Drop it
 	// when an assignment overwrites the field on every path that returns
@@ -446,6 +452,54 @@ func (p *Program) fieldInitsFromReturnExpr(pkg *packages.Package, expr ast.Expr,
 		}
 	}
 	return out, determined
+}
+
+func (p *Program) identFieldAssignRHSs(pkg *packages.Package, obj types.Object, field string) []ast.Expr {
+	if pkg == nil || obj == nil || field == "" {
+		return nil
+	}
+	fn := enclosingFunc(pkg, obj.Pos())
+	var body *ast.BlockStmt
+	switch n := fn.(type) {
+	case *ast.FuncDecl:
+		body = n.Body
+	case *ast.FuncLit:
+		body = n.Body
+	}
+	if body == nil {
+		return nil
+	}
+	var out []ast.Expr
+	ast.Inspect(body, func(n ast.Node) bool {
+		if n == nil {
+			return false
+		}
+		if _, ok := n.(*ast.FuncLit); ok {
+			return false
+		}
+		as, ok := n.(*ast.AssignStmt)
+		if !ok {
+			return true
+		}
+		for i, lhs := range as.Lhs {
+			sel, ok := unparen(lhs).(*ast.SelectorExpr)
+			if !ok || sel.Sel == nil || sel.Sel.Name != field {
+				continue
+			}
+			if p.objectOf(pkg, sel.X) != obj {
+				continue
+			}
+			rhs := as.Rhs[0]
+			if len(as.Rhs) > 1 && i < len(as.Rhs) {
+				rhs = as.Rhs[i]
+			}
+			if rhs != nil {
+				out = append(out, rhs)
+			}
+		}
+		return true
+	})
+	return out
 }
 
 func (p *Program) fieldAssignedUnconditionally(pkg *packages.Package, obj types.Object, field string) bool {

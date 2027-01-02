@@ -151,6 +151,9 @@ type Program struct {
 	// Extract. Reset each Extract because results embed Schema pointers
 	// owned by that call's schemas map.
 	handlerInspectCache map[handlerInspectKey]handlerInfo
+	// mcpSDK is set after the first usesMCPSDK scan of p.pkgs.
+	mcpSDKChecked bool
+	mcpSDK        bool
 	// queryHelperCache memoizes followQueryHelper across handlers in one
 	// Extract. Reset each Extract because results embed Param schema
 	// pointers owned by that call's schemas map.

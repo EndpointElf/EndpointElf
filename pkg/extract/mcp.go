@@ -14,10 +14,11 @@ const (
 	mcpJSONRPCRequestName  = "JSONRPCRequest"
 	mcpJSONRPCResponseName = "JSONRPCResponse"
 	mcpJSONRPCVersion      = "2.0"
+	maxMCPDepth            = 16
 )
 
 func (p *Program) applyMCPStreamableHTTP(pkg *packages.Package, expr ast.Expr, info *handlerInfo, filterMethod string, schemas map[string]*Schema) {
-	if info == nil || !p.reachesMCPStreamableHTTP(pkg, expr, 0, nil) {
+	if info == nil || !p.usesMCPSDK() || !p.reachesMCPStreamableHTTP(pkg, expr, 0, nil, mcpReachCtx{filterMethod: filterMethod}) {
 		return
 	}
 	if filterMethod == http.MethodPost {
@@ -182,6 +183,32 @@ func htmlContentType(ct string) bool {
 	return strings.Contains(strings.ToLower(ct), "text/html")
 }
 
+func (p *Program) usesMCPSDK() bool {
+	if p == nil {
+		return false
+	}
+	if p.mcpSDKChecked {
+		return p.mcpSDK
+	}
+	p.mcpSDKChecked = true
+	for _, pkg := range p.pkgs {
+		if pkg == nil {
+			continue
+		}
+		if pkg.PkgPath == pkgMCP {
+			p.mcpSDK = true
+			return true
+		}
+		for path := range pkg.Imports {
+			if path == pkgMCP {
+				p.mcpSDK = true
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (p *Program) isMCPStreamableHTTPCall(pkg *packages.Package, call *ast.CallExpr) bool {
 	if call == nil {
 		return false
@@ -197,8 +224,22 @@ func (p *Program) isMCPStreamableHTTPCall(pkg *packages.Package, call *ast.CallE
 	return ok && p.isPkgName(pkg, sel.X, pkgMCP)
 }
 
-func (p *Program) reachesMCPStreamableHTTP(pkg *packages.Package, expr ast.Expr, depth int, seen map[token.Pos]bool) bool {
-	if pkg == nil || expr == nil || depth > maxHandlerDepth {
+type mcpReachCtx struct {
+	filterMethod string
+	recvExpr     ast.Expr
+	recvParam    types.Object
+	liveReq      types.Object
+}
+
+func (p *Program) defaultRouteMethods(pkg *packages.Package, handler ast.Expr) []string {
+	if p.usesMCPSDK() && p.reachesMCPStreamableHTTP(pkg, handler, 0, nil, mcpReachCtx{}) {
+		return []string{http.MethodGet, http.MethodPost, http.MethodDelete}
+	}
+	return []string{http.MethodGet}
+}
+
+func (p *Program) reachesMCPStreamableHTTP(pkg *packages.Package, expr ast.Expr, depth int, seen map[token.Pos]bool, ctx mcpReachCtx) bool {
+	if pkg == nil || expr == nil || depth > maxMCPDepth || !p.usesMCPSDK() {
 		return false
 	}
 	if seen == nil {
@@ -216,59 +257,76 @@ func (p *Program) reachesMCPStreamableHTTP(pkg *packages.Package, expr ast.Expr,
 		if p.isMCPStreamableHTTPCall(pkg, e) {
 			return true
 		}
-		if bodyPkg, body, _, _ := p.constructorCallBody(pkg, e); body != nil {
-			if p.bodyReachesMCPStreamableHTTP(bodyPkg, body, depth+1, seen) {
+		if bodyPkg, body, _, fn := p.constructorCallBody(pkg, e); body != nil {
+			sub := ctx
+			if live := p.funcRequestParam(bodyPkg, fn); live != nil {
+				sub.liveReq = live
+			}
+			if decl, ok := fn.(*ast.FuncDecl); ok {
+				if sub.recvExpr == nil {
+					if sel, ok := unparen(e.Fun).(*ast.SelectorExpr); ok {
+						sub.recvExpr = sel.X
+					}
+				}
+				if sub.recvParam == nil {
+					sub.recvParam = methodRecvObj(bodyPkg, decl)
+				}
+			}
+			if p.bodyReachesMCPStreamableHTTP(bodyPkg, body, depth+1, seen, sub) {
 				return true
 			}
+		}
+		if p.isHTTPHelperCall(pkg, e) && p.helperCallReachesMCP(pkg, e, depth, seen, ctx) {
+			return true
 		}
 		for i, a := range e.Args {
 			if !p.shouldFollowHandlerArg(pkg, e, i) {
 				continue
 			}
-			if p.reachesMCPStreamableHTTP(pkg, a, depth+1, seen) {
+			if p.reachesMCPStreamableHTTP(pkg, a, depth+1, seen, ctx) {
 				return true
 			}
 		}
-		return p.reachesMCPStreamableHTTP(pkg, e.Fun, depth+1, seen)
-	case *ast.Ident:
-		obj := p.objectOf(pkg, e)
-		for _, init := range p.varInits[obj] {
-			if p.reachesMCPStreamableHTTP(pkg, init.expr, depth+1, seen) {
-				return true
-			}
-		}
-		if init := p.findObjAssign(pkg, obj, e); init != nil && p.reachesMCPStreamableHTTP(pkg, init, depth+1, seen) {
+		if p.reachesMCPStreamableHTTP(pkg, e.Fun, depth+1, seen, ctx) {
 			return true
 		}
+	case *ast.Ident:
+		if assigns := p.identMCPAssigns(pkg, e); len(assigns) > 0 {
+			return p.exprsAllReachMCP(pkg, assigns, depth, seen, ctx)
+		}
 	case *ast.SelectorExpr:
-		for _, init := range p.handlerFieldInits(pkg, e) {
-			initPkg := init.pkg
-			if initPkg == nil {
-				initPkg = pkg
+		if inits := p.handlerFieldInits(pkg, e, ctx); len(inits) > 0 {
+			return p.fieldInitsAllReachMCP(pkg, inits, depth, seen, ctx)
+		}
+		if !p.selectorIsMethodValue(pkg, e) {
+			return false
+		}
+		if ctx.recvExpr == nil {
+			ctx.recvExpr = e.X
+		}
+	case *ast.CompositeLit:
+		for _, elt := range e.Elts {
+			val := elt
+			if kv, ok := elt.(*ast.KeyValueExpr); ok {
+				val = kv.Value
 			}
-			if p.reachesMCPStreamableHTTP(initPkg, init.expr, depth+1, seen) {
+			if p.reachesMCPStreamableHTTP(pkg, val, depth+1, seen, ctx) {
 				return true
 			}
 		}
-		if t := p.typeOf(pkg, e.X); t != nil && e.Sel != nil {
-			if fn := lookupMethod(t, e.Sel.Name); fn != nil {
-				if pkg2, decl := p.findFuncDecl(fn); decl != nil && decl.Body != nil {
-					if pkg2 == nil {
-						pkg2 = pkg
-					}
-					if p.bodyReachesMCPStreamableHTTP(pkg2, decl.Body, depth+1, seen) {
-						return true
-					}
-				}
-			}
-		}
+		return false
 	case *ast.FuncLit:
-		return p.bodyReachesMCPStreamableHTTP(pkg, e.Body, depth+1, seen)
+		sub := ctx
+		if live := p.funcRequestParam(pkg, e); live != nil {
+			sub.liveReq = live
+		}
+		return p.bodyReachesMCPStreamableHTTP(pkg, e.Body, depth+1, seen, sub)
 	case *ast.UnaryExpr:
-		return p.reachesMCPStreamableHTTP(pkg, e.X, depth+1, seen)
+		return p.reachesMCPStreamableHTTP(pkg, e.X, depth+1, seen, ctx)
 	case *ast.ParenExpr:
-		return p.reachesMCPStreamableHTTP(pkg, e.X, depth, seen)
+		return p.reachesMCPStreamableHTTP(pkg, e.X, depth, seen, ctx)
 	}
+	sel, isSel := expr.(*ast.SelectorExpr)
 	for _, h := range p.resolveHandler(pkg, expr, depth) {
 		if h.body == nil {
 			continue
@@ -277,15 +335,104 @@ func (p *Program) reachesMCPStreamableHTTP(pkg *packages.Package, expr ast.Expr,
 		if hPkg == nil {
 			hPkg = pkg
 		}
-		if p.bodyReachesMCPStreamableHTTP(hPkg, h.body, depth+1, seen) {
+		sub := ctx
+		if live := p.funcRequestParam(hPkg, h.fn); live != nil {
+			sub.liveReq = live
+		}
+		if isSel {
+			if sub.recvExpr == nil {
+				sub.recvExpr = sel.X
+			}
+			if sub.recvParam == nil {
+				if decl, ok := h.fn.(*ast.FuncDecl); ok {
+					sub.recvParam = methodRecvObj(hPkg, decl)
+				}
+			}
+		}
+		if p.bodyReachesMCPStreamableHTTP(hPkg, h.body, depth+1, seen, sub) {
 			return true
 		}
 	}
 	return false
 }
 
-func (p *Program) bodyReachesMCPStreamableHTTP(pkg *packages.Package, body *ast.BlockStmt, depth int, seen map[token.Pos]bool) bool {
-	if pkg == nil || body == nil || depth > maxHandlerDepth {
+func (p *Program) selectorIsMethodValue(pkg *packages.Package, sel *ast.SelectorExpr) bool {
+	if sel == nil || sel.Sel == nil {
+		return false
+	}
+	if obj := p.objectOf(pkg, sel); obj != nil {
+		_, ok := obj.(*types.Func)
+		return ok
+	}
+	return lookupMethod(p.typeOf(pkg, sel.X), sel.Sel.Name) != nil
+}
+
+func (p *Program) identMCPAssigns(pkg *packages.Package, e *ast.Ident) []ast.Expr {
+	obj := p.objectOf(pkg, e)
+	same, pkgLevel := p.collectObjAssigns(pkg, obj, e)
+	chosen := same
+	if len(chosen) == 0 {
+		chosen = pkgLevel
+	}
+	var uncond []objAssign
+	for _, c := range chosen {
+		if c.fn != nil && assignIsConditional(c.fn, c.pos) {
+			continue
+		}
+		uncond = append(uncond, c)
+	}
+	if len(uncond) > 0 {
+		if rhs := latestObjAssign(uncond).rhs; rhs != nil {
+			return []ast.Expr{rhs}
+		}
+		return nil
+	}
+	if defs := p.identDefineInits(obj); len(defs) > 0 {
+		return defs
+	}
+	if len(chosen) > 0 {
+		var out []ast.Expr
+		for _, c := range chosen {
+			if c.rhs != nil {
+				out = append(out, c.rhs)
+			}
+		}
+		return out
+	}
+	var out []ast.Expr
+	for _, init := range p.varInits[obj] {
+		if init.expr != nil {
+			out = append(out, init.expr)
+		}
+	}
+	return out
+}
+
+func (p *Program) identDefineInits(obj types.Object) []ast.Expr {
+	if p == nil || obj == nil {
+		return nil
+	}
+	var out []ast.Expr
+	for _, init := range p.varInits[obj] {
+		if init.tok == token.DEFINE && init.expr != nil {
+			out = append(out, init.expr)
+		}
+	}
+	return out
+}
+
+func assignIsConditional(fn ast.Node, pos token.Pos) bool {
+	if fn == nil || !pos.IsValid() {
+		return false
+	}
+	var body *ast.BlockStmt
+	switch n := fn.(type) {
+	case *ast.FuncDecl:
+		body = n.Body
+	case *ast.FuncLit:
+		body = n.Body
+	}
+	if body == nil {
 		return false
 	}
 	found := false
@@ -293,66 +440,281 @@ func (p *Program) bodyReachesMCPStreamableHTTP(pkg *packages.Package, body *ast.
 		if found || n == nil {
 			return false
 		}
-		if _, isLit := n.(*ast.FuncLit); isLit {
-			return false
-		}
-		call, ok := n.(*ast.CallExpr)
-		if !ok {
-			return true
-		}
-		if p.isMCPStreamableHTTPCall(pkg, call) {
-			found = true
-			return false
-		}
-		sc := p.resolveCall(pkg, call)
-		if sc.Name == "ServeHTTP" && sc.RecvExpr != nil {
-			if p.reachesMCPStreamableHTTP(pkg, sc.RecvExpr, depth+1, seen) {
+		switch n.(type) {
+		case *ast.IfStmt, *ast.ForStmt, *ast.RangeStmt, *ast.SwitchStmt, *ast.TypeSwitchStmt, *ast.SelectStmt:
+			if n.Pos() <= pos && pos < n.End() {
 				found = true
-				return false
 			}
-		}
-		for i, a := range call.Args {
-			if !p.shouldFollowHandlerArg(pkg, call, i) {
-				continue
-			}
-			if p.reachesMCPStreamableHTTP(pkg, a, depth+1, seen) {
-				found = true
-				return false
-			}
+			return false
 		}
 		return true
 	})
 	return found
 }
 
-func (p *Program) handlerFieldInits(pkg *packages.Package, sel *ast.SelectorExpr) []fieldInit {
+func (p *Program) exprsAllReachMCP(pkg *packages.Package, exprs []ast.Expr, depth int, seen map[token.Pos]bool, ctx mcpReachCtx) bool {
+	all := true
+	any := false
+	for _, a := range exprs {
+		if p.reachesMCPStreamableHTTP(pkg, a, depth+1, seen, ctx) {
+			any = true
+		} else {
+			all = false
+		}
+	}
+	return all && any
+}
+
+func (p *Program) fieldInitsAllReachMCP(pkg *packages.Package, inits []fieldInit, depth int, seen map[token.Pos]bool, ctx mcpReachCtx) bool {
+	all := true
+	any := false
+	for _, init := range inits {
+		initPkg := init.pkg
+		if initPkg == nil {
+			initPkg = pkg
+		}
+		if p.reachesMCPStreamableHTTP(initPkg, init.expr, depth+1, seen, ctx) {
+			any = true
+		} else {
+			all = false
+		}
+	}
+	return all && any
+}
+
+func (p *Program) bodyReachesMCPStreamableHTTP(pkg *packages.Package, body *ast.BlockStmt, depth int, seen map[token.Pos]bool, ctx mcpReachCtx) bool {
+	if pkg == nil || body == nil || depth > maxMCPDepth {
+		return false
+	}
+	return p.stmtsReachMCPStreamableHTTP(pkg, body.List, depth, seen, ctx)
+}
+
+func (p *Program) stmtsReachMCPStreamableHTTP(pkg *packages.Package, stmts []ast.Stmt, depth int, seen map[token.Pos]bool, ctx mcpReachCtx) bool {
+	for _, st := range stmts {
+		if p.stmtReachMCPStreamableHTTP(pkg, st, depth, seen, ctx) {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *Program) stmtReachMCPStreamableHTTP(pkg *packages.Package, stmt ast.Stmt, depth int, seen map[token.Pos]bool, ctx mcpReachCtx) bool {
+	switch s := stmt.(type) {
+	case *ast.BlockStmt:
+		return p.stmtsReachMCPStreamableHTTP(pkg, s.List, depth, seen, ctx)
+	case *ast.IfStmt:
+		reach := triUnknown
+		if ctx.filterMethod != "" {
+			reach = p.evalMethodGuardCond(pkg, s.Cond, ctx.filterMethod, depth, seen, ctx.liveReq)
+		}
+		if reach == triTrue {
+			return p.stmtReachMCPStreamableHTTP(pkg, s.Body, depth, seen, ctx)
+		}
+		if reach == triFalse {
+			if s.Else != nil {
+				return p.stmtReachMCPStreamableHTTP(pkg, s.Else, depth, seen, ctx)
+			}
+			return false
+		}
+		if p.stmtReachMCPStreamableHTTP(pkg, s.Body, depth, seen, ctx) {
+			return true
+		}
+		if s.Else != nil {
+			return p.stmtReachMCPStreamableHTTP(pkg, s.Else, depth, seen, ctx)
+		}
+		return false
+	case *ast.ReturnStmt:
+		for _, r := range s.Results {
+			if p.reachesMCPStreamableHTTP(pkg, r, depth+1, seen, ctx) {
+				return true
+			}
+		}
+	case *ast.ExprStmt:
+		return p.invokedExprReachesMCP(pkg, s.X, depth, seen, ctx)
+	}
+	return false
+}
+
+func (p *Program) invokedExprReachesMCP(pkg *packages.Package, expr ast.Expr, depth int, seen map[token.Pos]bool, ctx mcpReachCtx) bool {
+	call, ok := unparen(expr).(*ast.CallExpr)
+	if !ok {
+		return false
+	}
+	if sel, ok := unparen(call.Fun).(*ast.SelectorExpr); ok && sel.Sel != nil && sel.Sel.Name == "ServeHTTP" {
+		if p.reachesMCPStreamableHTTP(pkg, sel.X, depth+1, seen, ctx) {
+			return true
+		}
+	}
+	sc := p.resolveCall(pkg, call)
+	if sc.Name == "ServeHTTP" && sc.RecvExpr != nil {
+		if p.reachesMCPStreamableHTTP(pkg, sc.RecvExpr, depth+1, seen, ctx) {
+			return true
+		}
+	}
+	for i, a := range call.Args {
+		if !p.shouldFollowHandlerArg(pkg, call, i) {
+			continue
+		}
+		if p.reachesMCPStreamableHTTP(pkg, a, depth+1, seen, ctx) {
+			return true
+		}
+	}
+	if p.isHTTPHelperCall(pkg, call) {
+		return p.helperCallReachesMCP(pkg, call, depth, seen, ctx)
+	}
+	return false
+}
+
+func (p *Program) isHTTPHelperCall(pkg *packages.Package, call *ast.CallExpr) bool {
+	if call == nil || p.isMCPStreamableHTTPCall(pkg, call) {
+		return false
+	}
+	if sel, ok := unparen(call.Fun).(*ast.SelectorExpr); ok && sel.Sel != nil && sel.Sel.Name == "ServeHTTP" {
+		return false
+	}
+	if isHTTPHandlerFuncType(p.typeOf(pkg, call.Fun)) {
+		return true
+	}
+	if lit := p.calleeLocalFuncLit(pkg, call); lit != nil && p.funcTypeIsHTTPHelper(pkg, lit.Type) {
+		return true
+	}
+	for _, ref := range p.calleeFuncDecls(pkg, call) {
+		if ref.decl == nil {
+			continue
+		}
+		refPkg := ref.pkg
+		if refPkg == nil {
+			refPkg = pkg
+		}
+		if p.funcTypeIsHTTPHelper(refPkg, ref.decl.Type) {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *Program) funcTypeIsHTTPHelper(pkg *packages.Package, ft *ast.FuncType) bool {
+	if ft == nil || ft.Params == nil || (ft.Results != nil && len(ft.Results.List) > 0) {
+		return false
+	}
+	n := 0
+	var paramTypes []ast.Expr
+	for _, field := range ft.Params.List {
+		c := len(field.Names)
+		if c == 0 {
+			c = 1
+		}
+		for i := 0; i < c; i++ {
+			paramTypes = append(paramTypes, field.Type)
+			n++
+		}
+	}
+	if n != 2 {
+		return false
+	}
+	return isHTTPResponseWriterType(p.typeOf(pkg, paramTypes[0])) && isHTTPRequestType(deref(types.Unalias(p.typeOf(pkg, paramTypes[1]))))
+}
+
+func (p *Program) helperCallReachesMCP(pkg *packages.Package, call *ast.CallExpr, depth int, seen map[token.Pos]bool, ctx mcpReachCtx) bool {
+	if lit := p.calleeLocalFuncLit(pkg, call); lit != nil && lit.Body != nil {
+		sub := ctx
+		if live := p.funcRequestParam(pkg, lit); live != nil {
+			sub.liveReq = live
+		}
+		if p.bodyReachesMCPStreamableHTTP(pkg, lit.Body, depth+1, seen, sub) {
+			return true
+		}
+	}
+	for _, ref := range p.calleeFuncDecls(pkg, call) {
+		if ref.decl == nil || ref.decl.Body == nil {
+			continue
+		}
+		refPkg := ref.pkg
+		if refPkg == nil {
+			refPkg = pkg
+		}
+		sub := ctx
+		if live := p.funcRequestParam(refPkg, ref.decl); live != nil {
+			sub.liveReq = live
+		}
+		if p.bodyReachesMCPStreamableHTTP(refPkg, ref.decl.Body, depth+1, seen, sub) {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *Program) handlerFieldInits(pkg *packages.Package, sel *ast.SelectorExpr, ctx mcpReachCtx) []fieldInit {
 	if sel == nil || sel.Sel == nil {
 		return nil
 	}
-	if inits, ok := p.instanceFieldInits(pkg, sel); ok {
+	if inits, ok := p.instanceFieldInits(pkg, sel); ok && len(inits) > 0 {
 		return inits
 	}
-	var out []fieldInit
-	seenType := map[string]bool{}
-	var typesToScan []types.Type
-	if t := p.typeOf(pkg, sel.X); t != nil {
-		typesToScan = append(typesToScan, t)
+	if ctx.recvExpr != nil && ctx.recvParam != nil && p.objectOf(pkg, sel.X) == ctx.recvParam {
+		fake := &ast.SelectorExpr{X: ctx.recvExpr, Sel: sel.Sel}
+		if inits, ok := p.instanceFieldInits(pkg, fake); ok && len(inits) > 0 {
+			return inits
+		}
+		if inits := p.recvExprFieldInits(pkg, ctx.recvExpr, sel.Sel.Name); len(inits) > 0 {
+			return inits
+		}
 	}
-	typesToScan = append(typesToScan, p.concreteRecvTypes(pkg, sel.X, 0)...)
-	for _, t := range typesToScan {
-		if t == nil {
-			continue
+	if t := p.typeOf(pkg, sel.X); t != nil && sel.Sel != nil {
+		return p.fieldInitsOf(t, sel.Sel.Name)
+	}
+	return nil
+}
+
+func (p *Program) recvExprFieldInits(pkg *packages.Package, recv ast.Expr, field string) []fieldInit {
+	if pkg == nil || recv == nil || field == "" {
+		return nil
+	}
+	recv = unparen(recv)
+	if lit := compositeLitOf(recv); lit != nil {
+		if v := kvField(lit, field); v != nil {
+			return []fieldInit{{pkg: pkg, expr: v}}
 		}
-		u := deref(types.Unalias(t))
-		if u == nil {
-			continue
+		return nil
+	}
+	if call, ok := recv.(*ast.CallExpr); ok {
+		if inits, ok := p.constructorReturnedFieldInits(pkg, call, field); ok {
+			return inits
 		}
-		key := u.String()
-		if seenType[key] {
-			continue
-		}
-		seenType[key] = true
-		out = append(out, p.fieldInitsOf(t, sel.Sel.Name)...)
+		return nil
+	}
+	id, ok := recv.(*ast.Ident)
+	if !ok {
+		return nil
+	}
+	obj := p.objectOf(pkg, id)
+	var out []fieldInit
+	for _, a := range p.findObjAssigns(pkg, obj, recv) {
+		out = append(out, p.fieldInitsFromValue(pkg, a, field)...)
+	}
+	if len(out) > 0 {
+		return out
+	}
+	for _, init := range p.varInits[obj] {
+		out = append(out, p.fieldInitsFromValue(pkg, init.expr, field)...)
 	}
 	return out
+}
+
+func (p *Program) fieldInitsFromValue(pkg *packages.Package, expr ast.Expr, field string) []fieldInit {
+	if expr == nil {
+		return nil
+	}
+	if lit := compositeLitOf(expr); lit != nil {
+		if v := kvField(lit, field); v != nil {
+			return []fieldInit{{pkg: pkg, expr: v}}
+		}
+		return nil
+	}
+	if call, ok := unparen(expr).(*ast.CallExpr); ok {
+		if inits, ok := p.constructorReturnedFieldInits(pkg, call, field); ok {
+			return inits
+		}
+	}
+	return nil
 }

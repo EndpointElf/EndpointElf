@@ -383,7 +383,7 @@ func assertJSONRPCIDAllowsNull(t *testing.T, id *extract.Schema) {
 	t.Helper()
 	require.NotNil(t, id)
 	if id.Nullable && len(id.OneOf) > 0 {
-		require.True(t, schemaUnionAllowsNull(id.OneOf), "OpenAPI 3.0 oneOf plus nullable does not admit null")
+		require.True(t, oneOfAllowsNull(id.OneOf), "OpenAPI 3.0 oneOf plus nullable does not admit null")
 	}
 	require.True(t, jsonrpcIDAcceptsNull(id), "JSON-RPC id must allow string, number, or null")
 }
@@ -398,14 +398,27 @@ func jsonrpcIDAcceptsNull(s *extract.Schema) bool {
 	if len(s.OneOf) == 0 && len(s.AnyOf) == 0 {
 		return s.Nullable
 	}
-	return schemaUnionAllowsNull(s.AnyOf) || schemaUnionAllowsNull(s.OneOf)
+	if len(s.AnyOf) > 0 {
+		return anySchemaAllowsNull(s.AnyOf)
+	}
+	return oneOfAllowsNull(s.OneOf)
 }
 
-func schemaUnionAllowsNull(parts []*extract.Schema) bool {
+func anySchemaAllowsNull(parts []*extract.Schema) bool {
 	for _, p := range parts {
 		if jsonrpcIDAcceptsNull(p) {
 			return true
 		}
 	}
 	return false
+}
+
+func oneOfAllowsNull(parts []*extract.Schema) bool {
+	n := 0
+	for _, p := range parts {
+		if jsonrpcIDAcceptsNull(p) {
+			n++
+		}
+	}
+	return n == 1
 }

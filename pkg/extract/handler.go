@@ -253,20 +253,26 @@ func genericHandlerObj(obj types.Object) bool {
 }
 
 func (p *Program) inspectHandlerRawFilterIn(pkg *packages.Package, expr ast.Expr, schemas map[string]*Schema, filterMethod string, incoming methodKnow) handlerInfo {
+	var info handlerInfo
+	cached := false
 	if key, ok := p.handlerInspectCacheKey(pkg, expr, filterMethod, incoming); ok {
 		if p.handlerInspectCache != nil {
-			if cached, hit := p.handlerInspectCache[key]; hit {
-				return cloneHandlerInfo(cached)
+			if hit, ok := p.handlerInspectCache[key]; ok {
+				info = cloneHandlerInfo(hit)
+				cached = true
 			}
 		}
 	}
-	info := p.inspectHandlerRawFilterInUncached(pkg, expr, schemas, filterMethod, incoming)
-	if key, ok := p.handlerInspectCacheKey(pkg, expr, filterMethod, incoming); ok {
-		if p.handlerInspectCache == nil {
-			p.handlerInspectCache = map[handlerInspectKey]handlerInfo{}
+	if !cached {
+		info = p.inspectHandlerRawFilterInUncached(pkg, expr, schemas, filterMethod, incoming)
+		if key, ok := p.handlerInspectCacheKey(pkg, expr, filterMethod, incoming); ok {
+			if p.handlerInspectCache == nil {
+				p.handlerInspectCache = map[handlerInspectKey]handlerInfo{}
+			}
+			p.handlerInspectCache[key] = cloneHandlerInfo(info)
 		}
-		p.handlerInspectCache[key] = cloneHandlerInfo(info)
 	}
+	p.applyMCPStreamableHTTP(pkg, expr, &info, filterMethod, schemas)
 	return info
 }
 
@@ -381,7 +387,6 @@ func (p *Program) inspectHandlerRawFilterInUncached(pkg *packages.Package, expr 
 		info.params = clearInferredQueryRequired(info.params)
 	}
 	p.applyGoKitEndpointResponses(pkg, expr, &info, schemas)
-	p.applyMCPStreamableHTTP(pkg, expr, &info, filterMethod, schemas)
 	attachSecurityGate(p, &info, filterMethod, bodies...)
 	return info
 }
@@ -402,7 +407,7 @@ func (p *Program) infoForMethod(pkg *packages.Package, expr ast.Expr, schemas ma
 }
 
 func (p *Program) needsMethodFilter(pkg *packages.Package, expr ast.Expr) bool {
-	if p.reachesMCPStreamableHTTP(pkg, expr, 0, nil) {
+	if p.reachesMCPStreamableHTTP(pkg, expr, 0, nil, mcpReachCtx{}) {
 		return true
 	}
 	return p.hasMethodGuardHelper(pkg, expr, 0, nil)
@@ -8647,7 +8652,7 @@ func (in *inspector) condReachable(expr ast.Expr) tribool {
 		if !ok {
 			return triUnknown
 		}
-		return in.p.boolHelperMethodReachable(in.pkg, e, method, 0, nil)
+		return in.p.boolHelperMethodReachable(in.pkg, e, method, 0, nil, in.liveHelperReqParam(e))
 	}
 	return triUnknown
 }
@@ -8731,7 +8736,8 @@ func (p *Program) condHasMethodGuardHelper(pkg *packages.Package, expr ast.Expr,
 			return p.condHasMethodGuardHelper(pkg, e.X, depth, seen)
 		}
 	case *ast.CallExpr:
-		return p.boolHelperMethodReachable(pkg, e, http.MethodPost, depth, seen) == triFalse
+		_, param := p.calleeRequestParam(pkg, e)
+		return p.boolHelperMethodReachable(pkg, e, http.MethodPost, depth, seen, param) == triFalse
 	case *ast.ParenExpr:
 		return p.condHasMethodGuardHelper(pkg, e.X, depth, seen)
 	}
@@ -8740,50 +8746,77 @@ func (p *Program) condHasMethodGuardHelper(pkg *packages.Package, expr ast.Expr,
 
 // boolHelperMethodReachable is the helper's boolean result given filterMethod
 // when the helper returns false unless r.Method is GET (early `return false`
-// on a non-GET check, or `return r.Method == http.MethodGet`).
-func (p *Program) boolHelperMethodReachable(pkg *packages.Package, call *ast.CallExpr, filterMethod string, depth int, seen map[token.Pos]bool) tribool {
+// on a non-GET check, or `return r.Method == http.MethodGet`). liveReq is the
+// callee *http.Request parameter bound to the live handler request; method
+// comparisons on any other request are unknown.
+func (p *Program) boolHelperMethodReachable(pkg *packages.Package, call *ast.CallExpr, filterMethod string, depth int, seen map[token.Pos]bool, liveReq types.Object) tribool {
 	if pkg == nil || call == nil || filterMethod == "" || depth > maxHandlerDepth {
 		return triUnknown
 	}
-	bodyPkg, body := p.boolCalleeBody(pkg, call)
-	if body == nil || body.List == nil {
+	cands := p.boolCalleeBodies(pkg, call)
+	if len(cands) == 0 {
 		return triUnknown
 	}
 	if seen == nil {
 		seen = map[token.Pos]bool{}
 	}
-	if body.Pos().IsValid() {
-		if seen[body.Pos()] {
+	var agreed tribool
+	for i, c := range cands {
+		if c.body == nil || c.body.List == nil {
 			return triUnknown
 		}
-		seen[body.Pos()] = true
+		if c.body.Pos().IsValid() {
+			if seen[c.body.Pos()] {
+				return triUnknown
+			}
+			seen[c.body.Pos()] = true
+		}
+		bodyPkg := c.pkg
+		if bodyPkg == nil {
+			bodyPkg = pkg
+		}
+		got := p.evalMethodGuardBool(bodyPkg, c.body.List, filterMethod, depth+1, seen, liveReq)
+		if i == 0 {
+			agreed = got
+			continue
+		}
+		if got != agreed {
+			return triUnknown
+		}
 	}
-	if bodyPkg == nil {
-		bodyPkg = pkg
-	}
-	return p.evalMethodGuardBool(bodyPkg, body.List, filterMethod, depth+1, seen)
+	return agreed
 }
 
-func (p *Program) boolCalleeBody(pkg *packages.Package, call *ast.CallExpr) (*packages.Package, *ast.BlockStmt) {
+type boolCallee struct {
+	pkg  *packages.Package
+	body *ast.BlockStmt
+}
+
+func (p *Program) boolCalleeBodies(pkg *packages.Package, call *ast.CallExpr) []boolCallee {
 	if call == nil {
-		return nil, nil
+		return nil
 	}
+	var out []boolCallee
 	if lit := p.calleeLocalFuncLit(pkg, call); lit != nil && lit.Body != nil && p.exprReturnsBool(pkg, lit) {
-		return pkg, lit.Body
+		out = append(out, boolCallee{pkg: pkg, body: lit.Body})
 	}
 	for _, ref := range p.calleeFuncDecls(pkg, call) {
-		if ref.decl == nil || ref.decl.Body == nil {
-			continue
+		if ref.decl == nil {
+			return nil
 		}
 		refPkg := ref.pkg
 		if refPkg == nil {
 			refPkg = pkg
 		}
-		if p.funcDeclReturnsBool(refPkg, ref.decl) {
-			return refPkg, ref.decl.Body
+		if !p.funcDeclReturnsBool(refPkg, ref.decl) {
+			continue
 		}
+		if ref.decl.Body == nil {
+			return nil
+		}
+		out = append(out, boolCallee{pkg: refPkg, body: ref.decl.Body})
 	}
-	return nil, nil
+	return out
 }
 
 func (p *Program) exprReturnsBool(pkg *packages.Package, expr ast.Expr) bool {
@@ -8812,34 +8845,38 @@ func signatureReturnsBool(sig *types.Signature) bool {
 	return ok && basic.Kind() == types.Bool
 }
 
-func (p *Program) evalMethodGuardBool(pkg *packages.Package, stmts []ast.Stmt, filterMethod string, depth int, seen map[token.Pos]bool) tribool {
+func (p *Program) evalMethodGuardBool(pkg *packages.Package, stmts []ast.Stmt, filterMethod string, depth int, seen map[token.Pos]bool, liveReq types.Object) tribool {
 	for _, stmt := range stmts {
 		switch s := stmt.(type) {
 		case *ast.ReturnStmt:
 			if len(s.Results) != 1 {
 				return triUnknown
 			}
-			return p.evalMethodGuardCond(pkg, s.Results[0], filterMethod, depth, seen)
+			return p.evalMethodGuardCond(pkg, s.Results[0], filterMethod, depth, seen, liveReq)
 		case *ast.IfStmt:
-			reach := p.evalMethodGuardCond(pkg, s.Cond, filterMethod, depth, seen)
+			reach := p.evalMethodGuardCond(pkg, s.Cond, filterMethod, depth, seen, liveReq)
 			if reach == triTrue {
-				return p.evalMethodGuardBool(pkg, elseStmts(s.Body), filterMethod, depth, seen)
+				return p.evalMethodGuardBool(pkg, elseStmts(s.Body), filterMethod, depth, seen, liveReq)
 			}
 			if reach == triFalse {
 				if s.Else != nil {
-					return p.evalMethodGuardBool(pkg, elseStmts(s.Else), filterMethod, depth, seen)
+					return p.evalMethodGuardBool(pkg, elseStmts(s.Else), filterMethod, depth, seen, liveReq)
 				}
 				continue
 			}
 			return triUnknown
 		case *ast.BlockStmt:
-			return p.evalMethodGuardBool(pkg, s.List, filterMethod, depth, seen)
+			return p.evalMethodGuardBool(pkg, s.List, filterMethod, depth, seen, liveReq)
+		case *ast.EmptyStmt, *ast.ExprStmt:
+			continue
+		default:
+			return triUnknown
 		}
 	}
 	return triUnknown
 }
 
-func (p *Program) evalMethodGuardCond(pkg *packages.Package, expr ast.Expr, filterMethod string, depth int, seen map[token.Pos]bool) tribool {
+func (p *Program) evalMethodGuardCond(pkg *packages.Package, expr ast.Expr, filterMethod string, depth int, seen map[token.Pos]bool, liveReq types.Object) tribool {
 	if expr == nil || filterMethod == "" {
 		return triUnknown
 	}
@@ -8853,14 +8890,14 @@ func (p *Program) evalMethodGuardCond(pkg *packages.Package, expr ast.Expr, filt
 	switch e := expr.(type) {
 	case *ast.BinaryExpr:
 		if e.Op == token.LAND {
-			return triAnd(p.evalMethodGuardCond(pkg, e.X, filterMethod, depth, seen), p.evalMethodGuardCond(pkg, e.Y, filterMethod, depth, seen))
+			return triAnd(p.evalMethodGuardCond(pkg, e.X, filterMethod, depth, seen, liveReq), p.evalMethodGuardCond(pkg, e.Y, filterMethod, depth, seen, liveReq))
 		}
 		if e.Op == token.LOR {
-			return triOr(p.evalMethodGuardCond(pkg, e.X, filterMethod, depth, seen), p.evalMethodGuardCond(pkg, e.Y, filterMethod, depth, seen))
+			return triOr(p.evalMethodGuardCond(pkg, e.X, filterMethod, depth, seen, liveReq), p.evalMethodGuardCond(pkg, e.Y, filterMethod, depth, seen, liveReq))
 		}
 		if e.Op == token.EQL || e.Op == token.NEQ {
-			m, eq, ok := p.methodEqualityOf(pkg, e)
-			if !ok {
+			reqObj, m, eq, ok := p.methodEqualityReq(pkg, e)
+			if !ok || liveReq == nil || reqObj != liveReq {
 				return triUnknown
 			}
 			if methodBranchTaken(m, eq, filterMethod) {
@@ -8870,14 +8907,128 @@ func (p *Program) evalMethodGuardCond(pkg *packages.Package, expr ast.Expr, filt
 		}
 	case *ast.UnaryExpr:
 		if e.Op == token.NOT {
-			return triNot(p.evalMethodGuardCond(pkg, e.X, filterMethod, depth, seen))
+			return triNot(p.evalMethodGuardCond(pkg, e.X, filterMethod, depth, seen, liveReq))
 		}
 	case *ast.CallExpr:
-		return p.boolHelperMethodReachable(pkg, e, filterMethod, depth+1, seen)
+		return p.boolHelperMethodReachable(pkg, e, filterMethod, depth+1, seen, p.bindHelperLiveReq(pkg, e, liveReq))
 	case *ast.ParenExpr:
-		return p.evalMethodGuardCond(pkg, e.X, filterMethod, depth, seen)
+		return p.evalMethodGuardCond(pkg, e.X, filterMethod, depth, seen, liveReq)
 	}
 	return triUnknown
+}
+
+func (p *Program) methodEqualityReq(pkg *packages.Package, bin *ast.BinaryExpr) (req types.Object, method string, eq bool, ok bool) {
+	m, eq, ok := p.methodEqualityOf(pkg, bin)
+	if !ok {
+		return nil, "", false, false
+	}
+	var methodSel ast.Expr
+	switch {
+	case p.isRequestMethodExpr(pkg, bin.X):
+		methodSel = bin.X
+	case p.isRequestMethodExpr(pkg, bin.Y):
+		methodSel = bin.Y
+	default:
+		return nil, "", false, false
+	}
+	sel, sok := unparen(methodSel).(*ast.SelectorExpr)
+	if !sok {
+		return nil, "", false, false
+	}
+	return p.objectOf(pkg, sel.X), m, eq, true
+}
+
+func (in *inspector) liveHelperReqParam(call *ast.CallExpr) types.Object {
+	idx, param := in.p.calleeRequestParam(in.pkg, call)
+	if param == nil || idx < 0 || idx >= len(call.Args) {
+		return nil
+	}
+	if !in.isRequestIdent(call.Args[idx]) {
+		return nil
+	}
+	return param
+}
+
+func (p *Program) bindHelperLiveReq(pkg *packages.Package, call *ast.CallExpr, liveReq types.Object) types.Object {
+	if liveReq == nil {
+		return nil
+	}
+	idx, param := p.calleeRequestParam(pkg, call)
+	if param == nil || idx < 0 || idx >= len(call.Args) {
+		return nil
+	}
+	if p.objectOf(pkg, call.Args[idx]) != liveReq {
+		return nil
+	}
+	return param
+}
+
+func (p *Program) calleeRequestParam(pkg *packages.Package, call *ast.CallExpr) (int, types.Object) {
+	if call == nil {
+		return -1, nil
+	}
+	if lit := p.calleeLocalFuncLit(pkg, call); lit != nil {
+		if idx, obj := p.funcTypeRequestParam(pkg, lit.Type); obj != nil {
+			return idx, obj
+		}
+	}
+	for _, ref := range p.calleeFuncDecls(pkg, call) {
+		if ref.decl == nil {
+			continue
+		}
+		refPkg := ref.pkg
+		if refPkg == nil {
+			refPkg = pkg
+		}
+		if idx, obj := p.funcTypeRequestParam(refPkg, ref.decl.Type); obj != nil {
+			return idx, obj
+		}
+	}
+	return -1, nil
+}
+
+func (p *Program) funcTypeRequestParam(pkg *packages.Package, ft *ast.FuncType) (int, types.Object) {
+	if ft == nil || ft.Params == nil {
+		return -1, nil
+	}
+	idx := 0
+	for _, field := range ft.Params.List {
+		n := len(field.Names)
+		if n == 0 {
+			n = 1
+		}
+		if isHTTPRequestType(deref(types.Unalias(p.typeOf(pkg, field.Type)))) {
+			if len(field.Names) > 0 {
+				if pkg != nil && pkg.TypesInfo != nil {
+					if obj := pkg.TypesInfo.Defs[field.Names[0]]; obj != nil {
+						return idx, obj
+					}
+				}
+				return idx, p.objectOf(pkg, field.Names[0])
+			}
+			return idx, nil
+		}
+		idx += n
+	}
+	return -1, nil
+}
+
+func (p *Program) funcRequestParam(pkg *packages.Package, fn ast.Node) types.Object {
+	switch n := fn.(type) {
+	case *ast.FuncDecl:
+		if n == nil {
+			return nil
+		}
+		_, obj := p.funcTypeRequestParam(pkg, n.Type)
+		return obj
+	case *ast.FuncLit:
+		if n == nil {
+			return nil
+		}
+		_, obj := p.funcTypeRequestParam(pkg, n.Type)
+		return obj
+	}
+	return nil
 }
 
 func (in *inspector) methodOperandValue(e *ast.BinaryExpr) (string, bool) {

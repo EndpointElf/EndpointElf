@@ -4241,8 +4241,6 @@ func (p *Program) condMethodReachable(pkg *packages.Package, expr ast.Expr, filt
 			return triNot(p.condMethodReachable(pkg, e.X, filterMethod))
 		}
 		return triUnknown
-	case *ast.CallExpr:
-		return p.boolHelperMethodReachable(pkg, e, filterMethod, 0, nil)
 	default:
 		return triUnknown
 	}
