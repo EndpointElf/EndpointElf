@@ -187,6 +187,20 @@ func Start(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/elsewhere", http.StatusTemporaryRedirect)
 }
 
+func Guest(w http.ResponseWriter, r *http.Request) {
+	session, err := store.Get(r, sessionCookie)
+	if err != nil || session == nil {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	loggedIn, _ := session.Values["authenticated"].(bool)
+	if loggedIn {
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
 func Callback(w http.ResponseWriter, r *http.Request) {
 	session, err := store.Get(r, "device-session")
 	if err != nil {

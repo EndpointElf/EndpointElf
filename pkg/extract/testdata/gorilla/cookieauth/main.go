@@ -45,6 +45,7 @@ func main() {
 	catalog.MountTheme(theme)
 
 	m.HandleFunc("/start", gates.Start).Methods("GET")
+	m.HandleFunc("/guest", gates.Guest).Methods("GET")
 	m.HandleFunc("/callback", gates.Callback).Methods("GET")
 	m.HandleFunc("/decoy", decoy).Methods("GET")
 	m.HandleFunc("/public", public).Methods("GET")

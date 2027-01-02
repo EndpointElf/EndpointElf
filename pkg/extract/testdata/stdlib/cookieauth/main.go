@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"net/http"
 )
 
@@ -20,6 +21,12 @@ func main() {
 	mux.Handle("GET /nestedalt", nestedAlt(http.HandlerFunc(ok)))
 	mux.Handle("GET /overlap", overlapCookie(http.HandlerFunc(ok)))
 	mux.Handle("GET /longor", longPathOR(http.HandlerFunc(ok)))
+	mux.Handle("GET /orboth", orBothCookies(http.HandlerFunc(ok)))
+	mux.Handle("GET /orerr", orErrCookies(http.HandlerFunc(ok)))
+	mux.Handle("GET /initreassign", initReassign(http.HandlerFunc(ok)))
+	mux.Handle("GET /branchreassign", branchReassign(http.HandlerFunc(ok)))
+	mux.Handle("GET /nocookie", noCookieErr(http.HandlerFunc(ok)))
+	mux.Handle("GET /nocookieis", noCookieIs(http.HandlerFunc(ok)))
 	mux.HandleFunc("GET /public", ok)
 	http.ListenAndServe(":8080", mux)
 }
@@ -186,6 +193,85 @@ func overlapCookie(next http.Handler) http.Handler {
 		_, e1 := r.Cookie(sessionCookie)
 		_, e2 := r.Cookie("token")
 		if (e1 != nil && e2 != nil) || e1 != nil {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func orBothCookies(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c1, e1 := r.Cookie(sessionCookie)
+		c2, e2 := r.Cookie("token")
+		if e1 != nil || c1.Value == "" || e2 != nil || c2.Value == "" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func orErrCookies(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, e1 := r.Cookie(sessionCookie)
+		_, e2 := r.Cookie("token")
+		if e1 != nil || e2 != nil {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func initReassign(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := r.Cookie(sessionCookie)
+		if err != nil || c.Value == "" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		if c, err = r.Cookie("token"); err != nil || c.Value == "" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func branchReassign(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			c, err := r.Cookie(sessionCookie)
+			if err != nil || c.Value == "" {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			c, err = r.Cookie("token")
+			if err != nil || c.Value == "" {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func noCookieErr(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := r.Cookie(sessionCookie)
+		if err == http.ErrNoCookie || c.Value == "" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func noCookieIs(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := r.Cookie(sessionCookie)
+		if errors.Is(err, http.ErrNoCookie) || c.Value == "" {
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}

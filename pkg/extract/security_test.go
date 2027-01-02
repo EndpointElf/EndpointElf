@@ -27,6 +27,12 @@ func TestExtract_StdlibCookieAuth(t *testing.T) {
 	require.Contains(t, got, "GET /nestedalt")
 	require.Contains(t, got, "GET /overlap")
 	require.Contains(t, got, "GET /longor")
+	require.Contains(t, got, "GET /orboth")
+	require.Contains(t, got, "GET /orerr")
+	require.Contains(t, got, "GET /initreassign")
+	require.Contains(t, got, "GET /branchreassign")
+	require.Contains(t, got, "GET /nocookie")
+	require.Contains(t, got, "GET /nocookieis")
 	require.Contains(t, got, "GET /public")
 
 	items := got["GET /items"]
@@ -109,6 +115,24 @@ func TestExtract_StdlibCookieAuth(t *testing.T) {
 	require.True(t, hasStatus(longor, http.StatusForbidden))
 	require.True(t, hasStatus(longor, http.StatusOK))
 
+	bothCookies := []extract.SecurityRequirement{
+		{"cookieAuth": {}, "cookieAuth2": {}},
+	}
+	for _, key := range []string{"GET /orboth", "GET /orerr", "GET /initreassign", "GET /branchreassign"} {
+		r := got[key]
+		require.Equal(t, bothCookies, r.Security, key)
+		require.True(t, hasStatus(r, http.StatusForbidden), key)
+		require.True(t, hasStatus(r, http.StatusOK), key)
+	}
+
+	for _, key := range []string{"GET /nocookie", "GET /nocookieis"} {
+		r := got[key]
+		require.Equal(t, []extract.SecurityRequirement{{"cookieAuth": {}}}, r.Security, key)
+		require.False(t, hasSecurityScheme(r, "cookieAuth2"), key)
+		require.True(t, hasStatus(r, http.StatusForbidden), key)
+		require.True(t, hasStatus(r, http.StatusOK), key)
+	}
+
 	names := map[string]extract.SecurityScheme{}
 	for _, s := range spec.SecuritySchemes {
 		names[s.Name] = s
@@ -136,6 +160,7 @@ func TestExtract_GorillaCookieAuth(t *testing.T) {
 	require.Contains(t, got, "GET /prefs")
 	require.Contains(t, got, "GET /theme")
 	require.Contains(t, got, "GET /start")
+	require.Contains(t, got, "GET /guest")
 	require.Contains(t, got, "GET /callback")
 	require.Contains(t, got, "GET /decoy")
 	require.Contains(t, got, "GET /public")
@@ -187,6 +212,12 @@ func TestExtract_GorillaCookieAuth(t *testing.T) {
 		require.False(t, hasSecurityScheme(r, "cookieAuth2"), key)
 		require.True(t, hasStatus(r, http.StatusForbidden), key)
 	}
+
+	guest := got["GET /guest"]
+	require.Empty(t, guest.Security, "guest-only loggedIn reject must stay public")
+	require.False(t, hasSecurityScheme(guest, "cookieAuth"))
+	require.True(t, hasStatus(guest, http.StatusForbidden))
+	require.True(t, hasStatus(guest, http.StatusOK))
 	require.True(t, hasStatus(got["GET /start"], http.StatusTemporaryRedirect))
 	require.True(t, hasStatus(got["GET /callback"], http.StatusOK))
 	require.True(t, hasStatus(got["GET /decoy"], http.StatusOK))
