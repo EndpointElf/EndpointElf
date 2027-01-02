@@ -95,7 +95,7 @@ func attachPathKeyOrder(doc *openapi3.T, yamlKeys []string) {
 // applyMergedPathKeyOrder records existing base paths in base order, then
 // newly discovered generated paths in generated order. Equivalent templates
 // with different parameter names occupy the base path's position under the
-// key present on out (typically the generated template).
+// key present on out (the base template when a matching base path exists).
 func applyMergedPathKeyOrder(base, generated, out *openapi3.Paths) {
 	if out == nil {
 		return

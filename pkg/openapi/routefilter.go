@@ -164,11 +164,23 @@ func (p routePattern) match(method, path string) bool {
 }
 
 func routeAllowed(method, path string, include, exclude []routePattern) bool {
+	return routeAllowedIdentities(method, []string{path}, include, exclude)
+}
+
+func routeAllowedIdentities(method string, paths []string, include, exclude []routePattern) bool {
+	if len(paths) == 0 {
+		paths = []string{""}
+	}
 	if len(include) > 0 {
 		ok := false
-		for _, p := range include {
-			if p.match(method, path) {
-				ok = true
+		for _, path := range paths {
+			for _, p := range include {
+				if p.match(method, path) {
+					ok = true
+					break
+				}
+			}
+			if ok {
 				break
 			}
 		}
@@ -176,12 +188,39 @@ func routeAllowed(method, path string, include, exclude []routePattern) bool {
 			return false
 		}
 	}
-	for _, p := range exclude {
-		if p.match(method, path) {
-			return false
+	for _, path := range paths {
+		for _, p := range exclude {
+			if p.match(method, path) {
+				return false
+			}
 		}
 	}
 	return true
+}
+
+func pathIdentities(path string, aliases map[string][]string) []string {
+	extra := aliases[path]
+	if len(extra) == 0 {
+		return []string{path}
+	}
+	out := make([]string, 0, 1+len(extra))
+	out = append(out, path)
+	out = append(out, extra...)
+	return out
+}
+
+func aliasesFromPathRemaps(remaps map[string]string) map[string][]string {
+	if len(remaps) == 0 {
+		return nil
+	}
+	out := make(map[string][]string, len(remaps))
+	for old, neu := range remaps {
+		if old == "" || neu == "" || old == neu {
+			continue
+		}
+		out[neu] = append(out[neu], old)
+	}
+	return out
 }
 
 func filterRoutes(routes []extract.Route, include, exclude []routePattern) []extract.Route {
@@ -200,7 +239,7 @@ func filterRoutes(routes []extract.Route, include, exclude []routePattern) []ext
 // filterBaseOnlyOperations drops operations that exist only in base (their
 // templated path-shape + method is not in generated) when they are disallowed
 // against the original base path. Refreshed operations are kept so
-// MergePreserving can copy hand-edited metadata onto a rekeyed generated
+// MergePreserving can copy hand-edited metadata onto the matching stored
 // path. The caller's base is not mutated; a clone is returned when anything
 // is dropped. When both pattern slices are empty, base is returned unchanged.
 func filterBaseOnlyOperations(base, generated *openapi3.T, include, exclude []routePattern) (*openapi3.T, bool) {
@@ -238,11 +277,19 @@ func filterBaseOnlyOperations(base, generated *openapi3.T, include, exclude []ro
 // Empty PathItems are removed. Returns true when at least one operation was
 // removed. When both pattern slices are empty, the document is unchanged.
 func filterDocumentPaths(doc *openapi3.T, include, exclude []routePattern) bool {
+	return filterDocumentPathsRemapped(doc, include, exclude, nil)
+}
+
+// filterDocumentPathsRemapped is filterDocumentPaths with dropped-path
+// remaps: a pattern written for a stored key or an equivalent dropped key
+// still matches.
+func filterDocumentPathsRemapped(doc *openapi3.T, include, exclude []routePattern, remaps map[string]string) bool {
 	if doc == nil || doc.Paths == nil || (len(include) == 0 && len(exclude) == 0) {
 		return false
 	}
+	aliases := aliasesFromPathRemaps(remaps)
 	return applyPathFilter(doc, func(path, method string) bool {
-		return !routeAllowed(method, path, include, exclude)
+		return !routeAllowedIdentities(method, pathIdentities(path, aliases), include, exclude)
 	})
 }
 

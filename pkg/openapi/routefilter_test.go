@@ -601,11 +601,11 @@ func TestGenerateWithOptions_BasePathRekeyExcludeDropsBaseOnly(t *testing.T) {
 		ExcludeRoutes: []string{"PATCH /files/{fileID}"},
 	})
 	require.NoError(t, err)
-	files := res.Document.Paths.Find("/files/{id}")
+	files := res.Document.Paths.Value("/files/{fileID}")
 	require.NotNil(t, files)
 	require.NotNil(t, files.Get)
 	require.Nil(t, files.Patch)
-	require.Nil(t, res.Document.Paths.Value("/files/{fileID}"))
+	require.Nil(t, res.Document.Paths.Value("/files/{id}"))
 	require.Equal(t, 1, res.DocumentOperations)
 	require.Equal(t, 0, res.RetainedOperations)
 	require.Equal(t, 1, res.RefreshedOperations)
@@ -622,14 +622,45 @@ func TestGenerateWithOptions_BasePathRekeyIncludeKeepsHandEditedSummary(t *testi
 		IncludeRoutes: []string{"GET /files/{id}"},
 	})
 	require.NoError(t, err)
-	files := res.Document.Paths.Find("/files/{id}")
+	files := res.Document.Paths.Value("/files/{fileID}")
 	require.NotNil(t, files)
 	require.NotNil(t, files.Get)
 	require.Nil(t, files.Patch)
+	require.Nil(t, res.Document.Paths.Value("/files/{id}"))
 	require.Equal(t, "Hand-edited summary", files.Get.Summary)
 	require.Equal(t, 1, res.DocumentOperations)
 	require.Equal(t, 0, res.RetainedOperations)
 	require.Equal(t, 1, res.RefreshedOperations)
+}
+
+func TestFilterDocumentPathsRemapped_MatchesDroppedEquivalentKey(t *testing.T) {
+	t.Parallel()
+	ok := []extract.Response{{Status: http.StatusOK, Description: "OK"}}
+	doc := FromSpec(&extract.Spec{
+		Title:   "widgets",
+		Version: "1.0.0",
+		Routes: []extract.Route{
+			{Method: http.MethodGet, Path: "/widgets/{widget_id}", Params: []extract.Param{widgetPathParam("widget_id")}, Responses: ok},
+			{Method: http.MethodPatch, Path: "/widgets/{widget_id}", Params: []extract.Param{widgetPathParam("widget_id")}, Responses: ok},
+		},
+	})
+	remaps := map[string]string{"/widgets/{widgetID}": "/widgets/{widget_id}"}
+
+	include, err := compileRoutePatterns([]string{"GET /widgets/{widgetID}"})
+	require.NoError(t, err)
+	included := cloneOpenAPIDoc(doc)
+	require.True(t, filterDocumentPathsRemapped(included, include, nil, remaps))
+	item := included.Paths.Value("/widgets/{widget_id}")
+	require.NotNil(t, item.Get)
+	require.Nil(t, item.Patch)
+
+	exclude, err := compileRoutePatterns([]string{"PATCH /widgets/{widgetID}"})
+	require.NoError(t, err)
+	excluded := cloneOpenAPIDoc(doc)
+	require.True(t, filterDocumentPathsRemapped(excluded, nil, exclude, remaps))
+	item = excluded.Paths.Value("/widgets/{widget_id}")
+	require.NotNil(t, item.Get)
+	require.Nil(t, item.Patch)
 }
 
 func TestFromSpec_CanonicalPathFilterBeforeCap(t *testing.T) {

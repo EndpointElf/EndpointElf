@@ -54,9 +54,11 @@ import (
 // Paths that exist only in base are kept. Generated paths are added or updated.
 // Existing paths stay in the order they appear in the base document; newly
 // discovered generated paths are appended in generated order. Equivalent path
-// templates with different parameter names occupy the base path's position
-// under the generated template key. YAML serializes PathItem methods in a
-// fixed OpenAPI 3.0 field order.
+// templates with different parameter names keep the base path key and
+// placeholder names; generated path parameters are renamed to match. When the
+// base has no matching path, equivalent generated templates collapse onto the
+// first stored generated key. YAML serializes PathItem methods in a fixed
+// OpenAPI 3.0 field order.
 //
 // Non-empty operationIds are then made unique. Operations whose operationId
 // is preserved from base keep that id over a colliding generated operation,
@@ -119,22 +121,21 @@ func MergePreserving(base, generated *openapi3.T) *openapi3.T {
 	if generated.Paths != nil {
 		for path, genItem := range generated.Paths.Map() {
 			canonical := canonicalPathKey(&out, path)
+			var basePath string
+			var baseItem *openapi3.PathItem
+			if base.Paths != nil {
+				basePath, baseItem = findPathByTemplate(base.Paths, path)
+				if baseItem == nil && path != canonical {
+					basePath, baseItem = findPathByTemplate(base.Paths, canonical)
+				}
+			}
+			if baseItem != nil {
+				canonical = basePath
+			}
 			if canonical != path {
 				genItem = filterPathItemParamsRecording(genItem, path, canonical, paramRemaps)
 				genItem = rewritePathItemTemplateNames(genItem, path, canonical)
 				remapExplicitNamedRoutePath(&out, path, canonical)
-			}
-			var basePath string
-			var baseItem *openapi3.PathItem
-			if base.Paths != nil {
-				basePath, baseItem = findPathByTemplate(base.Paths, canonical)
-				if baseItem == nil && path != canonical {
-					basePath, baseItem = findPathByTemplate(base.Paths, path)
-				}
-			}
-			if baseItem != nil && basePath != canonical {
-				baseItem = filterPathItemParamsRecording(baseItem, basePath, canonical, paramRemaps)
-				baseItem = rewritePathItemTemplateNames(baseItem, basePath, canonical)
 			}
 			inheritDoc := len(base.Security) > 0
 			merged := mergePathItem(baseItem, genItem, ctx, inheritDoc)

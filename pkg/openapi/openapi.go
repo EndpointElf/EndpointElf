@@ -85,10 +85,11 @@ func Generate(sourceDirs []string, opts extract.Options, baseFilename string) (*
 // deduplication. IncludeRoutes and ExcludeRoutes are validated before
 // extraction so invalid patterns fail without writing output. After a
 // merge, filters are applied to original base paths for base-only
-// operations (before MergePreserving rekeys them) and again to the merged
-// document so disallowed operations cannot reappear under a canonical path.
-// Operations preserved from a base document by the merge are retained and
-// not refreshed unless a filter drops them.
+// operations and again to the merged document. Equivalent templates match
+// include/exclude against both the stored path key and dropped keys so a
+// pattern written for either name still applies. Operations preserved from
+// a base document by the merge are retained and not refreshed unless a
+// filter drops them.
 func GenerateWithOptions(sourceDirs []string, opts GenerateOptions) (GenerateResult, error) {
 	target, specified, err := ParseOpenAPIVersion(opts.OpenAPIVersion)
 	if err != nil {
@@ -116,7 +117,8 @@ func GenerateWithOptions(sourceDirs []string, opts GenerateOptions) (GenerateRes
 		generated := res.Document
 		mergeBase, droppedBase := filterBaseOnlyOperations(base, generated, include, exclude)
 		res.Document = MergePreserving(mergeBase, generated)
-		droppedMerged := filterDocumentPaths(res.Document, include, exclude)
+		remaps := droppedPathKeyRemaps(mergeBase.Paths, generated.Paths, res.Document.Paths)
+		droppedMerged := filterDocumentPathsRemapped(res.Document, include, exclude, remaps)
 		if droppedBase || droppedMerged {
 			pruneUnusedSchemas(res.Document)
 		}
