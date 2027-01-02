@@ -135,8 +135,9 @@ func splitParamArrayRemapKey(key string) (path, method string) {
 }
 
 // identityParamRemaps maps each original parameter index onto the final array
-// by in+name (or $ref). Path template renames are applied before matching so
-// this is a single original->final step, not a composition of filter remaps.
+// by in+name (or $ref). Header names match case-insensitively. Path template
+// renames are applied before matching so this is a single original->final
+// step, not a composition of filter remaps.
 func identityParamRemaps(orig map[string]openapi3.Parameters, finalDoc *openapi3.T, pathKeyRemaps map[string]string, filteredPaths map[string]struct{}) *paramArrayRemaps {
 	remaps := newParamArrayRemaps()
 	if len(orig) == 0 {
@@ -238,7 +239,7 @@ func parameterIdentityMapped(p *openapi3.ParameterRef, nameMap map[string]string
 				name = neu
 			}
 		}
-		return p.Value.In + "|" + name, true
+		return p.Value.In + "|" + parameterIdentityName(p.Value.In, name), true
 	}
 	if p.Ref != "" {
 		return "ref|" + p.Ref, true

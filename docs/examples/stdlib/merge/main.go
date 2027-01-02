@@ -27,6 +27,7 @@ func getItem(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
+	_ = r.Header.Get("X-Request-Id")
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	json.NewEncoder(w).Encode(Item{ID: id, Name: "widget"})

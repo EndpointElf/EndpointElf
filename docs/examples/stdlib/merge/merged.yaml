@@ -21,6 +21,11 @@ paths:
             type: string
             example: item_123
           example: item_123
+        - name: X-Request-ID
+          in: header
+          description: Correlation id for the request
+          schema:
+            type: string
       responses:
         "200":
           description: The requested item
