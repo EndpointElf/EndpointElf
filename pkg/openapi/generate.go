@@ -84,7 +84,7 @@ func fromSpec(spec *extract.Spec, maxOperations int, include, exclude []routePat
 	if filtering {
 		kept := make([]uniqueOperation, 0, len(unique))
 		for _, op := range unique {
-			if routeAllowedIdentities(op.route.Method, identitiesWithBase(op.canonical, baseByShape), include, exclude) {
+			if routeAllowedIdentities(op.route.Method, operationIdentitiesForFilter(op.canonical, op.route.Path, baseByShape), include, exclude) {
 				kept = append(kept, op)
 				continue
 			}
@@ -123,6 +123,7 @@ func fromSpec(spec *extract.Spec, maxOperations int, include, exclude []routePat
 		Truncated:          truncated,
 		DocumentOperations: emitted,
 		Warnings:           append([]string(nil), spec.Warnings...),
+		sourcePathRemaps:   sourcePathRemapsFromOps(unique[:emitted]),
 	}
 }
 
