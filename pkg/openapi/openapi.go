@@ -32,12 +32,20 @@ type GenerateOptions struct {
 	// include filter. Applied to extracted routes before MaxOperations, to
 	// each operation's canonical path after deduplication, to original
 	// base paths for base-only operations, and to the merged document.
+	// When merging, extracted routes also match equivalent base path keys,
+	// and after deduplication each operation is also matched against its
+	// original source path. Fresh generation without a base matches the
+	// canonical stored path only.
 	IncludeRoutes []string
 	// ExcludeRoutes drops operations matching any pattern. Exclude wins
 	// over IncludeRoutes. Empty means no exclude filter. Applied to
 	// extracted routes before MaxOperations, to each operation's canonical
 	// path after deduplication, to original base paths for base-only
 	// operations, and to the merged document.
+	// When merging, extracted routes also match equivalent base path keys,
+	// and after deduplication each operation is also matched against its
+	// original source path. Fresh generation without a base matches the
+	// canonical stored path only.
 	ExcludeRoutes []string
 }
 
@@ -63,6 +71,11 @@ type GenerateResult struct {
 	RetainedOperations  int
 	RefreshedOperations int
 	Warnings            []string
+	// sourcePathRemaps maps each emitted operation's original extracted
+	// path onto the canonical document path it was stored under. Post-merge
+	// include/exclude remaps are built from document path keys, so these
+	// spellings have to be carried separately when templates collapse.
+	sourcePathRemaps map[string]string
 }
 
 // Generate extracts routes from sourceDirs and returns an OpenAPI document.
@@ -85,10 +98,15 @@ func Generate(sourceDirs []string, opts extract.Options, baseFilename string) (*
 // deduplication. IncludeRoutes and ExcludeRoutes are validated before
 // extraction so invalid patterns fail without writing output. After a
 // merge, filters are applied to original base paths for base-only
-// operations (before MergePreserving rekeys them) and again to the merged
-// document so disallowed operations cannot reappear under a canonical path.
-// Operations preserved from a base document by the merge are retained and
-// not refreshed unless a filter drops them.
+// operations and again to the merged document. Equivalent templates match
+// include/exclude against both the stored path key and dropped keys so a
+// pattern written for either name still applies. When merging with a base,
+// the base is opened before fromSpec so pre-merge source filtering can
+// match each route against its own path and the equivalent base path.
+// After deduplication, each operation is also matched against its original
+// source spelling, and those spellings are carried into the post-merge
+// filter. Operations preserved from a base document by the merge are
+// retained and not refreshed unless a filter drops them.
 func GenerateWithOptions(sourceDirs []string, opts GenerateOptions) (GenerateResult, error) {
 	target, specified, err := ParseOpenAPIVersion(opts.OpenAPIVersion)
 	if err != nil {
@@ -106,17 +124,28 @@ func GenerateWithOptions(sourceDirs []string, opts GenerateOptions) (GenerateRes
 	if err != nil {
 		return GenerateResult{}, err
 	}
-	res := fromSpec(spec, opts.MaxOperations, include, exclude)
 	var base *openapi3.T
 	if opts.BaseFilename != "" {
 		base, err = OpenDocument(opts.BaseFilename)
 		if err != nil {
 			return GenerateResult{}, fmt.Errorf("opening base document: %w", err)
 		}
+	}
+	var baseByShape map[string][]string
+	if base != nil && (len(include) > 0 || len(exclude) > 0) {
+		baseByShape = basePathKeysByShape(base)
+		if baseByShape == nil {
+			baseByShape = map[string][]string{}
+		}
+	}
+	res := fromSpec(spec, opts.MaxOperations, include, exclude, baseByShape)
+	if base != nil {
 		generated := res.Document
 		mergeBase, droppedBase := filterBaseOnlyOperations(base, generated, include, exclude)
 		res.Document = MergePreserving(mergeBase, generated)
-		droppedMerged := filterDocumentPaths(res.Document, include, exclude)
+		remaps := droppedPathKeyRemaps(mergeBase.Paths, generated.Paths, res.Document.Paths)
+		remaps = withSourcePathRemaps(remaps, res.sourcePathRemaps, res.Document.Paths)
+		droppedMerged := filterDocumentPathsRemapped(res.Document, include, exclude, remaps)
 		if droppedBase || droppedMerged {
 			pruneUnusedSchemas(res.Document)
 		}

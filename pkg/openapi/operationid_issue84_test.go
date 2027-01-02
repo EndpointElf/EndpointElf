@@ -563,7 +563,7 @@ func TestMergePreserving_PrefersBaseAuthoredOperationIDs(t *testing.T) {
 
 		merged := MergePreserving(base, generated)
 		ids := operationIDsByEndpoint(merged)
-		require.Equal(t, "shared", ids["GET /items/{itemId}"])
+		require.Equal(t, "shared", ids["GET /items/{id}"])
 		require.Equal(t, "shared2", ids["GET /aaa"])
 		require.Equal(t, "shared", base.Paths.Find("/items/{id}").Get.OperationID)
 		require.Equal(t, "shared", generated.Paths.Find("/aaa").Get.OperationID)

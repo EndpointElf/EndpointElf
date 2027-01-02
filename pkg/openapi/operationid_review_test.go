@@ -505,7 +505,7 @@ func TestMergePreserving_PreservesResponsesMetadataOnPathParamRetarget(t *testin
 
 	merged := MergePreserving(base, generated)
 	ids := operationIDsByEndpoint(merged)
-	require.Equal(t, "fetchU", ids["GET /u/{id}"])
+	require.Equal(t, "fetchU", ids["GET /u/{uid}"])
 	require.Equal(t, "getUId", ids["GET /u/{id}/"])
 	require.Equal(t, "postU2", ids["POST /u/{id}/"])
 
@@ -912,10 +912,10 @@ func TestMergePreserving_RetargetCallbackKeepsExtensionsAndOrigin(t *testing.T) 
 	})
 
 	merged := MergePreserving(base, generated)
-	require.Equal(t, "fetchU", merged.Paths.Value("/u/{id}").Get.OperationID)
+	require.Equal(t, "fetchU", merged.Paths.Value("/u/{uid}").Get.OperationID)
 
 	got := merged.Paths.Value("/host").Get.Callbacks["on"].Value
-	require.Equal(t, "#/paths/~1u~1{id}", got.Value("{$url}").Ref)
+	require.Equal(t, "#/paths/~1u~1{uid}", got.Value("{$url}").Ref)
 	require.Equal(t, map[string]any{"x-cb": "v"}, got.Extensions)
 	require.Same(t, origin, got.Origin)
 
@@ -962,7 +962,7 @@ func TestMergePreserving_PathParamRetargetSkipsLocalRefChainToExternalLink(t *te
 	})
 
 	merged := MergePreserving(base, generated)
-	require.Equal(t, "fetchU", merged.Paths.Value("/u/{id}").Get.OperationID)
+	require.Equal(t, "fetchU", merged.Paths.Value("/u/{uid}").Get.OperationID)
 
 	gotAlias := merged.Components.Links["Alias"]
 	require.Equal(t, "https://example.com/links.yaml#/components/links/Ext", gotAlias.Ref)
@@ -1020,14 +1020,14 @@ func TestMergePreserving_PathParamRetargetRewritesLocalComponentLinkRefChain(t *
 	})
 
 	merged := MergePreserving(base, generated)
-	require.Equal(t, "fetchU", merged.Paths.Value("/u/{id}").Get.OperationID)
-	require.Equal(t, "#/paths/~1u~1{id}", merged.Components.Links["Local"].Value.OperationRef)
-	require.Equal(t, "#/paths/~1u~1{id}", merged.Components.Links["Alias"].Value.OperationRef)
+	require.Equal(t, "fetchU", merged.Paths.Value("/u/{uid}").Get.OperationID)
+	require.Equal(t, "#/paths/~1u~1{uid}", merged.Components.Links["Local"].Value.OperationRef)
+	require.Equal(t, "#/paths/~1u~1{uid}", merged.Components.Links["Alias"].Value.OperationRef)
 	require.Equal(t, "#/components/links/Local", merged.Components.Links["Alias"].Ref)
 	links := merged.Paths.Value("/host").Get.Responses.Value("200").Value.Links
-	require.Equal(t, "#/paths/~1u~1{id}", links["viaAlias"].Value.OperationRef)
+	require.Equal(t, "#/paths/~1u~1{uid}", links["viaAlias"].Value.OperationRef)
 	require.Equal(t, "#/components/links/Alias", links["viaAlias"].Ref)
-	require.Equal(t, "#/paths/~1u~1{id}", links["viaLocal"].Value.OperationRef)
+	require.Equal(t, "#/paths/~1u~1{uid}", links["viaLocal"].Value.OperationRef)
 	require.Equal(t, "#/components/links/Local", links["viaLocal"].Ref)
 
 	require.Equal(t, "#/paths/~1u~1{uid}", local.OperationRef)
@@ -1046,7 +1046,7 @@ func TestMergePreserving_PathParamRetargetFollowsOwnershipHopsThroughDroppedPath
 	})
 
 	const oldOpRef = "#/paths/~1u~1{uid}/get"
-	const newOpRef = "#/paths/~1u~1{id}/get"
+	const newOpRef = "#/paths/~1u~1{uid}/get"
 	desc := "ok"
 	respLink := &openapi3.Link{OperationRef: oldOpRef}
 	resp := &openapi3.Response{
@@ -1086,10 +1086,10 @@ func TestMergePreserving_PathParamRetargetFollowsOwnershipHopsThroughDroppedPath
 	}
 
 	merged := MergePreserving(base, generated)
-	require.Equal(t, "fetchU", merged.Paths.Value("/u/{id}").Get.OperationID)
+	require.Equal(t, "fetchU", merged.Paths.Value("/u/{uid}").Get.OperationID)
 
 	gotB := merged.Components.Responses["B"]
-	require.Equal(t, "#/paths/~1u~1{id}/get/responses/200", gotB.Ref)
+	require.Equal(t, "#/paths/~1u~1{uid}/get/responses/200", gotB.Ref)
 	require.Equal(t, newOpRef, gotB.Value.Links["self"].Value.OperationRef)
 	gotA := merged.Components.Responses["A"]
 	require.Equal(t, "#/components/responses/B", gotA.Ref)
@@ -1100,7 +1100,7 @@ func TestMergePreserving_PathParamRetargetFollowsOwnershipHopsThroughDroppedPath
 	require.Equal(t, oldOpRef, merged.Components.Responses["ViaExt"].Value.Links["self"].Value.OperationRef)
 
 	gotLinkB := merged.Components.Links["B"]
-	require.Equal(t, "#/paths/~1u~1{id}/get/responses/200/links/self", gotLinkB.Ref)
+	require.Equal(t, "#/paths/~1u~1{uid}/get/responses/200/links/self", gotLinkB.Ref)
 	require.Equal(t, newOpRef, gotLinkB.Value.OperationRef)
 	gotLinkA := merged.Components.Links["A"]
 	require.Equal(t, "#/components/links/B", gotLinkA.Ref)
@@ -1109,7 +1109,7 @@ func TestMergePreserving_PathParamRetargetFollowsOwnershipHopsThroughDroppedPath
 	require.Equal(t, "#/components/links/Ext", merged.Components.Links["ViaExt"].Ref)
 
 	gotCbB := merged.Components.Callbacks["B"]
-	require.Equal(t, "#/paths/~1u~1{id}/get/callbacks/on", gotCbB.Ref)
+	require.Equal(t, "#/paths/~1u~1{uid}/get/callbacks/on", gotCbB.Ref)
 	require.Equal(t, newOpRef, gotCbB.Value.Value("/hook").Post.Responses.Value("200").Value.Links["self"].Value.OperationRef)
 	gotCbA := merged.Components.Callbacks["A"]
 	require.Equal(t, "#/components/callbacks/B", gotCbA.Ref)
@@ -1138,7 +1138,7 @@ func TestMergePreserving_PathParamRetargetDecodesComponentURIFragment(t *testing
 	})
 
 	const oldOpRef = "#/paths/~1u~1{uid}/get"
-	const newOpRef = "#/paths/~1u~1{id}/get"
+	const newOpRef = "#/paths/~1u~1{uid}/get"
 	desc := "ok"
 	local := &openapi3.Link{OperationRef: oldOpRef}
 	resp := &openapi3.Response{
@@ -1167,7 +1167,7 @@ func TestMergePreserving_PathParamRetargetDecodesComponentURIFragment(t *testing
 	})
 
 	merged := MergePreserving(base, generated)
-	require.Equal(t, "fetchU", merged.Paths.Value("/u/{id}").Get.OperationID)
+	require.Equal(t, "fetchU", merged.Paths.Value("/u/{uid}").Get.OperationID)
 
 	require.Equal(t, newOpRef, merged.Components.Links["Local"].Value.OperationRef)
 	require.Equal(t, newOpRef, merged.Components.Links["Alias"].Value.OperationRef)
@@ -1281,19 +1281,19 @@ func TestMergePreserving_RewritesLinkAliasThroughDroppedPathKey(t *testing.T) {
 	merged := MergePreserving(base, generated)
 	require.Equal(t, "fetchA", merged.Paths.Value("/a").Get.OperationID)
 	require.Equal(t, "getA", merged.Paths.Value("/a/").Get.OperationID)
-	require.Equal(t, "getU", merged.Paths.Value("/u/{id}").Get.OperationID)
+	require.Equal(t, "getU", merged.Paths.Value("/u/{uid}").Get.OperationID)
 
-	gotInline := merged.Paths.Value("/u/{id}").Get.Responses.Value("200").Value.Links["next"]
+	gotInline := merged.Paths.Value("/u/{uid}").Get.Responses.Value("200").Value.Links["next"]
 	require.Equal(t, "getA", gotInline.Value.OperationID)
 	gotAlias := merged.Components.Links["Alias"]
-	require.Equal(t, "#/paths/~1u~1{id}/get/responses/200/links/next", gotAlias.Ref)
+	require.Equal(t, "#/paths/~1u~1{uid}/get/responses/200/links/next", gotAlias.Ref)
 	require.Equal(t, "getA", gotAlias.Value.OperationID)
 	require.Same(t, gotInline.Value, gotAlias.Value)
 
 	gotExt := merged.Components.Links["ExtAlias"]
-	require.Equal(t, "#/paths/~1u~1{id}/get/responses/200/links/ext", gotExt.Ref)
+	require.Equal(t, "#/paths/~1u~1{uid}/get/responses/200/links/ext", gotExt.Ref)
 	require.Equal(t, "getASlash", gotExt.Value.OperationID)
-	require.Equal(t, "https://example.com/links.yaml#/Ext", merged.Paths.Value("/u/{id}").Get.Responses.Value("200").Value.Links["ext"].Ref)
+	require.Equal(t, "https://example.com/links.yaml#/Ext", merged.Paths.Value("/u/{uid}").Get.Responses.Value("200").Value.Links["ext"].Ref)
 
 	require.Equal(t, "getASlash", inline.OperationID)
 	require.Equal(t, "getASlash", extLink.OperationID)

@@ -153,15 +153,15 @@ func TestFilterRoutes_IncludeExcludePrecedence(t *testing.T) {
 
 	t.Run("empty config no change", func(t *testing.T) {
 		t.Parallel()
-		got := filterRoutes(routes, nil, nil)
+		got := filterRoutes(routes, nil, nil, nil)
 		require.Equal(t, routes, got)
-		got = filterRoutes(routes, mustCompile(nil), mustCompile(nil))
+		got = filterRoutes(routes, mustCompile(nil), mustCompile(nil), nil)
 		require.Equal(t, routes, got)
 	})
 
 	t.Run("include only", func(t *testing.T) {
 		t.Parallel()
-		got := filterRoutes(routes, mustCompile([]string{"/api/**"}), nil)
+		got := filterRoutes(routes, mustCompile([]string{"/api/**"}), nil, nil)
 		require.Equal(t, []extract.Route{
 			{Method: http.MethodGet, Path: "/api/users"},
 			{Method: http.MethodPost, Path: "/api/users"},
@@ -171,7 +171,7 @@ func TestFilterRoutes_IncludeExcludePrecedence(t *testing.T) {
 
 	t.Run("include method qualifier", func(t *testing.T) {
 		t.Parallel()
-		got := filterRoutes(routes, mustCompile([]string{"GET /api/users"}), nil)
+		got := filterRoutes(routes, mustCompile([]string{"GET /api/users"}), nil, nil)
 		require.Equal(t, []extract.Route{
 			{Method: http.MethodGet, Path: "/api/users"},
 		}, got)
@@ -179,7 +179,7 @@ func TestFilterRoutes_IncludeExcludePrecedence(t *testing.T) {
 
 	t.Run("exclude only", func(t *testing.T) {
 		t.Parallel()
-		got := filterRoutes(routes, nil, mustCompile([]string{"/debug", "/api/admin/**"}))
+		got := filterRoutes(routes, nil, mustCompile([]string{"/debug", "/api/admin/**"}), nil)
 		require.Equal(t, []extract.Route{
 			{Method: http.MethodGet, Path: "/health"},
 			{Method: http.MethodGet, Path: "/api/users"},
@@ -189,7 +189,7 @@ func TestFilterRoutes_IncludeExcludePrecedence(t *testing.T) {
 
 	t.Run("exclude wins over include", func(t *testing.T) {
 		t.Parallel()
-		got := filterRoutes(routes, mustCompile([]string{"/api/**"}), mustCompile([]string{"/api/admin/**"}))
+		got := filterRoutes(routes, mustCompile([]string{"/api/**"}), mustCompile([]string{"/api/admin/**"}), nil)
 		require.Equal(t, []extract.Route{
 			{Method: http.MethodGet, Path: "/api/users"},
 			{Method: http.MethodPost, Path: "/api/users"},
@@ -198,7 +198,7 @@ func TestFilterRoutes_IncludeExcludePrecedence(t *testing.T) {
 
 	t.Run("exclude method among included paths", func(t *testing.T) {
 		t.Parallel()
-		got := filterRoutes(routes, mustCompile([]string{"/api/users"}), mustCompile([]string{"POST /api/users"}))
+		got := filterRoutes(routes, mustCompile([]string{"/api/users"}), mustCompile([]string{"POST /api/users"}), nil)
 		require.Equal(t, []extract.Route{
 			{Method: http.MethodGet, Path: "/api/users"},
 		}, got)
@@ -228,7 +228,7 @@ func TestFromSpec_FilterBeforeMaxOperationsAndPrune(t *testing.T) {
 	exclude, err := compileRoutePatterns([]string{"/a", "/b", "/c", "/d", "/e"})
 	require.NoError(t, err)
 
-	res := fromSpec(spec, 5, nil, exclude)
+	res := fromSpec(spec, 5, nil, exclude, nil)
 	require.False(t, res.Truncated)
 	require.Equal(t, 3, res.TotalOperations)
 	require.Equal(t, 3, res.EmittedOperations)
@@ -255,7 +255,7 @@ func TestFromSpec_EmptyFiltersKeepUnusedSchemas(t *testing.T) {
 			{Method: http.MethodGet, Path: "/a", Responses: []extract.Response{{Status: http.StatusOK, Description: "OK"}}},
 		},
 	}
-	res := fromSpec(spec, 0, nil, nil)
+	res := fromSpec(spec, 0, nil, nil, nil)
 	require.False(t, res.Truncated)
 	require.NotNil(t, res.Document.Components.Schemas["Unused"])
 	fromSpecPublic := FromSpec(spec)
@@ -275,7 +275,7 @@ func TestFromSpec_FilterConfiguredButNothingRemovedKeepsUnusedSchemas(t *testing
 	}
 	include, err := compileRoutePatterns([]string{"/**"})
 	require.NoError(t, err)
-	res := fromSpec(spec, 0, include, nil)
+	res := fromSpec(spec, 0, include, nil, nil)
 	require.False(t, res.Truncated)
 	require.Equal(t, 1, res.TotalOperations)
 	require.NotNil(t, res.Document.Components.Schemas["Unused"], "no routes removed so prune must not run")
@@ -601,11 +601,11 @@ func TestGenerateWithOptions_BasePathRekeyExcludeDropsBaseOnly(t *testing.T) {
 		ExcludeRoutes: []string{"PATCH /files/{fileID}"},
 	})
 	require.NoError(t, err)
-	files := res.Document.Paths.Find("/files/{id}")
+	files := res.Document.Paths.Value("/files/{fileID}")
 	require.NotNil(t, files)
 	require.NotNil(t, files.Get)
 	require.Nil(t, files.Patch)
-	require.Nil(t, res.Document.Paths.Value("/files/{fileID}"))
+	require.Nil(t, res.Document.Paths.Value("/files/{id}"))
 	require.Equal(t, 1, res.DocumentOperations)
 	require.Equal(t, 0, res.RetainedOperations)
 	require.Equal(t, 1, res.RefreshedOperations)
@@ -622,14 +622,197 @@ func TestGenerateWithOptions_BasePathRekeyIncludeKeepsHandEditedSummary(t *testi
 		IncludeRoutes: []string{"GET /files/{id}"},
 	})
 	require.NoError(t, err)
-	files := res.Document.Paths.Find("/files/{id}")
+	files := res.Document.Paths.Value("/files/{fileID}")
 	require.NotNil(t, files)
 	require.NotNil(t, files.Get)
 	require.Nil(t, files.Patch)
+	require.Nil(t, res.Document.Paths.Value("/files/{id}"))
 	require.Equal(t, "Hand-edited summary", files.Get.Summary)
 	require.Equal(t, 1, res.DocumentOperations)
 	require.Equal(t, 0, res.RetainedOperations)
 	require.Equal(t, 1, res.RefreshedOperations)
+}
+
+func TestGenerateWithOptions_IncludeBasePathSpellingRefreshesSource(t *testing.T) {
+	t.Parallel()
+	src := writeFParamSource(t, "fileID", http.MethodGet, http.MethodPost)
+	basePath := writeFParamBase(t)
+
+	t.Run("include base spelling refreshes GET and adds POST", func(t *testing.T) {
+		t.Parallel()
+		res, err := GenerateWithOptions([]string{src}, GenerateOptions{
+			Extract:       extract.Options{Engine: "stdlib"},
+			BaseFilename:  basePath,
+			IncludeRoutes: []string{"/f/{id}"},
+		})
+		require.NoError(t, err)
+		item := res.Document.Paths.Value("/f/{id}")
+		require.NotNil(t, item)
+		require.NotNil(t, item.Get)
+		require.NotNil(t, item.Post)
+		require.Nil(t, res.Document.Paths.Value("/f/{fileID}"))
+		require.Equal(t, 2, res.TotalOperations)
+		require.Equal(t, 2, res.EmittedOperations)
+		require.Equal(t, 2, res.DocumentOperations)
+		require.Equal(t, 0, res.RetainedOperations)
+		require.Equal(t, 1, res.RefreshedOperations)
+	})
+
+	t.Run("exclude base spelling drops POST", func(t *testing.T) {
+		t.Parallel()
+		res, err := GenerateWithOptions([]string{src}, GenerateOptions{
+			Extract:       extract.Options{Engine: "stdlib"},
+			BaseFilename:  basePath,
+			IncludeRoutes: []string{"/f/{id}"},
+			ExcludeRoutes: []string{"POST /f/{id}"},
+		})
+		require.NoError(t, err)
+		item := res.Document.Paths.Value("/f/{id}")
+		require.NotNil(t, item)
+		require.NotNil(t, item.Get)
+		require.Nil(t, item.Post)
+		require.Nil(t, res.Document.Paths.Value("/f/{fileID}"))
+		require.Equal(t, 1, res.TotalOperations)
+		require.Equal(t, 1, res.EmittedOperations)
+		require.Equal(t, 1, res.DocumentOperations)
+		require.Equal(t, 0, res.RetainedOperations)
+		require.Equal(t, 1, res.RefreshedOperations)
+	})
+
+	t.Run("without base include does not match source spelling", func(t *testing.T) {
+		t.Parallel()
+		res, err := GenerateWithOptions([]string{src}, GenerateOptions{
+			Extract:       extract.Options{Engine: "stdlib"},
+			IncludeRoutes: []string{"/f/{id}"},
+		})
+		require.NoError(t, err)
+		require.Nil(t, res.Document.Paths.Value("/f/{id}"))
+		require.Nil(t, res.Document.Paths.Value("/f/{fileID}"))
+		require.Equal(t, 0, res.TotalOperations)
+		require.Equal(t, 0, res.EmittedOperations)
+	})
+}
+
+func TestGenerateWithOptions_IncludeSourceSpellingAfterCanonicalCollapse(t *testing.T) {
+	t.Parallel()
+	src := writeFParamMixedSource(t)
+	basePath := writeFParamBase(t)
+
+	t.Run("include base GET and source POST both survive merge", func(t *testing.T) {
+		t.Parallel()
+		res, err := GenerateWithOptions([]string{src}, GenerateOptions{
+			Extract:       extract.Options{Engine: "stdlib"},
+			BaseFilename:  basePath,
+			IncludeRoutes: []string{"GET /f/{id}", "POST /f/{key}"},
+		})
+		require.NoError(t, err)
+		item := res.Document.Paths.Value("/f/{id}")
+		require.NotNil(t, item)
+		require.NotNil(t, item.Get)
+		require.NotNil(t, item.Post)
+		require.Nil(t, res.Document.Paths.Value("/f/{fileID}"))
+		require.Nil(t, res.Document.Paths.Value("/f/{key}"))
+		require.Equal(t, 2, res.TotalOperations)
+		require.Equal(t, 2, res.EmittedOperations)
+		require.Equal(t, 2, res.DocumentOperations)
+		require.Equal(t, 0, res.RetainedOperations)
+		require.Equal(t, 1, res.RefreshedOperations)
+	})
+
+	t.Run("exclude of source POST still wins", func(t *testing.T) {
+		t.Parallel()
+		res, err := GenerateWithOptions([]string{src}, GenerateOptions{
+			Extract:       extract.Options{Engine: "stdlib"},
+			BaseFilename:  basePath,
+			IncludeRoutes: []string{"GET /f/{id}", "POST /f/{key}"},
+			ExcludeRoutes: []string{"POST /f/{key}"},
+		})
+		require.NoError(t, err)
+		item := res.Document.Paths.Value("/f/{id}")
+		require.NotNil(t, item)
+		require.NotNil(t, item.Get)
+		require.Nil(t, item.Post)
+		require.Nil(t, res.Document.Paths.Value("/f/{fileID}"))
+		require.Nil(t, res.Document.Paths.Value("/f/{key}"))
+		require.Equal(t, 1, res.TotalOperations)
+		require.Equal(t, 1, res.EmittedOperations)
+		require.Equal(t, 1, res.DocumentOperations)
+		require.Equal(t, 0, res.RetainedOperations)
+		require.Equal(t, 1, res.RefreshedOperations)
+	})
+
+	t.Run("without base collapsed POST does not match source spelling", func(t *testing.T) {
+		t.Parallel()
+		res, err := GenerateWithOptions([]string{src}, GenerateOptions{
+			Extract:       extract.Options{Engine: "stdlib"},
+			IncludeRoutes: []string{"GET /f/{fileID}", "POST /f/{key}"},
+		})
+		require.NoError(t, err)
+		item := res.Document.Paths.Value("/f/{fileID}")
+		require.NotNil(t, item)
+		require.NotNil(t, item.Get)
+		require.Nil(t, item.Post)
+		require.Nil(t, res.Document.Paths.Value("/f/{id}"))
+		require.Nil(t, res.Document.Paths.Value("/f/{key}"))
+		require.Equal(t, 1, res.TotalOperations)
+		require.Equal(t, 1, res.EmittedOperations)
+	})
+}
+
+func TestGenerateWithOptions_FilteredBasePathKeepsKeyForGeneratedMethod(t *testing.T) {
+	t.Parallel()
+	src := writeFParamSource(t, "fileID", http.MethodGet, http.MethodPost)
+	basePath := writeFParamBase(t)
+
+	res, err := GenerateWithOptions([]string{src}, GenerateOptions{
+		Extract:       extract.Options{Engine: "stdlib"},
+		BaseFilename:  basePath,
+		IncludeRoutes: []string{"/f/{id}"},
+		ExcludeRoutes: []string{"GET /f/{id}"},
+	})
+	require.NoError(t, err)
+	item := res.Document.Paths.Value("/f/{id}")
+	require.NotNil(t, item)
+	require.Nil(t, item.Get)
+	require.NotNil(t, item.Post)
+	require.NotEqual(t, "base get", item.Post.Summary)
+	require.NotEqual(t, "getF", item.Post.OperationID)
+	require.Nil(t, res.Document.Paths.Value("/f/{fileID}"))
+	require.Equal(t, 1, res.TotalOperations)
+	require.Equal(t, 1, res.EmittedOperations)
+	require.Equal(t, 1, res.DocumentOperations)
+	require.Equal(t, 0, res.RetainedOperations)
+	require.Equal(t, 0, res.RefreshedOperations)
+}
+
+func TestFilterDocumentPathsRemapped_MatchesDroppedEquivalentKey(t *testing.T) {
+	t.Parallel()
+	ok := []extract.Response{{Status: http.StatusOK, Description: "OK"}}
+	doc := FromSpec(&extract.Spec{
+		Title:   "widgets",
+		Version: "1.0.0",
+		Routes: []extract.Route{
+			{Method: http.MethodGet, Path: "/widgets/{widget_id}", Params: []extract.Param{widgetPathParam("widget_id")}, Responses: ok},
+			{Method: http.MethodPatch, Path: "/widgets/{widget_id}", Params: []extract.Param{widgetPathParam("widget_id")}, Responses: ok},
+		},
+	})
+	remaps := map[string]string{"/widgets/{widgetID}": "/widgets/{widget_id}"}
+
+	include, err := compileRoutePatterns([]string{"GET /widgets/{widgetID}"})
+	require.NoError(t, err)
+	included := cloneOpenAPIDoc(doc)
+	require.True(t, filterDocumentPathsRemapped(included, include, nil, remaps))
+	item := included.Paths.Value("/widgets/{widget_id}")
+	require.NotNil(t, item.Get)
+	require.Nil(t, item.Patch)
+
+	exclude, err := compileRoutePatterns([]string{"PATCH /widgets/{widgetID}"})
+	require.NoError(t, err)
+	excluded := cloneOpenAPIDoc(doc)
+	require.True(t, filterDocumentPathsRemapped(excluded, nil, exclude, remaps))
+	item = excluded.Paths.Value("/widgets/{widget_id}")
+	require.NotNil(t, item.Get)
+	require.Nil(t, item.Patch)
 }
 
 func TestFromSpec_CanonicalPathFilterBeforeCap(t *testing.T) {
@@ -644,7 +827,7 @@ func TestFromSpec_CanonicalPathFilterBeforeCap(t *testing.T) {
 	exclude, err := compileRoutePatterns([]string{"PATCH /files/{id}"})
 	require.NoError(t, err)
 
-	res := fromSpec(spec, 1, nil, exclude)
+	res := fromSpec(spec, 1, nil, exclude, nil)
 	require.False(t, res.Truncated)
 	require.Equal(t, 1, res.TotalOperations)
 	require.Equal(t, 1, res.EmittedOperations)
@@ -654,7 +837,7 @@ func TestFromSpec_CanonicalPathFilterBeforeCap(t *testing.T) {
 	require.Nil(t, files.Patch)
 	require.Nil(t, res.Document.Paths.Value("/files/{key}"))
 
-	unfiltered := fromSpec(spec, 1, nil, nil)
+	unfiltered := fromSpec(spec, 1, nil, nil, nil)
 	require.True(t, unfiltered.Truncated)
 	require.Equal(t, 2, unfiltered.TotalOperations)
 	require.Equal(t, 1, unfiltered.EmittedOperations)
@@ -1851,6 +2034,70 @@ func assertAliasMethodFiltered(t *testing.T, doc *openapi3.T) {
 	require.NotNil(t, keep)
 	require.NotNil(t, keep.Get)
 	require.NotNil(t, keep.Delete)
+}
+
+func writeFParamMixedSource(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/fparam\n\ngo 1.22\n"), 0o644))
+	src := `package main
+
+import "net/http"
+
+func main() {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /f/{fileID}", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	mux.HandleFunc("POST /f/{key}", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	http.ListenAndServe(":8080", mux)
+}
+`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "main.go"), []byte(src), 0o644))
+	return dir
+}
+
+func writeFParamSource(t *testing.T, param string, methods ...string) string {
+	t.Helper()
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/fparam\n\ngo 1.22\n"), 0o644))
+	var b strings.Builder
+	b.WriteString("package main\n\nimport \"net/http\"\n\nfunc main() {\n\tmux := http.NewServeMux()\n")
+	for _, method := range methods {
+		pattern := method + " /f/{" + param + "}"
+		b.WriteString("\tmux.HandleFunc(\"" + pattern + "\", func(w http.ResponseWriter, r *http.Request) {\n\t\tw.WriteHeader(http.StatusOK)\n\t})\n")
+	}
+	b.WriteString("\thttp.ListenAndServe(\":8080\", mux)\n}\n")
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "main.go"), []byte(b.String()), 0o644))
+	return dir
+}
+
+func writeFParamBase(t *testing.T) string {
+	t.Helper()
+	const yaml = `openapi: 3.0.3
+info:
+  title: f
+  version: 1.0.0
+paths:
+  /f/{id}:
+    get:
+      operationId: getF
+      summary: base get
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: OK
+`
+	path := filepath.Join(t.TempDir(), "base.yaml")
+	require.NoError(t, os.WriteFile(path, []byte(yaml), 0o644))
+	return path
 }
 
 func writeFilesIDSource(t *testing.T) string {

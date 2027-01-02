@@ -68,20 +68,20 @@ func TestMergePreserving_EquivalentPathTemplates(t *testing.T) {
 
 	merged := MergePreserving(base, generated)
 	keys := merged.Paths.Map()
-	require.Contains(t, keys, "/files/{fileID}")
-	require.NotContains(t, keys, "/files/{id}")
+	require.Contains(t, keys, "/files/{id}")
+	require.NotContains(t, keys, "/files/{fileID}")
 	require.Contains(t, keys, "/files/{fileID}/batches/{batchID}")
 
-	files := keys["/files/{fileID}"]
+	files := keys["/files/{id}"]
 	require.NotNil(t, files)
 	require.NotNil(t, files.Get)
 	require.NotNil(t, files.Post)
 	require.NotNil(t, files.Delete)
 	require.Equal(t, "Get file", files.Get.Summary)
 	require.Equal(t, "Hand-written get", files.Get.Description)
-	require.Equal(t, []string{"fileID"}, mergePathParamNames(t, files.Get))
-	require.Equal(t, []string{"fileID"}, mergePathParamNames(t, files.Post))
-	require.Equal(t, []string{"fileID"}, mergePathParamNames(t, files.Delete))
+	require.Equal(t, []string{"id"}, mergePathParamNames(t, files.Get))
+	require.Equal(t, []string{"id"}, mergePathParamNames(t, files.Post))
+	require.Equal(t, []string{"id"}, mergePathParamNames(t, files.Delete))
 
 	require.NoError(t, merged.Validate(context.Background()))
 }
@@ -316,7 +316,7 @@ func TestMergePreserving_FiltersBaseForeignParamsBeforeRename(t *testing.T) {
 	require.NotNil(t, item)
 	require.NotNil(t, item.Get)
 	require.NotNil(t, item.Post)
-	require.Equal(t, []string{"owner"}, mergePathParamNames(t, item.Post))
+	require.Equal(t, []string{"name"}, mergePathParamNames(t, item.Post))
 	require.Equal(t, "Hand-written name", item.Post.Parameters[0].Value.Description)
 	require.NotNil(t, item.Post.Parameters[0].Value.Schema)
 	require.NotNil(t, item.Post.Parameters[0].Value.Schema.Value)
@@ -1016,8 +1016,8 @@ func TestMergePreserving_RenamedReferencedPathParamInlined(t *testing.T) {
 	})
 
 	merged := MergePreserving(base, generated)
-	require.Contains(t, merged.Paths.Map(), "/files/{fileID}")
-	require.NotContains(t, merged.Paths.Map(), "/files/{id}")
+	require.Contains(t, merged.Paths.Map(), "/files/{id}")
+	require.NotContains(t, merged.Paths.Map(), "/files/{fileID}")
 	require.Contains(t, merged.Paths.Map(), "/other/{id}")
 
 	idComp := merged.Components.Parameters["ID"]
@@ -1037,11 +1037,11 @@ func TestMergePreserving_RenamedReferencedPathParamInlined(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, loaded.Validate(context.Background()))
 
-	files := loaded.Paths.Value("/files/{fileID}")
+	files := loaded.Paths.Value("/files/{id}")
 	require.NotNil(t, files)
 	require.NotEmpty(t, files.Parameters)
-	require.Empty(t, files.Parameters[0].Ref, "renamed referenced path param must be inlined")
-	require.Equal(t, "fileID", files.Parameters[0].Value.Name)
+	require.Equal(t, "#/components/parameters/ID", files.Parameters[0].Ref)
+	require.Equal(t, "id", files.Parameters[0].Value.Name)
 	require.Equal(t, openapi3.ParameterInPath, files.Parameters[0].Value.In)
 	require.True(t, files.Parameters[0].Value.Required)
 
@@ -1049,9 +1049,9 @@ func TestMergePreserving_RenamedReferencedPathParamInlined(t *testing.T) {
 	require.Equal(t, "#/components/parameters/ID", loaded.Paths.Value("/other/{id}").Parameters[0].Ref)
 
 	text := string(raw)
-	filesBlock := yamlPathBlock(t, text, "/files/{fileID}")
-	require.NotContains(t, filesBlock, "name: id")
-	require.Contains(t, filesBlock, "name: fileID")
+	filesBlock := yamlPathBlock(t, text, "/files/{id}")
+	require.Contains(t, filesBlock, "$ref:")
+	require.NotContains(t, filesBlock, "name: fileID")
 }
 
 const referencedOpPathParamBaseYAML = `
@@ -1108,20 +1108,20 @@ func TestMergePreserving_RenamedReferencedOperationPathParamInlined(t *testing.T
 	require.NoError(t, err)
 	require.NoError(t, loaded.Validate(context.Background()))
 
-	files := loaded.Paths.Value("/files/{fileID}")
+	files := loaded.Paths.Value("/files/{id}")
 	require.NotNil(t, files)
 	require.NotNil(t, files.Get)
 	require.NotNil(t, files.Delete)
 	for _, op := range []*openapi3.Operation{files.Get, files.Delete} {
 		names := mergePathParamNames(t, op)
 		if len(files.Parameters) > 0 {
-			require.Equal(t, "fileID", files.Parameters[0].Value.Name)
+			require.Equal(t, "id", files.Parameters[0].Value.Name)
 			continue
 		}
-		require.Equal(t, []string{"fileID"}, names)
+		require.Equal(t, []string{"id"}, names)
 		for _, p := range op.Parameters {
 			if p.Value != nil && p.Value.In == openapi3.ParameterInPath {
-				require.Empty(t, p.Ref)
+				require.Equal(t, "#/components/parameters/ID", p.Ref)
 			}
 		}
 	}
@@ -1781,8 +1781,8 @@ func TestMergePreserving_RetargetsLocalPathRefs(t *testing.T) {
 	})
 
 	merged := MergePreserving(base, generated)
-	require.Contains(t, merged.Paths.Map(), "/files/{fileID}")
-	require.NotContains(t, merged.Paths.Map(), "/files/{id}")
+	require.Contains(t, merged.Paths.Map(), "/files/{id}")
+	require.NotContains(t, merged.Paths.Map(), "/files/{fileID}")
 	require.Contains(t, merged.Paths.Map(), "/files/{id}/contents")
 
 	require.Equal(t, "#/paths/~1files~1{id}", base.Components.Callbacks["OnEvent"].Value.Value("{$request.body#/url}").Ref)
@@ -1790,45 +1790,45 @@ func TestMergePreserving_RetargetsLocalPathRefs(t *testing.T) {
 	require.Equal(t, "#/paths/~1files~1{id}", baseOpLink)
 	require.Equal(t, "#/paths/~1files~1{id}", base.Paths.Value("/files/{id}").Get.Responses.Value("200").Value.Links["self"].Value.OperationRef)
 
-	require.Equal(t, "#/paths/~1files~1{fileID}", merged.Components.Callbacks["OnEvent"].Value.Value("{$request.body#/url}").Ref)
-	require.Equal(t, "#/paths/~1files~1{fileID}", merged.Components.Links["GetFile"].Value.OperationRef)
-	require.Equal(t, "#/paths/~1files~1{fileID}/get", merged.Components.Links["GetFileOp"].Value.OperationRef)
+	require.Equal(t, "#/paths/~1files~1{id}", merged.Components.Callbacks["OnEvent"].Value.Value("{$request.body#/url}").Ref)
+	require.Equal(t, "#/paths/~1files~1{id}", merged.Components.Links["GetFile"].Value.OperationRef)
+	require.Equal(t, "#/paths/~1files~1{id}/get", merged.Components.Links["GetFileOp"].Value.OperationRef)
 	require.Equal(t, "#/paths/~1files~1{id}~1contents", merged.Components.Links["Prefix"].Value.OperationRef)
-	require.Equal(t, "#/paths/~1files~1{fileID}/get", merged.Components.Responses["FileOK"].Value.Links["file"].Value.OperationRef)
+	require.Equal(t, "#/paths/~1files~1{id}/get", merged.Components.Responses["FileOK"].Value.Links["file"].Value.OperationRef)
 
-	get := merged.Paths.Value("/files/{fileID}").Get
+	get := merged.Paths.Value("/files/{id}").Get
 	require.NotNil(t, get)
-	require.Equal(t, "#/paths/~1files~1{fileID}", get.Callbacks["onFetch"].Value.Value("{$request.body#/callbackUrl}").Ref)
+	require.Equal(t, "#/paths/~1files~1{id}", get.Callbacks["onFetch"].Value.Value("{$request.body#/callbackUrl}").Ref)
 	nested := get.Callbacks["nested"].Value.Value("{$request.body#/nested}")
 	require.NotNil(t, nested)
 	require.NotNil(t, nested.Post)
-	require.Equal(t, "#/paths/~1files~1{fileID}", nested.Post.Callbacks["inner"].Value.Value("{$request.body#/inner}").Ref)
-	require.Equal(t, "#/paths/~1files~1{fileID}/get", nested.Post.Responses.Value("200").Value.Links["nestedFile"].Value.OperationRef)
+	require.Equal(t, "#/paths/~1files~1{id}", nested.Post.Callbacks["inner"].Value.Value("{$request.body#/inner}").Ref)
+	require.Equal(t, "#/paths/~1files~1{id}/get", nested.Post.Responses.Value("200").Value.Links["nestedFile"].Value.OperationRef)
 
 	links := get.Responses.Value("200").Value.Links
-	require.Equal(t, "#/paths/~1files~1{fileID}", links["self"].Value.OperationRef)
-	require.Equal(t, "#/paths/~1files~1{fileID}/get", links["withGet"].Value.OperationRef)
+	require.Equal(t, "#/paths/~1files~1{id}", links["self"].Value.OperationRef)
+	require.Equal(t, "#/paths/~1files~1{id}/get", links["withGet"].Value.OperationRef)
 	require.Equal(t, "#/paths/~1files~1{id}~1contents", links["prefix"].Value.OperationRef)
 	require.Equal(t, "https://example.com/openapi.yaml#/paths/~1files~1{id}", links["external"].Value.OperationRef)
 
 	raw, err := MarshalYAML(merged)
 	require.NoError(t, err)
 	text := string(raw)
-	require.Regexp(t, `(?m)\$ref: ['"]#/paths/~1files~1\{fileID\}['"]`, text)
-	require.Contains(t, text, "#/paths/~1files~1{fileID}/get")
+	require.Regexp(t, `(?m)\$ref: ['"]#/paths/~1files~1\{id\}['"]`, text)
+	require.Contains(t, text, "#/paths/~1files~1{id}/get")
 	require.Contains(t, text, "#/paths/~1files~1{id}~1contents")
-	require.NotRegexp(t, `(?m)\$ref: ['"]#/paths/~1files~1\{id\}['"]`, text)
+	require.NotContains(t, text, "#/paths/~1files~1{fileID}")
 	require.Contains(t, text, "https://example.com/openapi.yaml#/paths/~1files~1{id}")
 
 	loaded, err := openapi3.NewLoader().LoadFromData(raw)
 	require.NoError(t, err)
 	require.NoError(t, loaded.Validate(context.Background()))
-	require.Equal(t, "#/paths/~1files~1{fileID}", loaded.Components.Callbacks["OnEvent"].Value.Value("{$request.body#/url}").Ref)
-	require.Equal(t, "#/paths/~1files~1{fileID}", loaded.Components.Links["GetFile"].Value.OperationRef)
-	require.Equal(t, "#/paths/~1files~1{fileID}/get", loaded.Components.Links["GetFileOp"].Value.OperationRef)
+	require.Equal(t, "#/paths/~1files~1{id}", loaded.Components.Callbacks["OnEvent"].Value.Value("{$request.body#/url}").Ref)
+	require.Equal(t, "#/paths/~1files~1{id}", loaded.Components.Links["GetFile"].Value.OperationRef)
+	require.Equal(t, "#/paths/~1files~1{id}/get", loaded.Components.Links["GetFileOp"].Value.OperationRef)
 	require.Equal(t, "#/paths/~1files~1{id}~1contents", loaded.Components.Links["Prefix"].Value.OperationRef)
-	require.Equal(t, "#/paths/~1files~1{fileID}", loaded.Paths.Value("/files/{fileID}").Get.Responses.Value("200").Value.Links["self"].Value.OperationRef)
-	require.Equal(t, "#/paths/~1files~1{id}~1contents", loaded.Paths.Value("/files/{fileID}").Get.Responses.Value("200").Value.Links["prefix"].Value.OperationRef)
+	require.Equal(t, "#/paths/~1files~1{id}", loaded.Paths.Value("/files/{id}").Get.Responses.Value("200").Value.Links["self"].Value.OperationRef)
+	require.Equal(t, "#/paths/~1files~1{id}~1contents", loaded.Paths.Value("/files/{id}").Get.Responses.Value("200").Value.Links["prefix"].Value.OperationRef)
 }
 
 const pathRefPercentBaseYAML = `
@@ -1929,8 +1929,8 @@ func TestMergePreserving_RetargetsPercentEncodedLocalPathRefs(t *testing.T) {
 	})
 
 	merged := MergePreserving(base, generated)
-	require.Contains(t, merged.Paths.Map(), "/files/{fileID}")
-	require.NotContains(t, merged.Paths.Map(), "/files/{id}")
+	require.Contains(t, merged.Paths.Map(), "/files/{id}")
+	require.NotContains(t, merged.Paths.Map(), "/files/{fileID}")
 	require.Contains(t, merged.Paths.Map(), "/files/{id}/contents")
 
 	require.Equal(t, oldRef, base.Components.Callbacks["OnEvent"].Value.Value("{$request.body#/url}").Ref)
@@ -1940,50 +1940,45 @@ func TestMergePreserving_RetargetsPercentEncodedLocalPathRefs(t *testing.T) {
 	require.Equal(t, oldOpRef, base.Components.Links["GetFileOp"].Value.OperationRef)
 	require.Equal(t, oldOpRef, base.Components.Responses["FileOK"].Value.Links["file"].Value.OperationRef)
 
-	const newRef = "#/paths/~1files~1{fileID}"
-	const newOpRef = "#/paths/~1files~1{fileID}/get"
-	require.Equal(t, newRef, merged.Components.Callbacks["OnEvent"].Value.Value("{$request.body#/url}").Ref)
-	require.Equal(t, newRef, merged.Components.Links["GetFile"].Value.OperationRef)
-	require.Equal(t, newOpRef, merged.Components.Links["GetFileOp"].Value.OperationRef)
+	require.Equal(t, oldRef, merged.Components.Callbacks["OnEvent"].Value.Value("{$request.body#/url}").Ref)
+	require.Equal(t, oldRef, merged.Components.Links["GetFile"].Value.OperationRef)
+	require.Equal(t, oldOpRef, merged.Components.Links["GetFileOp"].Value.OperationRef)
 	require.Equal(t, "#/paths/~1files~1{id}~1contents", merged.Components.Links["Prefix"].Value.OperationRef)
-	require.Equal(t, newOpRef, merged.Components.Responses["FileOK"].Value.Links["file"].Value.OperationRef)
+	require.Equal(t, oldOpRef, merged.Components.Responses["FileOK"].Value.Links["file"].Value.OperationRef)
 
-	get := merged.Paths.Value("/files/{fileID}").Get
+	get := merged.Paths.Value("/files/{id}").Get
 	require.NotNil(t, get)
-	require.Equal(t, newRef, get.Callbacks["onFetch"].Value.Value("{$request.body#/callbackUrl}").Ref)
+	require.Equal(t, oldRef, get.Callbacks["onFetch"].Value.Value("{$request.body#/callbackUrl}").Ref)
 	nested := get.Callbacks["nested"].Value.Value("{$request.body#/nested}")
 	require.NotNil(t, nested)
 	require.NotNil(t, nested.Post)
-	require.Equal(t, newRef, nested.Post.Callbacks["inner"].Value.Value("{$request.body#/inner}").Ref)
-	require.Equal(t, newOpRef, nested.Post.Responses.Value("200").Value.Links["nestedFile"].Value.OperationRef)
+	require.Equal(t, oldRef, nested.Post.Callbacks["inner"].Value.Value("{$request.body#/inner}").Ref)
+	require.Equal(t, oldOpRef, nested.Post.Responses.Value("200").Value.Links["nestedFile"].Value.OperationRef)
 
 	links := get.Responses.Value("200").Value.Links
-	require.Equal(t, newRef, links["self"].Value.OperationRef)
-	require.Equal(t, newOpRef, links["withGet"].Value.OperationRef)
+	require.Equal(t, oldRef, links["self"].Value.OperationRef)
+	require.Equal(t, oldOpRef, links["withGet"].Value.OperationRef)
 	require.Equal(t, "#/paths/~1files~1{id}~1contents", links["prefix"].Value.OperationRef)
 	require.Equal(t, "https://example.com/openapi.yaml#/paths/~1files~1%7Bid%7D", links["external"].Value.OperationRef)
 
 	raw, err := MarshalYAML(merged)
 	require.NoError(t, err)
 	text := string(raw)
-	require.Regexp(t, `(?m)\$ref: ['"]#/paths/~1files~1\{fileID\}['"]`, text)
-	require.Contains(t, text, "#/paths/~1files~1{fileID}/get")
 	require.Contains(t, text, "#/paths/~1files~1{id}~1contents")
-	require.NotRegexp(t, `(?m)\$ref: ['"]#/paths/~1files~1%7Bid%7D['"]`, text)
-	require.NotRegexp(t, `(?m)operationRef: ['"]#/paths/~1files~1%7Bid%7D`, text)
+	require.NotContains(t, text, "#/paths/~1files~1{fileID}")
 	require.Contains(t, text, "https://example.com/openapi.yaml#/paths/~1files~1%7Bid%7D")
 
 	loaded, err := openapi3.NewLoader().LoadFromData(raw)
 	require.NoError(t, err)
 	require.NoError(t, loaded.Validate(context.Background()))
-	require.Equal(t, newRef, loaded.Components.Callbacks["OnEvent"].Value.Value("{$request.body#/url}").Ref)
-	require.Equal(t, newRef, loaded.Components.Links["GetFile"].Value.OperationRef)
-	require.Equal(t, newOpRef, loaded.Components.Links["GetFileOp"].Value.OperationRef)
+	require.Equal(t, oldRef, loaded.Components.Callbacks["OnEvent"].Value.Value("{$request.body#/url}").Ref)
+	require.Equal(t, oldRef, loaded.Components.Links["GetFile"].Value.OperationRef)
+	require.Equal(t, oldOpRef, loaded.Components.Links["GetFileOp"].Value.OperationRef)
 	require.Equal(t, "#/paths/~1files~1{id}~1contents", loaded.Components.Links["Prefix"].Value.OperationRef)
-	require.Equal(t, newOpRef, loaded.Components.Responses["FileOK"].Value.Links["file"].Value.OperationRef)
-	require.Equal(t, newRef, loaded.Paths.Value("/files/{fileID}").Get.Callbacks["onFetch"].Value.Value("{$request.body#/callbackUrl}").Ref)
-	require.Equal(t, newRef, loaded.Paths.Value("/files/{fileID}").Get.Responses.Value("200").Value.Links["self"].Value.OperationRef)
-	require.Equal(t, newOpRef, loaded.Paths.Value("/files/{fileID}").Get.Responses.Value("200").Value.Links["withGet"].Value.OperationRef)
+	require.Equal(t, oldOpRef, loaded.Components.Responses["FileOK"].Value.Links["file"].Value.OperationRef)
+	require.Equal(t, oldRef, loaded.Paths.Value("/files/{id}").Get.Callbacks["onFetch"].Value.Value("{$request.body#/callbackUrl}").Ref)
+	require.Equal(t, oldRef, loaded.Paths.Value("/files/{id}").Get.Responses.Value("200").Value.Links["self"].Value.OperationRef)
+	require.Equal(t, oldOpRef, loaded.Paths.Value("/files/{id}").Get.Responses.Value("200").Value.Links["withGet"].Value.OperationRef)
 }
 
 const pathRefPercentSeparatorBaseYAML = `
@@ -2031,32 +2026,27 @@ func TestMergePreserving_RetargetsPercentEncodedSeparatorPathRefs(t *testing.T) 
 	})
 
 	merged := MergePreserving(base, generated)
-	require.Contains(t, merged.Paths.Map(), "/files/{fileID}")
-	require.NotContains(t, merged.Paths.Map(), "/files/{id}")
+	require.Contains(t, merged.Paths.Map(), "/files/{id}")
+	require.NotContains(t, merged.Paths.Map(), "/files/{fileID}")
 
 	require.Equal(t, oldCallbackRef, base.Paths.Value("/files/{id}").Get.Callbacks["onFetch"].Value.Value("{$request.body#/callbackUrl}").Ref)
 	require.Equal(t, oldOpRef, base.Paths.Value("/files/{id}").Get.Responses.Value("200").Value.Links["self"].Value.OperationRef)
 
-	const newRef = "#/paths/~1files~1{fileID}"
-	const newOpRef = "#/paths/~1files~1{fileID}/get"
-	get := merged.Paths.Value("/files/{fileID}").Get
+	get := merged.Paths.Value("/files/{id}").Get
 	require.NotNil(t, get)
-	require.Equal(t, newRef, get.Callbacks["onFetch"].Value.Value("{$request.body#/callbackUrl}").Ref)
-	require.Equal(t, newOpRef, get.Responses.Value("200").Value.Links["self"].Value.OperationRef)
+	require.Equal(t, oldCallbackRef, get.Callbacks["onFetch"].Value.Value("{$request.body#/callbackUrl}").Ref)
+	require.Equal(t, oldOpRef, get.Responses.Value("200").Value.Links["self"].Value.OperationRef)
 
 	raw, err := MarshalYAML(merged)
 	require.NoError(t, err)
 	text := string(raw)
-	require.Regexp(t, `(?m)\$ref: ['"]#/paths/~1files~1\{fileID\}['"]`, text)
-	require.Contains(t, text, "#/paths/~1files~1{fileID}/get")
-	require.NotContains(t, text, "%2F")
-	require.NotContains(t, text, "%7Bid%7D")
+	require.NotContains(t, text, "#/paths/~1files~1{fileID}")
 
 	loaded, err := openapi3.NewLoader().LoadFromData(raw)
 	require.NoError(t, err)
 	require.NoError(t, loaded.Validate(context.Background()))
-	require.Equal(t, newRef, loaded.Paths.Value("/files/{fileID}").Get.Callbacks["onFetch"].Value.Value("{$request.body#/callbackUrl}").Ref)
-	require.Equal(t, newOpRef, loaded.Paths.Value("/files/{fileID}").Get.Responses.Value("200").Value.Links["self"].Value.OperationRef)
+	require.Equal(t, oldCallbackRef, loaded.Paths.Value("/files/{id}").Get.Callbacks["onFetch"].Value.Value("{$request.body#/callbackUrl}").Ref)
+	require.Equal(t, oldOpRef, loaded.Paths.Value("/files/{id}").Get.Responses.Value("200").Value.Links["self"].Value.OperationRef)
 }
 
 const pathRefPercent25KeyBaseYAML = `
@@ -2105,36 +2095,33 @@ func TestMergePreserving_RetargetsPercent25PathKeyRefs(t *testing.T) {
 	})
 
 	merged := MergePreserving(base, generated)
-	require.Contains(t, merged.Paths.Map(), "/files/%25/{fileID}")
-	require.NotContains(t, merged.Paths.Map(), "/files/%25/{id}")
+	require.Contains(t, merged.Paths.Map(), "/files/%25/{id}")
+	require.NotContains(t, merged.Paths.Map(), "/files/%25/{fileID}")
 
 	require.Equal(t, oldCallbackRef, base.Paths.Value("/files/%25/{id}").Get.Callbacks["onFetch"].Value.Value("{$request.body#/callbackUrl}").Ref)
 	require.Equal(t, oldOpRef, base.Paths.Value("/files/%25/{id}").Get.Responses.Value("200").Value.Links["self"].Value.OperationRef)
 
-	const newRef = "#/paths/~1files~1%2525~1{fileID}"
-	const newOpRef = "#/paths/~1files~1%2525~1{fileID}/get"
-	get := merged.Paths.Value("/files/%25/{fileID}").Get
+	get := merged.Paths.Value("/files/%25/{id}").Get
 	require.NotNil(t, get)
-	require.Equal(t, newRef, get.Callbacks["onFetch"].Value.Value("{$request.body#/callbackUrl}").Ref)
-	require.Equal(t, newOpRef, get.Responses.Value("200").Value.Links["self"].Value.OperationRef)
+	require.Equal(t, oldCallbackRef, get.Callbacks["onFetch"].Value.Value("{$request.body#/callbackUrl}").Ref)
+	require.Equal(t, oldOpRef, get.Responses.Value("200").Value.Links["self"].Value.OperationRef)
 
 	raw, err := MarshalYAML(merged)
 	require.NoError(t, err)
 	text := string(raw)
 	require.Contains(t, text, "%2525")
-	require.Regexp(t, `(?m)\$ref: ['"]#/paths/~1files~1%2525~1\{fileID\}['"]`, text)
-	require.Contains(t, text, "#/paths/~1files~1%2525~1{fileID}/get")
+	require.NotContains(t, text, "{fileID}")
 
 	loaded, err := openapi3.NewLoader().LoadFromData(raw)
 	require.NoError(t, err)
 	require.NoError(t, loaded.Validate(context.Background()))
 
-	target := loaded.Paths.Value("/files/%25/{fileID}")
+	target := loaded.Paths.Value("/files/%25/{id}")
 	require.NotNil(t, target)
 	loadedGet := target.Get
 	require.NotNil(t, loadedGet)
-	require.Equal(t, newRef, loadedGet.Callbacks["onFetch"].Value.Value("{$request.body#/callbackUrl}").Ref)
-	require.Equal(t, newOpRef, loadedGet.Responses.Value("200").Value.Links["self"].Value.OperationRef)
+	require.Equal(t, oldCallbackRef, loadedGet.Callbacks["onFetch"].Value.Value("{$request.body#/callbackUrl}").Ref)
+	require.Equal(t, oldOpRef, loadedGet.Responses.Value("200").Value.Links["self"].Value.OperationRef)
 
 	resolved := loadedGet.Callbacks["onFetch"].Value.Value("{$request.body#/callbackUrl}")
 	require.NotNil(t, resolved)
@@ -2273,12 +2260,12 @@ paths:
 	require.Equal(t, oldRef, baseHooks.Get.Callbacks["onHook"].Value.Value("{$request.query.url}").Ref)
 	require.Equal(t, oldRef, baseDelete.Callbacks["onDelete"].Value.Value("{$request.query.url}").Ref)
 
-	const newRef = "#/paths/~1files~1{fileID}"
-	const newOpRef = "#/paths/~1files~1{fileID}/get"
-	require.Equal(t, newRef, merged.Paths.Value("/hooks").Get.Callbacks["onHook"].Value.Value("{$request.query.url}").Ref)
-	require.Equal(t, newOpRef, merged.Paths.Value("/hooks").Get.Responses.Value("200").Value.Links["file"].Value.OperationRef)
-	require.Equal(t, newRef, merged.Paths.Value("/files/{fileID}").Delete.Callbacks["onDelete"].Value.Value("{$request.query.url}").Ref)
-	require.Equal(t, newOpRef, merged.Paths.Value("/files/{fileID}").Delete.Responses.Value("200").Value.Links["file"].Value.OperationRef)
+	const keptRef = "#/paths/~1files~1{id}"
+	const keptOpRef = "#/paths/~1files~1{id}/get"
+	require.Equal(t, keptRef, merged.Paths.Value("/hooks").Get.Callbacks["onHook"].Value.Value("{$request.query.url}").Ref)
+	require.Equal(t, keptOpRef, merged.Paths.Value("/hooks").Get.Responses.Value("200").Value.Links["file"].Value.OperationRef)
+	require.Equal(t, keptRef, merged.Paths.Value("/files/{id}").Delete.Callbacks["onDelete"].Value.Value("{$request.query.url}").Ref)
+	require.Equal(t, keptOpRef, merged.Paths.Value("/files/{id}").Delete.Responses.Value("200").Value.Links["file"].Value.OperationRef)
 }
 
 func TestRetargetCallback_SharedCallbackUsesRewrittenCopy(t *testing.T) {
@@ -2365,8 +2352,8 @@ func TestMergePreserving_SharedCallbackNotMutated(t *testing.T) {
 	require.Equal(t, "#/paths/~1files~1{id}", base.Components.Callbacks["OnEvent"].Value.Value("{$url}").Ref)
 	require.Equal(t, "#/paths/~1files~1{id}", base.Paths.Value("/hooks").Get.Callbacks["onHook"].Value.Value("{$url}").Ref)
 
-	require.Equal(t, "#/paths/~1files~1{fileID}", merged.Components.Callbacks["OnEvent"].Value.Value("{$url}").Ref)
-	require.Equal(t, "#/paths/~1files~1{fileID}", merged.Paths.Value("/hooks").Get.Callbacks["onHook"].Value.Value("{$url}").Ref)
+	require.Equal(t, "#/paths/~1files~1{id}", merged.Components.Callbacks["OnEvent"].Value.Value("{$url}").Ref)
+	require.Equal(t, "#/paths/~1files~1{id}", merged.Paths.Value("/hooks").Get.Callbacks["onHook"].Value.Value("{$url}").Ref)
 	require.Equal(t, merged.Components.Callbacks["OnEvent"].Value, merged.Paths.Value("/hooks").Get.Callbacks["onHook"].Value)
 }
 
@@ -2438,24 +2425,21 @@ paths:
 	require.Equal(t, oldLinkRef, base.Components.Links["AliasLink"].Ref)
 	require.Equal(t, "https://example.com/openapi.yaml#/paths/~1files~1{id}/get/callbacks/onFetch", base.Components.Callbacks["External"].Ref)
 
-	const newCallbackRef = "#/paths/~1files~1{fileID}/get/callbacks/onFetch"
-	const newResponseRef = "#/paths/~1files~1{fileID}/get/responses/200"
-	const newLinkRef = "#/paths/~1files~1{fileID}/get/responses/200/links/self"
-	require.Equal(t, newCallbackRef, merged.Components.Callbacks["Alias"].Ref)
-	require.Equal(t, newResponseRef, merged.Components.Responses["AliasOK"].Ref)
-	require.Equal(t, newLinkRef, merged.Components.Links["AliasLink"].Ref)
+	require.Equal(t, oldCallbackRef, merged.Components.Callbacks["Alias"].Ref)
+	require.Equal(t, oldResponseRef, merged.Components.Responses["AliasOK"].Ref)
+	require.Equal(t, oldLinkRef, merged.Components.Links["AliasLink"].Ref)
 	require.Equal(t, "#/components/links/AliasLink", merged.Components.Links["Unchanged"].Ref)
 	require.Equal(t, "https://example.com/openapi.yaml#/paths/~1files~1{id}/get/callbacks/onFetch", merged.Components.Callbacks["External"].Ref)
 
 	raw, err := MarshalYAML(merged)
 	require.NoError(t, err)
 	text := string(raw)
-	require.Contains(t, text, newCallbackRef)
-	require.Contains(t, text, newResponseRef)
-	require.Contains(t, text, newLinkRef)
+	require.Contains(t, text, oldCallbackRef)
+	require.Contains(t, text, oldResponseRef)
+	require.Contains(t, text, oldLinkRef)
 	require.Contains(t, text, "#/components/links/AliasLink")
 	require.Contains(t, text, "https://example.com/openapi.yaml#/paths/~1files~1{id}/get/callbacks/onFetch")
-	require.NotRegexp(t, `(?m)\$ref: ['"]#/paths/~1files~1\{id\}/`, text)
+	require.NotContains(t, text, "{fileID}")
 }
 
 func TestMergePreserving_RetargetsLinkParameterKeys(t *testing.T) {
@@ -2519,17 +2503,17 @@ components:
 
 	assertLinkParamKeys := func(t *testing.T, params map[string]any) {
 		t.Helper()
-		require.Contains(t, params, "fileID")
-		require.Contains(t, params, "path.fileID")
+		require.Contains(t, params, "id")
+		require.Contains(t, params, "path.id")
 		require.Contains(t, params, "query.id")
-		require.NotContains(t, params, "id")
-		require.NotContains(t, params, "path.id")
-		require.Equal(t, "$response.body#/id", params["fileID"])
-		require.Equal(t, "$request.path.id", params["path.fileID"])
+		require.NotContains(t, params, "fileID")
+		require.NotContains(t, params, "path.fileID")
+		require.Equal(t, "$response.body#/id", params["id"])
+		require.Equal(t, "$request.path.id", params["path.id"])
 		require.Equal(t, "$request.query.id", params["query.id"])
 	}
 
-	links := merged.Paths.Value("/files/{fileID}").Get.Responses.Value("200").Value.Links
+	links := merged.Paths.Value("/files/{id}").Get.Responses.Value("200").Value.Links
 	assertLinkParamKeys(t, links["self"].Value.Parameters)
 	require.Contains(t, links["self"].Value.Parameters, "header.id")
 	assertLinkParamKeys(t, links["byOp"].Value.Parameters)
@@ -2542,16 +2526,15 @@ components:
 	raw, err := MarshalYAML(merged)
 	require.NoError(t, err)
 	text := string(raw)
-	require.Contains(t, text, "fileID:")
-	require.Contains(t, text, "path.fileID:")
+	require.Contains(t, text, "path.id:")
 	require.Contains(t, text, "query.id:")
 	require.Contains(t, text, "header.id:")
-	require.NotContains(t, text, "path.id:")
+	require.NotContains(t, text, "path.fileID:")
 
 	loaded, err := openapi3.NewLoader().LoadFromData(raw)
 	require.NoError(t, err)
 	require.NoError(t, loaded.Validate(context.Background()))
-	got := loaded.Paths.Value("/files/{fileID}").Get.Responses.Value("200").Value.Links
+	got := loaded.Paths.Value("/files/{id}").Get.Responses.Value("200").Value.Links
 	assertLinkParamKeys(t, got["self"].Value.Parameters)
 	assertLinkParamKeys(t, got["byOp"].Value.Parameters)
 	assertLinkParamKeys(t, loaded.Components.Links["GetFile"].Value.Parameters)
@@ -2632,28 +2615,28 @@ components:
 	ids := operationIDsByEndpoint(merged)
 	require.Equal(t, "fetchA", ids["GET /a"])
 	require.Equal(t, "getA", ids["GET /a/"])
-	require.Equal(t, "getASlash", ids["GET /z/{new}"])
-	require.NotNil(t, merged.Paths.Value("/z/{new}"))
-	require.Nil(t, merged.Paths.Value("/z/{old}"))
+	require.Equal(t, "getASlash", ids["GET /z/{old}"])
+	require.NotNil(t, merged.Paths.Value("/z/{old}"))
+	require.Nil(t, merged.Paths.Value("/z/{new}"))
 
-	assertRewritten := func(t *testing.T, params map[string]any) {
+	assertKept := func(t *testing.T, params map[string]any) {
 		t.Helper()
-		require.Contains(t, params, "new")
-		require.Contains(t, params, "path.new")
-		require.NotContains(t, params, "old")
-		require.NotContains(t, params, "path.old")
-		require.Equal(t, "$response.body#/id", params["new"])
-		require.Equal(t, "$request.path.old", params["path.new"])
+		require.Contains(t, params, "old")
+		require.Contains(t, params, "path.old")
+		require.NotContains(t, params, "new")
+		require.NotContains(t, params, "path.new")
+		require.Equal(t, "$response.body#/id", params["old"])
+		require.Equal(t, "$request.path.old", params["path.old"])
 	}
 
 	links := merged.Paths.Value("/a").Get.Responses.Value("200").Value.Links
-	assertRewritten(t, links["byOp"].Value.Parameters)
+	assertKept(t, links["byOp"].Value.Parameters)
 	require.Contains(t, links["byOp"].Value.Parameters, "query.old")
-	assertRewritten(t, links["byRef"].Value.Parameters)
-	require.Equal(t, "#/paths/~1z~1{new}/get", links["byRef"].Value.OperationRef)
-	assertRewritten(t, merged.Components.Links["GetByOp"].Value.Parameters)
-	assertRewritten(t, merged.Components.Links["GetByRef"].Value.Parameters)
-	require.Equal(t, "#/paths/~1z~1{new}/get", merged.Components.Links["GetByRef"].Value.OperationRef)
+	assertKept(t, links["byRef"].Value.Parameters)
+	require.Equal(t, "#/paths/~1z~1{old}/get", links["byRef"].Value.OperationRef)
+	assertKept(t, merged.Components.Links["GetByOp"].Value.Parameters)
+	assertKept(t, merged.Components.Links["GetByRef"].Value.Parameters)
+	require.Equal(t, "#/paths/~1z~1{old}/get", merged.Components.Links["GetByRef"].Value.OperationRef)
 
 	require.Contains(t, base.Paths.Value("/a").Get.Responses.Value("200").Value.Links["byOp"].Value.Parameters, "path.old")
 	require.Equal(t, "#/paths/~1z~1{old}/get", base.Paths.Value("/a").Get.Responses.Value("200").Value.Links["byRef"].Value.OperationRef)
@@ -2662,19 +2645,19 @@ components:
 	raw, err := MarshalYAML(merged)
 	require.NoError(t, err)
 	text := string(raw)
-	require.Contains(t, text, "path.new:")
-	require.NotContains(t, text, "path.old:")
-	require.Contains(t, text, "#/paths/~1z~1{new}/get")
-	require.NotContains(t, text, "#/paths/~1z~1{old}")
+	require.Contains(t, text, "path.old:")
+	require.NotContains(t, text, "path.new:")
+	require.Contains(t, text, "#/paths/~1z~1{old}/get")
+	require.NotContains(t, text, "#/paths/~1z~1{new}")
 
 	loaded, err := openapi3.NewLoader().LoadFromData(raw)
 	require.NoError(t, err)
 	require.NoError(t, loaded.Validate(context.Background()))
 	got := loaded.Paths.Value("/a").Get.Responses.Value("200").Value.Links
-	assertRewritten(t, got["byOp"].Value.Parameters)
-	assertRewritten(t, got["byRef"].Value.Parameters)
-	assertRewritten(t, loaded.Components.Links["GetByOp"].Value.Parameters)
-	assertRewritten(t, loaded.Components.Links["GetByRef"].Value.Parameters)
+	assertKept(t, got["byOp"].Value.Parameters)
+	assertKept(t, got["byRef"].Value.Parameters)
+	assertKept(t, loaded.Components.Links["GetByOp"].Value.Parameters)
+	assertKept(t, loaded.Components.Links["GetByRef"].Value.Parameters)
 }
 
 func TestMergePreserving_CallbackRefCachedValueMatchesYAML(t *testing.T) {
@@ -2731,18 +2714,18 @@ components:
 	})
 	merged := MergePreserving(base, generated)
 
-	const newRef = "#/paths/~1files~1{fileID}"
-	require.Equal(t, newRef, merged.Components.Callbacks["OnEvent"].Value.Value("{$request.body#/url}").Ref)
+	const keptRef = "#/paths/~1files~1{id}"
+	require.Equal(t, keptRef, merged.Components.Callbacks["OnEvent"].Value.Value("{$request.body#/url}").Ref)
 
-	get := merged.Paths.Value("/files/{fileID}").Get
+	get := merged.Paths.Value("/files/{id}").Get
 	require.Equal(t, "#/components/callbacks/OnEvent", get.Callbacks["onFetch"].Ref)
 	require.NotNil(t, get.Callbacks["onFetch"].Value)
-	require.Equal(t, newRef, get.Callbacks["onFetch"].Value.Value("{$request.body#/url}").Ref)
+	require.Equal(t, keptRef, get.Callbacks["onFetch"].Value.Value("{$request.body#/url}").Ref)
 	require.Same(t, merged.Components.Callbacks["OnEvent"].Value, get.Callbacks["onFetch"].Value)
 
 	nested := get.Callbacks["nested"].Value.Value("{$request.body#/nested}")
 	require.Equal(t, "#/components/callbacks/OnEvent", nested.Post.Callbacks["inner"].Ref)
-	require.Equal(t, newRef, nested.Post.Callbacks["inner"].Value.Value("{$request.body#/url}").Ref)
+	require.Equal(t, keptRef, nested.Post.Callbacks["inner"].Value.Value("{$request.body#/url}").Ref)
 	require.Same(t, merged.Components.Callbacks["OnEvent"].Value, nested.Post.Callbacks["inner"].Value)
 
 	raw, err := MarshalYAML(merged)
@@ -2750,9 +2733,9 @@ components:
 	loaded, err := openapi3.NewLoader().LoadFromData(raw)
 	require.NoError(t, err)
 	require.NoError(t, loaded.Validate(context.Background()))
-	require.Equal(t, newRef, loaded.Components.Callbacks["OnEvent"].Value.Value("{$request.body#/url}").Ref)
-	require.Equal(t, newRef, loaded.Paths.Value("/files/{fileID}").Get.Callbacks["onFetch"].Value.Value("{$request.body#/url}").Ref)
-	require.Equal(t, newRef, get.Callbacks["onFetch"].Value.Value("{$request.body#/url}").Ref)
+	require.Equal(t, keptRef, loaded.Components.Callbacks["OnEvent"].Value.Value("{$request.body#/url}").Ref)
+	require.Equal(t, keptRef, loaded.Paths.Value("/files/{id}").Get.Callbacks["onFetch"].Value.Value("{$request.body#/url}").Ref)
+	require.Equal(t, keptRef, get.Callbacks["onFetch"].Value.Value("{$request.body#/url}").Ref)
 }
 
 func TestMergePreserving_OperationCallbacks(t *testing.T) {

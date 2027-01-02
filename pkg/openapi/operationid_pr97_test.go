@@ -51,7 +51,7 @@ func TestMergePreserving_ResolvesNestedOperationCallbackPathItemPointer(t *testi
 
 		merged := MergePreserving(base, generated)
 		ids := operationIDsByEndpoint(merged)
-		require.Equal(t, "fetchU", ids["GET /u/{id}"])
+		require.Equal(t, "fetchU", ids["GET /u/{uid}"])
 		require.Equal(t, "getUId", ids["GET /u/{id}/"])
 
 		inner := merged.Components.Callbacks["CB"].Value.Value("/outer").Post.Callbacks["on"].Value.Value("/inner")
@@ -97,7 +97,7 @@ func TestMergePreserving_ResolvesNestedOperationCallbackPathItemPointer(t *testi
 
 		merged := MergePreserving(base, generated)
 		ids := operationIDsByEndpoint(merged)
-		require.Equal(t, "fetchU", ids["GET /u/{id}"])
+		require.Equal(t, "fetchU", ids["GET /u/{uid}"])
 		require.Equal(t, "getUId", ids["GET /u/{id}/"])
 
 		inner := merged.Paths.Value("/h").Post.Callbacks["on"].Value.Value("/outer").Post.Callbacks["on"].Value.Value("/inner")
@@ -200,7 +200,7 @@ func TestMergePreserving_RebindsPathItemAliasFromReboundTarget(t *testing.T) {
 
 	merged := MergePreserving(base, generated)
 	ids := operationIDsByEndpoint(merged)
-	require.Equal(t, "fetchU", ids["GET /u/{id}"])
+	require.Equal(t, "fetchU", ids["GET /u/{uid}"])
 	require.Equal(t, "getUId", ids["GET /u/{id}/"])
 
 	wantParams := map[string]any{"id": "$request.path.uid"}
@@ -323,7 +323,7 @@ func TestMergePreserving_RebindsCyclicComponentCallbackAliasToPath(t *testing.T)
 
 	merged := MergePreserving(base, generated)
 	ids := operationIDsByEndpoint(merged)
-	require.Equal(t, "fetchU", ids["GET /u/{id}"])
+	require.Equal(t, "fetchU", ids["GET /u/{uid}"])
 	require.Equal(t, "getUId", ids["GET /u/{id}/"])
 
 	wantParams := map[string]any{"id": "$request.path.uid"}
@@ -387,7 +387,7 @@ func TestMergePreserving_RebindsSharedPathItemAliasFromReentrantComponentCallbac
 
 	merged := MergePreserving(base, generated)
 	ids := operationIDsByEndpoint(merged)
-	require.Equal(t, "fetchU", ids["GET /u/{id}"])
+	require.Equal(t, "fetchU", ids["GET /u/{uid}"])
 	require.Equal(t, "getUId", ids["GET /u/{id}/"])
 
 	wantParams := map[string]any{"id": "$request.path.uid"}
@@ -500,7 +500,7 @@ func TestMergePreserving_RebindsSecondComponentCallbackAliasOfInProgressPath(t *
 
 	merged := MergePreserving(base, generated)
 	ids := operationIDsByEndpoint(merged)
-	require.Equal(t, "fetchU", ids["GET /u/{id}"])
+	require.Equal(t, "fetchU", ids["GET /u/{uid}"])
 	require.Equal(t, "getUId", ids["GET /u/{id}/"])
 
 	wantParams := map[string]any{"id": "$request.path.uid"}

@@ -144,7 +144,7 @@ func TestMergePreserving_RetargetsLocalCallbackPathAliasParameterKeys(t *testing
 
 	merged := MergePreserving(base, generated)
 	ids := operationIDsByEndpoint(merged)
-	require.Equal(t, "fetchU", ids["GET /u/{id}"])
+	require.Equal(t, "fetchU", ids["GET /u/{uid}"])
 	require.Equal(t, "getUId", ids["GET /u/{id}/"])
 
 	wantParams := map[string]any{"id": "$request.path.uid"}

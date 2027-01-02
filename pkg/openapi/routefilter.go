@@ -164,11 +164,23 @@ func (p routePattern) match(method, path string) bool {
 }
 
 func routeAllowed(method, path string, include, exclude []routePattern) bool {
+	return routeAllowedIdentities(method, []string{path}, include, exclude)
+}
+
+func routeAllowedIdentities(method string, paths []string, include, exclude []routePattern) bool {
+	if len(paths) == 0 {
+		paths = []string{""}
+	}
 	if len(include) > 0 {
 		ok := false
-		for _, p := range include {
-			if p.match(method, path) {
-				ok = true
+		for _, path := range paths {
+			for _, p := range include {
+				if p.match(method, path) {
+					ok = true
+					break
+				}
+			}
+			if ok {
 				break
 			}
 		}
@@ -176,21 +188,171 @@ func routeAllowed(method, path string, include, exclude []routePattern) bool {
 			return false
 		}
 	}
-	for _, p := range exclude {
-		if p.match(method, path) {
-			return false
+	for _, path := range paths {
+		for _, p := range exclude {
+			if p.match(method, path) {
+				return false
+			}
 		}
 	}
 	return true
 }
 
-func filterRoutes(routes []extract.Route, include, exclude []routePattern) []extract.Route {
+func pathIdentities(path string, aliases map[string][]string) []string {
+	extra := aliases[path]
+	if len(extra) == 0 {
+		return []string{path}
+	}
+	out := make([]string, 0, 1+len(extra))
+	out = append(out, path)
+	out = append(out, extra...)
+	return out
+}
+
+// basePathKeysByShape maps templatedPathShape(path) to the path keys in
+// base that share that shape. Pre-merge include/exclude uses this so a
+// pattern written for the base spelling still matches the source route.
+func basePathKeysByShape(base *openapi3.T) map[string][]string {
+	if base == nil || base.Paths == nil {
+		return nil
+	}
+	out := make(map[string][]string)
+	for _, key := range base.Paths.Keys() {
+		shape := templatedPathShape(key)
+		if shape == "" {
+			continue
+		}
+		out[shape] = append(out[shape], key)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// identitiesWithBase is the source path plus equivalent base path keys of
+// the same templated shape. Without a base it is just path.
+func identitiesWithBase(path string, baseByShape map[string][]string) []string {
+	extras := baseByShape[templatedPathShape(path)]
+	if len(extras) == 0 {
+		return []string{path}
+	}
+	out := make([]string, 0, 1+len(extras))
+	out = append(out, path)
+	for _, extra := range extras {
+		if extra != path {
+			out = append(out, extra)
+		}
+	}
+	return out
+}
+
+// operationIdentitiesForFilter is the canonical stored path plus equivalent
+// base keys. When merging with a base (baseByShape non-nil), the operation's
+// original source spelling is included too so a pattern written for a
+// collapsed template still matches. Without a base, only the canonical path
+// is used so fresh generation is unchanged.
+func operationIdentitiesForFilter(canonical, source string, baseByShape map[string][]string) []string {
+	if canonical == "" {
+		canonical = "/"
+	}
+	ids := identitiesWithBase(canonical, baseByShape)
+	if baseByShape == nil {
+		return ids
+	}
+	if source == "" {
+		source = "/"
+	}
+	if source == canonical {
+		return ids
+	}
+	for _, p := range ids {
+		if p == source {
+			return ids
+		}
+	}
+	return append(ids, source)
+}
+
+func sourcePathRemapsFromOps(ops []uniqueOperation) map[string]string {
+	var out map[string]string
+	for _, op := range ops {
+		src := op.route.Path
+		if src == "" {
+			src = "/"
+		}
+		if src == op.canonical || op.canonical == "" {
+			continue
+		}
+		if out == nil {
+			out = map[string]string{}
+		}
+		out[src] = op.canonical
+	}
+	return out
+}
+
+// withSourcePathRemaps adds original extracted path spellings onto remaps
+// so a post-merge filter can match a pattern written for a template that
+// was collapsed onto another document path key. Each source spelling is
+// resolved through an existing remap of its canonical key, then to the
+// stored key on out.
+func withSourcePathRemaps(remaps, source map[string]string, out *openapi3.Paths) map[string]string {
+	if len(source) == 0 {
+		return remaps
+	}
+	if remaps == nil {
+		remaps = map[string]string{}
+	}
+	for src, canonical := range source {
+		if src == "" || canonical == "" || src == canonical {
+			continue
+		}
+		if _, exists := remaps[src]; exists {
+			continue
+		}
+		final := canonical
+		if next, ok := remaps[canonical]; ok && next != "" {
+			final = next
+		} else if out != nil && out.Value(canonical) == nil {
+			if key, item := findPathByTemplate(out, src); item != nil {
+				final = key
+			} else if key, item := findPathByTemplate(out, canonical); item != nil {
+				final = key
+			}
+		}
+		if final == "" || final == src {
+			continue
+		}
+		remaps[src] = final
+	}
+	if len(remaps) == 0 {
+		return nil
+	}
+	return remaps
+}
+
+func aliasesFromPathRemaps(remaps map[string]string) map[string][]string {
+	if len(remaps) == 0 {
+		return nil
+	}
+	out := make(map[string][]string, len(remaps))
+	for old, neu := range remaps {
+		if old == "" || neu == "" || old == neu {
+			continue
+		}
+		out[neu] = append(out[neu], old)
+	}
+	return out
+}
+
+func filterRoutes(routes []extract.Route, include, exclude []routePattern, baseByShape map[string][]string) []extract.Route {
 	if len(include) == 0 && len(exclude) == 0 {
 		return routes
 	}
 	out := make([]extract.Route, 0, len(routes))
 	for _, r := range routes {
-		if routeAllowed(r.Method, r.Path, include, exclude) {
+		if routeAllowedIdentities(r.Method, identitiesWithBase(r.Path, baseByShape), include, exclude) {
 			out = append(out, r)
 		}
 	}
@@ -200,9 +362,12 @@ func filterRoutes(routes []extract.Route, include, exclude []routePattern) []ext
 // filterBaseOnlyOperations drops operations that exist only in base (their
 // templated path-shape + method is not in generated) when they are disallowed
 // against the original base path. Refreshed operations are kept so
-// MergePreserving can copy hand-edited metadata onto a rekeyed generated
-// path. The caller's base is not mutated; a clone is returned when anything
-// is dropped. When both pattern slices are empty, base is returned unchanged.
+// MergePreserving can copy hand-edited metadata onto the matching stored
+// path. When every method on a base path is dropped, an empty PathItem is
+// kept if generated still has a matching shape, so MergePreserving can
+// select the base key without restoring excluded methods or their metadata.
+// The caller's base is not mutated; a clone is returned when anything is
+// dropped. When both pattern slices are empty, base is returned unchanged.
 func filterBaseOnlyOperations(base, generated *openapi3.T, include, exclude []routePattern) (*openapi3.T, bool) {
 	if base == nil || base.Paths == nil || (len(include) == 0 && len(exclude) == 0) {
 		return base, false
@@ -231,18 +396,59 @@ func filterBaseOnlyOperations(base, generated *openapi3.T, include, exclude []ro
 	}
 	cloned := cloneOpenAPIDoc(base)
 	applyPathFilter(cloned, shouldDrop)
+	preserveFilteredBasePathKeys(base, cloned, generated)
 	return cloned, true
+}
+
+// preserveFilteredBasePathKeys puts back an empty PathItem for base paths
+// whose operations were all dropped but that still have a generated
+// counterpart of the same templated shape. MergePreserving can then keep
+// the base spelling for key selection and final filtering without
+// restoring excluded methods or path-level metadata.
+func preserveFilteredBasePathKeys(base, filtered, generated *openapi3.T) {
+	if base == nil || base.Paths == nil || filtered == nil || generated == nil || generated.Paths == nil {
+		return
+	}
+	if filtered.Paths == nil {
+		filtered.Paths = openapi3.NewPaths()
+	}
+	genShapes := map[string]struct{}{}
+	for _, key := range generated.Paths.Keys() {
+		if shape := templatedPathShape(key); shape != "" {
+			genShapes[shape] = struct{}{}
+		}
+	}
+	if len(genShapes) == 0 {
+		return
+	}
+	for _, path := range base.Paths.Keys() {
+		if filtered.Paths.Value(path) != nil {
+			continue
+		}
+		if _, ok := genShapes[templatedPathShape(path)]; !ok {
+			continue
+		}
+		filtered.Paths.Set(path, &openapi3.PathItem{})
+	}
 }
 
 // filterDocumentPaths drops operations that do not match include/exclude.
 // Empty PathItems are removed. Returns true when at least one operation was
 // removed. When both pattern slices are empty, the document is unchanged.
 func filterDocumentPaths(doc *openapi3.T, include, exclude []routePattern) bool {
+	return filterDocumentPathsRemapped(doc, include, exclude, nil)
+}
+
+// filterDocumentPathsRemapped is filterDocumentPaths with dropped-path
+// remaps: a pattern written for a stored key or an equivalent dropped key
+// still matches.
+func filterDocumentPathsRemapped(doc *openapi3.T, include, exclude []routePattern, remaps map[string]string) bool {
 	if doc == nil || doc.Paths == nil || (len(include) == 0 && len(exclude) == 0) {
 		return false
 	}
+	aliases := aliasesFromPathRemaps(remaps)
 	return applyPathFilter(doc, func(path, method string) bool {
-		return !routeAllowed(method, path, include, exclude)
+		return !routeAllowedIdentities(method, pathIdentities(path, aliases), include, exclude)
 	})
 }
 

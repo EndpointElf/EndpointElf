@@ -432,12 +432,12 @@ func TestMergePreserving_RewritesParameterSchemaRefPathOnTemplateRename(t *testi
 	}
 
 	merged := MergePreserving(base, generated)
-	require.NotNil(t, merged.Paths.Value("/repos/{repo}"))
-	require.Nil(t, merged.Paths.Value("/repos/{name}"))
+	require.NotNil(t, merged.Paths.Value("/repos/{name}"))
+	require.Nil(t, merged.Paths.Value("/repos/{repo}"))
 	query := merged.Components.Schemas["Query"]
 	require.NotNil(t, query)
-	require.Contains(t, query.Ref, "~1repos~1{repo}")
-	require.NotContains(t, query.Ref, "~1repos~1{name}")
+	require.Contains(t, query.Ref, "~1repos~1{name}")
+	require.NotContains(t, query.Ref, "~1repos~1{repo}")
 
 	loaded := reloadMerged(t, merged)
 	loadedQuery := loaded.Components.Schemas["Query"]
@@ -505,7 +505,7 @@ func TestMergePreserving_RewritesParameterRefPathWhenIndexesUnchanged(t *testing
 	merged := MergePreserving(base, generated)
 	query := merged.Components.Schemas["Query"]
 	require.NotNil(t, query)
-	require.Equal(t, "#/paths/~1repos~1{repo}/get/parameters/1/schema", query.Ref)
+	require.Equal(t, "#/paths/~1repos~1{name}/get/parameters/1/schema", query.Ref)
 
 	loaded := reloadMerged(t, merged)
 	require.True(t, loaded.Components.Schemas["Query"].Value.Type.Is(openapi3.TypeString))
@@ -641,12 +641,12 @@ func TestMergePreserving_IdentityRemapDoesNotMatchFilteredPathParamToRenamedSurv
 	})
 
 	merged := MergePreserving(base, generated)
-	require.NotNil(t, merged.Paths.Value("/x/{new}"))
-	require.Nil(t, merged.Paths.Value("/x/{old}"))
-	got := merged.Paths.Value("/x/{new}").Get
+	require.NotNil(t, merged.Paths.Value("/x/{old}"))
+	require.Nil(t, merged.Paths.Value("/x/{new}"))
+	got := merged.Paths.Value("/x/{old}").Get
 	require.NotNil(t, got)
-	require.True(t, mergeHasParam(t, got, openapi3.ParameterInPath, "new"))
-	require.False(t, mergeHasParam(t, got, openapi3.ParameterInPath, "old"))
+	require.True(t, mergeHasParam(t, got, openapi3.ParameterInPath, "old"))
+	require.False(t, mergeHasParam(t, got, openapi3.ParameterInPath, "new"))
 
 	stale := merged.Components.Schemas["Stale"]
 	require.NotNil(t, stale)
@@ -656,7 +656,7 @@ func TestMergePreserving_IdentityRemapDoesNotMatchFilteredPathParamToRenamedSurv
 
 	loaded := reloadMerged(t, merged)
 	require.True(t, loaded.Components.Schemas["Stale"].Value.Type.Is(openapi3.TypeInteger))
-	require.True(t, loaded.Paths.Value("/x/{new}").Get.Parameters[0].Value.Schema.Value.Type.Is(openapi3.TypeString))
+	require.True(t, loaded.Paths.Value("/x/{old}").Get.Parameters[0].Value.Schema.Value.Type.Is(openapi3.TypeString))
 }
 
 func TestMergePreserving_BaseOnlyPathKeepsExtraPathParams(t *testing.T) {

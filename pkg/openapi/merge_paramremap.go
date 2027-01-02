@@ -850,7 +850,7 @@ func (w *paramRefRewriter) rewriteParamRef(ref *openapi3.ParameterRef) *openapi3
 	if remap != nil && index >= 0 && index < len(remap.oldToNew) {
 		newIdx := remap.oldToNew[index]
 		if newIdx >= 0 {
-			return w.withParamRef(ref, w.pathPointer(path, method, newIdx, nil))
+			return w.retargetOrInlineBorrowedParam(ref, w.pathPointer(path, method, newIdx, nil))
 		}
 		orig := remap.dropped[index]
 		if orig == nil {
@@ -862,7 +862,68 @@ func (w *paramRefRewriter) rewriteParamRef(ref *openapi3.ParameterRef) *openapi3
 	if !ok {
 		return ref
 	}
+	return w.retargetOrInlineBorrowedParam(ref, next)
+}
+
+// retargetOrInlineBorrowedParam rewrites a positional parameter $ref onto next.
+// When the borrower is generated and the retargeted path parameter would have
+// a different name than this use site needs, the parameter is inlined with
+// the borrower's name so serialization keeps a matching template placeholder.
+func (w *paramRefRewriter) retargetOrInlineBorrowedParam(ref *openapi3.ParameterRef, next string) *openapi3.ParameterRef {
+	if inlined := w.inlineBorrowedPathParamIfRenamed(ref, next); inlined != nil {
+		return inlined
+	}
 	return w.withParamRef(ref, next)
+}
+
+func (w *paramRefRewriter) inlineBorrowedPathParamIfRenamed(ref *openapi3.ParameterRef, next string) *openapi3.ParameterRef {
+	if ref == nil || ref.Value == nil || ref.Value.In != openapi3.ParameterInPath {
+		return nil
+	}
+	if w.rw.origin.isBaseParam(ref) {
+		return nil
+	}
+	got := w.parameterNameAtPointer(next)
+	if got == "" || got == ref.Value.Name {
+		return nil
+	}
+	cp := cloneParameterRef(ref)
+	cp.Ref = ""
+	return cp
+}
+
+func (w *paramRefRewriter) parameterNameAtPointer(ref string) string {
+	path, method, index, extra, ok := parsePathParameterArrayPointer(ref)
+	if !ok || len(extra) != 0 || w == nil || w.doc == nil || w.doc.Paths == nil {
+		return ""
+	}
+	item := w.doc.Paths.Value(path)
+	if item == nil {
+		if neu := w.mappedPath(path); neu != path {
+			item = w.doc.Paths.Value(neu)
+		}
+	}
+	if item == nil {
+		return ""
+	}
+	var params openapi3.Parameters
+	if method == "" {
+		params = item.Parameters
+	} else {
+		op := item.GetOperation(strings.ToUpper(method))
+		if op == nil {
+			return ""
+		}
+		params = op.Parameters
+	}
+	if index < 0 || index >= len(params) {
+		return ""
+	}
+	p := params[index]
+	if p == nil || p.Value == nil {
+		return ""
+	}
+	return p.Value.Name
 }
 
 func (w *paramRefRewriter) withParamRef(ref *openapi3.ParameterRef, next string) *openapi3.ParameterRef {
