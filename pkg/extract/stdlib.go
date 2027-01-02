@@ -1353,20 +1353,51 @@ type constructorEnv map[types.Object][]constructorReach
 
 const constructorGotoRepassBudget = 16
 
+// constructorLoopSummaryPasses is the shared extra-pass budget for one
+// summarizeSuppressedLoop tree. Nested loops consume this budget together so
+// work stays linear in AST size times P, not P^D.
+const constructorLoopSummaryPasses = 8
+
 type constructorWalker struct {
-	p              *Program
-	pkg            *packages.Package
-	named          []types.Object
-	out            map[token.Pos]bool
-	seen           *rootHandlerSeen
-	snaps          *envSnapCache
-	depth          int
-	elemIdx        int
-	labelBreaks    map[string]*[]constructorEnv
-	labelContinues map[string]*[]constructorEnv
-	gotoEnvs       map[string][]constructorEnv
-	gotoRepass     map[string]int
-	inLoopRepass   bool
+	p                  *Program
+	pkg                *packages.Package
+	named              []types.Object
+	out                map[token.Pos]bool
+	seen               *rootHandlerSeen
+	snaps              *envSnapCache
+	depth              int
+	elemIdx            int
+	labelBreaks        map[string]*[]constructorEnv
+	labelContinues     map[string]*[]constructorEnv
+	gotoEnvs           map[string][]constructorEnv
+	gotoRepass         map[string]int
+	inLoopRepass       bool
+	summaryExtraLeft   int
+	fallbackSinglePass bool
+}
+
+func (w *constructorWalker) takeSummaryExtraPass() bool {
+	if w == nil || w.summaryExtraLeft <= 0 {
+		return false
+	}
+	w.summaryExtraLeft--
+	return true
+}
+
+func (w *constructorWalker) mergeGotoEnvs(extra map[string][]constructorEnv) {
+	if w == nil || len(extra) == 0 {
+		return
+	}
+	if w.gotoEnvs == nil {
+		w.gotoEnvs = extra
+		return
+	}
+	for name, envs := range extra {
+		if len(envs) == 0 {
+			continue
+		}
+		w.gotoEnvs[name] = append(w.gotoEnvs[name], envs...)
+	}
 }
 
 func (w *constructorWalker) takeGotoRepass(name string) bool {
@@ -1846,14 +1877,15 @@ func (w *constructorWalker) walkLabeledBranch(s *ast.BranchStmt, env constructor
 			*dst = append(*dst, cloneConstructorEnv(env))
 			return true
 		}
-		return false
+		// Fallback walks isolate label maps; missing targets still terminate.
+		return w.fallbackSinglePass
 	}
 	if s.Tok == token.CONTINUE {
 		if dst := w.labelContinues[name]; dst != nil {
 			*dst = append(*dst, cloneConstructorEnv(env))
 			return true
 		}
-		return false
+		return w.fallbackSinglePass
 	}
 	if s.Tok == token.GOTO {
 		if w.gotoEnvs == nil {
@@ -2003,7 +2035,7 @@ func (w *constructorWalker) walkLoopBody(body *ast.BlockStmt, env constructorEnv
 			loopBreaks = append(loopBreaks, secondBreaks...)
 			loopContinues = append(loopContinues, secondContinues...)
 		} else {
-			summary := w.summarizeSuppressedLoop(body, entryEnv, postEnv)
+			summary := w.summarizeSuppressedLoop(body, entryEnv, postEnv, post, labeledCont)
 			secondBody = w.mergeEnv(secondBody, summary)
 			if !bodyRet {
 				secondRet = false
@@ -2033,40 +2065,513 @@ func (w *constructorWalker) walkLoopBody(body *ast.BlockStmt, env constructorEnv
 
 // summarizeSuppressedLoop is a linear, non-recursing over-approximation of a
 // nested loop whose full revisit was skipped because an outer loop is already
-// in a repass. Nested loops stay O(D^2) instead of O(2^D).
-func (w *constructorWalker) summarizeSuppressedLoop(body *ast.BlockStmt, entryEnv, postEnv constructorEnv) constructorEnv {
+// in a repass. Extra loop-carried passes share one budget for the whole tree
+// so nested loops stay O(nP), not O(P^D). When that budget is exhausted, a
+// linear fallback marks returns with the continuing environment so later
+// sibling loops still see loop-carried values. Terminating-path assignments
+// are not unioned into that environment or the loop-exit. Goto maps used
+// while summarizing are isolated from the main walker and leftover gotos are
+// merged back afterward. The caller's labeled-continue collector is retained
+// so the main labeled-loop walker still sees those environments after
+// walkLoopBody returns.
+func (w *constructorWalker) summarizeSuppressedLoop(body *ast.BlockStmt, entryEnv, postEnv constructorEnv, post ast.Stmt, labeledCont *[]constructorEnv) constructorEnv {
 	summary := w.mergeEnv(entryEnv, postEnv)
 	if w == nil || body == nil {
 		return summary
 	}
-	ast.Inspect(body, func(n ast.Node) bool {
-		if n == nil {
+	prevExtra := w.summaryExtraLeft
+	prevGotos := w.gotoEnvs
+	prevRepass := w.gotoRepass
+	w.summaryExtraLeft = constructorLoopSummaryPasses
+	w.gotoEnvs = nil
+	w.gotoRepass = nil
+	defer func() {
+		leftover := w.gotoEnvs
+		w.summaryExtraLeft = prevExtra
+		w.gotoEnvs = prevGotos
+		w.gotoRepass = prevRepass
+		w.mergeGotoEnvs(leftover)
+	}()
+	return w.summarizeLoopPasses(body, summary, post, labeledCont, true)
+}
+
+func (w *constructorWalker) summarizeLoopPasses(body *ast.BlockStmt, start constructorEnv, post ast.Stmt, labeledCont *[]constructorEnv, retainLabeledCont bool) constructorEnv {
+	if body == nil {
+		return start
+	}
+	env := cloneConstructorEnv(start)
+	if env == nil {
+		env = constructorEnv{}
+	}
+	var exit constructorEnv
+	keepLen := 0
+	if retainLabeledCont && labeledCont != nil {
+		keepLen = len(*labeledCont)
+	}
+	for pass := 0; pass < constructorLoopSummaryPasses; pass++ {
+		if pass > 0 && (w.fallbackSinglePass || !w.takeSummaryExtraPass()) {
+			if !w.fallbackSinglePass {
+				w.markReturnsWithEnv(body, env)
+			}
+			break
+		}
+		passLen := 0
+		if labeledCont != nil {
+			passLen = len(*labeledCont)
+		}
+		cur := cloneConstructorEnv(env)
+		if cur == nil {
+			cur = constructorEnv{}
+		}
+		var breaks, continues []constructorEnv
+		allRet := w.summarizeLoopStmts(body.List, cur, &breaks, &continues)
+		cont := w.mergeEnvs(continues...)
+		if !allRet {
+			cont = w.mergeEnv(cont, cur)
+		}
+		cont = w.mergeEnv(cont, w.mergeEnvs(w.takeLabeledContinues(labeledCont, retainLabeledCont, pass, passLen, &keepLen)...))
+		if post != nil && cont != nil {
+			postEnv := cloneConstructorEnv(cont)
+			w.summarizeLoopStmt(post, postEnv, nil, nil)
+			cont = postEnv
+		}
+		exit = w.mergeEnv(exit, w.mergeEnvs(breaks...))
+		exit = w.mergeEnv(exit, cont)
+		next := w.mergeEnv(env, cont)
+		if w.envSubsumes(env, next) {
+			break
+		}
+		env = next
+	}
+	return exit
+}
+
+func (w *constructorWalker) takeLabeledContinues(labeledCont *[]constructorEnv, retain bool, pass, passLen int, keepLen *int) []constructorEnv {
+	if labeledCont == nil || len(*labeledCont) == 0 {
+		return nil
+	}
+	if !retain {
+		return takeConstructorEnvs(labeledCont)
+	}
+	if pass == 0 {
+		if keepLen != nil {
+			*keepLen = len(*labeledCont)
+		}
+		return append([]constructorEnv(nil), *labeledCont...)
+	}
+	out := append([]constructorEnv(nil), (*labeledCont)[passLen:]...)
+	if keepLen != nil && *keepLen <= len(*labeledCont) {
+		*labeledCont = (*labeledCont)[:*keepLen]
+	} else {
+		*labeledCont = (*labeledCont)[:passLen]
+	}
+	return out
+}
+
+func takeConstructorEnvs(dst *[]constructorEnv) []constructorEnv {
+	if dst == nil || len(*dst) == 0 {
+		return nil
+	}
+	out := *dst
+	*dst = nil
+	return out
+}
+
+// markReturnsWithEnv re-marks returns using a continuing/back-edge start
+// env, then applying branch-local assignments so a return after `h = a`
+// is not marked with a later continuing `h = b`. It reuses summarizeLoopStmt
+// in a single-pass mode: nested loops are walked once with the carried env,
+// labeled branches and gotos resume at their targets, and backward gotos
+// are bounded. Target maps are fallback-local so this walk does not record
+// into the main walker's labeled-break/continue/goto maps or the loop-exit.
+func (w *constructorWalker) markReturnsWithEnv(body *ast.BlockStmt, env constructorEnv) {
+	if w == nil || body == nil || env == nil {
+		return
+	}
+	prevBreaks := w.labelBreaks
+	prevCont := w.labelContinues
+	prevGotos := w.gotoEnvs
+	prevRepass := w.gotoRepass
+	prevFallback := w.fallbackSinglePass
+	w.labelBreaks = map[string]*[]constructorEnv{}
+	w.labelContinues = map[string]*[]constructorEnv{}
+	w.gotoEnvs = nil
+	w.gotoRepass = nil
+	w.fallbackSinglePass = true
+	defer func() {
+		w.labelBreaks = prevBreaks
+		w.labelContinues = prevCont
+		w.gotoEnvs = prevGotos
+		w.gotoRepass = prevRepass
+		w.fallbackSinglePass = prevFallback
+	}()
+	cur := cloneConstructorEnv(env)
+	if cur == nil {
+		cur = constructorEnv{}
+	}
+	var breaks, continues []constructorEnv
+	w.summarizeLoopStmts(body.List, cur, &breaks, &continues)
+}
+
+func stmtListHasLabel(stmts []ast.Stmt) bool {
+	for _, s := range stmts {
+		if ls, ok := s.(*ast.LabeledStmt); ok && ls != nil && ls.Label != nil {
+			return true
+		}
+	}
+	return false
+}
+
+func (w *constructorWalker) summarizeLoopStmts(stmts []ast.Stmt, env constructorEnv, breaks, continues *[]constructorEnv) bool {
+	if !stmtListHasLabel(stmts) {
+		for _, stmt := range stmts {
+			if w.summarizeLoopStmt(stmt, env, breaks, continues) {
+				return true
+			}
+		}
+		return false
+	}
+	labels := map[string]stmtLabelEntry{}
+	i := 0
+	terminated := false
+	for {
+		if i < len(stmts) {
+			if ls, ok := stmts[i].(*ast.LabeledStmt); ok && ls.Label != nil {
+				name := ls.Label.Name
+				if _, ok := labels[name]; !ok {
+					labels[name] = stmtLabelEntry{index: i, env: cloneConstructorEnv(env)}
+				}
+			}
+			if !w.summarizeLoopStmt(stmts[i], env, breaks, continues) {
+				i++
+				terminated = false
+				continue
+			}
+			terminated = true
+			if j, gotoEnv := w.nextGotoTarget(stmts[i+1:]); j >= 0 {
+				replaceConstructorEnv(env, gotoEnv)
+				i = i + 1 + j
+				terminated = false
+				continue
+			}
+		}
+		name, ent, merged := w.earliestBackwardGoto(labels)
+		if name == "" || !w.takeGotoRepass(name) {
+			if i >= len(stmts) {
+				return false
+			}
+			return terminated
+		}
+		delete(w.gotoEnvs, name)
+		labels[name] = stmtLabelEntry{index: ent.index, env: cloneConstructorEnv(merged)}
+		replaceConstructorEnv(env, merged)
+		i = ent.index
+		terminated = false
+	}
+}
+
+func (w *constructorWalker) summarizeLoopStmt(stmt ast.Stmt, env constructorEnv, breaks, continues *[]constructorEnv) bool {
+	if stmt == nil {
+		return false
+	}
+	switch s := stmt.(type) {
+	case *ast.AssignStmt:
+		w.applyAssign(s, env, false)
+	case *ast.DeclStmt:
+		w.applyDecl(s, env, false)
+	case *ast.ReturnStmt:
+		w.markReturn(s, env)
+		return true
+	case *ast.BlockStmt:
+		return w.summarizeLoopStmts(s.List, env, breaks, continues)
+	case *ast.LabeledStmt:
+		return w.summarizeLabeledStmt(s, env, breaks, continues)
+	case *ast.BranchStmt:
+		if s.Label != nil {
+			return w.walkLabeledBranch(s, env)
+		}
+		if s.Tok == token.BREAK && breaks != nil {
+			*breaks = append(*breaks, cloneConstructorEnv(env))
+			return true
+		}
+		if s.Tok == token.CONTINUE && continues != nil {
+			*continues = append(*continues, cloneConstructorEnv(env))
+			return true
+		}
+	case *ast.IfStmt:
+		if s.Init != nil && w.summarizeLoopStmt(s.Init, env, breaks, continues) {
+			return true
+		}
+		thenEnv := cloneConstructorEnv(env)
+		thenRet := false
+		if s.Body != nil {
+			thenRet = w.summarizeLoopStmts(s.Body.List, thenEnv, breaks, continues)
+		}
+		elseEnv := cloneConstructorEnv(env)
+		elseRet := false
+		if s.Else != nil {
+			elseRet = w.summarizeLoopStmt(s.Else, elseEnv, breaks, continues)
+		}
+		if thenRet && elseRet {
+			return true
+		}
+		switch {
+		case thenRet:
+			replaceConstructorEnv(env, elseEnv)
+		case elseRet:
+			replaceConstructorEnv(env, thenEnv)
+		default:
+			replaceConstructorEnv(env, w.mergeEnv(thenEnv, elseEnv))
+		}
+	case *ast.ForStmt:
+		if s.Init != nil && w.summarizeLoopStmt(s.Init, env, breaks, continues) {
+			return true
+		}
+		w.summarizeNestedLoop(s.Body, env, s.Post, nil)
+	case *ast.RangeStmt:
+		w.summarizeNestedLoop(s.Body, env, nil, nil)
+	case *ast.SwitchStmt:
+		if s.Init != nil && w.summarizeLoopStmt(s.Init, env, breaks, continues) {
+			return true
+		}
+		return w.walkBreakTarget(env, func(inner *[]constructorEnv) bool {
+			return w.summarizeLoopCases(s.Body, env, inner, continues)
+		})
+	case *ast.TypeSwitchStmt:
+		if s.Init != nil && w.summarizeLoopStmt(s.Init, env, breaks, continues) {
+			return true
+		}
+		if s.Assign != nil {
+			w.summarizeLoopStmt(s.Assign, env, breaks, continues)
+		}
+		return w.walkBreakTarget(env, func(inner *[]constructorEnv) bool {
+			return w.summarizeLoopCases(s.Body, env, inner, continues)
+		})
+	case *ast.SelectStmt:
+		return w.walkBreakTarget(env, func(inner *[]constructorEnv) bool {
+			return w.summarizeLoopSelect(s, env, inner, continues)
+		})
+	default:
+		w.summarizeLoopFallback(s, env)
+	}
+	return false
+}
+
+func (w *constructorWalker) summarizeLabeledStmt(s *ast.LabeledStmt, env constructorEnv, breaks, continues *[]constructorEnv) bool {
+	if s == nil {
+		return false
+	}
+	if s.Label != nil {
+		if gotos := w.gotoEnvs[s.Label.Name]; len(gotos) > 0 {
+			replaceConstructorEnv(env, w.mergeEnv(env, w.mergeEnvs(gotos...)))
+			delete(w.gotoEnvs, s.Label.Name)
+		}
+	}
+	if s.Label == nil {
+		return w.summarizeLoopStmt(s.Stmt, env, breaks, continues)
+	}
+	loop, breakable := labeledStmtTarget(s.Stmt)
+	if !breakable {
+		return w.summarizeLoopStmt(s.Stmt, env, breaks, continues)
+	}
+	name := s.Label.Name
+	if w.labelBreaks == nil {
+		w.labelBreaks = map[string]*[]constructorEnv{}
+	}
+	if w.labelContinues == nil {
+		w.labelContinues = map[string]*[]constructorEnv{}
+	}
+	var br []constructorEnv
+	var cont []constructorEnv
+	prevBr := w.labelBreaks[name]
+	prevCont := w.labelContinues[name]
+	w.labelBreaks[name] = &br
+	if loop {
+		w.labelContinues[name] = &cont
+	} else {
+		delete(w.labelContinues, name)
+	}
+	defer func() {
+		if prevBr != nil {
+			w.labelBreaks[name] = prevBr
+		} else {
+			delete(w.labelBreaks, name)
+		}
+		if prevCont != nil {
+			w.labelContinues[name] = prevCont
+		} else {
+			delete(w.labelContinues, name)
+		}
+	}()
+	var ret bool
+	if loop {
+		if handled, loopRet := w.summarizeLabeledLoop(s.Stmt, env, breaks, continues, &cont); handled {
+			ret = loopRet
+		} else {
+			ret = w.summarizeLoopStmt(s.Stmt, env, breaks, continues)
+		}
+	} else {
+		ret = w.summarizeLoopStmt(s.Stmt, env, breaks, continues)
+	}
+	if len(br) == 0 && (!loop || len(cont) == 0) {
+		return ret
+	}
+	var joined constructorEnv
+	if !ret {
+		joined = cloneConstructorEnv(env)
+	}
+	joined = w.mergeEnv(joined, w.mergeEnvs(br...))
+	if loop {
+		joined = w.mergeEnv(joined, w.mergeEnvs(cont...))
+	}
+	replaceConstructorEnv(env, joined)
+	return false
+}
+
+func (w *constructorWalker) summarizeLabeledLoop(stmt ast.Stmt, env constructorEnv, breaks, continues *[]constructorEnv, labeledCont *[]constructorEnv) (handled, ret bool) {
+	switch s := stmt.(type) {
+	case *ast.ForStmt:
+		if s.Init != nil {
+			if w.summarizeLoopStmt(s.Init, env, breaks, continues) {
+				return true, true
+			}
+		}
+		w.summarizeNestedLoop(s.Body, env, s.Post, labeledCont)
+		return true, false
+	case *ast.RangeStmt:
+		w.summarizeNestedLoop(s.Body, env, nil, labeledCont)
+		return true, false
+	default:
+		return false, false
+	}
+}
+
+func (w *constructorWalker) summarizeNestedLoop(body *ast.BlockStmt, env constructorEnv, post ast.Stmt, labeledCont *[]constructorEnv) {
+	if w != nil && w.fallbackSinglePass {
+		// One walk of the nested body with the carried env. Do not start
+		// extra passes or merge nested assignments into the outer env;
+		// loop-exit already comes from earlier summary passes.
+		inner := cloneConstructorEnv(env)
+		if inner == nil {
+			inner = constructorEnv{}
+		}
+		var innerBreaks []constructorEnv
+		if body != nil {
+			w.summarizeLoopStmts(body.List, inner, &innerBreaks, labeledCont)
+		}
+		if post != nil {
+			w.summarizeLoopStmt(post, inner, nil, nil)
+		}
+		return
+	}
+	start := cloneConstructorEnv(env)
+	if start == nil {
+		start = constructorEnv{}
+	}
+	got := w.summarizeLoopPasses(body, start, post, labeledCont, false)
+	joined := cloneConstructorEnv(env)
+	replaceConstructorEnv(env, w.mergeEnv(joined, got))
+}
+
+func (w *constructorWalker) summarizeLoopCases(body *ast.BlockStmt, env constructorEnv, breaks, continues *[]constructorEnv) bool {
+	if body == nil {
+		return false
+	}
+	var continuing []constructorEnv
+	hasDefault := false
+	anyCase := false
+	allRet := true
+	var fallthroughEnv constructorEnv
+	hadFallthrough := false
+	for _, stmt := range body.List {
+		cc, ok := stmt.(*ast.CaseClause)
+		if !ok {
+			continue
+		}
+		anyCase = true
+		if cc.List == nil {
+			hasDefault = true
+		}
+		caseEnv := cloneConstructorEnv(env)
+		if hadFallthrough {
+			caseEnv = w.mergeEnv(caseEnv, fallthroughEnv)
+		}
+		if !w.summarizeLoopStmts(cc.Body, caseEnv, breaks, continues) {
+			if caseEndsWithFallthrough(cc.Body) {
+				fallthroughEnv = caseEnv
+				hadFallthrough = true
+				continue
+			}
+			allRet = false
+			continuing = append(continuing, caseEnv)
+		}
+		hadFallthrough = false
+		fallthroughEnv = nil
+	}
+	if !anyCase {
+		return false
+	}
+	if !hasDefault {
+		allRet = false
+		continuing = append(continuing, cloneConstructorEnv(env))
+	}
+	if allRet && (breaks == nil || len(*breaks) == 0) {
+		return true
+	}
+	replaceConstructorEnv(env, w.mergeEnvs(append(continuing, derefBreaks(breaks)...)...))
+	return false
+}
+
+func (w *constructorWalker) summarizeLoopSelect(s *ast.SelectStmt, env constructorEnv, breaks, continues *[]constructorEnv) bool {
+	if s == nil || s.Body == nil {
+		return false
+	}
+	var continuing []constructorEnv
+	anyClause := false
+	allRet := true
+	for _, clause := range s.Body.List {
+		cc, ok := clause.(*ast.CommClause)
+		if !ok {
+			continue
+		}
+		anyClause = true
+		clauseEnv := cloneConstructorEnv(env)
+		if cc.Comm != nil {
+			w.summarizeLoopStmt(cc.Comm, clauseEnv, breaks, continues)
+		}
+		if !w.summarizeLoopStmts(cc.Body, clauseEnv, breaks, continues) {
+			allRet = false
+			continuing = append(continuing, clauseEnv)
+		}
+	}
+	if !anyClause {
+		return false
+	}
+	if allRet && (breaks == nil || len(*breaks) == 0) {
+		return true
+	}
+	replaceConstructorEnv(env, w.mergeEnvs(append(continuing, derefBreaks(breaks)...)...))
+	return false
+}
+
+func (w *constructorWalker) summarizeLoopFallback(n ast.Node, env constructorEnv) {
+	ast.Inspect(n, func(x ast.Node) bool {
+		if x == nil {
 			return false
 		}
-		if _, ok := n.(*ast.FuncLit); ok {
+		if _, ok := x.(*ast.FuncLit); ok {
 			return false
 		}
-		switch s := n.(type) {
+		switch s := x.(type) {
 		case *ast.AssignStmt:
-			w.applyAssign(s, summary, true)
+			w.applyAssign(s, env, true)
 		case *ast.DeclStmt:
-			w.applyDecl(s, summary, true)
+			w.applyDecl(s, env, true)
+		case *ast.ReturnStmt:
+			w.markReturn(s, env)
 		}
 		return true
 	})
-	ast.Inspect(body, func(n ast.Node) bool {
-		if n == nil {
-			return false
-		}
-		if _, ok := n.(*ast.FuncLit); ok {
-			return false
-		}
-		if s, ok := n.(*ast.ReturnStmt); ok {
-			w.markReturn(s, summary)
-		}
-		return true
-	})
-	return summary
 }
 
 func containsLoopExitBranch(node ast.Node) bool {
