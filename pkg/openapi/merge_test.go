@@ -1470,7 +1470,7 @@ func TestMergePreserving_OperationLevelParameterSameUnresolvedSchemaRefDeduped(t
 	require.Nil(t, got.Get.Parameters.GetByInAndName(openapi3.ParameterInQuery, "filter"))
 }
 
-func TestMergePreserving_GeneratedOperationParamDiffersWins(t *testing.T) {
+func TestMergePreserving_BaseOperationParamKeptWhenGeneratedDiffers(t *testing.T) {
 	base, err := openapi3.NewLoader().LoadFromData([]byte(itemsOverrideBaseYAML))
 	require.NoError(t, err)
 	require.NoError(t, base.Validate(context.Background()))
@@ -1500,12 +1500,7 @@ paths:
 	merged := MergePreserving(base, generated)
 	item := merged.Paths.Value("/items")
 	require.NotNil(t, item.Get)
-	getLimit := item.Get.Parameters.GetByInAndName(openapi3.ParameterInQuery, "limit")
-	require.NotNil(t, getLimit)
-	require.NotNil(t, getLimit.Schema)
-	require.NotNil(t, getLimit.Schema.Value)
-	require.True(t, getLimit.Schema.Value.Type.Is(openapi3.TypeString))
-	require.Nil(t, getLimit.Schema.Value.Max)
+	requireQueryMaximum(t, item.Get.Parameters, "limit", 10)
 	requireQueryMaximum(t, item.Delete.Parameters, "limit", 10)
 	requireQueryMaximum(t, item.Parameters, "limit", 100)
 
@@ -1516,7 +1511,8 @@ paths:
 	require.NoError(t, loaded.Validate(context.Background()))
 	got := loaded.Paths.Value("/items").Get.Parameters.GetByInAndName(openapi3.ParameterInQuery, "limit")
 	require.NotNil(t, got)
-	require.True(t, got.Schema.Value.Type.Is(openapi3.TypeString))
+	require.True(t, got.Schema.Value.Type.Is(openapi3.TypeInteger))
+	require.Equal(t, float64(10), *got.Schema.Value.Max)
 }
 
 func TestMergePreserving_DocOnlyOperationParamDeduped(t *testing.T) {

@@ -34,6 +34,8 @@ endif
 
 # Generate each example to a fresh path so the committed spec is not used as
 # an implicit merge base, then replace api.yaml contents (keep dest mode).
+# stdlib/merge writes merged.yaml from an explicit --base so the committed
+# result is never reused as the next merge base.
 .PHONY: examples
 examples:
 	@set -e; \
@@ -44,7 +46,10 @@ examples:
 		rm -f $$tmp; \
 		go run ./cmd/endpointelf update -o $$tmp $$dir/; \
 		cat $$tmp > $$spec; \
-	done
+	done; \
+	rm -f $$tmp; \
+	go run ./cmd/endpointelf update --base docs/examples/stdlib/merge/base.yaml -o $$tmp docs/examples/stdlib/merge/; \
+	cat $$tmp > docs/examples/stdlib/merge/merged.yaml
 
 .PHONY: clean
 clean:

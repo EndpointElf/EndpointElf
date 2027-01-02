@@ -967,8 +967,15 @@ func mergeResponseRef(base, gen *openapi3.ResponseRef, ctx *schemaMergeCtx) *ope
 	if bVal.Description != nil && (out.Description == nil || *out.Description == "" || isGenericDescription(*out.Description)) {
 		out.Description = bVal.Description
 	}
+	stripped := dropContentTypeHeaders(gVal.Headers)
 	if len(bVal.Headers) > 0 {
-		out.Headers = cloneMapKeepExtra(out.Headers, bVal.Headers)
+		out.Headers = cloneMapKeepExtra(stripped, bVal.Headers)
+	} else if len(stripped) != len(gVal.Headers) {
+		if len(stripped) == 0 {
+			out.Headers = nil
+		} else {
+			out.Headers = stripped
+		}
 	}
 	if len(bVal.Links) > 0 {
 		out.Links = cloneMapKeepExtra(out.Links, bVal.Links)
@@ -985,6 +992,9 @@ func generatedResponseAddsSpecific(base, gen *openapi3.Response, ctx *schemaMerg
 		return true
 	}
 	for k := range gen.Headers {
+		if isContentTypeHeader(k) {
+			continue
+		}
 		if _, ok := base.Headers[k]; !ok {
 			return true
 		}
@@ -995,6 +1005,35 @@ func generatedResponseAddsSpecific(base, gen *openapi3.Response, ctx *schemaMerg
 		}
 	}
 	return generatedContentAddsSpecific(base.Content, gen.Content, ctx)
+}
+
+func isContentTypeHeader(name string) bool {
+	return strings.EqualFold(name, "Content-Type")
+}
+
+// dropContentTypeHeaders returns headers without Content-Type. The input map
+// is returned when it has none, so callers can detect a change by length.
+func dropContentTypeHeaders(headers openapi3.Headers) openapi3.Headers {
+	if len(headers) == 0 {
+		return headers
+	}
+	n := 0
+	for k := range headers {
+		if isContentTypeHeader(k) {
+			n++
+		}
+	}
+	if n == 0 {
+		return headers
+	}
+	out := make(openapi3.Headers, len(headers)-n)
+	for k, v := range headers {
+		if isContentTypeHeader(k) {
+			continue
+		}
+		out[k] = v
+	}
+	return out
 }
 
 func generatedContentAddsSpecific(base, gen openapi3.Content, ctx *schemaMergeCtx) bool {

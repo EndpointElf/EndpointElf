@@ -1,0 +1,9 @@
+# Merge extracted routes into the documented base spec.
+baseDocument: base.yaml
+
+# Named result (not api.yaml) so `make examples` does not treat this file as
+# the next merge base.
+outputPath: merged.yaml
+
+# auto | stdlib | gorilla | gin | chi | httprouter
+engine: stdlib
