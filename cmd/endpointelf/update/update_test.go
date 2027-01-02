@@ -682,6 +682,68 @@ func TestImplicitOpenAPIBase(t *testing.T) {
 	yaml := filepath.Join(dir, "openapi.yaml")
 	require.NoError(t, os.WriteFile(yaml, []byte("openapi: 3.0.3\ninfo:\n  title: API\n  version: 1.0.0\n"), 0o644))
 	require.Equal(t, yaml, implicitOpenAPIBase(yaml))
+
+	swaggerYAML := filepath.Join(dir, "swagger.yaml")
+	require.NoError(t, os.WriteFile(swaggerYAML, []byte("swagger: 2.0\ninfo:\n  title: API\n  version: 1.0.0\n"), 0o644))
+	require.Equal(t, swaggerYAML, implicitOpenAPIBase(swaggerYAML))
+
+	swaggerJSON := filepath.Join(dir, "swagger.json")
+	require.NoError(t, os.WriteFile(swaggerJSON, []byte(`{"swagger":"2.0","info":{"title":"API","version":"1.0.0"}}`), 0o644))
+	require.Equal(t, swaggerJSON, implicitOpenAPIBase(swaggerJSON))
+}
+
+func TestRun_Swagger20BaseRejected(t *testing.T) {
+	src := filepath.Join("..", "..", "..", "pkg", "extract", "testdata", "stdlib", "basic")
+	const swaggerErr = "base document is Swagger 2.0; convert it to OpenAPI 3 first (for example with swagger2openapi)"
+
+	cases := []struct {
+		name     string
+		base     string
+		json     bool
+		implicit bool
+	}{
+		{name: "explicit yaml quoted", base: "swagger: \"2.0\"\ninfo:\n  title: API\n  version: 1.0.0\npaths: {}\n"},
+		{name: "explicit yaml unquoted", base: "swagger: 2.0\ninfo:\n  title: API\n  version: 1.0.0\npaths: {}\n"},
+		{name: "explicit json", base: `{"swagger":"2.0","info":{"title":"API","version":"1.0.0"},"paths":{}}`, json: true},
+		{name: "implicit yaml", base: "swagger: \"2.0\"\ninfo:\n  title: API\n  version: 1.0.0\npaths: {}\n", implicit: true},
+		{name: "implicit json", base: `{"swagger":"2.0","info":{"title":"API","version":"1.0.0"},"paths":{}}`, json: true, implicit: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			ext := ".yaml"
+			if tc.json {
+				ext = ".json"
+			}
+			out := filepath.Join(dir, "openapi"+ext)
+			sentinel := []byte("sentinel-unchanged\n")
+			require.NoError(t, os.WriteFile(out, sentinel, 0o644))
+
+			cfg := endpointelf.Config{OutputPath: out, Engine: "stdlib"}
+			if tc.implicit {
+				require.NoError(t, os.WriteFile(out, []byte(tc.base), 0o644))
+			} else {
+				base := filepath.Join(dir, "base"+ext)
+				require.NoError(t, os.WriteFile(base, []byte(tc.base), 0o644))
+				cfg.BaseDocument = base
+			}
+
+			err := Run([]string{src}, Options{
+				Config: cfg,
+				Logger: syncbuf.NewTestLogger(),
+			})
+			require.Error(t, err)
+			require.Contains(t, err.Error(), swaggerErr)
+
+			want := sentinel
+			if tc.implicit {
+				want = []byte(tc.base)
+			}
+			raw, err := os.ReadFile(out)
+			require.NoError(t, err)
+			require.Equal(t, string(want), string(raw))
+		})
+	}
 }
 
 func TestImplicitOpenAPIBase_UnreadableFile(t *testing.T) {
