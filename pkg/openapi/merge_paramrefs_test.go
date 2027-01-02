@@ -595,3 +595,332 @@ func mergeDroppedParamSchemaRef(t *testing.T, ok []extract.Response, dropped *op
 	})
 	return MergePreserving(base, generated)
 }
+
+func TestMergePreserving_IdentityRemapDoesNotMatchFilteredPathParamToRenamedSurvivor(t *testing.T) {
+	ok := []extract.Response{{Status: http.StatusOK, Description: "OK"}}
+	stringParam := func(name string) extract.Param {
+		return extract.Param{
+			Name:     name,
+			In:       extract.InPath,
+			Required: true,
+			Schema:   &extract.Schema{Type: "string"},
+		}
+	}
+
+	base := FromSpec(&extract.Spec{
+		Title:   "API",
+		Version: "1.0.0",
+		Routes: []extract.Route{{
+			Method:    http.MethodGet,
+			Path:      "/x/{old}",
+			Params:    []extract.Param{stringParam("old")},
+			Responses: ok,
+		}},
+	})
+	intSchema := openapi3.NewIntegerSchema()
+	base.Paths.Value("/x/{old}").Get.Parameters = openapi3.Parameters{
+		{Value: openapi3.NewPathParameter("old").WithSchema(openapi3.NewStringSchema())},
+		{Value: openapi3.NewPathParameter("new").WithSchema(intSchema)},
+	}
+	if base.Components == nil {
+		base.Components = &openapi3.Components{}
+	}
+	base.Components.Schemas = openapi3.Schemas{
+		"Stale": {Ref: "#/paths/~1x~1{old}/get/parameters/1/schema", Value: intSchema},
+	}
+
+	generated := FromSpec(&extract.Spec{
+		Title:   "API",
+		Version: "1.0.0",
+		Routes: []extract.Route{{
+			Method:    http.MethodGet,
+			Path:      "/x/{new}",
+			Params:    []extract.Param{stringParam("new")},
+			Responses: ok,
+		}},
+	})
+
+	merged := MergePreserving(base, generated)
+	require.NotNil(t, merged.Paths.Value("/x/{new}"))
+	require.Nil(t, merged.Paths.Value("/x/{old}"))
+	got := merged.Paths.Value("/x/{new}").Get
+	require.NotNil(t, got)
+	require.True(t, mergeHasParam(t, got, openapi3.ParameterInPath, "new"))
+	require.False(t, mergeHasParam(t, got, openapi3.ParameterInPath, "old"))
+
+	stale := merged.Components.Schemas["Stale"]
+	require.NotNil(t, stale)
+	require.Empty(t, stale.Ref)
+	require.NotNil(t, stale.Value)
+	require.True(t, stale.Value.Type.Is(openapi3.TypeInteger), "filtered base new must inline integer, got %#v", stale.Value)
+
+	loaded := reloadMerged(t, merged)
+	require.True(t, loaded.Components.Schemas["Stale"].Value.Type.Is(openapi3.TypeInteger))
+	require.True(t, loaded.Paths.Value("/x/{new}").Get.Parameters[0].Value.Schema.Value.Type.Is(openapi3.TypeString))
+}
+
+func TestMergePreserving_BaseOnlyPathKeepsExtraPathParams(t *testing.T) {
+	ok := []extract.Response{{Status: http.StatusOK, Description: "OK"}}
+	stringParam := func(name string) extract.Param {
+		return extract.Param{
+			Name:     name,
+			In:       extract.InPath,
+			Required: true,
+			Schema:   &extract.Schema{Type: "string"},
+		}
+	}
+
+	base := FromSpec(&extract.Spec{
+		Title:   "API",
+		Version: "1.0.0",
+		Routes: []extract.Route{
+			{
+				Method:    http.MethodGet,
+				Path:      "/keep/{id}",
+				Params:    []extract.Param{stringParam("id")},
+				Responses: ok,
+			},
+			{Method: http.MethodGet, Path: "/y", Responses: ok},
+		},
+	})
+	extraSchema := openapi3.NewIntegerSchema()
+	keep := base.Paths.Value("/keep/{id}")
+	keep.Get.Parameters = openapi3.Parameters{
+		{Value: openapi3.NewPathParameter("id").WithSchema(openapi3.NewStringSchema())},
+		{Value: openapi3.NewPathParameter("extra").WithSchema(extraSchema)},
+	}
+	if base.Components == nil {
+		base.Components = &openapi3.Components{}
+	}
+	base.Components.Schemas = openapi3.Schemas{
+		"Extra": {Ref: "#/paths/~1keep~1{id}/get/parameters/1/schema", Value: extraSchema},
+	}
+
+	generated := FromSpec(&extract.Spec{
+		Title:   "API",
+		Version: "1.0.0",
+		Routes:  []extract.Route{{Method: http.MethodGet, Path: "/health", Responses: ok}},
+	})
+
+	merged := MergePreserving(base, generated)
+	got := merged.Paths.Value("/keep/{id}")
+	require.NotNil(t, got)
+	require.NotNil(t, got.Get)
+	require.True(t, mergeHasParam(t, got.Get, openapi3.ParameterInPath, "id"))
+	require.True(t, mergeHasParam(t, got.Get, openapi3.ParameterInPath, "extra"))
+	extra := merged.Components.Schemas["Extra"]
+	require.NotNil(t, extra)
+	require.Equal(t, "#/paths/~1keep~1{id}/get/parameters/1/schema", extra.Ref)
+	require.NotNil(t, extra.Value)
+	require.True(t, extra.Value.Type.Is(openapi3.TypeInteger))
+}
+
+func TestMergePreserving_PreservesNestedComponentSchemaRefWhenInlining(t *testing.T) {
+	ok := []extract.Response{{Status: http.StatusOK, Description: "OK"}}
+	itemSchema := openapi3.NewIntegerSchema()
+
+	t.Run("component ref", func(t *testing.T) {
+		arr := &openapi3.Schema{Items: &openapi3.SchemaRef{Ref: "#/components/schemas/Item", Value: itemSchema}}
+		arr.Type = &openapi3.Types{openapi3.TypeArray}
+		merged := mergeDroppedParamSchemaRefWithSchemas(t, ok,
+			&openapi3.ParameterRef{Value: openapi3.NewPathParameter("foreign").WithSchema(arr)},
+			"#/paths/~1x/parameters/0/schema/items",
+			itemSchema,
+			openapi3.Schemas{"Item": {Value: itemSchema}},
+		)
+		gone := merged.Components.Schemas["Gone"]
+		require.NotNil(t, gone)
+		require.Equal(t, "#/components/schemas/Item", gone.Ref)
+		loaded := reloadMerged(t, merged)
+		require.True(t, loaded.Components.Schemas["Gone"].Value.Type.Is(openapi3.TypeInteger))
+	})
+
+	t.Run("component ref nil value", func(t *testing.T) {
+		arr := &openapi3.Schema{Items: &openapi3.SchemaRef{Ref: "#/components/schemas/Item"}}
+		arr.Type = &openapi3.Types{openapi3.TypeArray}
+		merged := mergeDroppedParamSchemaRefWithSchemas(t, ok,
+			&openapi3.ParameterRef{Value: openapi3.NewPathParameter("foreign").WithSchema(arr)},
+			"#/paths/~1x/parameters/0/schema/items",
+			nil,
+			openapi3.Schemas{"Item": {Value: itemSchema}},
+		)
+		gone := merged.Components.Schemas["Gone"]
+		require.NotNil(t, gone)
+		require.Equal(t, "#/components/schemas/Item", gone.Ref)
+		require.Nil(t, gone.Value)
+		loaded := reloadMerged(t, merged)
+		require.True(t, loaded.Components.Schemas["Gone"].Value.Type.Is(openapi3.TypeInteger))
+	})
+
+	t.Run("positional parameter pointer", func(t *testing.T) {
+		arr := &openapi3.Schema{Items: &openapi3.SchemaRef{
+			Ref:   "#/paths/~1x/parameters/0/schema/items",
+			Value: itemSchema,
+		}}
+		arr.Type = &openapi3.Types{openapi3.TypeArray}
+		merged := mergeDroppedParamSchemaRef(t, ok,
+			&openapi3.ParameterRef{Value: openapi3.NewPathParameter("foreign").WithSchema(arr)},
+			"#/paths/~1x/parameters/0/schema/items",
+			itemSchema,
+		)
+		gone := merged.Components.Schemas["Gone"]
+		require.NotNil(t, gone)
+		require.Empty(t, gone.Ref)
+		require.NotNil(t, gone.Value)
+		require.True(t, gone.Value.Type.Is(openapi3.TypeInteger))
+		loaded := reloadMerged(t, merged)
+		require.True(t, loaded.Components.Schemas["Gone"].Value.Type.Is(openapi3.TypeInteger))
+	})
+}
+
+func mergeDroppedParamSchemaRefWithSchemas(t *testing.T, ok []extract.Response, dropped *openapi3.ParameterRef, ref string, resolved *openapi3.Schema, extra openapi3.Schemas) *openapi3.T {
+	t.Helper()
+	base := FromSpec(&extract.Spec{
+		Title:   "API",
+		Version: "1.0.0",
+		Routes:  []extract.Route{{Method: http.MethodGet, Path: "/x", Responses: ok}},
+	})
+	base.Paths.Value("/x").Parameters = openapi3.Parameters{dropped}
+	if base.Components == nil {
+		base.Components = &openapi3.Components{}
+	}
+	schemas := openapi3.Schemas{"Gone": {Ref: ref, Value: resolved}}
+	for k, v := range extra {
+		schemas[k] = v
+	}
+	base.Components.Schemas = schemas
+	generated := FromSpec(&extract.Spec{
+		Title:   "API",
+		Version: "1.0.0",
+		Routes:  []extract.Route{{Method: http.MethodGet, Path: "/x", Responses: ok}},
+	})
+	return MergePreserving(base, generated)
+}
+
+func TestMergePreserving_SkipsResolvedExternalRefsWhenRewritingParameterPointers(t *testing.T) {
+	ok := []extract.Response{{Status: http.StatusOK, Description: "OK"}}
+	base := FromSpec(&extract.Spec{
+		Title:   "API",
+		Version: "1.0.0",
+		Routes:  []extract.Route{{Method: http.MethodGet, Path: "/x", Responses: ok}},
+	})
+	aSchema := openapi3.NewStringSchema()
+	bSchema := openapi3.NewIntegerSchema()
+	base.Paths.Value("/x").Get.Parameters = openapi3.Parameters{
+		{Value: &openapi3.Parameter{Name: "a", In: openapi3.ParameterInQuery, Schema: &openapi3.SchemaRef{Value: aSchema}}},
+		{Value: &openapi3.Parameter{Name: "b", In: openapi3.ParameterInQuery, Schema: &openapi3.SchemaRef{Value: bSchema}}},
+	}
+	stale := "#/paths/~1x/get/parameters/0/schema"
+	extURL := "https://example.com/openapi.yaml"
+	if base.Components == nil {
+		base.Components = &openapi3.Components{}
+	}
+	desc := "OK"
+	base.Components.Schemas = openapi3.Schemas{
+		"Local": {Ref: stale, Value: aSchema},
+		"Ext": {
+			Ref: extURL + "#/components/schemas/Ext",
+			Value: &openapi3.Schema{
+				Properties: openapi3.Schemas{"x": {Ref: stale, Value: aSchema}},
+			},
+		},
+	}
+	base.Components.Parameters = openapi3.ParametersMap{
+		"Ext": {
+			Ref: extURL + "#/components/parameters/P",
+			Value: &openapi3.Parameter{
+				Name:   "ext",
+				In:     openapi3.ParameterInQuery,
+				Schema: &openapi3.SchemaRef{Ref: stale, Value: aSchema},
+			},
+		},
+	}
+	base.Components.Headers = openapi3.Headers{
+		"Ext": {
+			Ref:   extURL + "#/components/headers/H",
+			Value: &openapi3.Header{Parameter: openapi3.Parameter{Schema: &openapi3.SchemaRef{Ref: stale, Value: aSchema}}},
+		},
+	}
+	base.Components.RequestBodies = openapi3.RequestBodies{
+		"Ext": {
+			Ref: extURL + "#/components/requestBodies/B",
+			Value: &openapi3.RequestBody{Content: openapi3.Content{
+				"application/json": {Schema: &openapi3.SchemaRef{Ref: stale, Value: aSchema}},
+			}},
+		},
+	}
+	base.Components.Responses = openapi3.ResponseBodies{
+		"Ext": {
+			Ref: extURL + "#/components/responses/R",
+			Value: &openapi3.Response{
+				Description: &desc,
+				Content: openapi3.Content{
+					"application/json": {Schema: &openapi3.SchemaRef{Ref: stale, Value: aSchema}},
+				},
+			},
+		},
+	}
+	cb := openapi3.NewCallback()
+	cb.Set("/hook", &openapi3.PathItem{Get: &openapi3.Operation{
+		Responses: openapi3.NewResponses(),
+		Parameters: openapi3.Parameters{
+			{Value: &openapi3.Parameter{Name: "c", In: openapi3.ParameterInQuery, Schema: &openapi3.SchemaRef{Ref: stale, Value: aSchema}}},
+		},
+	}})
+	base.Components.Callbacks = openapi3.Callbacks{
+		"Ext": {Ref: extURL + "#/components/callbacks/C", Value: cb},
+	}
+	extItem := &openapi3.PathItem{Ref: extURL + "#/paths/~1ext"}
+	extItem.Get = &openapi3.Operation{
+		Responses: openapi3.NewResponses(),
+		Parameters: openapi3.Parameters{
+			{Value: &openapi3.Parameter{Name: "d", In: openapi3.ParameterInQuery, Schema: &openapi3.SchemaRef{Ref: stale, Value: aSchema}}},
+		},
+	}
+	base.Paths.Set("/ext", extItem)
+
+	generated := FromSpec(&extract.Spec{
+		Title:   "API",
+		Version: "1.0.0",
+		Routes:  []extract.Route{{Method: http.MethodGet, Path: "/x", Responses: ok}},
+	})
+	generated.Paths.Value("/x").Get.Parameters = openapi3.Parameters{
+		{Value: &openapi3.Parameter{Name: "b", In: openapi3.ParameterInQuery, Schema: &openapi3.SchemaRef{Value: bSchema}}},
+		{Value: &openapi3.Parameter{Name: "a", In: openapi3.ParameterInQuery, Schema: &openapi3.SchemaRef{Value: aSchema}}},
+	}
+
+	merged := MergePreserving(base, generated)
+	local := merged.Components.Schemas["Local"]
+	require.NotNil(t, local)
+	require.Equal(t, "#/paths/~1x/get/parameters/1/schema", local.Ref)
+
+	extSchema := merged.Components.Schemas["Ext"]
+	require.NotNil(t, extSchema)
+	require.Equal(t, extURL+"#/components/schemas/Ext", extSchema.Ref)
+	require.Equal(t, stale, extSchema.Value.Properties["x"].Ref)
+
+	extParam := merged.Components.Parameters["Ext"]
+	require.NotNil(t, extParam)
+	require.Equal(t, stale, extParam.Value.Schema.Ref)
+
+	extHeader := merged.Components.Headers["Ext"]
+	require.NotNil(t, extHeader)
+	require.Equal(t, stale, extHeader.Value.Schema.Ref)
+
+	extBody := merged.Components.RequestBodies["Ext"]
+	require.NotNil(t, extBody)
+	require.Equal(t, stale, extBody.Value.Content["application/json"].Schema.Ref)
+
+	extResp := merged.Components.Responses["Ext"]
+	require.NotNil(t, extResp)
+	require.Equal(t, stale, extResp.Value.Content["application/json"].Schema.Ref)
+
+	extCB := merged.Components.Callbacks["Ext"]
+	require.NotNil(t, extCB)
+	require.Equal(t, stale, extCB.Value.Value("/hook").Get.Parameters[0].Value.Schema.Ref)
+
+	gotExt := merged.Paths.Value("/ext")
+	require.NotNil(t, gotExt)
+	require.Equal(t, extURL+"#/paths/~1ext", gotExt.Ref)
+	require.Equal(t, stale, gotExt.Get.Parameters[0].Value.Schema.Ref)
+}

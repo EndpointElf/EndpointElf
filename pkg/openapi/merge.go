@@ -152,8 +152,8 @@ func MergePreserving(base, generated *openapi3.T) *openapi3.T {
 	// chosen per $ref origin so a base pointer is not interpreted against
 	// the merged order. Filter remaps are only a fallback.
 	rewriteParameterArrayPointers(&out, &paramRefRewrite{
-		base:   identityParamRemaps(baseParamSnap, &out, remaps),
-		gen:    identityParamRemaps(genParamSnap, &out, remaps),
+		base:   identityParamRemaps(baseParamSnap, &out, remaps, generatedPaths),
+		gen:    identityParamRemaps(genParamSnap, &out, remaps, generatedPaths),
 		filter: paramRemaps,
 		origin: baseOrigins,
 		paths:  remaps,

@@ -2,6 +2,7 @@ package openapi
 
 import (
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/getkin/kin-openapi/openapi3"
@@ -135,7 +136,7 @@ func splitParamArrayRemapKey(key string) (path, method string) {
 // identityParamRemaps maps each original parameter index onto the final array
 // by in+name (or $ref). Path template renames are applied before matching so
 // this is a single original->final step, not a composition of filter remaps.
-func identityParamRemaps(orig map[string]openapi3.Parameters, finalDoc *openapi3.T, pathKeyRemaps map[string]string) *paramArrayRemaps {
+func identityParamRemaps(orig map[string]openapi3.Parameters, finalDoc *openapi3.T, pathKeyRemaps map[string]string, filteredPaths map[string]struct{}) *paramArrayRemaps {
 	remaps := newParamArrayRemaps()
 	if len(orig) == 0 {
 		return remaps
@@ -152,7 +153,11 @@ func identityParamRemaps(orig map[string]openapi3.Parameters, finalDoc *openapi3
 			remaps.markOrig(finalPath, method)
 		}
 		nameMap := pathParamNameMapping(path, finalPath)
-		remap := remapParamsByIdentity(origParams, final[paramArrayRemapKey(finalPath, method)], nameMap)
+		var origAllowed map[string]struct{}
+		if _, filtered := filteredPaths[finalPath]; filtered {
+			origAllowed = pathTemplateParamSet(path)
+		}
+		remap := remapParamsByIdentity(origParams, final[paramArrayRemapKey(finalPath, method)], nameMap, origAllowed)
 		if remap == nil {
 			continue
 		}
@@ -164,7 +169,7 @@ func identityParamRemaps(orig map[string]openapi3.Parameters, finalDoc *openapi3
 	return remaps
 }
 
-func remapParamsByIdentity(orig, final openapi3.Parameters, nameMap map[string]string) *paramIndexRemap {
+func remapParamsByIdentity(orig, final openapi3.Parameters, nameMap map[string]string, origPathParams map[string]struct{}) *paramIndexRemap {
 	if len(orig) == 0 {
 		return nil
 	}
@@ -182,6 +187,12 @@ func remapParamsByIdentity(orig, final openapi3.Parameters, nameMap map[string]s
 	dropped := make([]*openapi3.ParameterRef, len(orig))
 	changed := false
 	for i, p := range orig {
+		if origPathParams != nil && pathParamMissingFromTemplate(p, origPathParams) {
+			oldToNew[i] = -1
+			dropped[i] = p
+			changed = true
+			continue
+		}
 		k, ok := parameterIdentityMapped(p, nameMap)
 		if !ok {
 			oldToNew[i] = -1
@@ -205,6 +216,14 @@ func remapParamsByIdentity(orig, final openapi3.Parameters, nameMap map[string]s
 		return nil
 	}
 	return &paramIndexRemap{oldToNew: oldToNew, dropped: dropped}
+}
+
+func pathParamMissingFromTemplate(p *openapi3.ParameterRef, allowed map[string]struct{}) bool {
+	if p == nil || p.Value == nil || p.Value.In != openapi3.ParameterInPath {
+		return false
+	}
+	_, ok := allowed[p.Value.Name]
+	return !ok
 }
 
 func parameterIdentityMapped(p *openapi3.ParameterRef, nameMap map[string]string) (string, bool) {
@@ -430,6 +449,7 @@ func (c *originCollector) schema(s *openapi3.Schema) {
 }
 
 type paramRefRewriter struct {
+	doc         *openapi3.T
 	rw          *paramRefRewrite
 	seenItem    map[*openapi3.PathItem]*openapi3.PathItem
 	walkingItem map[*openapi3.PathItem]struct{}
@@ -447,6 +467,7 @@ func rewriteParameterArrayPointers(doc *openapi3.T, rw *paramRefRewrite) {
 		return
 	}
 	w := &paramRefRewriter{
+		doc:         doc,
 		rw:          rw,
 		seenItem:    map[*openapi3.PathItem]*openapi3.PathItem{},
 		walkingItem: map[*openapi3.PathItem]struct{}{},
@@ -539,6 +560,17 @@ func (w *paramRefRewriter) pathPointer(path, method string, index int, extra []s
 	return next
 }
 
+func (w *paramRefRewriter) external(ref, section string) bool {
+	if w == nil {
+		return false
+	}
+	var paths map[string]string
+	if w.rw != nil {
+		paths = w.rw.paths
+	}
+	return externallyOwnedComponentRef(w.doc, ref, section, paths)
+}
+
 func (w *paramRefRewriter) components(in *openapi3.Components) (*openapi3.Components, bool) {
 	if in == nil {
 		return in, false
@@ -573,6 +605,11 @@ func (w *paramRefRewriter) pathItem(item *openapi3.PathItem) *openapi3.PathItem 
 		return item
 	}
 	w.walkingItem[item] = struct{}{}
+	if item.Ref != "" && w.external(item.Ref, "pathItems") {
+		delete(w.walkingItem, item)
+		w.seenItem[item] = item
+		return item
+	}
 	var out *openapi3.PathItem
 	ensure := func() *openapi3.PathItem {
 		if out == nil {
@@ -669,7 +706,7 @@ func (w *paramRefRewriter) callbackMap(cbs openapi3.Callbacks) (openapi3.Callbac
 }
 
 func (w *paramRefRewriter) callbackRef(ref *openapi3.CallbackRef) *openapi3.CallbackRef {
-	if ref == nil || ref.Value == nil {
+	if ref == nil || ref.Value == nil || w.external(ref.Ref, "callbacks") {
 		return ref
 	}
 	cb := w.callback(ref.Value)
@@ -764,7 +801,7 @@ func (w *paramRefRewriter) parameterRef(ref *openapi3.ParameterRef) *openapi3.Pa
 		return nil
 	}
 	rewritten := w.rewriteParamRef(ref)
-	if rewritten.Value == nil {
+	if rewritten.Value == nil || w.external(rewritten.Ref, "parameters") {
 		return rewritten
 	}
 	schema := w.schemaRef(rewritten.Value.Schema)
@@ -884,6 +921,10 @@ func (w *paramRefRewriter) schemaRef(ref *openapi3.SchemaRef) *openapi3.SchemaRe
 	}
 	w.seenSRef[ref] = ref
 	rewritten := w.rewriteSchemaRef(ref)
+	if w.external(rewritten.Ref, "schemas") {
+		w.seenSRef[ref] = rewritten
+		return rewritten
+	}
 	nextVal := w.schema(rewritten.Value)
 	if rewritten == ref && nextVal == ref.Value {
 		return ref
@@ -980,11 +1021,96 @@ func nestedParameterSchemaRef(root *openapi3.SchemaRef, tokens []string) *openap
 	if len(tokens) == 0 {
 		return root
 	}
-	nested := resolveNestedSchemaTokens(root.Value, tokens)
-	if nested == nil {
+	return resolveNestedSchemaRef(root, tokens)
+}
+
+func resolveNestedSchemaRef(root *openapi3.SchemaRef, tokens []string) *openapi3.SchemaRef {
+	if root == nil {
 		return nil
 	}
-	return &openapi3.SchemaRef{Value: nested}
+	cur := root
+	for i := 0; i < len(tokens); {
+		if cur == nil || cur.Value == nil {
+			return nil
+		}
+		s := cur.Value
+		tok := tokens[i]
+		i++
+		var next *openapi3.SchemaRef
+		switch tok {
+		case "properties", "patternProperties", "dependentSchemas", "$defs":
+			if i >= len(tokens) {
+				return nil
+			}
+			name := tokens[i]
+			i++
+			var m openapi3.Schemas
+			switch tok {
+			case "properties":
+				m = s.Properties
+			case "patternProperties":
+				m = s.PatternProperties
+			case "dependentSchemas":
+				m = s.DependentSchemas
+			case "$defs":
+				m = s.Defs
+			}
+			next = m[name]
+		case "allOf", "oneOf", "anyOf", "prefixItems":
+			if i >= len(tokens) {
+				return nil
+			}
+			idx, err := strconv.Atoi(tokens[i])
+			i++
+			if err != nil || idx < 0 {
+				return nil
+			}
+			var refs openapi3.SchemaRefs
+			switch tok {
+			case "allOf":
+				refs = s.AllOf
+			case "oneOf":
+				refs = s.OneOf
+			case "anyOf":
+				refs = s.AnyOf
+			case "prefixItems":
+				refs = s.PrefixItems
+			}
+			if idx >= len(refs) {
+				return nil
+			}
+			next = refs[idx]
+		case "items":
+			next = s.Items
+		case "additionalProperties":
+			next = s.AdditionalProperties.Schema
+		case "not":
+			next = s.Not
+		case "contains":
+			next = s.Contains
+		case "propertyNames":
+			next = s.PropertyNames
+		case "if":
+			next = s.If
+		case "then":
+			next = s.Then
+		case "else":
+			next = s.Else
+		case "contentSchema":
+			next = s.ContentSchema
+		case "unevaluatedItems":
+			next = s.UnevaluatedItems.Schema
+		case "unevaluatedProperties":
+			next = s.UnevaluatedProperties.Schema
+		default:
+			return nil
+		}
+		if next == nil {
+			return nil
+		}
+		cur = next
+	}
+	return cur
 }
 
 func (w *paramRefRewriter) schema(s *openapi3.Schema) *openapi3.Schema {
@@ -1071,7 +1197,7 @@ func (w *paramRefRewriter) headerMap(in openapi3.Headers) (openapi3.Headers, boo
 }
 
 func (w *paramRefRewriter) headerRef(ref *openapi3.HeaderRef) *openapi3.HeaderRef {
-	if ref == nil || ref.Value == nil {
+	if ref == nil || ref.Value == nil || w.external(ref.Ref, "headers") {
 		return ref
 	}
 	schema := w.schemaRef(ref.Value.Schema)
@@ -1109,7 +1235,7 @@ func (w *paramRefRewriter) requestBodyMap(in openapi3.RequestBodies) (openapi3.R
 }
 
 func (w *paramRefRewriter) requestBodyRef(ref *openapi3.RequestBodyRef) *openapi3.RequestBodyRef {
-	if ref == nil || ref.Value == nil {
+	if ref == nil || ref.Value == nil || w.external(ref.Ref, "requestBodies") {
 		return ref
 	}
 	content, changed := w.content(ref.Value.Content)
@@ -1172,7 +1298,7 @@ func (w *paramRefRewriter) responses(in *openapi3.Responses) (*openapi3.Response
 }
 
 func (w *paramRefRewriter) responseRef(ref *openapi3.ResponseRef) *openapi3.ResponseRef {
-	if ref == nil || ref.Value == nil {
+	if ref == nil || ref.Value == nil || w.external(ref.Ref, "responses") {
 		return ref
 	}
 	content, cChanged := w.content(ref.Value.Content)
