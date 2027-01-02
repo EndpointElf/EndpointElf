@@ -84,8 +84,8 @@ func (c *docCloner) paths(in *openapi3.Paths) *openapi3.Paths {
 	}
 	out := openapi3.NewPathsWithCapacity(in.Len())
 	out.Extensions = in.Extensions
-	out.Origin = in.Origin
-	for _, k := range in.Keys() {
+	out.Origin = cloneOrigin(in.Origin)
+	for _, k := range pathKeysInOrder(in) {
 		out.Set(k, c.pathItem(in.Value(k)))
 	}
 	return out

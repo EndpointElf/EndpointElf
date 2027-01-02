@@ -13,7 +13,12 @@ type Item struct {
 func main() {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /items/{id}", getItem)
+	mux.HandleFunc("GET /alpha", getAlpha)
 	http.ListenAndServe(":8080", mux)
+}
+
+func getAlpha(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusOK)
 }
 
 func getItem(w http.ResponseWriter, r *http.Request) {
