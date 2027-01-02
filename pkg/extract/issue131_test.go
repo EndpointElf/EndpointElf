@@ -1,9 +1,13 @@
 package extract_test
 
 import (
+	"fmt"
 	"net/http"
+	"strings"
 	"testing"
+	"time"
 
+	"github.com/EndpointElf/EndpointElf/pkg/extract"
 	"github.com/stretchr/testify/require"
 )
 
@@ -86,4 +90,363 @@ func TestExtract_Issue131SuppressedInnerLoopTerminatingAssign(t *testing.T) {
 	require.Contains(t, got, "GET /ctrl-b", "returning h after h = b must keep both handlers")
 	require.True(t, hasStatus(got["GET /ctrl-a"], http.StatusOK))
 	require.True(t, hasStatus(got["GET /ctrl-b"], http.StatusCreated))
+}
+
+const issue131AB = `package main
+
+import "net/http"
+
+func a(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/a" {
+		w.WriteHeader(http.StatusOK)
+	}
+}
+
+func b(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/b" {
+		w.WriteHeader(http.StatusCreated)
+	}
+}
+`
+
+func issue131Listen(ctor string) string {
+	return issue131AB + ctor + `
+func main() {
+	http.ListenAndServe(":8080", makeHandler())
+}
+`
+}
+
+func requireIssue131OnlyA(t *testing.T, spec *extract.Spec, msg string) {
+	t.Helper()
+	got := indexRoutes(spec)
+	require.Contains(t, got, "GET /a")
+	require.True(t, hasStatus(got["GET /a"], http.StatusOK))
+	require.NotContains(t, got, "GET /b", msg)
+}
+
+func requireIssue131Both(t *testing.T, spec *extract.Spec, msg string) {
+	t.Helper()
+	got := indexRoutes(spec)
+	require.Contains(t, got, "GET /a", msg)
+	require.Contains(t, got, "GET /b", msg)
+	require.True(t, hasStatus(got["GET /a"], http.StatusOK))
+	require.True(t, hasStatus(got["GET /b"], http.StatusCreated))
+}
+
+func TestExtract_Issue131LoopCarriedReturn(t *testing.T) {
+	spec := extractStdlibSrc(t, issue131Listen(`
+func makeHandler() http.Handler {
+	h := http.HandlerFunc(a)
+	x := h
+	y := h
+	z := h
+	for i := 0; i < 2; i = i + 1 {
+		for j := 0; j < 10; j = j + 1 {
+			if j == 8 {
+				return h
+			}
+			h = x
+			x = y
+			y = z
+			z = http.HandlerFunc(b)
+		}
+	}
+	return http.HandlerFunc(a)
+}
+`))
+	requireIssue131Both(t, spec, "loop-carried h = x = y = z = b must reach return h")
+}
+
+func TestExtract_Issue131LabeledBreakContinueGoto(t *testing.T) {
+	t.Run("labeled_break", func(t *testing.T) {
+		spec := extractStdlibSrc(t, issue131Listen(`
+func makeHandler() http.Handler {
+	h := http.HandlerFunc(a)
+	v0 := http.HandlerFunc(b)
+Outer:
+	for i := 0; i < 2; i = i + 1 {
+		for j := 0; j < 10; j = j + 1 {
+			for k := 0; j == 8 && k < 1; k = k + 1 {
+				if j == 8 {
+					h = v0
+					break Outer
+				}
+				return http.HandlerFunc(a)
+			}
+		}
+	}
+	return h
+}
+`))
+		requireIssue131Both(t, spec, "labeled break must keep h = b at the Outer target")
+	})
+
+	t.Run("labeled_continue", func(t *testing.T) {
+		spec := extractStdlibSrc(t, issue131Listen(`
+func makeHandler() http.Handler {
+	h := http.HandlerFunc(a)
+	var flag bool
+Outer:
+	for i := 0; i < 2; i = i + 1 {
+		for j := 0; j < 2; j = j + 1 {
+			if flag {
+				h = http.HandlerFunc(b)
+				continue Outer
+			}
+			return http.HandlerFunc(a)
+		}
+	}
+	return h
+}
+`))
+		requireIssue131Both(t, spec, "labeled continue must keep h = b at the Outer target")
+	})
+
+	t.Run("goto", func(t *testing.T) {
+		spec := extractStdlibSrc(t, issue131Listen(`
+func makeHandler() http.Handler {
+	h := http.HandlerFunc(a)
+	var flag bool
+	for i := 0; i < 2; i = i + 1 {
+		for j := 0; j < 2; j = j + 1 {
+			if flag {
+				h = http.HandlerFunc(b)
+				goto Done
+			}
+			return http.HandlerFunc(a)
+		}
+	}
+Done:
+	return h
+}
+`))
+		requireIssue131Both(t, spec, "goto must keep h = b at the Done target")
+	})
+}
+
+func TestExtract_Issue131NestedForPost(t *testing.T) {
+	spec := extractStdlibSrc(t, issue131Listen(`
+func makeHandler() http.Handler {
+	v0 := http.HandlerFunc(a)
+	v1 := v0
+	v2 := v0
+	for i := 0; i < 2; i = i + 1 {
+		for j := 0; j < 2; j = j + 1 {
+			for k := 0; k < 10; v0 = v1 {
+				v1 = v2
+				v2 = http.HandlerFunc(b)
+			}
+			return v0
+		}
+	}
+	return http.HandlerFunc(a)
+}
+`))
+	requireIssue131Both(t, spec, "nested for post v0 = v1 must carry b into return v0")
+}
+
+func TestExtract_Issue131SwitchSelectSummary(t *testing.T) {
+	t.Run("switch_terminating_assign", func(t *testing.T) {
+		spec := extractStdlibSrc(t, issue131Listen(`
+func makeHandler() http.Handler {
+	h := http.HandlerFunc(a)
+	var flag bool
+	for i := 0; i < 2; i = i + 1 {
+		for j := 0; j < 2; j = j + 1 {
+			switch {
+			case flag:
+				h = http.HandlerFunc(b)
+				return http.HandlerFunc(a)
+			}
+			h = http.HandlerFunc(a)
+		}
+	}
+	return h
+}
+`))
+		requireIssue131OnlyA(t, spec, "switch terminating h = b must not reach return h")
+	})
+
+	t.Run("switch_return_h", func(t *testing.T) {
+		spec := extractStdlibSrc(t, issue131Listen(`
+func makeHandler() http.Handler {
+	h := http.HandlerFunc(a)
+	var flag bool
+	for i := 0; i < 2; i = i + 1 {
+		for j := 0; j < 2; j = j + 1 {
+			switch {
+			case flag:
+				h = http.HandlerFunc(b)
+				return h
+			}
+			h = http.HandlerFunc(a)
+		}
+	}
+	return h
+}
+`))
+		requireIssue131Both(t, spec, "switch return h after h = b must keep both handlers")
+	})
+
+	t.Run("switch_break_then_reassign", func(t *testing.T) {
+		spec := extractStdlibSrc(t, issue131Listen(`
+func makeHandler() http.Handler {
+	h := http.HandlerFunc(a)
+	var flag bool
+	for i := 0; i < 2; i = i + 1 {
+		for j := 0; j < 2; j = j + 1 {
+			switch {
+			case flag:
+				h = http.HandlerFunc(b)
+				break
+			}
+			h = http.HandlerFunc(a)
+		}
+	}
+	return h
+}
+`))
+		requireIssue131OnlyA(t, spec, "unlabeled switch break must leave the switch so later h = a overwrites b")
+	})
+
+	t.Run("switch_break_keeps_b", func(t *testing.T) {
+		spec := extractStdlibSrc(t, issue131Listen(`
+func makeHandler() http.Handler {
+	h := http.HandlerFunc(a)
+	var flag bool
+	for i := 0; i < 2; i = i + 1 {
+		for j := 0; j < 2; j = j + 1 {
+			switch {
+			case flag:
+				h = http.HandlerFunc(b)
+				break
+			}
+		}
+	}
+	return h
+}
+`))
+		requireIssue131Both(t, spec, "unlabeled switch break must still let h = b reach loop exit")
+	})
+
+	t.Run("switch_fallthrough", func(t *testing.T) {
+		spec := extractStdlibSrc(t, issue131Listen(`
+func makeHandler() http.Handler {
+	h := http.HandlerFunc(a)
+	n := 1
+	for i := 0; i < 2; i = i + 1 {
+		for j := 0; j < 2; j = j + 1 {
+			switch n {
+			case 1:
+				h = http.HandlerFunc(b)
+				fallthrough
+			case 2:
+				return h
+			}
+		}
+	}
+	return http.HandlerFunc(a)
+}
+`))
+		requireIssue131Both(t, spec, "switch fallthrough must carry h = b into return h")
+	})
+
+	t.Run("typeswitch_terminating_assign", func(t *testing.T) {
+		spec := extractStdlibSrc(t, issue131Listen(`
+func makeHandler() http.Handler {
+	h := http.HandlerFunc(a)
+	var flag bool
+	var v any = flag
+	for i := 0; i < 2; i = i + 1 {
+		for j := 0; j < 2; j = j + 1 {
+			switch v.(type) {
+			case bool:
+				h = http.HandlerFunc(b)
+				return http.HandlerFunc(a)
+			}
+			h = http.HandlerFunc(a)
+		}
+	}
+	return h
+}
+`))
+		requireIssue131OnlyA(t, spec, "type-switch terminating h = b must not reach return h")
+	})
+
+	t.Run("select_terminating_assign", func(t *testing.T) {
+		spec := extractStdlibSrc(t, issue131Listen(`
+func makeHandler() http.Handler {
+	h := http.HandlerFunc(a)
+	var flag bool
+	for i := 0; i < 2; i = i + 1 {
+		for j := 0; j < 2; j = j + 1 {
+			select {
+			default:
+				if flag {
+					h = http.HandlerFunc(b)
+					return http.HandlerFunc(a)
+				}
+			}
+			h = http.HandlerFunc(a)
+		}
+	}
+	return h
+}
+`))
+		requireIssue131OnlyA(t, spec, "select terminating h = b must not reach return h")
+	})
+
+	t.Run("select_break_then_reassign", func(t *testing.T) {
+		spec := extractStdlibSrc(t, issue131Listen(`
+func makeHandler() http.Handler {
+	h := http.HandlerFunc(a)
+	for i := 0; i < 2; i = i + 1 {
+		for j := 0; j < 2; j = j + 1 {
+			select {
+			default:
+				h = http.HandlerFunc(b)
+				break
+			}
+			h = http.HandlerFunc(a)
+		}
+	}
+	return h
+}
+`))
+		requireIssue131OnlyA(t, spec, "unlabeled select break must leave the select so later h = a overwrites b")
+	})
+}
+
+func TestExtract_Issue131DeeplyNestedLoopSummary(t *testing.T) {
+	const depth = 8
+	src := issue131DeepNestedSrc(depth)
+	start := time.Now()
+	spec := extractStdlibSrc(t, src)
+	elapsed := time.Since(start)
+	require.Less(t, elapsed, 5*time.Second, "8 nested loop summaries took %s", elapsed)
+	got := indexRoutes(spec)
+	require.Contains(t, got, "GET /a")
+	require.Contains(t, got, "GET /b")
+}
+
+func issue131DeepNestedSrc(depth int) string {
+	var b strings.Builder
+	b.WriteString(issue131AB)
+	b.WriteString("func makeHandler() http.Handler {\n")
+	b.WriteString("	h := http.HandlerFunc(a)\n")
+	b.WriteString("	for i := 0; i < 2; i = i + 1 {\n")
+	for d := 0; d < depth; d++ {
+		pad := strings.Repeat("\t", d+2)
+		fmt.Fprintf(&b, "%sfor i%d := 0; i%d < 2; i%d = i%d + 1 {\n", pad, d, d, d, d)
+	}
+	inner := strings.Repeat("\t", depth+2)
+	fmt.Fprintf(&b, "%sh = http.HandlerFunc(a)\n", inner)
+	fmt.Fprintf(&b, "%sh = http.HandlerFunc(b)\n", inner)
+	for d := depth - 1; d >= 0; d-- {
+		b.WriteString(strings.Repeat("\t", d+2) + "}\n")
+	}
+	b.WriteString("	}\n	return h\n}\n")
+	b.WriteString("func main() {\n	http.ListenAndServe(\":8080\", makeHandler())\n}\n")
+	return b.String()
 }
