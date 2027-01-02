@@ -1378,7 +1378,7 @@ func ginBindingHasStructOnly(tag string) bool {
 		return false
 	}
 	for _, p := range strings.Split(rules, ",") {
-		if p == "structonly" {
+		if p == "structonly" || p == "nostructlevel" {
 			return true
 		}
 	}
@@ -1386,7 +1386,7 @@ func ginBindingHasStructOnly(tag string) bool {
 }
 
 func ginBindingSkipsDescendants(tag string, ft types.Type) bool {
-	return ginBindingSkipped(tag) || ginBindingHasStructOnly(tag) || ginCollectionDepth(ft) > ginBindingDiveCount(tag) || ginBindingOmitAfterDive(tag)
+	return ginBindingSkipped(tag) || ginBindingHasStructOnly(tag) || ginCollectionDepth(ft) > ginBindingDiveCount(tag) || ginBindingOmitAfterDive(tag, ft)
 }
 
 func ginBindingOmitsWhenEmpty(tag string, ft types.Type) bool {
@@ -1408,18 +1408,24 @@ func ginBindingOmitsWhenEmpty(tag string, ft types.Type) bool {
 	return false
 }
 
-func ginBindingOmitAfterDive(tag string) bool {
+func ginBindingOmitAfterDive(tag string, ft types.Type) bool {
 	rules, ok := ginBindingTagValue(tag)
 	if !ok || rules == "-" {
 		return false
 	}
-	after := false
+	dives := 0
 	for _, p := range strings.Split(rules, ",") {
 		if p == "dive" {
-			after = true
+			dives++
 			continue
 		}
-		if after && (p == "omitempty" || p == "omitzero" || p == "omitnil") {
+		if dives == 0 {
+			continue
+		}
+		if p == "omitempty" || p == "omitzero" {
+			return true
+		}
+		if p == "omitnil" && ginOmitNilApplies(ginCollectionElemType(ft, dives)) {
 			return true
 		}
 	}
@@ -1738,4 +1744,52 @@ func ginCollectionDepth(t types.Type) int {
 		}
 	}
 	return depth
+}
+
+func ginCollectionElemType(t types.Type, levels int) types.Type {
+	if t == nil || levels <= 0 {
+		return t
+	}
+	seen := map[types.Type]bool{}
+	depth := 0
+	for t != nil {
+		t = types.Unalias(t)
+		if t == nil || seen[t] {
+			return t
+		}
+		seen[t] = true
+		switch x := t.(type) {
+		case *types.Pointer:
+			t = x.Elem()
+		case *types.Named:
+			t = x.Underlying()
+		case *types.Slice:
+			if b, ok := x.Elem().(*types.Basic); ok && b.Kind() == types.Byte {
+				return t
+			}
+			depth++
+			t = x.Elem()
+			if depth >= levels {
+				return t
+			}
+		case *types.Array:
+			if b, ok := x.Elem().(*types.Basic); ok && b.Kind() == types.Byte {
+				return t
+			}
+			depth++
+			t = x.Elem()
+			if depth >= levels {
+				return t
+			}
+		case *types.Map:
+			depth++
+			t = x.Elem()
+			if depth >= levels {
+				return t
+			}
+		default:
+			return t
+		}
+	}
+	return t
 }

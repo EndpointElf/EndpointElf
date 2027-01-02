@@ -312,6 +312,8 @@ func TestGinBindingHasStructOnly(t *testing.T) {
 	require.True(t, ginBindingHasStructOnly(`binding:"structonly"`))
 	require.True(t, ginBindingHasStructOnly(`binding:"required,structonly"`))
 	require.True(t, ginBindingHasStructOnly(`binding:"dive,structonly"`))
+	require.True(t, ginBindingHasStructOnly(`binding:"nostructlevel"`))
+	require.True(t, ginBindingHasStructOnly(`binding:"required,nostructlevel"`))
 }
 
 func TestGinBindingFieldRequiredUntaggedStruct(t *testing.T) {
@@ -324,6 +326,9 @@ func TestGinBindingFieldRequiredUntaggedStruct(t *testing.T) {
 	require.False(t, ginBindingFieldRequired(`binding:"structonly"`, child))
 	require.False(t, ginBindingFieldRequired(`binding:"required,structonly"`, child), "structonly does not validate value-struct descendants")
 	require.True(t, ginBindingFieldRequired(`binding:"required,structonly"`, types.NewPointer(child)))
+	require.False(t, ginBindingFieldRequired(`binding:"nostructlevel"`, child))
+	require.False(t, ginBindingFieldRequired(`binding:"required,nostructlevel"`, child), "nostructlevel does not validate value-struct descendants")
+	require.True(t, ginBindingFieldRequired(`binding:"required,nostructlevel"`, types.NewPointer(child)))
 	empty := types.NewStruct([]*types.Var{
 		types.NewField(token.NoPos, nil, "Meta", types.Typ[types.String], false),
 	}, []string{`json:"meta"`})
@@ -355,14 +360,23 @@ func TestGinDefaultValidatorSkips(t *testing.T) {
 func TestGinBindingOmitsWhenEmptyAndAfterDive(t *testing.T) {
 	t.Parallel()
 	st := types.NewStruct(nil, nil)
+	sl := types.NewSlice(st)
+	ptrSl := types.NewSlice(types.NewPointer(st))
 	require.True(t, ginBindingOmitsWhenEmpty(`binding:"omitzero"`, st))
 	require.True(t, ginBindingOmitsWhenEmpty(`binding:"omitempty"`, st))
 	require.False(t, ginBindingOmitsWhenEmpty(`binding:"required"`, st))
 	require.False(t, ginBindingOmitsWhenEmpty(`binding:"dive,omitzero"`, st))
-	require.True(t, ginBindingOmitAfterDive(`binding:"dive,omitzero"`))
-	require.True(t, ginBindingOmitAfterDive(`binding:"dive,omitempty"`))
-	require.False(t, ginBindingOmitAfterDive(`binding:"omitzero,dive"`))
-	require.False(t, ginBindingOmitAfterDive(`binding:"dive"`))
+	require.True(t, ginBindingOmitAfterDive(`binding:"dive,omitzero"`, sl))
+	require.True(t, ginBindingOmitAfterDive(`binding:"dive,omitempty"`, sl))
+	require.False(t, ginBindingOmitAfterDive(`binding:"omitzero,dive"`, sl))
+	require.False(t, ginBindingOmitAfterDive(`binding:"dive"`, sl))
+	require.False(t, ginBindingOmitAfterDive(`binding:"dive,omitnil"`, sl), "omitnil does not skip non-nillable []Leaf elements")
+	require.True(t, ginBindingOmitAfterDive(`binding:"dive,omitnil"`, ptrSl), "omitnil skips nil *Leaf elements")
+	require.False(t, ginBindingSkipsDescendants(`binding:"dive,omitnil"`, sl))
+	require.True(t, ginBindingSkipsDescendants(`binding:"dive,omitnil"`, ptrSl))
+	require.True(t, ginBindingSkipsDescendants(`binding:"nostructlevel"`, st))
+	nested := types.NewSlice(sl)
+	require.False(t, ginBindingOmitAfterDive(`binding:"dive,dive,omitnil"`, nested), "omitnil after two dives does not apply to Leaf")
 }
 
 func TestGinStructEnforcesRequiredHonorsOmitZero(t *testing.T) {
