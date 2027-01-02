@@ -1,6 +1,7 @@
 package openapi
 
 import (
+	"maps"
 	"sort"
 	"strconv"
 	"strings"
@@ -402,8 +403,18 @@ func (c *originCollector) callback(cb *openapi3.Callback) {
 
 func (c *originCollector) content(content openapi3.Content) {
 	for _, mt := range content {
-		if mt != nil {
-			c.schemaRef(mt.Schema)
+		if mt == nil {
+			continue
+		}
+		c.schemaRef(mt.Schema)
+		c.schemaRef(mt.ItemSchema)
+		for _, enc := range mt.Encoding {
+			if enc == nil {
+				continue
+			}
+			for _, h := range enc.Headers {
+				c.headerRef(h)
+			}
 		}
 	}
 }
@@ -614,6 +625,9 @@ func (w *paramRefRewriter) pathItem(item *openapi3.PathItem) *openapi3.PathItem 
 	ensure := func() *openapi3.PathItem {
 		if out == nil {
 			cp := *item
+			// SetOperation writes custom methods into AdditionalOperations.
+			// Clone it so a copy-on-write PathItem cannot mutate the input.
+			cp.AdditionalOperations = maps.Clone(item.AdditionalOperations)
 			out = &cp
 		}
 		return out
@@ -1329,7 +1343,9 @@ func (w *paramRefRewriter) content(content openapi3.Content) (openapi3.Content, 
 			continue
 		}
 		schema := w.schemaRef(mt.Schema)
-		if schema == mt.Schema {
+		itemSchema := w.schemaRef(mt.ItemSchema)
+		encoding, eChanged := w.encodingMap(mt.Encoding)
+		if schema == mt.Schema && itemSchema == mt.ItemSchema && !eChanged {
 			continue
 		}
 		if out == nil {
@@ -1340,11 +1356,46 @@ func (w *paramRefRewriter) content(content openapi3.Content) (openapi3.Content, 
 		}
 		cp := *mt
 		cp.Schema = schema
+		cp.ItemSchema = itemSchema
+		if eChanged {
+			cp.Encoding = encoding
+		}
 		out[k] = &cp
 		changed = true
 	}
 	if !changed {
 		return content, false
+	}
+	return out, true
+}
+
+func (w *paramRefRewriter) encodingMap(in openapi3.Encodings) (openapi3.Encodings, bool) {
+	if len(in) == 0 {
+		return in, false
+	}
+	changed := false
+	var out openapi3.Encodings
+	for k, enc := range in {
+		if enc == nil {
+			continue
+		}
+		headers, hChanged := w.headerMap(enc.Headers)
+		if !hChanged {
+			continue
+		}
+		if out == nil {
+			out = make(openapi3.Encodings, len(in))
+			for ek, ev := range in {
+				out[ek] = ev
+			}
+		}
+		cp := *enc
+		cp.Headers = headers
+		out[k] = &cp
+		changed = true
+	}
+	if !changed {
+		return in, false
 	}
 	return out, true
 }

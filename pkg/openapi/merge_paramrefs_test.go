@@ -924,3 +924,194 @@ func TestMergePreserving_SkipsResolvedExternalRefsWhenRewritingParameterPointers
 	require.Equal(t, extURL+"#/paths/~1ext", gotExt.Ref)
 	require.Equal(t, stale, gotExt.Get.Parameters[0].Value.Schema.Ref)
 }
+
+func TestMergePreserving_CustomMethodRewriteDoesNotMutateBasePathItem(t *testing.T) {
+	base := loadOpenAPI(t, `
+openapi: 3.2.0
+info:
+  title: API
+  version: 1.0.0
+paths:
+  /x:
+    get:
+      operationId: getX
+      parameters:
+        - name: a
+          in: query
+          schema:
+            type: string
+        - name: b
+          in: query
+          schema:
+            type: integer
+      responses:
+        '200':
+          description: ok
+  /keep:
+    additionalOperations:
+      COPY:
+        operationId: copyKeep
+        responses:
+          '200':
+            description: ok
+            content:
+              application/json:
+                schema:
+                  $ref: '#/paths/~1x/get/parameters/0/schema'
+`)
+	generated := loadOpenAPI(t, `
+openapi: 3.2.0
+info:
+  title: API
+  version: 1.0.0
+paths:
+  /x:
+    get:
+      operationId: getX
+      parameters:
+        - name: b
+          in: query
+          schema:
+            type: integer
+        - name: a
+          in: query
+          schema:
+            type: string
+      responses:
+        '200':
+          description: OK
+`)
+	baseCopy := base.Paths.Value("/keep").AdditionalOperations["COPY"]
+	require.NotNil(t, baseCopy)
+	assertInputsUnchanged(t, base, generated, func() *openapi3.T {
+		return MergePreserving(base, generated)
+	})
+	merged := MergePreserving(base, generated)
+	require.Same(t, baseCopy, base.Paths.Value("/keep").AdditionalOperations["COPY"])
+	require.Equal(t, "#/paths/~1x/get/parameters/0/schema",
+		base.Paths.Value("/keep").AdditionalOperations["COPY"].Responses.Value("200").Value.Content["application/json"].Schema.Ref)
+
+	got := merged.Paths.Value("/keep")
+	require.NotNil(t, got)
+	copyOp := got.GetOperation("COPY")
+	require.NotNil(t, copyOp)
+	require.Equal(t, "#/paths/~1x/get/parameters/1/schema",
+		copyOp.Responses.Value("200").Value.Content["application/json"].Schema.Ref)
+	require.NotSame(t, baseCopy, copyOp)
+	require.NotNil(t, copyOp.Responses.Value("200").Value.Content["application/json"].Schema.Value)
+	require.True(t, copyOp.Responses.Value("200").Value.Content["application/json"].Schema.Value.Type.Is(openapi3.TypeString))
+
+	loaded := loadMergedJSON(t, merged)
+	gotSchema := jsonResponseSchema(t, loaded, "/keep", "COPY", "200")
+	require.NotNil(t, gotSchema.Value)
+	require.True(t, gotSchema.Value.Type.Is(openapi3.TypeString))
+}
+
+func TestMergePreserving_RewritesItemSchemaAndEncodingHeaderRefsOnReorder(t *testing.T) {
+	base := loadOpenAPI(t, `
+openapi: 3.2.0
+info:
+  title: API
+  version: 1.0.0
+paths:
+  /x:
+    get:
+      operationId: getX
+      parameters:
+        - name: a
+          in: query
+          schema:
+            type: string
+        - name: b
+          in: query
+          schema:
+            type: integer
+      responses:
+        '200':
+          description: ok
+          content:
+            application/json:
+              schema:
+                type: object
+            multipart/form-data:
+              schema:
+                type: object
+                properties:
+                  file:
+                    type: string
+                    format: binary
+              itemSchema:
+                $ref: '#/paths/~1x/get/parameters/0/schema'
+              encoding:
+                file:
+                  contentType: application/octet-stream
+                  headers:
+                    X-Meta:
+                      schema:
+                        $ref: '#/paths/~1x/get/parameters/1/schema'
+`)
+	generated := loadOpenAPI(t, `
+openapi: 3.2.0
+info:
+  title: API
+  version: 1.0.0
+paths:
+  /x:
+    get:
+      operationId: getX
+      parameters:
+        - name: b
+          in: query
+          schema:
+            type: integer
+        - name: a
+          in: query
+          schema:
+            type: string
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+`)
+	assertInputsUnchanged(t, base, generated, func() *openapi3.T {
+		return MergePreserving(base, generated)
+	})
+	merged := MergePreserving(base, generated)
+	mt := merged.Paths.Value("/x").Get.Responses.Value("200").Value.Content["multipart/form-data"]
+	require.NotNil(t, mt)
+	require.NotNil(t, mt.ItemSchema)
+	require.Equal(t, "#/paths/~1x/get/parameters/1/schema", mt.ItemSchema.Ref)
+	enc := mt.Encoding["file"]
+	require.NotNil(t, enc)
+	hdr := enc.Headers["X-Meta"]
+	require.NotNil(t, hdr)
+	require.NotNil(t, hdr.Value)
+	require.NotNil(t, hdr.Value.Schema)
+	require.Equal(t, "#/paths/~1x/get/parameters/0/schema", hdr.Value.Schema.Ref)
+	require.NotNil(t, mt.ItemSchema.Value)
+	require.True(t, mt.ItemSchema.Value.Type.Is(openapi3.TypeString))
+
+	loaded := loadMergedJSON(t, merged)
+	loadedMT := loaded.Paths.Value("/x").Get.Responses.Value("200").Value.Content["multipart/form-data"]
+	require.NotNil(t, loadedMT)
+	require.NotNil(t, loadedMT.ItemSchema)
+	require.Equal(t, "#/paths/~1x/get/parameters/1/schema", loadedMT.ItemSchema.Ref)
+	require.NotNil(t, loadedMT.ItemSchema.Value)
+	require.True(t, loadedMT.ItemSchema.Value.Type.Is(openapi3.TypeString))
+	loadedHdr := loadedMT.Encoding["file"].Headers["X-Meta"]
+	require.NotNil(t, loadedHdr)
+	require.NotNil(t, loadedHdr.Value)
+	require.NotNil(t, loadedHdr.Value.Schema)
+	require.Equal(t, "#/paths/~1x/get/parameters/0/schema", loadedHdr.Value.Schema.Ref)
+}
+
+func loadMergedJSON(t *testing.T, doc *openapi3.T) *openapi3.T {
+	t.Helper()
+	loaded, err := openapi3.NewLoader().LoadFromData(mustMarshalJSON(t, doc))
+	require.NoError(t, err)
+	require.NoError(t, loaded.Validate(context.Background()))
+	return loaded
+}
