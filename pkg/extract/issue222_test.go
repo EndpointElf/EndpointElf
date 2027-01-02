@@ -207,7 +207,9 @@ func TestExtract_Issue222RequiredQueryParams(t *testing.T) {
 	require.True(t, hasStatus(factory, http.StatusBadRequest))
 
 	helper := got["GET /helper"]
-	require.True(t, paramRequired(helper, extract.InQuery, "key"))
+	require.True(t, hasParam(helper, extract.InQuery, "key"))
+	require.False(t, paramRequired(helper, extract.InQuery, "key"),
+		"validation helpers do not infer required query parameters")
 	require.True(t, hasStatus(helper, http.StatusBadRequest))
 
 	inverted := got["GET /inverted"]
@@ -216,7 +218,9 @@ func TestExtract_Issue222RequiredQueryParams(t *testing.T) {
 		"reject happens after the present-branch returns, so the parameter stays optional")
 
 	invertedElse := got["GET /inverted-else"]
-	require.True(t, paramRequired(invertedElse, extract.InQuery, "id"))
+	require.True(t, hasParam(invertedElse, extract.InQuery, "id"))
+	require.False(t, paramRequired(invertedElse, extract.InQuery, "id"),
+		"inverted else rejections are not simple missing-value checks")
 
 	slot := got["GET /slot"]
 	require.True(t, paramRequired(slot, extract.InQuery, "slot"))
@@ -831,10 +835,14 @@ func TestExtract_Issue222CodeRabbitRound2(t *testing.T) {
 	require.False(t, paramRequired(storedWrite, extract.InQuery, "note"))
 
 	pinQuery := got["GET /pin-query"]
-	require.True(t, paramRequired(pinQuery, extract.InQuery, "pin"))
+	require.True(t, hasParam(pinQuery, extract.InQuery, "pin"))
+	require.False(t, paramRequired(pinQuery, extract.InQuery, "pin"),
+		"validation helpers do not infer required query parameters")
 
 	pinFormGet := got["GET /pin-formvalue"]
-	require.True(t, paramRequired(pinFormGet, extract.InQuery, "pin"))
+	require.True(t, hasParam(pinFormGet, extract.InQuery, "pin"))
+	require.False(t, paramRequired(pinFormGet, extract.InQuery, "pin"),
+		"validation helpers do not infer required query parameters")
 
 	pinFormPost := got["POST /pin-formvalue"]
 	require.True(t, hasParam(pinFormPost, extract.InQuery, "pin"))
@@ -929,15 +937,18 @@ func TestExtract_Issue222CodeRabbitRound3(t *testing.T) {
 			got := indexRoutes(spec)
 
 			clean := got["GET /clean"]
-			require.True(t, paramRequired(clean, extract.InQuery, "code"))
+			require.True(t, hasParam(clean, extract.InQuery, "code"))
+			require.False(t, paramRequired(clean, extract.InQuery, "code"),
+				"validation helpers do not infer required query parameters")
 
 			tainted := got["GET /tainted"]
 			require.True(t, hasParam(tainted, extract.InQuery, "code"))
 			require.False(t, paramRequired(tainted, extract.InQuery, "code"))
 
 			fresh := got["GET /fresh"]
-			require.True(t, paramRequired(fresh, extract.InQuery, "code"),
-				"a fresh Query() argument stays required after a different copy is mutated")
+			require.True(t, hasParam(fresh, extract.InQuery, "code"))
+			require.False(t, paramRequired(fresh, extract.InQuery, "code"),
+				"validation helpers do not infer required query parameters")
 		})
 	}
 }
@@ -1166,10 +1177,12 @@ func TestExtract_Issue222CodeRabbitRound4(t *testing.T) {
 	require.False(t, paramRequired(afterWrite, extract.InQuery, "late"),
 		"a direct missing-query check after WriteHeader(200) must stay optional")
 
+	require.Contains(t, got, "GET /dead-and")
 	deadAnd := got["GET /dead-and"]
 	require.False(t, hasParam(deadAnd, extract.InQuery, "dead"),
 		"a definitely skipped && operand must not be walked")
 
+	require.Contains(t, got, "GET /dead-or")
 	deadOr := got["GET /dead-or"]
 	require.False(t, hasParam(deadOr, extract.InQuery, "omit"),
 		"a definitely skipped || operand must not be walked")
@@ -1194,4 +1207,77 @@ func TestExtract_Issue222CodeRabbitRound4(t *testing.T) {
 	require.True(t, hasParam(defaulted, extract.InQuery, "fill"))
 	require.False(t, paramRequired(defaulted, extract.InQuery, "fill"),
 		"a followed helper that Set()s a query collection must return mutation state")
+}
+
+const issue222Round5Src = `package main
+
+import (
+	"net/http"
+)
+
+var useTight bool
+
+func tight(w http.ResponseWriter, r *http.Request) {
+	part := r.URL.Query().Get("part")
+	if part == "" {
+		http.Error(w, "missing part", http.StatusBadRequest)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
+func loose(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusOK)
+}
+
+func choice() http.HandlerFunc {
+	if useTight {
+		return tight
+	}
+	return loose
+}
+
+func unit(w http.ResponseWriter, r *http.Request) {
+	spec := r.URL.Query().Get("unit")
+	if spec == "" {
+		http.Error(w, "missing unit", http.StatusBadRequest)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
+func shield(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Ready") == "" {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func main() {
+	m := http.NewServeMux()
+	m.Handle("GET /choice", choice())
+	m.Handle("GET /shield", shield(http.HandlerFunc(unit)))
+	http.ListenAndServe(":8080", m)
+}
+`
+
+func TestExtract_Issue222CodeRabbitRound5(t *testing.T) {
+	spec := extractStdlibSrc(t, issue222Round5Src)
+	got := indexRoutes(spec)
+
+	require.Contains(t, got, "GET /choice")
+	require.Contains(t, got, "GET /shield")
+
+	choice := got["GET /choice"]
+	require.True(t, hasParam(choice, extract.InQuery, "part"))
+	require.False(t, paramRequired(choice, extract.InQuery, "part"),
+		"strict/lax factory alternatives must not union inferred requiredness")
+
+	shield := got["GET /shield"]
+	require.True(t, hasParam(shield, extract.InQuery, "unit"))
+	require.False(t, paramRequired(shield, extract.InQuery, "unit"),
+		"middleware that can return 204 before the strict handler must keep the parameter optional")
 }

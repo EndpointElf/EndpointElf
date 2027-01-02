@@ -345,10 +345,14 @@ func (p *Program) inspectHandlerRawFilterInUncached(pkg *packages.Package, expr 
 	visited := newVisitSet()
 	hadMethod := false
 	var bodies []authBody
+	nBodies := 0
 	for _, h := range p.resolveHandler(pkg, expr, 0) {
 		bodies = append(bodies, authBody{pkg: h.pkg, body: h.body})
 		got := p.inspectResolvedIn(h, schemas, visited, 0, filterMethod, incoming)
 		info.params = mergeParams(info.params, got.params)
+		if h.body != nil {
+			nBodies++
+		}
 		info.body = mergeRequestBody(info.body, got.body)
 		info.responses = mergeResponses(info.responses, got.responses, schemas)
 		info.methods = sortMethods(append(info.methods, got.methods...))
@@ -372,6 +376,9 @@ func (p *Program) inspectHandlerRawFilterInUncached(pkg *packages.Package, expr 
 	}
 	if info.fallOpen {
 		info.alwaysWrites = false
+	}
+	if nBodies > 1 {
+		info.params = clearInferredQueryRequired(info.params)
 	}
 	p.applyGoKitEndpointResponses(pkg, expr, &info, schemas)
 	attachSecurityGate(p, &info, filterMethod, bodies...)
@@ -1703,7 +1710,6 @@ func (in *inspector) walkIfStmt(s *ast.IfStmt) {
 	bodyPending := in.pendingZeroOK
 	hdrBody := in.snapshotHeaders()
 	thenNonClient := in.nonClientReturns > nonClientBefore
-	thenNonClientCount := in.nonClientReturns
 	in.unreachable = unreachBefore
 	in.sawWrite = sawBefore
 	in.sawBody = bodyBefore
@@ -1738,19 +1744,13 @@ func (in *inspector) walkIfStmt(s *ast.IfStmt) {
 	hdrElse := in.snapshotHeaders()
 	elseArgs = in.snapshotArgs()
 	elseTrack := in.snapshotTrack()
-	elseNonClient := in.nonClientReturns > thenNonClientCount
-	in.noteRequiredQueryReject(reqName, missingWhenTrue, isQueryMiss, s.Else != nil, liveBefore, formMiss, queryRejectArm{
+	directMiss := isQueryMiss && missingWhenTrue && in.simpleQueryRejectBody(s.Body)
+	in.noteRequiredQueryReject(reqName, missingWhenTrue, directMiss, liveBefore, formMiss, queryRejectArm{
 		unreach:   bodyUnreach,
 		saw:       bodySaw,
 		status:    bodyStatus,
 		choices:   bodyChoices,
 		nonClient: thenNonClient,
-	}, queryRejectArm{
-		unreach:   elseUnreach,
-		saw:       elseSaw,
-		status:    elseStatus,
-		choices:   elseChoices,
-		nonClient: elseNonClient,
 	}, sawBefore, statusBefore, choicesBefore)
 	joined := joinTrack(body, elseTrack)
 	arms := []bufferEncodeArm{trackEncodeArm(body, !bodyUnreach)}
@@ -3112,11 +3112,7 @@ func (in *inspector) adoptReturnedHandlerMethod(expr ast.Expr) {
 	if !ok {
 		return
 	}
-	params := info.params
-	if !in.queryReqEligible() {
-		params = clearInferredQueryRequired(params)
-	}
-	in.params = mergeParams(in.params, params)
+	in.params = mergeParams(in.params, clearInferredQueryRequired(info.params))
 	in.auth.merge(info.auth)
 	in.mergeSecurityProvenance(info)
 	if in.filterMethod == "" {
@@ -3193,10 +3189,7 @@ func (in *inspector) mergeChildKeep(child handlerInfo, applyWrite bool) {
 func (in *inspector) mergeChildKeepQuery(child handlerInfo, applyWrite, keepInferred bool) {
 	in.auth.merge(child.auth)
 	in.mergeSecurityProvenance(child)
-	params := child.params
-	if !keepInferred || !in.queryReqEligible() {
-		params = clearInferredQueryRequired(params)
-	}
+	params := clearInferredQueryRequired(child.params)
 	in.params = mergeParams(in.params, params)
 	if in.ginRelated {
 		in.mergeGinHelperBody(child.body)

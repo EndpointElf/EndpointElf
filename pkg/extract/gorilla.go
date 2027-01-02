@@ -762,6 +762,9 @@ func (p *Program) inspectMiddlewareChain(chain []gorillaMW, schemas map[string]*
 
 func overlayHandlerInfo(mw, info handlerInfo, schemas map[string]*Schema) handlerInfo {
 	info.params = mergeParams(mw.params, info.params)
+	if len(mw.params) > 0 || len(mw.responses) > 0 {
+		info.params = clearInferredQueryRequired(info.params)
+	}
 	info.responses = mergeResponses(mw.responses, info.responses, schemas)
 	info.auth.merge(mw.auth)
 	info.mergeSecurityProvenance(mw)

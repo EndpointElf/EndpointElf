@@ -14,14 +14,6 @@ type queryRejectArm struct {
 	nonClient bool
 }
 
-func (in *inspector) queryReqEligible() bool {
-	return in.branchDepth == 0 && in.queryReqLive && in.deferDepth == 0 && in.queryReqCond == 0 && !in.queryHasGoto && !in.committedNonClientWrite()
-}
-
-func (in *inspector) committedNonClientWrite() bool {
-	return committedNonClientState(in.sawWrite, in.activeStatus, in.statusChoices)
-}
-
 func committedNonClientState(saw bool, status int, choices []int) bool {
 	if !saw {
 		return false
@@ -43,10 +35,7 @@ func (in *inspector) queryReqSrcOK(src queryReqSrc) bool {
 }
 
 func (in *inspector) mergeHelperParams(params []Param) {
-	if !in.queryReqEligible() {
-		params = clearInferredQueryRequired(params)
-	}
-	in.params = mergeParams(in.params, params)
+	in.params = mergeParams(in.params, clearInferredQueryRequired(params))
 }
 
 func (in *inspector) noteNonClientReturn() {
@@ -80,23 +69,17 @@ func clientErrorStatusState(status int, choices []int) bool {
 // pre-arm classification is a single empty/missing check and the matching
 // arm writes a 4xx status on every exit. Compound conditions (AND/OR),
 // nested branches, defaults, and non-terminating writes stay optional.
-func (in *inspector) noteRequiredQueryReject(name string, missingWhenTrue, ok, hasElse, liveBefore, form bool, thenArm, elseArm queryRejectArm, sawBefore bool, statusBefore int, choicesBefore []int) {
+func (in *inspector) noteRequiredQueryReject(name string, missingWhenTrue, ok, liveBefore, form bool, thenArm queryRejectArm, sawBefore bool, statusBefore int, choicesBefore []int) {
 	if in.branchDepth > 0 || in.queryReqCond > 0 || !liveBefore || in.deferDepth > 0 || in.queryHasGoto {
 		return
 	}
 	if committedNonClientState(sawBefore, statusBefore, choicesBefore) {
 		return
 	}
-	if !ok || name == "" {
+	if !ok || name == "" || !missingWhenTrue {
 		return
 	}
 	arm := thenArm
-	if !missingWhenTrue {
-		if !hasElse {
-			return
-		}
-		arm = elseArm
-	}
 	if arm.nonClient {
 		return
 	}
@@ -338,4 +321,68 @@ func (in *inspector) isEmptyString(expr ast.Expr) bool {
 func (in *inspector) isZeroInt(expr ast.Expr) bool {
 	n, ok := in.intValue(expr)
 	return ok && n == 0
+}
+
+// simpleQueryRejectBody reports a straight-line missing-value arm that
+// directly writes a 4xx status and returns. User helpers, nested
+// control flow, and other statements keep the parameter optional.
+func (in *inspector) simpleQueryRejectBody(body *ast.BlockStmt) bool {
+	if body == nil || len(body.List) == 0 {
+		return false
+	}
+	wrote := false
+	ret := false
+	for _, stmt := range body.List {
+		switch s := stmt.(type) {
+		case *ast.ExprStmt:
+			if !in.directClientErrorExpr(s.X) {
+				return false
+			}
+			wrote = true
+		case *ast.ReturnStmt:
+			if len(s.Results) > 0 {
+				return false
+			}
+			ret = true
+		default:
+			return false
+		}
+	}
+	return wrote && ret
+}
+
+func (in *inspector) directClientErrorExpr(expr ast.Expr) bool {
+	call, ok := unparen(expr).(*ast.CallExpr)
+	if !ok {
+		return false
+	}
+	sc := in.p.resolveCall(in.pkg, call)
+	switch sc.Name {
+	case "Error":
+		if (sc.PkgPath == pkgNetHTTP || sc.PkgPath == "") && len(sc.Args) >= 3 {
+			return in.exprIsClientErrorStatus(sc.Args[2])
+		}
+	case "WriteHeader":
+		if in.isWriterRecv(sc.RecvExpr) && len(sc.Args) >= 1 {
+			return in.exprIsClientErrorStatus(sc.Args[0])
+		}
+	case "AbortWithStatus", "AbortWithStatusJSON", "AbortWithStatusPureJSON", "AbortWithError":
+		if in.isGinContext(sc.RecvExpr) && len(sc.Args) >= 1 {
+			return in.exprIsClientErrorStatus(sc.Args[0])
+		}
+	}
+	return false
+}
+
+func (in *inspector) exprIsClientErrorStatus(expr ast.Expr) bool {
+	codes := in.intValues(expr)
+	if len(codes) == 0 {
+		return false
+	}
+	for _, c := range codes {
+		if !isClientErrorStatus(c) {
+			return false
+		}
+	}
+	return true
 }
