@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/EndpointElf/EndpointElf/pkg/extract"
+	"github.com/EndpointElf/EndpointElf/pkg/openapi"
 	"github.com/stretchr/testify/require"
 )
 
@@ -171,6 +172,12 @@ func main() {
 	requireMCPJSONRPCPost(t, spec, got["POST /open"])
 	require.Contains(t, got, "GET /open")
 	require.Contains(t, got, "DELETE /open")
+	doc := openapi.FromSpec(spec)
+	require.NotNil(t, doc.Paths.Value("/open").Post)
+	require.Contains(t, doc.Paths.Value("/open").Post.Description, "defaulted to POST")
+	require.NotContains(t, doc.Paths.Value("/open").Post.Description, "defaulted to GET")
+	require.NotNil(t, doc.Paths.Value("/open").Delete)
+	require.Contains(t, doc.Paths.Value("/open").Delete.Description, "defaulted to DELETE")
 
 	require.NotContains(t, got, "POST /getmcp")
 	getMCP := got["GET /getmcp"]
@@ -320,4 +327,187 @@ func main() {
 
 	healthRt := got["GET /health"]
 	require.Nil(t, healthRt.RequestBody, "unrelated handler must not gain a JSON-RPC body")
+}
+
+func TestExtract_Issue225MCPRound2(t *testing.T) {
+	spec := extractMCPSrc(t, `package main
+
+import (
+	"encoding/json"
+	"net/http"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+type holder struct {
+	unused http.Handler
+}
+
+func (h *holder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func newSame() http.Handler {
+	s := mcp.NewServer(&mcp.Implementation{Name: "example", Version: "1.0"}, nil)
+	h := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return s }, nil)
+	var out http.Handler
+	if true {
+		out = h
+	} else {
+		out = h
+	}
+	return out
+}
+
+func isGet(r *http.Request) bool {
+	return r.Method == http.MethodGet
+}
+
+func twice(w http.ResponseWriter, r *http.Request) {
+	if isGet(r) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte("<html>page</html>"))
+		return
+	}
+	if isGet(r) {
+		s := mcp.NewServer(&mcp.Implementation{Name: "example", Version: "1.0"}, nil)
+		mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return s }, nil).ServeHTTP(w, r)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+type Item struct {
+	Name string `+"`json:\"name\"`"+`
+}
+
+func item(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodPost {
+		var in Item
+		_ = json.NewDecoder(r.Body).Decode(&in)
+		_ = json.NewEncoder(w).Encode(in)
+		return
+	}
+	s := mcp.NewServer(&mcp.Implementation{Name: "example", Version: "1.0"}, nil)
+	mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return s }, nil).ServeHTTP(w, r)
+}
+
+func switched(w http.ResponseWriter, r *http.Request) {
+	s := mcp.NewServer(&mcp.Implementation{Name: "example", Version: "1.0"}, nil)
+	h := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return s }, nil)
+	switch r.Method {
+	case http.MethodPost:
+		h.ServeHTTP(w, r)
+	default:
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
+func newFromKind(kind string) http.Handler {
+	s := mcp.NewServer(&mcp.Implementation{Name: "example", Version: "1.0"}, nil)
+	switch kind {
+	case "mcp":
+		return mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return s }, nil)
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
+}
+
+func main() {
+	http.Handle("POST /holder", &holder{unused: mcp.NewStreamableHTTPHandler(nil, nil)})
+	http.Handle("POST /same", newSame())
+	http.HandleFunc("POST /twice", twice)
+	http.HandleFunc("GET /twice", twice)
+	http.HandleFunc("POST /item", item)
+	http.HandleFunc("POST /sw", switched)
+	http.HandleFunc("GET /sw", switched)
+	http.Handle("POST /kind", newFromKind("mcp"))
+	http.ListenAndServe(":8080", nil)
+}
+`)
+	got := indexRoutes(spec)
+
+	holder := got["POST /holder"]
+	require.Nil(t, holder.RequestBody, "unused MCP field must not overlay JSON-RPC")
+	require.True(t, hasStatus(holder, http.StatusNoContent))
+	requireNoJSONRPCSuccess(t, holder)
+
+	requireMCPJSONRPCPost(t, spec, got["POST /same"])
+
+	postTwice := got["POST /twice"]
+	require.Nil(t, postTwice.RequestBody, "repeated GET helper must not overlay POST")
+	require.True(t, hasStatus(postTwice, http.StatusNoContent))
+	requireNoJSONRPCSuccess(t, postTwice)
+
+	itemRt := got["POST /item"]
+	require.NotNil(t, itemRt.RequestBody)
+	require.NotEqual(t, "JSONRPCRequest", schemaRef(itemRt.RequestBody))
+	itemSch := bodySchema(spec, itemRt.RequestBody)
+	require.NotNil(t, itemSch)
+	require.True(t, hasProp(itemSch, "name"))
+	require.False(t, hasProp(itemSch, "jsonrpc"))
+	itemOK := responseByStatus(itemRt, http.StatusOK)
+	require.NotNil(t, itemOK)
+	require.NotEqual(t, "JSONRPCResponse", schemaRef(itemOK.Body))
+	itemOut := bodySchema(spec, itemOK.Body)
+	require.NotNil(t, itemOut)
+	require.True(t, hasProp(itemOut, "name"))
+
+	requireMCPJSONRPCPost(t, spec, got["POST /sw"])
+	require.Nil(t, got["GET /sw"].RequestBody)
+	requireMCPJSONRPCPost(t, spec, got["POST /kind"])
+}
+
+func TestExtract_Issue128InterfaceHelperLiveReq(t *testing.T) {
+	spec := extractStdlibSrc(t, `package main
+
+import "net/http"
+
+type checker interface {
+	IsGet(*http.Request) bool
+}
+
+type alpha struct{}
+
+func (alpha) IsGet(r *http.Request) bool {
+	return r.Method == http.MethodGet
+}
+
+type beta struct{}
+
+func (beta) IsGet(r *http.Request) bool {
+	return r.Method == http.MethodGet
+}
+
+func pick(which bool) checker {
+	if which {
+		return alpha{}
+	}
+	return beta{}
+}
+
+func page(w http.ResponseWriter, r *http.Request) {
+	c := pick(true)
+	if c.IsGet(r) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte("<html>page</html>"))
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write([]byte(`+"`"+`{"ok":true}`+"`"+`))
+}
+
+func main() {
+	http.HandleFunc("GET /iface", page)
+	http.HandleFunc("POST /iface", page)
+	http.ListenAndServe(":8080", nil)
+}
+`)
+	got := indexRoutes(spec)
+	postOK := responseByStatus(got["POST /iface"], http.StatusOK)
+	require.NotNil(t, postOK)
+	require.Nil(t, bodyForContentType(postOK.Body, "text/html"),
+		"POST must not keep GET HTML when every helper impl agrees")
+	require.NotNil(t, bodyForContentType(postOK.Body, "application/json"))
 }

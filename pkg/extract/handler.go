@@ -8760,22 +8760,38 @@ func (p *Program) boolHelperMethodReachable(pkg *packages.Package, call *ast.Cal
 	if seen == nil {
 		seen = map[token.Pos]bool{}
 	}
+	idx, firstParam := p.calleeRequestParam(pkg, call)
+	argIsLive := false
+	if liveReq != nil && idx >= 0 && idx < len(call.Args) {
+		argObj := p.objectOf(pkg, call.Args[idx])
+		if argObj == liveReq || (firstParam != nil && liveReq == firstParam) {
+			argIsLive = true
+		}
+	}
 	var agreed tribool
 	for i, c := range cands {
 		if c.body == nil || c.body.List == nil {
 			return triUnknown
 		}
-		if c.body.Pos().IsValid() {
-			if seen[c.body.Pos()] {
+		pos := c.body.Pos()
+		if pos.IsValid() {
+			if seen[pos] {
 				return triUnknown
 			}
-			seen[c.body.Pos()] = true
+			seen[pos] = true
 		}
 		bodyPkg := c.pkg
 		if bodyPkg == nil {
 			bodyPkg = pkg
 		}
-		got := p.evalMethodGuardBool(bodyPkg, c.body.List, filterMethod, depth+1, seen, liveReq)
+		var candLive types.Object
+		if argIsLive {
+			candLive = p.funcRequestParam(bodyPkg, c.fn)
+		}
+		got := p.evalMethodGuardBool(bodyPkg, c.body.List, filterMethod, depth+1, seen, candLive)
+		if pos.IsValid() {
+			delete(seen, pos)
+		}
 		if i == 0 {
 			agreed = got
 			continue
@@ -8790,6 +8806,7 @@ func (p *Program) boolHelperMethodReachable(pkg *packages.Package, call *ast.Cal
 type boolCallee struct {
 	pkg  *packages.Package
 	body *ast.BlockStmt
+	fn   ast.Node
 }
 
 func (p *Program) boolCalleeBodies(pkg *packages.Package, call *ast.CallExpr) []boolCallee {
@@ -8798,7 +8815,7 @@ func (p *Program) boolCalleeBodies(pkg *packages.Package, call *ast.CallExpr) []
 	}
 	var out []boolCallee
 	if lit := p.calleeLocalFuncLit(pkg, call); lit != nil && lit.Body != nil && p.exprReturnsBool(pkg, lit) {
-		out = append(out, boolCallee{pkg: pkg, body: lit.Body})
+		out = append(out, boolCallee{pkg: pkg, body: lit.Body, fn: lit})
 	}
 	for _, ref := range p.calleeFuncDecls(pkg, call) {
 		if ref.decl == nil {
@@ -8814,7 +8831,7 @@ func (p *Program) boolCalleeBodies(pkg *packages.Package, call *ast.CallExpr) []
 		if ref.decl.Body == nil {
 			return nil
 		}
-		out = append(out, boolCallee{pkg: refPkg, body: ref.decl.Body})
+		out = append(out, boolCallee{pkg: refPkg, body: ref.decl.Body, fn: ref.decl})
 	}
 	return out
 }
@@ -8910,7 +8927,7 @@ func (p *Program) evalMethodGuardCond(pkg *packages.Package, expr ast.Expr, filt
 			return triNot(p.evalMethodGuardCond(pkg, e.X, filterMethod, depth, seen, liveReq))
 		}
 	case *ast.CallExpr:
-		return p.boolHelperMethodReachable(pkg, e, filterMethod, depth+1, seen, p.bindHelperLiveReq(pkg, e, liveReq))
+		return p.boolHelperMethodReachable(pkg, e, filterMethod, depth+1, seen, liveReq)
 	case *ast.ParenExpr:
 		return p.evalMethodGuardCond(pkg, e.X, filterMethod, depth, seen, liveReq)
 	}
@@ -8944,20 +8961,6 @@ func (in *inspector) liveHelperReqParam(call *ast.CallExpr) types.Object {
 		return nil
 	}
 	if !in.isRequestIdent(call.Args[idx]) {
-		return nil
-	}
-	return param
-}
-
-func (p *Program) bindHelperLiveReq(pkg *packages.Package, call *ast.CallExpr, liveReq types.Object) types.Object {
-	if liveReq == nil {
-		return nil
-	}
-	idx, param := p.calleeRequestParam(pkg, call)
-	if param == nil || idx < 0 || idx >= len(call.Args) {
-		return nil
-	}
-	if p.objectOf(pkg, call.Args[idx]) != liveReq {
 		return nil
 	}
 	return param

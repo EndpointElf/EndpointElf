@@ -40,7 +40,7 @@ type Route struct {
 	matcherHeaders []string
 	Source         Source
 	// MethodDefaulted is true when the source did not specify an HTTP method
-	// and the extractor assumed GET.
+	// and the extractor filled in a default.
 	MethodDefaulted bool
 	// fromChiWrap is set on routes emitted by chi field-wrapper traversal.
 	// Legacy generic-wrapper hits stay false so unprefixed duplicates can
