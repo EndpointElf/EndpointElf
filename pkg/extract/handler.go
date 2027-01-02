@@ -712,6 +712,7 @@ func (p *Program) newInspector(h resolvedHandler, schemas map[string]*Schema, vi
 		rName:              rName,
 		cName:              cName,
 		depth:              depth,
+		queryReqLive:       true,
 		filterMethod:       filterMethod,
 		encoderVars:        map[string]string{},
 		encoderBufVars:     map[types.Object]bool{},
@@ -867,6 +868,14 @@ type inspector struct {
 	rName   string
 	cName   string
 	depth   int
+	// branchDepth is the number of enclosing if/else bodies. A query
+	// parameter is marked required only at depth 0, so a missing check
+	// nested in another branch stays optional.
+	branchDepth int
+	// queryReqLive is true until a top-level if returns for a reason
+	// other than a pure query empty/missing check. Later empty checks
+	// on that continuation stay optional.
+	queryReqLive bool
 
 	// filterMethod, when set, restricts walking to r.Method branches
 	// reachable for that HTTP method. It is the registered method and
@@ -1641,7 +1650,9 @@ func (in *inspector) walkIfStmt(s *ast.IfStmt) {
 	retBefore := in.returned
 	pendingBefore := in.pendingZeroOK
 	hdrBefore := in.snapshotHeaders()
+	in.branchDepth++
 	in.walkBlock(s.Body)
+	in.branchDepth--
 	body := in.snapshotTrack()
 	bodyMethod := in.snapshotMethodKnow()
 	bodyArgs := in.snapshotArgs()
@@ -1673,7 +1684,9 @@ func (in *inspector) walkIfStmt(s *ast.IfStmt) {
 		in.restoreArgs(argBefore)
 	}
 	if s.Else != nil {
+		in.branchDepth++
 		in.walkStmt(s.Else)
+		in.branchDepth--
 	}
 	elseUnreach := in.unreachable
 	elseSaw := in.sawWrite
@@ -1687,6 +1700,18 @@ func (in *inspector) walkIfStmt(s *ast.IfStmt) {
 	hdrElse := in.snapshotHeaders()
 	elseArgs = in.snapshotArgs()
 	elseTrack := in.snapshotTrack()
+	in.noteRequiredQueryReject(s.Cond, queryRejectArm{
+		unreach: bodyUnreach,
+		saw:     bodySaw,
+		status:  bodyStatus,
+		choices: bodyChoices,
+	}, queryRejectArm{
+		unreach: elseUnreach,
+		saw:     elseSaw,
+		status:  elseStatus,
+		choices: elseChoices,
+	}, sawBefore, statusBefore, choicesBefore, s.Else != nil)
+	in.noteQueryReqLive(s.Cond, bodyUnreach, elseUnreach, s.Else != nil)
 	joined := joinTrack(body, elseTrack)
 	arms := []bufferEncodeArm{trackEncodeArm(body, !bodyUnreach)}
 	if s.Else != nil {
@@ -3091,7 +3116,11 @@ func (in *inspector) mergeChild(child handlerInfo) {
 func (in *inspector) mergeChildKeep(child handlerInfo, applyWrite bool) {
 	in.auth.merge(child.auth)
 	in.mergeSecurityProvenance(child)
-	in.params = mergeParams(in.params, child.params)
+	params := child.params
+	if in.branchDepth > 0 {
+		params = clearQueryRequired(params)
+	}
+	in.params = mergeParams(in.params, params)
 	if in.ginRelated {
 		in.mergeGinHelperBody(child.body)
 	} else {
@@ -8139,7 +8168,11 @@ func (in *inspector) followQueryHelper(call *ast.CallExpr, sc staticCall) {
 }
 
 func (in *inspector) applyQueryHelperResult(res queryHelperResult) {
-	in.params = mergeParams(in.params, res.params)
+	params := res.params
+	if in.branchDepth > 0 {
+		params = clearQueryRequired(params)
+	}
+	in.params = mergeParams(in.params, params)
 	in.onPathHeaders = mergeHeaderNames(in.onPathHeaders, res.onPathHeaders)
 	in.onPathAuthGate = in.onPathAuthGate || res.onPathAuthGate
 }
@@ -8251,6 +8284,7 @@ func (in *inspector) newQueryChild(h resolvedHandler) *inspector {
 		rName:              rName,
 		cName:              cName,
 		depth:              in.depth + 1,
+		queryReqLive:       true,
 		queryDepth:         in.queryDepth + 1,
 		encoderVars:        map[string]string{},
 		encoderBufVars:     map[types.Object]bool{},

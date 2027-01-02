@@ -146,6 +146,9 @@ func (in *inspector) queryValueName(expr ast.Expr) (string, bool) {
 		return "", false
 	}
 	sc := in.p.resolveCall(in.pkg, call)
+	if in.p.callIs(in.pkg, call, sc, pkgStrings, "TrimSpace") && len(sc.Args) >= 1 {
+		return in.queryValueName(sc.Args[0])
+	}
 	if len(sc.Args) < 1 {
 		return "", false
 	}
