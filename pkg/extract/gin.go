@@ -1100,7 +1100,7 @@ func (in *inspector) applyGinBind(sc staticCall, kind string) {
 		}
 		in.setGinRequestBody(&Body{
 			ContentType: ct,
-			Schema:      in.p.schemaOfTag(t, in.schemas, ginSchemaTag(kind)),
+			Schema:      in.p.schemaOfGinRequest(t, in.schemas, ginSchemaTag(kind)),
 			Required:    true,
 		})
 	}
@@ -1117,7 +1117,7 @@ func (in *inspector) addGinNegotiateRequestBody(t types.Type) {
 		}
 		in.reqBody = mergeRequestBody(in.reqBody, &Body{
 			ContentType: ct,
-			Schema:      in.p.schemaOfTag(t, in.schemas, ginSchemaTag(kind)),
+			Schema:      in.p.schemaOfGinRequest(t, in.schemas, ginSchemaTag(kind)),
 			// OpenAPI requestBody.required is the negotiated body object.
 			// Form-from-query is a Gin fallback, not the JSON/XML/YAML/TOML
 			// or multipart contract, and OpenAPI cannot mark one content type
@@ -1321,7 +1321,27 @@ func ginBindingRequired(tag string) bool {
 	if end < 0 {
 		return false
 	}
-	for _, p := range strings.Split(rest[:end], ",") {
+	// go-playground/validator (Gin's engine) splits on comma with no trim.
+	// binding:"-" skips the field. required after dive applies to elements.
+	// omitempty/omitzero/omitnil skip later validators when the value is empty,
+	// so required after those is conditional. required_if and friends are not
+	// the required token.
+	rules := rest[:end]
+	if rules == "-" {
+		return false
+	}
+	skipRest := false
+	for _, p := range strings.Split(rules, ",") {
+		if p == "dive" {
+			break
+		}
+		if skipRest {
+			continue
+		}
+		if p == "omitempty" || p == "omitzero" || p == "omitnil" {
+			skipRest = true
+			continue
+		}
 		if p == "required" {
 			return true
 		}

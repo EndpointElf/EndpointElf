@@ -78,7 +78,7 @@ func TestExtract_GinIssue134BindAndShouldBind(t *testing.T) {
 
 	postDual := got["POST /dual"]
 	requireNegotiateBody(t, postDual.RequestBody)
-	require.Equal(t, "DualRep", postDual.RequestBody.Schema.Ref)
+	require.Equal(t, "DualRepRequest", postDual.RequestBody.Schema.Ref)
 	formAlt := contentTypeBody(postDual.RequestBody, "application/x-www-form-urlencoded")
 	require.NotNil(t, formAlt)
 	formSch := bodySchema(spec, formAlt)

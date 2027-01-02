@@ -99,8 +99,6 @@ components:
       properties:
         name:
           type: string
-      required:
-        - name
     Item:
       type: object
       properties:

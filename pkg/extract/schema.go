@@ -3,6 +3,7 @@ package extract
 import (
 	"fmt"
 	"go/types"
+	"sort"
 	"strconv"
 	"strings"
 	"unicode"
@@ -27,17 +28,27 @@ func (p *Program) schemaOfEncode(t types.Type, schemas map[string]*Schema) *Sche
 // Callers that already dereferenced *T (so the schema is not nullable) pass
 // addr=true when the original value was a pointer.
 func (p *Program) schemaOfEncodeAddr(t types.Type, schemas map[string]*Schema, addr bool) *Schema {
-	return p.schemaOfVisited(t, schemas, make(map[string]bool), "json", true, addr)
+	return p.schemaOfVisited(t, schemas, make(map[string]bool), "json", true, addr, false)
 }
 
 func (p *Program) schemaOfTag(t types.Type, schemas map[string]*Schema, tagKey string) *Schema {
 	if tagKey == "" {
 		tagKey = "json"
 	}
-	return p.schemaOfVisited(t, schemas, make(map[string]bool), tagKey, false, false)
+	return p.schemaOfVisited(t, schemas, make(map[string]bool), tagKey, false, false, false)
 }
 
-func (p *Program) schemaOfVisited(t types.Type, schemas map[string]*Schema, visiting map[string]bool, tagKey string, encode, addr bool) *Schema {
+// schemaOfGinRequest is schemaOfTag using Gin's binding validation for
+// required properties: a field is required only when binding:"required"
+// unconditionally requires it. Nested request structs use the same rule.
+func (p *Program) schemaOfGinRequest(t types.Type, schemas map[string]*Schema, tagKey string) *Schema {
+	if tagKey == "" {
+		tagKey = "json"
+	}
+	return p.schemaOfVisited(t, schemas, make(map[string]bool), tagKey, false, false, true)
+}
+
+func (p *Program) schemaOfVisited(t types.Type, schemas map[string]*Schema, visiting map[string]bool, tagKey string, encode, addr, bindReq bool) *Schema {
 	if t == nil {
 		return &Schema{Type: "object"}
 	}
@@ -45,7 +56,7 @@ func (p *Program) schemaOfVisited(t types.Type, schemas map[string]*Schema, visi
 
 	switch t := t.(type) {
 	case *types.Pointer:
-		s := p.schemaOfVisited(t.Elem(), schemas, visiting, tagKey, encode, true)
+		s := p.schemaOfVisited(t.Elem(), schemas, visiting, tagKey, encode, true, bindReq)
 		if s != nil {
 			cp := *s
 			cp.Nullable = true
@@ -56,14 +67,14 @@ func (p *Program) schemaOfVisited(t types.Type, schemas map[string]*Schema, visi
 		if b, ok := t.Elem().(*types.Basic); ok && b.Kind() == types.Byte {
 			return &Schema{Type: "string", Format: "byte"}
 		}
-		return &Schema{Type: "array", Items: p.schemaOfVisited(t.Elem(), schemas, visiting, tagKey, encode, true)}
+		return &Schema{Type: "array", Items: p.schemaOfVisited(t.Elem(), schemas, visiting, tagKey, encode, true, bindReq)}
 	case *types.Array:
 		if b, ok := t.Elem().(*types.Basic); ok && b.Kind() == types.Byte {
 			return &Schema{Type: "string", Format: "byte"}
 		}
-		return &Schema{Type: "array", Items: p.schemaOfVisited(t.Elem(), schemas, visiting, tagKey, encode, addr)}
+		return &Schema{Type: "array", Items: p.schemaOfVisited(t.Elem(), schemas, visiting, tagKey, encode, addr, bindReq)}
 	case *types.Map:
-		return &Schema{Type: "object", Additional: p.schemaOfVisited(t.Elem(), schemas, visiting, tagKey, encode, false)}
+		return &Schema{Type: "object", Additional: p.schemaOfVisited(t.Elem(), schemas, visiting, tagKey, encode, false, bindReq)}
 	case *types.Basic:
 		return schemaFromBasic(t)
 	case *types.Interface:
@@ -76,11 +87,11 @@ func (p *Program) schemaOfVisited(t types.Type, schemas map[string]*Schema, visi
 		}
 		return &Schema{Type: "object"}
 	case *types.Named:
-		return p.schemaNamed(t, schemas, visiting, tagKey, encode, addr)
+		return p.schemaNamed(t, schemas, visiting, tagKey, encode, addr, bindReq)
 	case *types.Struct:
-		return p.schemaStruct(t, "", schemas, visiting, tagKey, encode, addr)
+		return p.schemaStruct(t, "", schemas, visiting, tagKey, encode, addr, bindReq)
 	case *types.Alias:
-		return p.schemaOfVisited(t.Rhs(), schemas, visiting, tagKey, encode, addr)
+		return p.schemaOfVisited(t.Rhs(), schemas, visiting, tagKey, encode, addr, bindReq)
 	case *types.TypeParam:
 		return &Schema{Type: "object"}
 	case *types.Chan, *types.Signature, *types.Tuple:
@@ -89,9 +100,9 @@ func (p *Program) schemaOfVisited(t types.Type, schemas map[string]*Schema, visi
 	return &Schema{Type: "object"}
 }
 
-func (p *Program) schemaNamed(named *types.Named, schemas map[string]*Schema, visiting map[string]bool, tagKey string, encode, addr bool) *Schema {
+func (p *Program) schemaNamed(named *types.Named, schemas map[string]*Schema, visiting map[string]bool, tagKey string, encode, addr, bindReq bool) *Schema {
 	if named.Obj() == nil {
-		return p.schemaOfVisited(named.Underlying(), schemas, visiting, tagKey, encode, addr)
+		return p.schemaOfVisited(named.Underlying(), schemas, visiting, tagKey, encode, addr, bindReq)
 	}
 	pkgPath := ""
 	if named.Obj().Pkg() != nil {
@@ -113,16 +124,16 @@ func (p *Program) schemaNamed(named *types.Named, schemas map[string]*Schema, vi
 		// re-entering the receiver's MarshalJSON. Other local types may use
 		// a promoted MarshalJSON (json.Marshal of a local wrapper).
 		if isLocalNamed(named) && p.localEmbedsCurrentRecv(named) {
-			return p.schemaOfLocalNamed(named, schemas, visiting, tagKey, encode, addr)
+			return p.schemaOfLocalNamed(named, schemas, visiting, tagKey, encode, addr, bindReq)
 		}
 		if s := p.tryNamedMarshalJSON(named, schemas, visiting, addr); s != nil {
 			return s
 		}
 		if len(p.marshalJSONRecv) > 0 && isLocalNamed(named) {
-			return p.schemaOfLocalNamed(named, schemas, visiting, tagKey, encode, addr)
+			return p.schemaOfLocalNamed(named, schemas, visiting, tagKey, encode, addr, bindReq)
 		}
 		if p.isMarshalJSONAlias(named) {
-			return p.schemaOfVisited(named.Underlying(), schemas, visiting, tagKey, encode, addr)
+			return p.schemaOfVisited(named.Underlying(), schemas, visiting, tagKey, encode, addr, bindReq)
 		}
 	}
 
@@ -133,23 +144,30 @@ func (p *Program) schemaNamed(named *types.Named, schemas map[string]*Schema, vi
 		s.Name = name
 		return s
 	case *types.Slice, *types.Array, *types.Map, *types.Pointer:
-		return p.schemaOfVisited(u, schemas, visiting, tagKey, encode, addr)
+		return p.schemaOfVisited(u, schemas, visiting, tagKey, encode, addr, bindReq)
 	}
 
 	// Form/xml field names can differ from json; keep those representations
 	// out of the JSON component set so correcting one cannot change the other.
 	if tagKey != "" && tagKey != "json" {
 		visitKey := key + "#" + tagKey
+		if bindReq {
+			visitKey += ginRequestCacheSuffix
+		}
 		if visiting[visitKey] {
 			return &Schema{Type: "object"}
 		}
 		visiting[visitKey] = true
-		s := p.schemaOfVisited(named.Underlying(), schemas, visiting, tagKey, encode, addr)
+		s := p.schemaOfVisited(named.Underlying(), schemas, visiting, tagKey, encode, addr, bindReq)
 		delete(visiting, visitKey)
 		if s == nil {
 			return &Schema{Type: "object"}
 		}
 		return s
+	}
+
+	if bindReq && jsonTag && !encode {
+		return p.schemaNamedGinRequest(named, schemas, visiting, tagKey, encode, addr, key, pkgPath, name)
 	}
 
 	if p.schemaKeys == nil {
@@ -180,7 +198,7 @@ func (p *Program) schemaNamed(named *types.Named, schemas map[string]*Schema, vi
 	// Placeholder so recursive fields can ref this type.
 	schemas[comp] = &Schema{Name: comp, Type: "object"}
 
-	s := p.schemaOfVisited(named.Underlying(), schemas, visiting, tagKey, encode, addr)
+	s := p.schemaOfVisited(named.Underlying(), schemas, visiting, tagKey, encode, addr, bindReq)
 	if s == nil {
 		s = &Schema{Type: "object"}
 	}
@@ -195,14 +213,252 @@ func (p *Program) schemaNamed(named *types.Named, schemas map[string]*Schema, vi
 	return &Schema{Ref: comp}
 }
 
+const ginRequestCacheSuffix = "#ginreq"
+
+// schemaNamedGinRequest builds a JSON component for a Gin request body.
+// Binding-required properties can differ from the omitempty/omitzero
+// response rule. When they do, the request uses a separate TypeRequest
+// component so the shared response schema is not mutated. When they match,
+// the existing component is reused.
+func (p *Program) schemaNamedGinRequest(named *types.Named, schemas map[string]*Schema, visiting map[string]bool, tagKey string, encode, addr bool, key, pkgPath, name string) *Schema {
+	if p.schemaKeys == nil {
+		p.schemaKeys = map[string]string{}
+	}
+	cacheKey := key + ginRequestCacheSuffix
+	if comp, ok := p.schemaKeys[cacheKey]; ok {
+		return &Schema{Ref: comp}
+	}
+
+	var comp string
+	if p.ginRequestRequiredDiffers(named, tagKey, map[string]bool{}) {
+		comp = componentName(pkgPath, name+"Request", schemas)
+		if p.ginRequestNames == nil {
+			p.ginRequestNames = map[string]string{}
+		}
+		p.ginRequestNames[comp] = name
+	} else {
+		def := p.schemaNamed(named, schemas, visiting, tagKey, encode, addr, false)
+		if def != nil && def.Ref != "" {
+			p.schemaKeys[cacheKey] = def.Ref
+			return def
+		}
+		comp = componentName(pkgPath, name, schemas)
+	}
+	p.schemaKeys[cacheKey] = comp
+	if visiting[cacheKey] {
+		return &Schema{Ref: comp}
+	}
+	if existing, ok := schemas[comp]; ok && existing != nil {
+		return &Schema{Ref: comp}
+	}
+
+	visiting[cacheKey] = true
+	schemas[comp] = &Schema{Name: comp, Type: "object"}
+
+	s := p.schemaOfVisited(named.Underlying(), schemas, visiting, tagKey, encode, addr, true)
+	if s == nil {
+		s = &Schema{Type: "object"}
+	}
+	s.Name = comp
+	if named.Obj().Pkg() != nil {
+		if doc := p.namedDoc(named); doc != "" {
+			s.Description = doc
+		}
+	}
+	schemas[comp] = s
+	delete(visiting, cacheKey)
+	return &Schema{Ref: comp}
+}
+
+// reclaimGinRequestOnlySchemas renames TypeRequest back to Type when the
+// type was never used as a response. Dual-use types whose required sets
+// differ keep both components. Traversal order of request vs response
+// does not change the final names.
+func (p *Program) reclaimGinRequestOnlySchemas(schemas map[string]*Schema, routes []Route) {
+	if p == nil || p.ginRequestNames == nil || len(schemas) == 0 {
+		return
+	}
+	comps := make([]string, 0, len(p.ginRequestNames))
+	for comp := range p.ginRequestNames {
+		comps = append(comps, comp)
+	}
+	sort.Strings(comps)
+	for _, comp := range comps {
+		orig := p.ginRequestNames[comp]
+		if orig == "" || comp != orig+"Request" {
+			continue
+		}
+		if _, exists := schemas[orig]; exists {
+			continue
+		}
+		sch := schemas[comp]
+		if sch == nil {
+			continue
+		}
+		sch.Name = orig
+		schemas[orig] = sch
+		delete(schemas, comp)
+		rewriteSchemaName(schemas, routes, comp, orig)
+		for k, v := range p.schemaKeys {
+			if v == comp {
+				p.schemaKeys[k] = orig
+			}
+		}
+		delete(p.ginRequestNames, comp)
+	}
+}
+
+func rewriteSchemaName(schemas map[string]*Schema, routes []Route, old, new string) {
+	seen := map[*Schema]bool{}
+	for _, s := range schemas {
+		rewriteSchemaRef(s, old, new, seen)
+	}
+	for i := range routes {
+		rewriteRouteSchemaRefs(&routes[i], old, new, seen)
+	}
+}
+
+func rewriteRouteSchemaRefs(r *Route, old, new string, seen map[*Schema]bool) {
+	if r == nil {
+		return
+	}
+	rewriteBodySchemaRefs(r.RequestBody, old, new, seen)
+	for i := range r.Responses {
+		rewriteBodySchemaRefs(r.Responses[i].Body, old, new, seen)
+	}
+	for i := range r.Params {
+		rewriteSchemaRef(r.Params[i].Schema, old, new, seen)
+	}
+}
+
+func rewriteBodySchemaRefs(b *Body, old, new string, seen map[*Schema]bool) {
+	if b == nil {
+		return
+	}
+	rewriteSchemaRef(b.Schema, old, new, seen)
+	for _, alt := range b.Alternates {
+		rewriteBodySchemaRefs(alt, old, new, seen)
+	}
+}
+
+func rewriteSchemaRef(s *Schema, old, new string, seen map[*Schema]bool) {
+	if s == nil || seen[s] {
+		return
+	}
+	seen[s] = true
+	if s.Ref == old {
+		s.Ref = new
+	}
+	if s.Name == old {
+		s.Name = new
+	}
+	for i := range s.Properties {
+		rewriteSchemaRef(s.Properties[i].Schema, old, new, seen)
+	}
+	rewriteSchemaRef(s.Items, old, new, seen)
+	rewriteSchemaRef(s.Additional, old, new, seen)
+	for _, o := range s.OneOf {
+		rewriteSchemaRef(o, old, new, seen)
+	}
+	for _, a := range s.AnyOf {
+		rewriteSchemaRef(a, old, new, seen)
+	}
+}
+
+func (p *Program) ginRequestRequiredDiffers(t types.Type, tagKey string, seen map[string]bool) bool {
+	if t == nil {
+		return false
+	}
+	t = types.Unalias(t)
+	switch t := t.(type) {
+	case *types.Pointer:
+		return p.ginRequestRequiredDiffers(t.Elem(), tagKey, seen)
+	case *types.Slice:
+		return p.ginRequestRequiredDiffers(t.Elem(), tagKey, seen)
+	case *types.Array:
+		return p.ginRequestRequiredDiffers(t.Elem(), tagKey, seen)
+	case *types.Map:
+		return p.ginRequestRequiredDiffers(t.Elem(), tagKey, seen)
+	case *types.Named:
+		if t.Obj() == nil {
+			return p.ginRequestRequiredDiffers(t.Underlying(), tagKey, seen)
+		}
+		pkgPath := ""
+		if t.Obj().Pkg() != nil {
+			pkgPath = t.Obj().Pkg().Path()
+		}
+		if wellKnownSchema(pkgPath, t.Obj().Name()) != nil || isRawJSONType(pkgPath, t.Obj().Name()) {
+			return false
+		}
+		key, _ := namedSchemaIdentity(t)
+		if seen[key] {
+			return false
+		}
+		seen[key] = true
+		switch u := t.Underlying().(type) {
+		case *types.Struct:
+			return p.ginRequestStructRequiredDiffers(u, tagKey, seen)
+		case *types.Slice, *types.Array, *types.Map, *types.Pointer:
+			return p.ginRequestRequiredDiffers(u, tagKey, seen)
+		}
+		return false
+	case *types.Struct:
+		structKey := "struct:" + fmt.Sprintf("%p", t)
+		if seen[structKey] {
+			return false
+		}
+		seen[structKey] = true
+		return p.ginRequestStructRequiredDiffers(t, tagKey, seen)
+	case *types.Alias:
+		return p.ginRequestRequiredDiffers(t.Rhs(), tagKey, seen)
+	}
+	return false
+}
+
+func (p *Program) ginRequestStructRequiredDiffers(st *types.Struct, tagKey string, seen map[string]bool) bool {
+	for i := 0; i < st.NumFields(); i++ {
+		field := st.Field(i)
+		if field.Name() == "XMLName" {
+			continue
+		}
+		if !field.Exported() && !field.Embedded() {
+			continue
+		}
+		tag := st.Tag(i)
+		jsonName, opts, skip := fieldNameForSchemaTag(tag, field.Name(), tagKey)
+		if skip || jsonName == "-" {
+			continue
+		}
+		if schemaFlattenEmbedded(field, tag, jsonName, tagKey, opts) {
+			if p.ginRequestRequiredDiffers(field.Type(), tagKey, seen) {
+				return true
+			}
+			continue
+		}
+		if field.Exported() {
+			defReq := !opts.omitempty && !opts.omitzero
+			if defReq != ginBindingRequired(tag) {
+				return true
+			}
+		}
+		if p.ginRequestRequiredDiffers(field.Type(), tagKey, seen) {
+			return true
+		}
+	}
+	return false
+}
+
 func (p *Program) namedDoc(named *types.Named) string {
 	// Best-effort: we don't always have AST for the type.
 	return ""
 }
 
-func (p *Program) schemaStruct(st *types.Struct, name string, schemas map[string]*Schema, visiting map[string]bool, tagKey string, encode, addr bool) *Schema {
+func (p *Program) schemaStruct(st *types.Struct, name string, schemas map[string]*Schema, visiting map[string]bool, tagKey string, encode, addr, bindReq bool) *Schema {
 	if tagKey != "" && tagKey != "json" {
 		structKey := tagKey + "\x00struct:" + fmt.Sprintf("%p", st)
+		if bindReq {
+			structKey += ginRequestCacheSuffix
+		}
 		if visiting[structKey] {
 			return &Schema{Type: "object"}
 		}
@@ -224,20 +480,7 @@ func (p *Program) schemaStruct(st *types.Struct, name string, schemas map[string
 		if skip || jsonName == "-" {
 			continue
 		}
-		flattenEmbedded := field.Embedded() && jsonName == field.Name() && isStructLike(field.Type())
-		if (tagKey == "yaml" || tagKey == "bson") && opts.inline {
-			// YAML/BSON `,inline` still uses the lowercase fallback name, so
-			// jsonName != field.Name(). TOML's inline option is table
-			// formatting, not field promotion.
-			flattenEmbedded = field.Embedded() && isStructLike(field.Type())
-		}
-		if tagKey == "" || tagKey == "json" {
-			// encoding/json nests an embedded struct that has an explicit tag
-			// name, even when that name equals the Go field name.
-			explicit, _, hasJSON := lookupStructTag(tag, "json")
-			flattenEmbedded = field.Embedded() && (!hasJSON || explicit == "") && isStructLike(field.Type())
-		}
-		if flattenEmbedded {
+		if schemaFlattenEmbedded(field, tag, jsonName, tagKey, opts) {
 			fieldT := deref(types.Unalias(field.Type()))
 			var emb *Schema
 			if encode && p.isCurrentMarshalRecv(fieldT) {
@@ -245,11 +488,11 @@ func (p *Program) schemaStruct(st *types.Struct, name string, schemas map[string
 				// Re-entering the named type hits the empty placeholder and
 				// drops File's fields; expand the receiver's underlying fields.
 				if named, ok := types.Unalias(fieldT).(*types.Named); ok {
-					emb = p.schemaOfVisited(named.Underlying(), schemas, visiting, tagKey, encode, addr)
+					emb = p.schemaOfVisited(named.Underlying(), schemas, visiting, tagKey, encode, addr, bindReq)
 				}
 			}
 			if emb == nil {
-				emb = p.schemaOfVisited(fieldT, schemas, visiting, tagKey, encode, addr)
+				emb = p.schemaOfVisited(fieldT, schemas, visiting, tagKey, encode, addr, bindReq)
 			}
 			if emb != nil && emb.Ref != "" {
 				if ref, ok := schemas[emb.Ref]; ok {
@@ -262,17 +505,43 @@ func (p *Program) schemaStruct(st *types.Struct, name string, schemas map[string
 				continue
 			}
 		}
-		fs := p.schemaOfVisited(field.Type(), schemas, visiting, tagKey, encode, addr)
+		fs := p.schemaOfVisited(field.Type(), schemas, visiting, tagKey, encode, addr, bindReq)
 		if fs == nil {
 			continue
 		}
 		s.Properties = append(s.Properties, Prop{Name: jsonName, Schema: fs})
-		if !opts.omitempty && !opts.omitzero && field.Exported() {
+		if field.Exported() && fieldRequiredForSchema(tag, opts, bindReq) {
 			required = append(required, jsonName)
 		}
 	}
 	s.Required = unique(required)
 	return s
+}
+
+func schemaFlattenEmbedded(field *types.Var, tag, jsonName, tagKey string, opts jsonOpts) bool {
+	if field == nil || !field.Embedded() || !isStructLike(field.Type()) {
+		return false
+	}
+	if tagKey == "" || tagKey == "json" {
+		// encoding/json nests an embedded struct that has an explicit tag
+		// name, even when that name equals the Go field name.
+		explicit, _, hasJSON := lookupStructTag(tag, "json")
+		return !hasJSON || explicit == ""
+	}
+	if (tagKey == "yaml" || tagKey == "bson") && opts.inline {
+		// YAML/BSON `,inline` still uses the lowercase fallback name, so
+		// jsonName != field.Name(). TOML's inline option is table
+		// formatting, not field promotion.
+		return true
+	}
+	return jsonName == field.Name()
+}
+
+func fieldRequiredForSchema(tag string, opts jsonOpts, bindReq bool) bool {
+	if bindReq {
+		return ginBindingRequired(tag)
+	}
+	return !opts.omitempty && !opts.omitzero
 }
 
 func fieldNameForSchemaTag(tag, fieldName, tagKey string) (string, jsonOpts, bool) {
