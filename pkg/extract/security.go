@@ -486,7 +486,7 @@ func (p *Program) exprMissingAuthReqs(pkg *packages.Package, expr ast.Expr, filt
 	}
 	switch e := unparen(expr).(type) {
 	case *ast.BinaryExpr:
-		switch e.Op {
+		switch e.Op { //nolint:exhaustive // other operators are not missing-credential checks
 		case token.LAND:
 			lTauto := p.condMethodReachable(pkg, e.X, filterMethod)
 			rTauto := p.condMethodReachable(pkg, e.Y, filterMethod)
