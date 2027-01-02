@@ -739,7 +739,7 @@ func (p *Program) newInspector(h resolvedHandler, schemas map[string]*Schema, vi
 		paramTypes:         map[types.Object]types.Type{},
 		bodyInProgress:     map[string]bool{},
 		bodyHelperCache:    map[string]bodyHelperResult{},
-		queryValueVars:     map[types.Object]string{},
+		queryValueVars:     map[types.Object]queryValueBind{},
 		argTypes:           map[types.Object]types.Type{},
 		argPayloads:        map[types.Object][]types.Type{},
 		argInts:            map[types.Object]int{},
@@ -868,14 +868,18 @@ type inspector struct {
 	rName   string
 	cName   string
 	depth   int
-	// branchDepth is the number of enclosing if/else bodies. A query
-	// parameter is marked required only at depth 0, so a missing check
-	// nested in another branch stays optional.
+	// branchDepth is the number of enclosing if/else, switch, select,
+	// type-switch, or loop bodies. A query parameter is marked required
+	// only at depth 0, so a missing check nested in another branch stays
+	// optional.
 	branchDepth int
-	// queryReqLive is true until a top-level if returns for a reason
-	// other than a pure query empty/missing check. Later empty checks
-	// on that continuation stay optional.
+	// queryReqLive is true until a path returns without a client error.
+	// Later empty checks on that continuation stay optional. Consecutive
+	// 4xx missing-query rejects leave this true.
 	queryReqLive bool
+	// nonClientReturns counts returns whose status is not a 4xx. Used to
+	// tell whether a missing-value arm had a successful exit.
+	nonClientReturns int
 
 	// filterMethod, when set, restricts walking to r.Method branches
 	// reachable for that HTTP method. It is the registered method and
@@ -973,7 +977,7 @@ type inspector struct {
 	stringListStores  stringListStores
 	ctorDepth         int
 	queryStringArgs   map[types.Object]string
-	queryValueVars    map[types.Object]string
+	queryValueVars    map[types.Object]queryValueBind
 	bindHeaderStrings bool
 
 	bodyReaderVars map[types.Object]bool
@@ -1294,6 +1298,7 @@ func (in *inspector) walkStmt(stmt ast.Stmt) {
 		}
 		in.returned = true
 		in.open = false
+		in.noteNonClientReturn()
 		// Always mark the rest of this block unreachable, including when
 		// filterMethod is empty. jsonResponse's error branch is
 		// WriteHeader(400); return encodeError(...) with no else. If return
@@ -1634,6 +1639,9 @@ func (in *inspector) walkIfStmt(s *ast.IfStmt) {
 		return
 	}
 	in.walkCondEffects(s.Cond)
+	reqName, missingWhenTrue, formMiss, isQueryMiss := in.queryMissingCheck(s.Cond)
+	liveBefore := in.queryReqLive
+	nonClientBefore := in.nonClientReturns
 	snap := in.snapshotTrack()
 	methodBefore := in.snapshotMethodKnow()
 	argBefore := in.snapshotArgs()
@@ -1666,6 +1674,8 @@ func (in *inspector) walkIfStmt(s *ast.IfStmt) {
 	bodyRet := in.returned
 	bodyPending := in.pendingZeroOK
 	hdrBody := in.snapshotHeaders()
+	thenNonClient := in.nonClientReturns > nonClientBefore
+	thenNonClientCount := in.nonClientReturns
 	in.unreachable = unreachBefore
 	in.sawWrite = sawBefore
 	in.sawBody = bodyBefore
@@ -1700,18 +1710,20 @@ func (in *inspector) walkIfStmt(s *ast.IfStmt) {
 	hdrElse := in.snapshotHeaders()
 	elseArgs = in.snapshotArgs()
 	elseTrack := in.snapshotTrack()
-	in.noteRequiredQueryReject(s.Cond, queryRejectArm{
-		unreach: bodyUnreach,
-		saw:     bodySaw,
-		status:  bodyStatus,
-		choices: bodyChoices,
+	elseNonClient := in.nonClientReturns > thenNonClientCount
+	in.noteRequiredQueryReject(reqName, missingWhenTrue, isQueryMiss, s.Else != nil, liveBefore, formMiss, queryRejectArm{
+		unreach:   bodyUnreach,
+		saw:       bodySaw,
+		status:    bodyStatus,
+		choices:   bodyChoices,
+		nonClient: thenNonClient,
 	}, queryRejectArm{
-		unreach: elseUnreach,
-		saw:     elseSaw,
-		status:  elseStatus,
-		choices: elseChoices,
-	}, sawBefore, statusBefore, choicesBefore, s.Else != nil)
-	in.noteQueryReqLive(s.Cond, bodyUnreach, elseUnreach, s.Else != nil)
+		unreach:   elseUnreach,
+		saw:       elseSaw,
+		status:    elseStatus,
+		choices:   elseChoices,
+		nonClient: elseNonClient,
+	}, sawBefore, statusBefore, choicesBefore)
 	joined := joinTrack(body, elseTrack)
 	arms := []bufferEncodeArm{trackEncodeArm(body, !bodyUnreach)}
 	if s.Else != nil {
@@ -1921,9 +1933,11 @@ func (in *inspector) walkSwitchStmt(s *ast.SwitchStmt) {
 				}
 				in.walkExpr(e)
 			}
+			in.branchDepth++
 			for _, b := range cc.Body {
 				in.walkStmt(b)
 			}
+			in.branchDepth--
 			fellThrough = caseEndsWithFallthrough(cc.Body)
 			if fellThrough {
 				// Headers pass to the next case, not directly out of the switch.
@@ -2427,9 +2441,11 @@ func (in *inspector) walkSwitchCasesFrom(cases []*ast.CaseClause, start int) {
 		if ft {
 			body = body[:len(body)-1]
 		}
+		in.branchDepth++
 		for _, b := range body {
 			in.walkStmt(b)
 		}
+		in.branchDepth--
 		if !ft {
 			return
 		}
@@ -2516,9 +2532,11 @@ func (in *inspector) walkSelectStmt(s *ast.SelectStmt) {
 		if cc.Comm != nil {
 			in.walkStmt(cc.Comm)
 		}
+		in.branchDepth++
 		for _, b := range cc.Body {
 			in.walkStmt(b)
 		}
+		in.branchDepth--
 		join.record(in.unreachable, in.sawWrite, in.sawBody, in.statusState(), in.headers)
 		caseTrack := in.snapshotTrack()
 		bufArms = append(bufArms, trackEncodeArm(caseTrack, !in.unreachable))
@@ -2664,9 +2682,11 @@ func (in *inspector) walkTypeSwitchStmt(s *ast.TypeSwitchStmt) {
 		in.returned = retBefore
 		in.restoreHeaders(hdrBefore)
 		in.bindTypeSwitchVar(cc, bindTypes)
+		in.branchDepth++
 		for _, b := range cc.Body {
 			in.walkStmt(b)
 		}
+		in.branchDepth--
 		join.record(in.unreachable, in.sawWrite, in.sawBody, in.statusState(), in.headers)
 		caseTrack := in.snapshotTrack()
 		bufArms = append(bufArms, trackEncodeArm(caseTrack, !in.unreachable))
@@ -2779,7 +2799,9 @@ func (in *inspector) walkRangeStmt(s *ast.RangeStmt) {
 	hdrBefore := in.snapshotHeaders()
 	in.pushBreakTarget(breakKindLoop)
 	touch := in.pushLoopRespTouch()
+	in.branchDepth++
 	in.walkBlock(s.Body)
+	in.branchDepth--
 	rangeBreak := in.popBreakTarget()
 	in.popLoopRespTouch()
 	body := in.snapshotTrack()
@@ -2841,10 +2863,12 @@ func (in *inspector) walkForStmt(s *ast.ForStmt) {
 	hdrBefore := in.snapshotHeaders()
 	in.pushBreakTarget(breakKindLoop)
 	touch := in.pushLoopRespTouch()
+	in.branchDepth++
 	in.walkBlock(s.Body)
 	if s.Post != nil && !in.unreachable {
 		in.walkStmt(s.Post)
 	}
+	in.branchDepth--
 	loopBreak := in.popBreakTarget()
 	in.popLoopRespTouch()
 	exited := loopBreak.exited
@@ -3031,7 +3055,7 @@ func (in *inspector) mergeNestedFuncLit(lit *ast.FuncLit, mergeAuth bool) {
 		child.onPathHeaders = nil
 		child.onPathAuthGate = false
 	}
-	in.mergeChildKeep(child, false)
+	in.mergeChildKeepQuery(child, false, mergeAuth)
 }
 
 // adoptReturnedHandlerMethod records downstream method state, auth, and
@@ -3044,6 +3068,11 @@ func (in *inspector) adoptReturnedHandlerMethod(expr ast.Expr) {
 	if !ok {
 		return
 	}
+	params := info.params
+	if !in.queryReqEligible() {
+		params = clearInferredQueryRequired(params)
+	}
+	in.params = mergeParams(in.params, params)
 	in.auth.merge(info.auth)
 	in.mergeSecurityProvenance(info)
 	if in.filterMethod == "" {
@@ -3114,11 +3143,15 @@ func (in *inspector) mergeChild(child handlerInfo) {
 }
 
 func (in *inspector) mergeChildKeep(child handlerInfo, applyWrite bool) {
+	in.mergeChildKeepQuery(child, applyWrite, true)
+}
+
+func (in *inspector) mergeChildKeepQuery(child handlerInfo, applyWrite, keepInferred bool) {
 	in.auth.merge(child.auth)
 	in.mergeSecurityProvenance(child)
 	params := child.params
-	if in.branchDepth > 0 {
-		params = clearQueryRequired(params)
+	if !keepInferred || !in.queryReqEligible() {
+		params = clearInferredQueryRequired(params)
 	}
 	in.params = mergeParams(in.params, params)
 	if in.ginRelated {
@@ -4865,7 +4898,7 @@ type objTrack struct {
 	bufferEncodes    map[types.Object][]*bufferEncode
 	encoderBufVars   map[types.Object]bool
 	encoderBufObjs   map[types.Object][]types.Object
-	queryValue       map[types.Object]string
+	queryValue       map[types.Object]queryValueBind
 }
 
 func emptyTrack() objTrack {
@@ -4954,7 +4987,7 @@ func (in *inspector) snapshotTrack() objTrack {
 		bufferEncodes:    cloneBufferEncodeMap(in.bufferEncodeBodies),
 		encoderBufVars:   cloneObjBoolMap(in.encoderBufVars),
 		encoderBufObjs:   cloneObjObjSliceMap(in.encoderBufObjs),
-		queryValue:       cloneObjStrMap(in.queryValueVars),
+		queryValue:       cloneQueryValueVars(in.queryValueVars),
 	}
 }
 
@@ -5241,7 +5274,7 @@ func (in *inspector) restoreTrack(t objTrack) {
 	in.bufferEncodeBodies = cloneBufferEncodeMap(t.bufferEncodes)
 	in.encoderBufVars = cloneObjBoolMap(t.encoderBufVars)
 	in.encoderBufObjs = cloneObjObjSliceMap(t.encoderBufObjs)
-	in.queryValueVars = cloneObjStrMap(t.queryValue)
+	in.queryValueVars = cloneQueryValueVars(t.queryValue)
 }
 
 func unionTrack(a, b objTrack) objTrack {
@@ -7635,7 +7668,7 @@ func (in *inspector) recordQueryTracking(lhs, rhs []ast.Expr, op token.Token) {
 		in.applyQueryStringArg(u.obj, u.ok, u.s)
 	}
 	for _, u := range valueUpdates {
-		in.applyQueryValueVar(u.obj, u.ok, u.name)
+		in.applyQueryValueVar(u)
 	}
 	for _, u := range fieldUpdates {
 		in.applyQueryTrack(u.obj, u.kind)
@@ -8168,11 +8201,7 @@ func (in *inspector) followQueryHelper(call *ast.CallExpr, sc staticCall) {
 }
 
 func (in *inspector) applyQueryHelperResult(res queryHelperResult) {
-	params := res.params
-	if in.branchDepth > 0 {
-		params = clearQueryRequired(params)
-	}
-	in.params = mergeParams(in.params, params)
+	in.mergeHelperParams(res.params)
 	in.onPathHeaders = mergeHeaderNames(in.onPathHeaders, res.onPathHeaders)
 	in.onPathAuthGate = in.onPathAuthGate || res.onPathAuthGate
 }
@@ -8308,7 +8337,7 @@ func (in *inspector) newQueryChild(h resolvedHandler) *inspector {
 		bodyInProgress:     map[string]bool{},
 		bodyHelperCache:    map[string]bodyHelperResult{},
 		queryStringArgs:    map[types.Object]string{},
-		queryValueVars:     map[types.Object]string{},
+		queryValueVars:     map[types.Object]queryValueBind{},
 	}
 }
 

@@ -102,7 +102,7 @@ func (in *inspector) followDepParams(call *ast.CallExpr, sc staticCall) {
 	params, onPath := in.p.depCallParams(in.pkg, sc, kinds)
 	// Documented dependency params stay; only executed reads contribute
 	// to security-inference provenance.
-	in.params = mergeParams(in.params, params)
+	in.mergeHelperParams(params)
 	in.onPathHeaders = mergeHeaderNames(in.onPathHeaders, onPath)
 }
 

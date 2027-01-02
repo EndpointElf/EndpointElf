@@ -425,7 +425,15 @@ func mergeParams(dst, src []Param) []Param {
 				sch.Pattern = p.Schema.Pattern
 				dst[i].Schema = &sch
 			}
-			dst[i].Required = dst[i].Required || p.Required
+			req, inf, form := mergeRequiredFlags(dst[i], p)
+			dst[i].Required = req
+			if dst[i].In == InQuery {
+				dst[i].queryInferred = inf
+				dst[i].formInferred = form
+			} else {
+				dst[i].queryInferred = false
+				dst[i].formInferred = false
+			}
 			continue
 		}
 		seen[key] = len(dst)

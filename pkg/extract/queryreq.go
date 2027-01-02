@@ -3,24 +3,72 @@ package extract
 import (
 	"go/ast"
 	"go/token"
+	"net/http"
 )
 
 type queryRejectArm struct {
-	unreach bool
-	saw     bool
-	status  int
-	choices []int
+	unreach   bool
+	saw       bool
+	status    int
+	choices   []int
+	nonClient bool
+}
+
+func (in *inspector) queryReqEligible() bool {
+	return in.branchDepth == 0 && in.queryReqLive
+}
+
+func (in *inspector) queryReqSrcOK(src queryReqSrc) bool {
+	switch src {
+	case queryReqSrcQuery:
+		return true
+	case queryReqSrcForm:
+		return in.filterMethod == "" || in.filterMethod == http.MethodGet || in.filterMethod == http.MethodHead
+	case queryReqSrcOther:
+		return false
+	default:
+		return false
+	}
+}
+
+func (in *inspector) mergeHelperParams(params []Param) {
+	if !in.queryReqEligible() {
+		params = clearInferredQueryRequired(params)
+	}
+	in.params = mergeParams(in.params, params)
+}
+
+func (in *inspector) noteNonClientReturn() {
+	if in.returnIsClientError() {
+		return
+	}
+	in.nonClientReturns++
+	in.queryReqLive = false
+}
+
+func (in *inspector) returnIsClientError() bool {
+	if isClientErrorStatus(in.activeStatus) {
+		return true
+	}
+	if in.activeStatus != 0 || len(in.statusChoices) == 0 {
+		return false
+	}
+	for _, c := range in.statusChoices {
+		if !isClientErrorStatus(c) {
+			return false
+		}
+	}
+	return true
 }
 
 // noteRequiredQueryReject marks a query parameter required when the
-// condition is a single empty/missing check and the matching arm writes
-// a 4xx status and returns. Compound conditions (AND/OR), nested
-// branches, defaults, and non-terminating writes stay optional.
-func (in *inspector) noteRequiredQueryReject(cond ast.Expr, thenArm, elseArm queryRejectArm, sawBefore bool, statusBefore int, choicesBefore []int, hasElse bool) {
-	if in.branchDepth > 0 || !in.queryReqLive {
+// pre-arm classification is a single empty/missing check and the matching
+// arm writes a 4xx status on every exit. Compound conditions (AND/OR),
+// nested branches, defaults, and non-terminating writes stay optional.
+func (in *inspector) noteRequiredQueryReject(name string, missingWhenTrue, ok, hasElse, liveBefore, form bool, thenArm, elseArm queryRejectArm, sawBefore bool, statusBefore int, choicesBefore []int) {
+	if in.branchDepth > 0 || !liveBefore {
 		return
 	}
-	name, missingWhenTrue, ok := in.queryMissingCheck(cond)
 	if !ok || name == "" {
 		return
 	}
@@ -31,30 +79,20 @@ func (in *inspector) noteRequiredQueryReject(cond ast.Expr, thenArm, elseArm que
 		}
 		arm = elseArm
 	}
+	if arm.nonClient {
+		return
+	}
 	if !branchWroteClientError(arm, sawBefore, statusBefore, choicesBefore) {
 		return
 	}
 	in.addParams([]Param{{
-		Name:     name,
-		In:       InQuery,
-		Required: true,
-		Schema:   &Schema{Type: "string"},
+		Name:          name,
+		In:            InQuery,
+		Required:      true,
+		queryInferred: true,
+		formInferred:  form,
+		Schema:        &Schema{Type: "string"},
 	}})
-}
-
-// noteQueryReqLive clears the top-level required-query window after a
-// returning if whose condition is not a pure empty/missing query check.
-func (in *inspector) noteQueryReqLive(cond ast.Expr, bodyUnreach, elseUnreach, hasElse bool) {
-	if in.branchDepth > 0 || !in.queryReqLive {
-		return
-	}
-	if !bodyUnreach && (!hasElse || !elseUnreach) {
-		return
-	}
-	if _, _, ok := in.queryMissingCheck(cond); ok {
-		return
-	}
-	in.queryReqLive = false
 }
 
 func branchWroteClientError(arm queryRejectArm, sawBefore bool, statusBefore int, choicesBefore []int) bool {
@@ -95,16 +133,66 @@ func intListsEqual(a, b []int) bool {
 	return true
 }
 
-func clearQueryRequired(params []Param) []Param {
+func clearInferredQueryRequired(params []Param) []Param {
 	if len(params) == 0 {
 		return params
 	}
 	out := make([]Param, len(params))
 	copy(out, params)
+	changed := false
 	for i := range out {
-		if out[i].In == InQuery {
-			out[i].Required = false
+		if out[i].In != InQuery || !out[i].queryInferred {
+			continue
 		}
+		out[i].Required = false
+		out[i].queryInferred = false
+		out[i].formInferred = false
+		changed = true
+	}
+	if !changed {
+		return params
+	}
+	return out
+}
+
+func mergeRequiredFlags(dst, src Param) (required, inferred, form bool) {
+	required = dst.Required || src.Required
+	if !required {
+		return false, false, false
+	}
+	dstOther := dst.Required && !dst.queryInferred
+	srcOther := src.Required && !src.queryInferred
+	if dstOther || srcOther {
+		return true, false, false
+	}
+	inferred = dst.queryInferred || src.queryInferred
+	form = dst.formInferred || src.formInferred
+	return required, inferred, form
+}
+
+func applyFormQueryRequired(params []Param, method string) []Param {
+	if len(params) == 0 {
+		return params
+	}
+	keep := method == http.MethodGet || method == http.MethodHead
+	out := make([]Param, len(params))
+	copy(out, params)
+	changed := false
+	for i := range out {
+		if !out[i].formInferred || out[i].In != InQuery {
+			continue
+		}
+		if keep {
+			out[i].Required = true
+		} else {
+			out[i].Required = false
+			out[i].queryInferred = false
+			out[i].formInferred = false
+		}
+		changed = true
+	}
+	if !changed {
+		return params
 	}
 	return out
 }
@@ -112,55 +200,63 @@ func clearQueryRequired(params []Param) []Param {
 // queryMissingCheck reports whether cond is a pure empty/missing test of
 // one query parameter. missingWhenTrue is set when the condition being
 // true means the parameter is absent or empty.
-func (in *inspector) queryMissingCheck(expr ast.Expr) (name string, missingWhenTrue bool, ok bool) {
+func (in *inspector) queryMissingCheck(expr ast.Expr) (name string, missingWhenTrue bool, form bool, ok bool) {
 	if expr == nil {
-		return "", false, false
+		return "", false, false, false
 	}
 	expr = unparen(expr)
 	switch e := expr.(type) {
 	case *ast.UnaryExpr:
 		if e.Op != token.NOT {
-			return "", false, false
+			return "", false, false, false
 		}
 		if name, ok := in.queryHasName(e.X); ok {
-			return name, true, true
+			return name, true, false, true
 		}
-		name, missing, ok := in.queryMissingCheck(e.X)
+		name, missing, form, ok := in.queryMissingCheck(e.X)
 		if !ok {
-			return "", false, false
+			return "", false, false, false
 		}
-		return name, !missing, true
+		return name, !missing, form, true
 	case *ast.CallExpr:
 		name, ok := in.queryHasName(e)
 		if !ok {
-			return "", false, false
+			return "", false, false, false
 		}
-		return name, false, true
+		return name, false, false, true
 	case *ast.BinaryExpr:
 		return in.queryMissingBinary(e)
 	default:
-		return "", false, false
+		return "", false, false, false
 	}
 }
 
-func (in *inspector) queryMissingBinary(e *ast.BinaryExpr) (name string, missingWhenTrue bool, ok bool) {
+func (in *inspector) queryMissingBinary(e *ast.BinaryExpr) (name string, missingWhenTrue bool, form bool, ok bool) {
 	if e == nil || (e.Op != token.EQL && e.Op != token.NEQ) {
-		return "", false, false
+		return "", false, false, false
 	}
 	eq := e.Op == token.EQL
-	if name, ok := in.queryValueName(e.X); ok && in.isEmptyString(e.Y) {
-		return name, eq, true
+	if b, ok := in.queryReqValueBind(e.X); ok && in.isEmptyString(e.Y) {
+		return b.name, eq, b.src == queryReqSrcForm, true
 	}
-	if name, ok := in.queryValueName(e.Y); ok && in.isEmptyString(e.X) {
-		return name, eq, true
+	if b, ok := in.queryReqValueBind(e.Y); ok && in.isEmptyString(e.X) {
+		return b.name, eq, b.src == queryReqSrcForm, true
 	}
-	if name, ok := in.lenOfQueryValue(e.X); ok && in.isZeroInt(e.Y) {
-		return name, eq, true
+	if b, ok := in.lenOfQueryValue(e.X); ok && in.isZeroInt(e.Y) {
+		return b.name, eq, b.src == queryReqSrcForm, true
 	}
-	if name, ok := in.lenOfQueryValue(e.Y); ok && in.isZeroInt(e.X) {
-		return name, eq, true
+	if b, ok := in.lenOfQueryValue(e.Y); ok && in.isZeroInt(e.X) {
+		return b.name, eq, b.src == queryReqSrcForm, true
 	}
-	return "", false, false
+	return "", false, false, false
+}
+
+func (in *inspector) queryReqValueBind(expr ast.Expr) (queryValueBind, bool) {
+	b, ok := in.queryValueBindOf(expr)
+	if !ok || b.name == "" || !in.queryReqSrcOK(b.src) {
+		return queryValueBind{}, false
+	}
+	return b, true
 }
 
 func (in *inspector) queryHasName(expr ast.Expr) (string, bool) {
@@ -169,7 +265,7 @@ func (in *inspector) queryHasName(expr ast.Expr) (string, bool) {
 		return "", false
 	}
 	sc := in.p.resolveCall(in.pkg, call)
-	if sc.Name != "Has" || !in.isQueryValues(sc.RecvExpr) || len(sc.Args) < 1 {
+	if sc.Name != "Has" || !in.isQueryValues(sc.RecvExpr) || !in.isNetURLValuesMethod(call, sc) || len(sc.Args) < 1 {
 		return "", false
 	}
 	name, ok := in.queryArgString(sc.Args[0])
@@ -179,16 +275,16 @@ func (in *inspector) queryHasName(expr ast.Expr) (string, bool) {
 	return name, true
 }
 
-func (in *inspector) lenOfQueryValue(expr ast.Expr) (string, bool) {
+func (in *inspector) lenOfQueryValue(expr ast.Expr) (queryValueBind, bool) {
 	call, ok := unparen(expr).(*ast.CallExpr)
 	if !ok || len(call.Args) != 1 {
-		return "", false
+		return queryValueBind{}, false
 	}
 	id, ok := unparen(call.Fun).(*ast.Ident)
 	if !ok || !isPredeclaredLen(in.pkg, id) {
-		return "", false
+		return queryValueBind{}, false
 	}
-	return in.queryValueName(call.Args[0])
+	return in.queryReqValueBind(call.Args[0])
 }
 
 func (in *inspector) isEmptyString(expr ast.Expr) bool {
