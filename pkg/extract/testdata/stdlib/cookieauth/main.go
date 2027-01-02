@@ -15,6 +15,11 @@ func main() {
 	mux.Handle("GET /altcookies", altCookies(http.HandlerFunc(ok)))
 	mux.Handle("GET /eithercookie", eitherCookie(http.HandlerFunc(ok)))
 	mux.Handle("GET /cookieorkey", cookieOrKey(http.HandlerFunc(ok)))
+	mux.Handle("GET /reassignboth", reassignBoth(http.HandlerFunc(ok)))
+	mux.Handle("GET /errfallback", errFallback(http.HandlerFunc(ok)))
+	mux.Handle("GET /nestedalt", nestedAlt(http.HandlerFunc(ok)))
+	mux.Handle("GET /overlap", overlapCookie(http.HandlerFunc(ok)))
+	mux.Handle("GET /longor", longPathOR(http.HandlerFunc(ok)))
 	mux.HandleFunc("GET /public", ok)
 	http.ListenAndServe(":8080", mux)
 }
@@ -125,6 +130,81 @@ func cookieOrKey(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		c, err := r.Cookie(sessionCookie)
 		if (err != nil || c.Value == "") && r.Header.Get("X-API-Key") == "" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func reassignBoth(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := r.Cookie(sessionCookie)
+		if err != nil || c.Value == "" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		c, err = r.Cookie("token")
+		if err != nil || c.Value == "" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func errFallback(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := r.Cookie(sessionCookie)
+		if err != nil || c.Value == "" {
+			c, err = r.Cookie("token")
+		}
+		if err != nil {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func nestedAlt(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := r.Cookie(sessionCookie)
+		if err != nil || c.Value == "" {
+			t, e := r.Cookie("token")
+			if e != nil || t.Value == "" {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func overlapCookie(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, e1 := r.Cookie(sessionCookie)
+		_, e2 := r.Cookie("token")
+		if (e1 != nil && e2 != nil) || e1 != nil {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func longPathOR(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/p0" || r.URL.Path == "/p1" || r.URL.Path == "/p2" || r.URL.Path == "/p3" ||
+			r.URL.Path == "/p4" || r.URL.Path == "/p5" || r.URL.Path == "/p6" || r.URL.Path == "/p7" ||
+			r.URL.Path == "/p8" || r.URL.Path == "/p9" || r.URL.Path == "/p10" || r.URL.Path == "/p11" ||
+			r.URL.Path == "/p12" || r.URL.Path == "/p13" || r.URL.Path == "/p14" || r.URL.Path == "/p15" ||
+			r.URL.Path == "/p16" || r.URL.Path == "/p17" || r.URL.Path == "/p18" || r.URL.Path == "/p19" ||
+			r.URL.Path == "/p20" || r.URL.Path == "/p21" || r.URL.Path == "/p22" || r.URL.Path == "/p23" ||
+			r.URL.Path == "/p24" || r.URL.Path == "/p25" || r.URL.Path == "/p26" || r.URL.Path == "/p27" ||
+			r.URL.Path == "/p28" || r.URL.Path == "/p29" || r.URL.Path == "/p30" || r.URL.Path == "/p31" ||
+			r.URL.Path == "/p32" || r.URL.Path == "/p33" || r.URL.Path == "/p34" || r.URL.Path == "/p35" ||
+			r.URL.Path == "/p36" || r.URL.Path == "/p37" || r.URL.Path == "/p38" || r.URL.Path == "/p39" {
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}

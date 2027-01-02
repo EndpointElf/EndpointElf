@@ -22,6 +22,11 @@ func TestExtract_StdlibCookieAuth(t *testing.T) {
 	require.Contains(t, got, "GET /altcookies")
 	require.Contains(t, got, "GET /eithercookie")
 	require.Contains(t, got, "GET /cookieorkey")
+	require.Contains(t, got, "GET /reassignboth")
+	require.Contains(t, got, "GET /errfallback")
+	require.Contains(t, got, "GET /nestedalt")
+	require.Contains(t, got, "GET /overlap")
+	require.Contains(t, got, "GET /longor")
 	require.Contains(t, got, "GET /public")
 
 	items := got["GET /items"]
@@ -74,6 +79,35 @@ func TestExtract_StdlibCookieAuth(t *testing.T) {
 	}, cookieorkey.Security)
 	require.True(t, hasStatus(cookieorkey, http.StatusForbidden))
 	require.True(t, hasStatus(cookieorkey, http.StatusOK))
+
+	reassignboth := got["GET /reassignboth"]
+	require.Equal(t, []extract.SecurityRequirement{
+		{"cookieAuth": {}, "cookieAuth2": {}},
+	}, reassignboth.Security)
+	require.True(t, hasStatus(reassignboth, http.StatusForbidden))
+	require.True(t, hasStatus(reassignboth, http.StatusOK))
+
+	errfallback := got["GET /errfallback"]
+	require.Equal(t, cookieAlts, errfallback.Security)
+	require.True(t, hasStatus(errfallback, http.StatusForbidden))
+	require.True(t, hasStatus(errfallback, http.StatusOK))
+
+	nestedalt := got["GET /nestedalt"]
+	require.Equal(t, cookieAlts, nestedalt.Security)
+	require.True(t, hasStatus(nestedalt, http.StatusForbidden))
+	require.True(t, hasStatus(nestedalt, http.StatusOK))
+
+	overlap := got["GET /overlap"]
+	require.Equal(t, []extract.SecurityRequirement{{"cookieAuth": {}}}, overlap.Security)
+	require.False(t, hasSecurityScheme(overlap, "cookieAuth2"))
+	require.True(t, hasStatus(overlap, http.StatusForbidden))
+	require.True(t, hasStatus(overlap, http.StatusOK))
+
+	longor := got["GET /longor"]
+	require.Empty(t, longor.Security, "path OR chain must stay public")
+	require.False(t, hasSecurityScheme(longor, "cookieAuth"))
+	require.True(t, hasStatus(longor, http.StatusForbidden))
+	require.True(t, hasStatus(longor, http.StatusOK))
 
 	names := map[string]extract.SecurityScheme{}
 	for _, s := range spec.SecuritySchemes {

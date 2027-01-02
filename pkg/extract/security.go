@@ -303,7 +303,8 @@ func (p *Program) collectAuthRejectGates(pkg *packages.Package, stmts []ast.Stmt
 // cookieFallbackAuthRejectGates walks the body of a pure cookie/session
 // emptiness check that does not itself 401/403. Nested rejects after a
 // missing user value (profile fallback, and similar) still require the
-// session cookie; optional Get/Save error paths have no cookie scheme and
+// session cookie; a nested reject that reads a different cookie is an
+// alternative. Optional Get/Save error paths have no cookie scheme and
 // are not walked.
 func (p *Program) cookieFallbackAuthRejectGates(pkg *packages.Package, ifs *ast.IfStmt, filterMethod string, depth int, seen map[token.Pos]bool, skipped, writerSkipped, liveUnsupported map[string]bool, live *liveWriters) (gates [][]SecurityRequirement, orAbort bool, walked bool) {
 	if ifs == nil || ifs.Body == nil {
@@ -314,7 +315,17 @@ func (p *Program) cookieFallbackAuthRejectGates(pkg *packages.Package, ifs *ast.
 		return nil, false, false
 	}
 	nested, abort := p.collectAuthRejectGates(pkg, ifs.Body.List, filterMethod, depth, seen, skipped, writerSkipped, liveUnsupported, live.clone())
-	return nested, abort, true
+	if abort {
+		return nil, true, true
+	}
+	if len(nested) == 0 {
+		return nil, false, true
+	}
+	merged := uniqueSecurityReqs(append(schemesAsORGate(schemes), andSecurityGates(nested)...))
+	if len(merged) == 0 {
+		return nil, false, true
+	}
+	return [][]SecurityRequirement{merged}, false, true
 }
 
 func hasCookieScheme(schemes []string) bool {
@@ -449,15 +460,6 @@ func schemesAsORGate(schemes []string) []SecurityRequirement {
 	return uniqueSecurityReqs(reqs)
 }
 
-func (p *Program) lorCombinesDistinctSchemes(pkg *packages.Package, bin *ast.BinaryExpr) bool {
-	if bin == nil || bin.Op != token.LOR {
-		return false
-	}
-	l, _ := p.condAuthSchemes(pkg, bin.X)
-	r, _ := p.condAuthSchemes(pkg, bin.Y)
-	return distinctAuthSchemes(l, r)
-}
-
 func distinctAuthSchemes(a, b []string) bool {
 	if len(a) == 0 || len(b) == 0 {
 		return false
@@ -499,22 +501,14 @@ func (p *Program) stmtAuthSchemes(pkg *packages.Package, stmt ast.Stmt) (schemes
 		if n == nil {
 			return false
 		}
-		if bin, ok := n.(*ast.BinaryExpr); ok && bin.Op == token.LOR {
-			if p.lorCombinesDistinctSchemes(pkg, bin) {
-				orCombined = true
-			}
+		e, ok := n.(ast.Expr)
+		if !ok {
+			return true
 		}
-		if call, ok := n.(*ast.CallExpr); ok {
-			if p.isStringsPrefixFunc(pkg, call) {
-				schemes = append(schemes, p.authSchemesFromCall(pkg, call)...)
-				return false
-			}
-			schemes = append(schemes, p.authSchemesFromCall(pkg, call)...)
-		}
-		if idx, ok := n.(*ast.IndexExpr); ok {
-			schemes = append(schemes, p.authSchemesFromValue(pkg, idx)...)
-		}
-		return true
+		s, o := p.exprAuthSchemes(pkg, e)
+		schemes = append(schemes, s...)
+		orCombined = orCombined || o
+		return false
 	})
 	return uniqueStrings(schemes), orCombined
 }
@@ -3200,35 +3194,89 @@ func clonePosSet(seen map[token.Pos]bool) map[token.Pos]bool {
 }
 
 func (p *Program) condAuthSchemes(pkg *packages.Package, expr ast.Expr) (schemes []string, orCombined bool) {
+	return p.exprAuthSchemes(pkg, expr)
+}
+
+// exprAuthSchemes walks expr once in post-order. LOR combination and
+// subset collapse use the already-computed child results so a
+// left-associated OR chain stays linear.
+func (p *Program) exprAuthSchemes(pkg *packages.Package, expr ast.Expr) (schemes []string, orCombined bool) {
 	if expr == nil {
 		return nil, false
 	}
-	var names []string
-	ast.Inspect(expr, func(n ast.Node) bool {
-		if n == nil {
-			return false
-		}
-		if bin, ok := n.(*ast.BinaryExpr); ok && bin.Op == token.LOR {
-			if p.lorCombinesDistinctSchemes(pkg, bin) {
+	switch e := unparen(expr).(type) {
+	case *ast.BinaryExpr:
+		l, lOR := p.exprAuthSchemes(pkg, e.X)
+		r, rOR := p.exprAuthSchemes(pkg, e.Y)
+		orCombined = lOR || rOR
+		if e.Op == token.LOR && len(l) > 0 && len(r) > 0 {
+			if schemeSetSubset(l, r) {
+				return uniqueStrings(l), orCombined
+			}
+			if schemeSetSubset(r, l) {
+				return uniqueStrings(r), orCombined
+			}
+			if distinctAuthSchemes(l, r) {
 				orCombined = true
 			}
 		}
-		if call, ok := n.(*ast.CallExpr); ok {
-			if p.isStringsPrefixFunc(pkg, call) {
-				names = append(names, p.authSchemesFromCall(pkg, call)...)
+		return uniqueStrings(append(l, r...)), orCombined
+	case *ast.UnaryExpr:
+		return p.exprAuthSchemes(pkg, e.X)
+	case *ast.CallExpr:
+		if p.isStringsPrefixFunc(pkg, e) {
+			return uniqueStrings(p.authSchemesFromCall(pkg, e)), false
+		}
+		names := p.authSchemesFromCall(pkg, e)
+		fun, funOR := p.exprAuthSchemes(pkg, e.Fun)
+		names = append(names, fun...)
+		orCombined = funOR
+		for _, arg := range e.Args {
+			s, o := p.exprAuthSchemes(pkg, arg)
+			names = append(names, s...)
+			orCombined = orCombined || o
+		}
+		return uniqueStrings(names), orCombined
+	case *ast.IndexExpr:
+		names := p.authSchemesFromValue(pkg, e)
+		x, xOR := p.exprAuthSchemes(pkg, e.X)
+		i, iOR := p.exprAuthSchemes(pkg, e.Index)
+		return uniqueStrings(append(append(names, x...), i...)), xOR || iOR
+	case *ast.Ident:
+		return uniqueStrings(p.authSchemesFromIdent(pkg, e)), false
+	case *ast.SelectorExpr:
+		return p.exprAuthSchemes(pkg, e.X)
+	case *ast.TypeAssertExpr:
+		return p.exprAuthSchemes(pkg, e.X)
+	case *ast.StarExpr:
+		return p.exprAuthSchemes(pkg, e.X)
+	case *ast.SliceExpr:
+		s, o := p.exprAuthSchemes(pkg, e.X)
+		low, lowOR := p.exprAuthSchemes(pkg, e.Low)
+		high, highOR := p.exprAuthSchemes(pkg, e.High)
+		max, maxOR := p.exprAuthSchemes(pkg, e.Max)
+		return uniqueStrings(append(append(append(s, low...), high...), max...)), o || lowOR || highOR || maxOR
+	default:
+		var names []string
+		var or bool
+		ast.Inspect(e, func(n ast.Node) bool {
+			if n == nil {
 				return false
 			}
-			names = append(names, p.authSchemesFromCall(pkg, call)...)
-		}
-		if idx, ok := n.(*ast.IndexExpr); ok {
-			names = append(names, p.authSchemesFromValue(pkg, idx)...)
-		}
-		if id, ok := n.(*ast.Ident); ok {
-			names = append(names, p.authSchemesFromIdent(pkg, id)...)
-		}
-		return true
-	})
-	return uniqueStrings(names), orCombined
+			if n == e {
+				return true
+			}
+			sub, ok := n.(ast.Expr)
+			if !ok {
+				return true
+			}
+			s, o := p.exprAuthSchemes(pkg, sub)
+			names = append(names, s...)
+			or = or || o
+			return false
+		})
+		return uniqueStrings(names), or
+	}
 }
 
 func (p *Program) authSchemesFromCall(pkg *packages.Package, call *ast.CallExpr) []string {
@@ -3776,13 +3824,6 @@ func (p *Program) authSchemesFromIdentSeen(pkg *packages.Package, id *ast.Ident,
 	case 1:
 		return p.authSchemesFromValueSeen(pkg, inits[0], seen, depth+1)
 	default:
-		if isErrorType(obj.Type()) {
-			init, ok := p.varInitAt(obj, id.Pos())
-			if !ok || init == nil || init == id {
-				return nil
-			}
-			return p.authSchemesFromValueSeen(pkg, init, seen, depth+1)
-		}
 		var cookie []string
 		for _, init := range inits {
 			if init == nil || init == id {
@@ -3799,14 +3840,103 @@ func (p *Program) authSchemesFromIdentSeen(pkg *packages.Package, id *ast.Ident,
 }
 
 func (p *Program) credentialInitsBefore(pkg *packages.Package, obj types.Object, at token.Pos) []ast.Expr {
-	var out []ast.Expr
-	for _, expr := range p.varInitExprsBefore(obj, at) {
-		if expr == nil || p.isSelfStringNormalization(pkg, obj, expr) {
+	if p == nil || obj == nil {
+		return nil
+	}
+	inits := p.varInits[obj]
+	if len(inits) == 0 {
+		return nil
+	}
+	var live []varInit
+	for _, in := range inits {
+		if at.IsValid() && in.pos >= at {
 			continue
 		}
-		out = append(out, expr)
+		if in.expr == nil || p.isSelfStringNormalization(pkg, obj, in.expr) {
+			continue
+		}
+		live = append(live, in)
+	}
+	var out []ast.Expr
+	for i, in := range live {
+		killed := false
+		for _, later := range live[i+1:] {
+			if !p.assignPosIsConditional(pkg, later.pos) {
+				killed = true
+				break
+			}
+		}
+		if !killed {
+			out = append(out, in.expr)
+		}
 	}
 	return out
+}
+
+// assignPosIsConditional reports whether pos sits in the body of an if,
+// for, range, switch, type-switch, or select (or an if's else block) in
+// the enclosing function. If.Init and loop Post/Init are not bodies.
+func (p *Program) assignPosIsConditional(pkg *packages.Package, pos token.Pos) bool {
+	if pkg == nil || !pos.IsValid() {
+		return false
+	}
+	body := funcBodyOf(enclosingFunc(pkg, pos))
+	if body == nil {
+		return false
+	}
+	var found bool
+	ast.Inspect(body, func(n ast.Node) bool {
+		if found || n == nil {
+			return false
+		}
+		if pos < n.Pos() || pos >= n.End() {
+			return false
+		}
+		switch s := n.(type) {
+		case *ast.IfStmt:
+			if nodeContainsPos(s.Body, pos) {
+				found = true
+				return false
+			}
+			if blk, ok := s.Else.(*ast.BlockStmt); ok && nodeContainsPos(blk, pos) {
+				found = true
+				return false
+			}
+			return true
+		case *ast.ForStmt:
+			if nodeContainsPos(s.Body, pos) {
+				found = true
+				return false
+			}
+			return true
+		case *ast.RangeStmt:
+			if nodeContainsPos(s.Body, pos) {
+				found = true
+				return false
+			}
+			return true
+		case *ast.SwitchStmt:
+			if nodeContainsPos(s.Body, pos) {
+				found = true
+				return false
+			}
+			return true
+		case *ast.TypeSwitchStmt:
+			if nodeContainsPos(s.Body, pos) {
+				found = true
+				return false
+			}
+			return true
+		case *ast.SelectStmt:
+			if nodeContainsPos(s.Body, pos) {
+				found = true
+				return false
+			}
+			return true
+		}
+		return true
+	})
+	return found
 }
 
 func cloneObjSeen(seen map[types.Object]bool) map[types.Object]bool {
