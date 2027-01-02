@@ -12,15 +12,18 @@ type paramRefRewrite struct {
 	gen    *paramArrayRemaps
 	filter *paramArrayRemaps
 	origin *paramRefOrigins
+	paths  map[string]string
 }
 
 func (p *paramRefRewrite) empty() bool {
-	return p == nil || (p.base.empty() && p.gen.empty() && p.filter.empty())
+	return p == nil || (p.base.empty() && p.gen.empty() && p.filter.empty() && len(p.paths) == 0)
 }
 
 type paramRefOrigins struct {
 	params  map[*openapi3.ParameterRef]struct{}
 	schemas map[*openapi3.SchemaRef]struct{}
+	refs    map[string]struct{}
+	genRefs map[string]struct{}
 }
 
 func (o *paramRefOrigins) hasParam(ref *openapi3.ParameterRef) bool {
@@ -37,6 +40,70 @@ func (o *paramRefOrigins) hasSchema(ref *openapi3.SchemaRef) bool {
 	}
 	_, ok := o.schemas[ref]
 	return ok
+}
+
+func (o *paramRefOrigins) adoptParam(from, to *openapi3.ParameterRef) {
+	if o == nil || from == nil || to == nil || from == to {
+		return
+	}
+	if _, ok := o.params[from]; ok {
+		o.params[to] = struct{}{}
+	}
+}
+
+func (o *paramRefOrigins) adoptSchema(from, to *openapi3.SchemaRef) {
+	if o == nil || from == nil || to == nil || from == to {
+		return
+	}
+	if _, ok := o.schemas[from]; ok {
+		o.schemas[to] = struct{}{}
+	}
+}
+
+func (o *paramRefOrigins) recordRef(s string) {
+	if o == nil || s == "" {
+		return
+	}
+	if _, _, _, _, ok := parsePathParameterArrayPointer(s); !ok {
+		return
+	}
+	if o.refs == nil {
+		o.refs = map[string]struct{}{}
+	}
+	o.refs[s] = struct{}{}
+}
+
+func (o *paramRefOrigins) uniqueBaseRef(s string) bool {
+	if o == nil || s == "" {
+		return false
+	}
+	if _, ok := o.refs[s]; !ok {
+		return false
+	}
+	if _, ok := o.genRefs[s]; ok {
+		return false
+	}
+	return true
+}
+
+func (o *paramRefOrigins) isBaseParam(ref *openapi3.ParameterRef) bool {
+	if o.hasParam(ref) {
+		return true
+	}
+	if ref == nil {
+		return false
+	}
+	return o.uniqueBaseRef(ref.Ref)
+}
+
+func (o *paramRefOrigins) isBaseSchema(ref *openapi3.SchemaRef) bool {
+	if o.hasSchema(ref) {
+		return true
+	}
+	if ref == nil {
+		return false
+	}
+	return o.uniqueBaseRef(ref.Ref)
 }
 
 func snapshotParamArrays(doc *openapi3.T) map[string]openapi3.Parameters {
@@ -163,6 +230,7 @@ func collectParamRefOrigins(doc *openapi3.T) *paramRefOrigins {
 	o := &paramRefOrigins{
 		params:  map[*openapi3.ParameterRef]struct{}{},
 		schemas: map[*openapi3.SchemaRef]struct{}{},
+		refs:    map[string]struct{}{},
 	}
 	if doc == nil {
 		return o
@@ -261,6 +329,7 @@ func (c *originCollector) parameterRef(ref *openapi3.ParameterRef) {
 		return
 	}
 	c.origin.params[ref] = struct{}{}
+	c.origin.recordRef(ref.Ref)
 	if ref.Value != nil {
 		c.schemaRef(ref.Value.Schema)
 		c.content(ref.Value.Content)
@@ -325,6 +394,7 @@ func (c *originCollector) schemaRef(ref *openapi3.SchemaRef) {
 		return
 	}
 	c.origin.schemas[ref] = struct{}{}
+	c.origin.recordRef(ref.Ref)
 	c.schema(ref.Value)
 }
 
@@ -424,20 +494,49 @@ func rewriteParameterArrayPointers(doc *openapi3.T, rw *paramRefRewrite) {
 }
 
 func (w *paramRefRewriter) lookup(path, method string, fromBase bool) *paramIndexRemap {
+	if m, known := w.lookupAt(path, method, fromBase); known {
+		return m
+	}
+	if neu := w.mappedPath(path); neu != path {
+		m, _ := w.lookupAt(neu, method, fromBase)
+		return m
+	}
+	return nil
+}
+
+func (w *paramRefRewriter) lookupAt(path, method string, fromBase bool) (*paramIndexRemap, bool) {
 	primary, secondary := w.rw.gen, w.rw.base
 	if fromBase {
 		primary, secondary = w.rw.base, w.rw.gen
 	}
 	if primary.hasOrig(path, method) {
-		return primary.lookup(path, method)
+		return primary.lookup(path, method), true
 	}
 	if m := w.rw.filter.lookup(path, method); m != nil {
-		return m
+		return m, true
 	}
 	if secondary.hasOrig(path, method) {
-		return secondary.lookup(path, method)
+		return secondary.lookup(path, method), true
 	}
-	return nil
+	return nil, false
+}
+
+func (w *paramRefRewriter) mappedPath(path string) string {
+	if w == nil || w.rw == nil || len(w.rw.paths) == 0 {
+		return path
+	}
+	if neu, ok := w.rw.paths[path]; ok && neu != "" {
+		return neu
+	}
+	return path
+}
+
+func (w *paramRefRewriter) pathPointer(path, method string, index int, extra []string) string {
+	next := formatPathParameterArrayPointer(path, method, index, extra...)
+	if remapped, ok := rewriteLocalPathPointer(next, w.rw.paths); ok {
+		return remapped
+	}
+	return next
 }
 
 func (w *paramRefRewriter) components(in *openapi3.Components) (*openapi3.Components, bool) {
@@ -695,25 +794,32 @@ func (w *paramRefRewriter) rewriteParamRef(ref *openapi3.ParameterRef) *openapi3
 	if !ok || len(extra) != 0 {
 		return ref
 	}
-	remap := w.lookup(path, method, w.rw.origin.hasParam(ref))
-	if remap == nil || index < 0 || index >= len(remap.oldToNew) {
-		return ref
-	}
-	newIdx := remap.oldToNew[index]
-	if newIdx >= 0 {
-		next := formatPathParameterArrayPointer(path, method, newIdx)
-		if next == ref.Ref {
+	remap := w.lookup(path, method, w.rw.origin.isBaseParam(ref))
+	if remap != nil && index >= 0 && index < len(remap.oldToNew) {
+		newIdx := remap.oldToNew[index]
+		if newIdx >= 0 {
+			return w.withParamRef(ref, w.pathPointer(path, method, newIdx, nil))
+		}
+		orig := remap.dropped[index]
+		if orig == nil {
 			return ref
 		}
-		cp := *ref
-		cp.Ref = next
-		return &cp
+		return cloneDroppedParameterRef(orig)
 	}
-	orig := remap.dropped[index]
-	if orig == nil {
+	next, ok := rewriteLocalPathPointer(ref.Ref, w.rw.paths)
+	if !ok {
 		return ref
 	}
-	return cloneDroppedParameterRef(orig)
+	return w.withParamRef(ref, next)
+}
+
+func (w *paramRefRewriter) withParamRef(ref *openapi3.ParameterRef, next string) *openapi3.ParameterRef {
+	if next == "" || next == ref.Ref {
+		return ref
+	}
+	cp := *ref
+	cp.Ref = next
+	return &cp
 }
 
 func cloneDroppedParameterRef(orig *openapi3.ParameterRef) *openapi3.ParameterRef {
@@ -802,35 +908,39 @@ func (w *paramRefRewriter) rewriteSchemaRef(ref *openapi3.SchemaRef) *openapi3.S
 	if !ok {
 		return ref
 	}
-	remap := w.lookup(path, method, w.rw.origin.hasSchema(ref))
-	if remap == nil || index < 0 || index >= len(remap.oldToNew) {
+	remap := w.lookup(path, method, w.rw.origin.isBaseSchema(ref))
+	if remap != nil && index >= 0 && index < len(remap.oldToNew) {
+		newIdx := remap.oldToNew[index]
+		if newIdx >= 0 {
+			return w.withSchemaRef(ref, w.pathPointer(path, method, newIdx, extra))
+		}
+		orig := remap.dropped[index]
+		if inlined := inlineDroppedParameterSchema(orig, extra); inlined != nil {
+			return inlined
+		}
 		return ref
 	}
-	newIdx := remap.oldToNew[index]
-	if newIdx >= 0 {
-		next := formatPathParameterArrayPointer(path, method, newIdx, extra...)
-		if next == ref.Ref {
-			return ref
-		}
-		cp := *ref
-		cp.Ref = next
-		return &cp
+	next, ok := rewriteLocalPathPointer(ref.Ref, w.rw.paths)
+	if !ok {
+		return ref
 	}
-	orig := remap.dropped[index]
-	if inlined := inlineDroppedParameterSchema(orig, extra); inlined != nil {
-		return inlined
+	return w.withSchemaRef(ref, next)
+}
+
+func (w *paramRefRewriter) withSchemaRef(ref *openapi3.SchemaRef, next string) *openapi3.SchemaRef {
+	if next == "" || next == ref.Ref {
+		return ref
 	}
-	return ref
+	cp := *ref
+	cp.Ref = next
+	return &cp
 }
 
 func inlineDroppedParameterSchema(orig *openapi3.ParameterRef, extra []string) *openapi3.SchemaRef {
-	if orig == nil || orig.Value == nil || orig.Value.Schema == nil {
+	src := schemaRefFromParameter(orig, extra)
+	if src == nil {
 		return nil
 	}
-	if len(extra) == 0 || extra[0] != "schema" {
-		return nil
-	}
-	src := orig.Value.Schema
 	cp := *src
 	if src.Value != nil {
 		val := *src.Value
@@ -840,6 +950,41 @@ func inlineDroppedParameterSchema(orig *openapi3.ParameterRef, extra []string) *
 		cp.Ref = ""
 	}
 	return &cp
+}
+
+func schemaRefFromParameter(orig *openapi3.ParameterRef, extra []string) *openapi3.SchemaRef {
+	if orig == nil || orig.Value == nil || len(extra) == 0 {
+		return nil
+	}
+	switch extra[0] {
+	case "schema":
+		return nestedParameterSchemaRef(orig.Value.Schema, extra[1:])
+	case "content":
+		if len(extra) < 3 || extra[2] != "schema" || orig.Value.Content == nil {
+			return nil
+		}
+		mt := orig.Value.Content[extra[1]]
+		if mt == nil {
+			return nil
+		}
+		return nestedParameterSchemaRef(mt.Schema, extra[3:])
+	default:
+		return nil
+	}
+}
+
+func nestedParameterSchemaRef(root *openapi3.SchemaRef, tokens []string) *openapi3.SchemaRef {
+	if root == nil {
+		return nil
+	}
+	if len(tokens) == 0 {
+		return root
+	}
+	nested := resolveNestedSchemaTokens(root.Value, tokens)
+	if nested == nil {
+		return nil
+	}
+	return &openapi3.SchemaRef{Value: nested}
 }
 
 func (w *paramRefRewriter) schema(s *openapi3.Schema) *openapi3.Schema {

@@ -64,7 +64,8 @@ func MergePreserving(base, generated *openapi3.T) *openapi3.T {
 	baseParamSnap := snapshotParamArrays(base)
 	genParamSnap := snapshotParamArrays(generated)
 	baseOrigins := collectParamRefOrigins(base)
-	ctx := &schemaMergeCtx{base: base.Components, gen: generated.Components}
+	baseOrigins.genRefs = collectParamRefOrigins(generated).refs
+	ctx := &schemaMergeCtx{base: base.Components, gen: generated.Components, origins: baseOrigins}
 
 	out := *generated
 	copyExplicitNamedRouteIDs(generated, &out)
@@ -132,9 +133,9 @@ func MergePreserving(base, generated *openapi3.T) *openapi3.T {
 	}
 
 	out.Components = mergeComponents(base.Components, generated.Components, ctx)
-	rebindLocalComponentRefs(&out)
+	rebindLocalComponentRefs(&out, baseOrigins)
 	if reconcileComponentRequiredWithExamples(&out, base) {
-		rebindLocalComponentRefs(&out)
+		rebindLocalComponentRefs(&out, baseOrigins)
 	}
 	// Compute remaps before uniqueness so rewriteStaleLinkOperationIDs can
 	// resolve ownership pointers through dropped path keys. Retarget still
@@ -155,6 +156,7 @@ func MergePreserving(base, generated *openapi3.T) *openapi3.T {
 		gen:    identityParamRemaps(genParamSnap, &out, remaps),
 		filter: paramRemaps,
 		origin: baseOrigins,
+		paths:  remaps,
 	})
 	return &out
 }

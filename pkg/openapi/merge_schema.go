@@ -18,6 +18,7 @@ type schemaMergeCtx struct {
 
 	mergedSchemas     openapi3.Schemas
 	mergedSchemasDone bool
+	origins           *paramRefOrigins
 }
 
 // mergedComponentSchemas returns the component schema map mergeComponents
@@ -85,7 +86,7 @@ func mergeSchemaRefSeen(base, gen *openapi3.SchemaRef, ctx *schemaMergeCtx, seen
 	if base.Value != nil && gen.Value != nil {
 		key := schemaPair{base.Value, gen.Value}
 		if _, ok := seen[key]; ok {
-			return keepSchemaRef(base)
+			return ctx.keepSchemaRef(base)
 		}
 		seen[key] = struct{}{}
 	}
@@ -95,23 +96,23 @@ func mergeSchemaRefSeen(base, gen *openapi3.SchemaRef, ctx *schemaMergeCtx, seen
 	bWeak := isWeakSpec(bSpec)
 	gWeak := isWeakSpec(gSpec)
 	if gWeak && !bWeak {
-		return keepSchemaRef(base)
+		return ctx.keepSchemaRef(base)
 	}
 	if bWeak && !gWeak {
-		return keepRicherSchemaRef(base, gen)
+		return keepRicherSchemaRef(base, gen, ctx)
 	}
 	if !bWeak && !gWeak {
 		bKind := schemaRefKind(base, ctx.base)
 		gKind := schemaRefKind(gen, ctx.gen)
 		if bKind != kindNone && gKind != kindNone && bKind != gKind {
-			return keepSchemaRef(base)
+			return ctx.keepSchemaRef(base)
 		}
 	}
 	if gSpec < bSpec {
-		return keepSchemaRef(base)
+		return ctx.keepSchemaRef(base)
 	}
 	if gSpec > bSpec {
-		return keepRicherSchemaRef(base, gen)
+		return keepRicherSchemaRef(base, gen, ctx)
 	}
 
 	bVal := base.Value
@@ -124,19 +125,27 @@ func mergeSchemaRefSeen(base, gen *openapi3.SchemaRef, ctx *schemaMergeCtx, seen
 			return &openapi3.SchemaRef{Value: mergeArraySchemas(bVal, gVal, ctx, seen)}
 		}
 	}
-	return keepSchemaRef(base)
+	return ctx.keepSchemaRef(base)
 }
 
-func keepRicherSchemaRef(base, gen *openapi3.SchemaRef) *openapi3.SchemaRef {
+func keepRicherSchemaRef(base, gen *openapi3.SchemaRef, ctx *schemaMergeCtx) *openapi3.SchemaRef {
 	if gen.Ref != "" || gen.Value == nil || base.Value == nil {
-		return keepSchemaRef(gen)
+		return ctx.keepSchemaRef(gen)
 	}
 	if !schemaNeedsDocOverlay(gen.Value, base.Value) {
-		return keepSchemaRef(gen)
+		return ctx.keepSchemaRef(gen)
 	}
 	cp := *gen.Value
 	overlaySchemaDocs(&cp, base.Value)
 	return &openapi3.SchemaRef{Value: &cp}
+}
+
+func (ctx *schemaMergeCtx) keepSchemaRef(ref *openapi3.SchemaRef) *openapi3.SchemaRef {
+	out := keepSchemaRef(ref)
+	if ctx != nil {
+		ctx.origins.adoptSchema(ref, out)
+	}
+	return out
 }
 
 func keepSchemaRef(ref *openapi3.SchemaRef) *openapi3.SchemaRef {
