@@ -511,3 +511,109 @@ func main() {
 		"POST must not keep GET HTML when every helper impl agrees")
 	require.NotNil(t, bodyForContentType(postOK.Body, "application/json"))
 }
+
+func TestExtract_Issue225MCPRound3(t *testing.T) {
+	spec := extractMCPSrc(t, `package main
+
+import (
+	"net/http"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+func plain(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusNoContent)
+}
+
+type inner struct {
+	next http.Handler
+}
+
+func (i *inner) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	i.next.ServeHTTP(w, r)
+}
+
+type outer struct {
+	next http.Handler
+}
+
+func (o *outer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	o.next.ServeHTTP(w, r)
+}
+
+func broken(w http.ResponseWriter, r *http.Request) {
+	s := mcp.NewServer(&mcp.Implementation{Name: "example", Version: "1.0"}, nil)
+	h := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return s }, nil)
+	switch r.Method {
+	case http.MethodPost, http.MethodPut:
+		if r.Method == http.MethodPost {
+			break
+		}
+		h.ServeHTTP(w, r)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func fallen(w http.ResponseWriter, r *http.Request) {
+	s := mcp.NewServer(&mcp.Implementation{Name: "example", Version: "1.0"}, nil)
+	h := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return s }, nil)
+	switch r.Method {
+	case http.MethodPost:
+		fallthrough
+	default:
+		h.ServeHTTP(w, r)
+	}
+}
+
+func headed(w http.ResponseWriter, r *http.Request) {
+	s := mcp.NewServer(&mcp.Implementation{Name: "example", Version: "1.0"}, nil)
+	h := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return s }, nil)
+	switch {
+	case r.Header.Get("X-MCP") != "":
+		h.ServeHTTP(w, r)
+	case r.Method == http.MethodPost:
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
+func unmatched(w http.ResponseWriter, r *http.Request) {
+	s := mcp.NewServer(&mcp.Implementation{Name: "example", Version: "1.0"}, nil)
+	h := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return s }, nil)
+	switch {
+	case r.Header.Get("X-Skip") != "":
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	h.ServeHTTP(w, r)
+}
+
+func main() {
+	s := mcp.NewServer(&mcp.Implementation{Name: "example", Version: "1.0"}, nil)
+	mcpH := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return s }, nil)
+	plainH := http.HandlerFunc(plain)
+	http.Handle("POST /nest", &outer{next: &inner{next: mcpH}})
+	http.Handle("POST /plain", &inner{next: plainH})
+	http.HandleFunc("POST /brk", broken)
+	http.HandleFunc("POST /fall", fallen)
+	http.HandleFunc("POST /hdr", headed)
+	http.HandleFunc("POST /unmatched", unmatched)
+	http.ListenAndServe(":8080", nil)
+}
+`)
+	got := indexRoutes(spec)
+
+	requireMCPJSONRPCPost(t, spec, got["POST /nest"])
+
+	plainRt := got["POST /plain"]
+	require.Nil(t, plainRt.RequestBody, "sibling inner instance must not mix into nested MCP lookup")
+	requireNoJSONRPCSuccess(t, plainRt)
+
+	brk := got["POST /brk"]
+	require.Nil(t, brk.RequestBody, "POST break must not scan unreachable MCP in the same case")
+	requireNoJSONRPCSuccess(t, brk)
+
+	requireMCPJSONRPCPost(t, spec, got["POST /fall"])
+	requireMCPJSONRPCPost(t, spec, got["POST /hdr"])
+	requireMCPJSONRPCPost(t, spec, got["POST /unmatched"])
+}

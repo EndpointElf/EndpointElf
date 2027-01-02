@@ -263,15 +263,14 @@ func (p *Program) reachesMCPStreamableHTTP(pkg *packages.Package, expr ast.Expr,
 			if live := p.funcRequestParam(bodyPkg, fn); live != nil {
 				sub.liveReq = live
 			}
+			if sel, ok := unparen(e.Fun).(*ast.SelectorExpr); ok {
+				sub.recvExpr = sel.X
+			} else {
+				sub.recvExpr = nil
+			}
+			sub.recvParam = nil
 			if decl, ok := fn.(*ast.FuncDecl); ok {
-				if sub.recvExpr == nil {
-					if sel, ok := unparen(e.Fun).(*ast.SelectorExpr); ok {
-						sub.recvExpr = sel.X
-					}
-				}
-				if sub.recvParam == nil {
-					sub.recvParam = methodRecvObj(bodyPkg, decl)
-				}
+				sub.recvParam = methodRecvObj(bodyPkg, decl)
 			}
 			if p.bodyReachesMCPStreamableHTTP(bodyPkg, body, depth+1, seen, sub) {
 				return true
@@ -302,13 +301,9 @@ func (p *Program) reachesMCPStreamableHTTP(pkg *packages.Package, expr ast.Expr,
 		if !p.selectorIsMethodValue(pkg, e) {
 			return false
 		}
-		if ctx.recvExpr == nil {
-			ctx.recvExpr = e.X
-		}
+		ctx.recvExpr = e.X
 	case *ast.CompositeLit:
-		if ctx.recvExpr == nil {
-			ctx.recvExpr = e
-		}
+		ctx.recvExpr = e
 	case *ast.FuncLit:
 		sub := ctx
 		if live := p.funcRequestParam(pkg, e); live != nil {
@@ -332,24 +327,27 @@ func (p *Program) reachesMCPStreamableHTTP(pkg *packages.Package, expr ast.Expr,
 		if live := p.funcRequestParam(hPkg, h.fn); live != nil {
 			sub.liveReq = live
 		}
-		if sub.recvExpr == nil {
-			switch x := expr.(type) {
-			case *ast.SelectorExpr:
-				sub.recvExpr = x.X
-			case *ast.CompositeLit:
-				sub.recvExpr = x
-			}
-		}
-		if sub.recvParam == nil {
-			if decl, ok := h.fn.(*ast.FuncDecl); ok {
-				sub.recvParam = methodRecvObj(hPkg, decl)
-			}
+		sub.recvExpr = nestedHandlerRecvExpr(expr)
+		sub.recvParam = nil
+		if decl, ok := h.fn.(*ast.FuncDecl); ok {
+			sub.recvParam = methodRecvObj(hPkg, decl)
 		}
 		if p.bodyReachesMCPStreamableHTTP(hPkg, h.body, depth+1, seen, sub) {
 			return true
 		}
 	}
 	return false
+}
+
+func nestedHandlerRecvExpr(expr ast.Expr) ast.Expr {
+	expr = unparen(expr)
+	switch x := expr.(type) {
+	case *ast.SelectorExpr:
+		return x.X
+	case *ast.CompositeLit, *ast.Ident, *ast.UnaryExpr, *ast.CallExpr:
+		return x
+	}
+	return nil
 }
 
 func (p *Program) selectorIsMethodValue(pkg *packages.Package, sel *ast.SelectorExpr) bool {
@@ -481,6 +479,7 @@ func (p *Program) fieldInitsAllReachMCP(pkg *packages.Package, inits []fieldInit
 type mcpFlow struct {
 	mcp  bool
 	stop bool
+	brk  bool
 }
 
 func (p *Program) bodyReachesMCPStreamableHTTP(pkg *packages.Package, body *ast.BlockStmt, depth int, seen map[token.Pos]bool, ctx mcpReachCtx) bool {
@@ -494,10 +493,10 @@ func (p *Program) stmtsReachMCPFlow(pkg *packages.Package, stmts []ast.Stmt, dep
 	for _, st := range stmts {
 		got := p.stmtReachMCPFlow(pkg, st, depth, seen, ctx)
 		if got.mcp {
-			return mcpFlow{mcp: true, stop: got.stop}
+			return mcpFlow{mcp: true, stop: got.stop, brk: got.brk}
 		}
-		if got.stop {
-			return mcpFlow{stop: true}
+		if got.stop || got.brk {
+			return mcpFlow{stop: got.stop, brk: got.brk}
 		}
 	}
 	return mcpFlow{}
@@ -520,6 +519,11 @@ func (p *Program) stmtReachMCPFlow(pkg *packages.Package, stmt ast.Stmt, depth i
 			}
 		}
 		return mcpFlow{mcp: mcp, stop: true}
+	case *ast.BranchStmt:
+		if s.Tok == token.BREAK {
+			return mcpFlow{brk: true}
+		}
+		return mcpFlow{}
 	case *ast.ExprStmt:
 		return mcpFlow{mcp: p.invokedExprReachesMCP(pkg, s.X, depth, seen, ctx)}
 	}
@@ -563,60 +567,61 @@ func (p *Program) switchReachMCPFlow(pkg *packages.Package, s *ast.SwitchStmt, d
 		reach tribool
 	}
 	var cases []swCase
-	var defaultBody []ast.Stmt
+	defaultIdx := -1
+	anyTrue := false
+	allNonDefaultFalse := true
 	for _, stmt := range s.Body.List {
 		cc, ok := stmt.(*ast.CaseClause)
 		if !ok {
 			continue
 		}
 		if cc.List == nil {
-			defaultBody = cc.Body
+			defaultIdx = len(cases)
+			cases = append(cases, swCase{body: cc.Body, reach: triUnknown})
 			continue
 		}
 		reach := triUnknown
 		if ctx.filterMethod != "" {
 			reach = p.evalSwitchCaseList(pkg, s, cc, ctx.filterMethod, depth, seen, ctx)
 		}
+		if reach == triTrue {
+			anyTrue = true
+			allNonDefaultFalse = false
+		} else if reach != triFalse {
+			allNonDefaultFalse = false
+		}
 		cases = append(cases, swCase{body: cc.Body, reach: reach})
 	}
+	if defaultIdx >= 0 && ctx.filterMethod != "" {
+		switch {
+		case anyTrue:
+			cases[defaultIdx].reach = triFalse
+		case allNonDefaultFalse:
+			cases[defaultIdx].reach = triTrue
+		}
+	}
+	chosen := make([]bool, len(cases))
+	guaranteed := defaultIdx >= 0
 	for i, c := range cases {
-		if c.reach != triTrue {
+		if c.reach == triFalse {
 			continue
 		}
-		flow := mcpFlow{}
 		for j := i; j < len(cases); j++ {
-			got := p.stmtsReachMCPFlow(pkg, cases[j].body, depth, seen, ctx)
-			if got.mcp {
-				flow.mcp = true
-			}
-			flow.stop = got.stop
+			chosen[j] = true
 			if !caseEndsWithFallthrough(cases[j].body) {
 				break
 			}
 		}
-		if flow.mcp {
-			return mcpFlow{mcp: true, stop: flow.stop}
-		}
-		return mcpFlow{stop: flow.stop}
-	}
-	allFalse := ctx.filterMethod != ""
-	for _, c := range cases {
-		if c.reach != triFalse {
-			allFalse = false
+		if c.reach == triTrue {
+			guaranteed = true
 			break
 		}
 	}
-	if allFalse {
-		if defaultBody != nil {
-			return p.stmtsReachMCPFlow(pkg, defaultBody, depth, seen, ctx)
-		}
-		return mcpFlow{}
-	}
 	mcp := false
-	stop := true
+	allStop := true
 	n := 0
-	for _, c := range cases {
-		if c.reach == triFalse {
+	for i, c := range cases {
+		if !chosen[i] {
 			continue
 		}
 		got := p.stmtsReachMCPFlow(pkg, c.body, depth, seen, ctx)
@@ -624,26 +629,14 @@ func (p *Program) switchReachMCPFlow(pkg *packages.Package, s *ast.SwitchStmt, d
 		if got.mcp {
 			mcp = true
 		}
-		if !got.stop {
-			stop = false
+		if got.brk || !got.stop {
+			allStop = false
 		}
-	}
-	if defaultBody != nil {
-		got := p.stmtsReachMCPFlow(pkg, defaultBody, depth, seen, ctx)
-		n++
-		if got.mcp {
-			mcp = true
-		}
-		if !got.stop {
-			stop = false
-		}
-	} else {
-		stop = false
 	}
 	if n == 0 {
 		return mcpFlow{}
 	}
-	return mcpFlow{mcp: mcp, stop: stop}
+	return mcpFlow{mcp: mcp, stop: guaranteed && allStop}
 }
 
 func (p *Program) evalSwitchCaseList(pkg *packages.Package, s *ast.SwitchStmt, cc *ast.CaseClause, filterMethod string, depth int, seen map[token.Pos]bool, ctx mcpReachCtx) tribool {
