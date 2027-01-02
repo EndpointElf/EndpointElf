@@ -531,6 +531,7 @@ type inner struct {
 
 func (i *inner) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	i.next.ServeHTTP(w, r)
+	w.WriteHeader(http.StatusNoContent)
 }
 
 type outer struct {
@@ -547,6 +548,7 @@ func broken(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodPost, http.MethodPut:
 		if r.Method == http.MethodPost {
+			w.WriteHeader(http.StatusNoContent)
 			break
 		}
 		h.ServeHTTP(w, r)
@@ -605,15 +607,146 @@ func main() {
 
 	requireMCPJSONRPCPost(t, spec, got["POST /nest"])
 
+	require.Contains(t, got, "POST /plain")
 	plainRt := got["POST /plain"]
+	require.True(t, hasStatus(plainRt, http.StatusNoContent), "POST /plain must keep 204")
 	require.Nil(t, plainRt.RequestBody, "sibling inner instance must not mix into nested MCP lookup")
 	requireNoJSONRPCSuccess(t, plainRt)
 
+	require.Contains(t, got, "POST /brk")
 	brk := got["POST /brk"]
+	require.True(t, hasStatus(brk, http.StatusNoContent), "POST /brk must keep 204")
 	require.Nil(t, brk.RequestBody, "POST break must not scan unreachable MCP in the same case")
 	requireNoJSONRPCSuccess(t, brk)
 
 	requireMCPJSONRPCPost(t, spec, got["POST /fall"])
 	requireMCPJSONRPCPost(t, spec, got["POST /hdr"])
 	requireMCPJSONRPCPost(t, spec, got["POST /unmatched"])
+}
+
+func TestExtract_Issue225MCPRound4(t *testing.T) {
+	spec := extractMCPSrc(t, `package main
+
+import (
+	"net/http"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+func plain(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusNoContent)
+}
+
+type inner struct {
+	next http.Handler
+}
+
+func (i *inner) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	i.next.ServeHTTP(w, r)
+}
+
+type outer struct {
+	next http.Handler
+}
+
+func (o *outer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	(&inner{next: o.next}).ServeHTTP(w, r)
+}
+
+func maybeBreak(w http.ResponseWriter, r *http.Request) {
+	s := mcp.NewServer(&mcp.Implementation{Name: "example", Version: "1.0"}, nil)
+	h := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return s }, nil)
+	switch r.Method {
+	case http.MethodPost:
+		if r.Header.Get("X-Mode") == "" {
+			break
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return
+	default:
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	h.ServeHTTP(w, r)
+}
+
+func fallStop(w http.ResponseWriter, r *http.Request) {
+	s := mcp.NewServer(&mcp.Implementation{Name: "example", Version: "1.0"}, nil)
+	h := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return s }, nil)
+	switch r.Method {
+	case http.MethodPost:
+		fallthrough
+	case http.MethodPut:
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	h.ServeHTTP(w, r)
+}
+
+func main() {
+	s := mcp.NewServer(&mcp.Implementation{Name: "example", Version: "1.0"}, nil)
+	mcpH := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return s }, nil)
+	plainH := http.HandlerFunc(plain)
+	http.Handle("POST /via", &outer{next: mcpH})
+	http.Handle("POST /plainouter", &outer{next: plainH})
+	http.HandleFunc("POST /maybe", maybeBreak)
+	http.HandleFunc("POST /fallstop", fallStop)
+	http.ListenAndServe(":8080", nil)
+}
+`)
+	got := indexRoutes(spec)
+
+	requireMCPJSONRPCPost(t, spec, got["POST /via"])
+
+	require.Contains(t, got, "POST /plainouter")
+	plainOuter := got["POST /plainouter"]
+	require.Nil(t, plainOuter.RequestBody, "plain outer instance must not mix into enclosing-recv MCP lookup")
+	requireNoJSONRPCSuccess(t, plainOuter)
+
+	requireMCPJSONRPCPost(t, spec, got["POST /maybe"])
+
+	require.Contains(t, got, "POST /fallstop")
+	fallStop := got["POST /fallstop"]
+	require.True(t, hasStatus(fallStop, http.StatusNoContent), "POST fallthrough to return must keep 204")
+	require.Nil(t, fallStop.RequestBody, "fallthrough chain that returns must not scan unreachable MCP")
+	requireNoJSONRPCSuccess(t, fallStop)
+
+	imported := extractMCPFiles(t, map[string]string{
+		"api/handler.go": `package api
+
+import "net/http"
+
+type G struct {
+	MCP http.Handler
+}
+
+func (g *G) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	g.MCP.ServeHTTP(w, r)
+}
+`,
+		"main.go": `package main
+
+import (
+	"net/http"
+
+	"example.com/app/api"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+func main() {
+	s := mcp.NewServer(&mcp.Implementation{Name: "example", Version: "1.0"}, nil)
+	h := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return s }, nil)
+	http.Handle("/mcp", &api.G{MCP: h})
+	http.Handle("/inline", &api.G{MCP: mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return s }, nil)})
+	http.ListenAndServe(":8080", nil)
+}
+`,
+	})
+	imp := indexRoutes(imported)
+	require.Contains(t, imp, "GET /mcp")
+	require.Contains(t, imp, "POST /mcp")
+	require.Contains(t, imp, "DELETE /mcp")
+	requireMCPJSONRPCPost(t, imported, imp["POST /mcp"])
+	require.Contains(t, imp, "POST /inline")
+	requireMCPJSONRPCPost(t, imported, imp["POST /inline"])
 }

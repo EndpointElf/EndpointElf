@@ -163,19 +163,28 @@ func requireMCPJSONRPCPost(t *testing.T, spec *extract.Spec, r extract.Route) {
 
 func extractMCPSrc(t *testing.T, src string) *extract.Spec {
 	t.Helper()
+	return extractMCPFiles(t, map[string]string{"main.go": src})
+}
+
+func extractMCPFiles(t *testing.T, files map[string]string) *extract.Spec {
+	t.Helper()
 	stub, err := filepath.Abs(filepath.Join("testdata", "mcpstub"))
 	require.NoError(t, err)
-	dir := writeTempModule(t, map[string]string{
-		"go.mod": `module example.com/app
+	copied := make(map[string]string, len(files)+1)
+	for k, v := range files {
+		copied[k] = v
+	}
+	if _, ok := copied["go.mod"]; !ok {
+		copied["go.mod"] = `module example.com/app
 
 go 1.22
 
 require github.com/modelcontextprotocol/go-sdk v0.0.0
 
 replace github.com/modelcontextprotocol/go-sdk => ` + stub + `
-`,
-		"main.go": src,
-	})
+`
+	}
+	dir := writeTempModule(t, copied)
 	spec, err := extract.Extract([]string{dir}, extract.Options{Engine: "stdlib"})
 	require.NoError(t, err)
 	require.NotNil(t, spec)

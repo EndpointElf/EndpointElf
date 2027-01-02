@@ -224,11 +224,33 @@ func (p *Program) isMCPStreamableHTTPCall(pkg *packages.Package, call *ast.CallE
 	return ok && p.isPkgName(pkg, sel.X, pkgMCP)
 }
 
+type mcpRecvBind struct {
+	expr  ast.Expr
+	pkg   *packages.Package
+	param types.Object
+}
+
 type mcpReachCtx struct {
 	filterMethod string
 	recvExpr     ast.Expr
+	recvPkg      *packages.Package
 	recvParam    types.Object
 	liveReq      types.Object
+	outer        []mcpRecvBind
+}
+
+func (ctx mcpReachCtx) withRecv(expr ast.Expr, pkg *packages.Package, param types.Object) mcpReachCtx {
+	sub := ctx
+	if ctx.recvExpr != nil || ctx.recvParam != nil {
+		outer := make([]mcpRecvBind, len(ctx.outer)+1)
+		copy(outer, ctx.outer)
+		outer[len(ctx.outer)] = mcpRecvBind{expr: ctx.recvExpr, pkg: ctx.recvPkg, param: ctx.recvParam}
+		sub.outer = outer
+	}
+	sub.recvExpr = expr
+	sub.recvPkg = pkg
+	sub.recvParam = param
+	return sub
 }
 
 func (p *Program) defaultRouteMethods(pkg *packages.Package, handler ast.Expr) []string {
@@ -259,18 +281,19 @@ func (p *Program) reachesMCPStreamableHTTP(pkg *packages.Package, expr ast.Expr,
 			return true
 		}
 		if bodyPkg, body, _, fn := p.constructorCallBody(pkg, e); body != nil {
-			sub := ctx
+			var recvExpr ast.Expr
+			var recvPkg *packages.Package
+			if sel, ok := unparen(e.Fun).(*ast.SelectorExpr); ok {
+				recvExpr = sel.X
+				recvPkg = pkg
+			}
+			var recvParam types.Object
+			if decl, ok := fn.(*ast.FuncDecl); ok {
+				recvParam = methodRecvObj(bodyPkg, decl)
+			}
+			sub := ctx.withRecv(recvExpr, recvPkg, recvParam)
 			if live := p.funcRequestParam(bodyPkg, fn); live != nil {
 				sub.liveReq = live
-			}
-			if sel, ok := unparen(e.Fun).(*ast.SelectorExpr); ok {
-				sub.recvExpr = sel.X
-			} else {
-				sub.recvExpr = nil
-			}
-			sub.recvParam = nil
-			if decl, ok := fn.(*ast.FuncDecl); ok {
-				sub.recvParam = methodRecvObj(bodyPkg, decl)
 			}
 			if p.bodyReachesMCPStreamableHTTP(bodyPkg, body, depth+1, seen, sub) {
 				return true
@@ -301,9 +324,6 @@ func (p *Program) reachesMCPStreamableHTTP(pkg *packages.Package, expr ast.Expr,
 		if !p.selectorIsMethodValue(pkg, e) {
 			return false
 		}
-		ctx.recvExpr = e.X
-	case *ast.CompositeLit:
-		ctx.recvExpr = e
 	case *ast.FuncLit:
 		sub := ctx
 		if live := p.funcRequestParam(pkg, e); live != nil {
@@ -323,14 +343,13 @@ func (p *Program) reachesMCPStreamableHTTP(pkg *packages.Package, expr ast.Expr,
 		if hPkg == nil {
 			hPkg = pkg
 		}
-		sub := ctx
+		var recvParam types.Object
+		if decl, ok := h.fn.(*ast.FuncDecl); ok {
+			recvParam = methodRecvObj(hPkg, decl)
+		}
+		sub := ctx.withRecv(nestedHandlerRecvExpr(expr), pkg, recvParam)
 		if live := p.funcRequestParam(hPkg, h.fn); live != nil {
 			sub.liveReq = live
-		}
-		sub.recvExpr = nestedHandlerRecvExpr(expr)
-		sub.recvParam = nil
-		if decl, ok := h.fn.(*ast.FuncDecl); ok {
-			sub.recvParam = methodRecvObj(hPkg, decl)
 		}
 		if p.bodyReachesMCPStreamableHTTP(hPkg, h.body, depth+1, seen, sub) {
 			return true
@@ -477,9 +496,10 @@ func (p *Program) fieldInitsAllReachMCP(pkg *packages.Package, inits []fieldInit
 }
 
 type mcpFlow struct {
-	mcp  bool
-	stop bool
-	brk  bool
+	mcp    bool
+	stop   bool
+	brk    bool
+	mayBrk bool
 }
 
 func (p *Program) bodyReachesMCPStreamableHTTP(pkg *packages.Package, body *ast.BlockStmt, depth int, seen map[token.Pos]bool, ctx mcpReachCtx) bool {
@@ -490,16 +510,23 @@ func (p *Program) bodyReachesMCPStreamableHTTP(pkg *packages.Package, body *ast.
 }
 
 func (p *Program) stmtsReachMCPFlow(pkg *packages.Package, stmts []ast.Stmt, depth int, seen map[token.Pos]bool, ctx mcpReachCtx) mcpFlow {
+	mayBrk := false
 	for _, st := range stmts {
 		got := p.stmtReachMCPFlow(pkg, st, depth, seen, ctx)
 		if got.mcp {
-			return mcpFlow{mcp: true, stop: got.stop, brk: got.brk}
+			return mcpFlow{mcp: true, stop: got.stop, brk: got.brk, mayBrk: mayBrk || got.mayBrk || got.brk}
 		}
-		if got.stop || got.brk {
-			return mcpFlow{stop: got.stop, brk: got.brk}
+		if got.brk {
+			return mcpFlow{brk: true, mayBrk: true}
+		}
+		if got.stop {
+			return mcpFlow{stop: true, mayBrk: mayBrk || got.mayBrk}
+		}
+		if got.mayBrk {
+			mayBrk = true
 		}
 	}
-	return mcpFlow{}
+	return mcpFlow{mayBrk: mayBrk}
 }
 
 func (p *Program) stmtReachMCPFlow(pkg *packages.Package, stmt ast.Stmt, depth int, seen map[token.Pos]bool, ctx mcpReachCtx) mcpFlow {
@@ -549,13 +576,17 @@ func (p *Program) ifReachMCPFlow(pkg *packages.Package, s *ast.IfStmt, depth int
 		return body
 	}
 	if s.Else == nil {
-		return mcpFlow{}
+		return mcpFlow{mayBrk: body.brk || body.mayBrk}
 	}
 	els := p.stmtReachMCPFlow(pkg, s.Else, depth, seen, ctx)
 	if els.mcp {
 		return els
 	}
-	return mcpFlow{stop: body.stop && els.stop}
+	return mcpFlow{
+		stop:   body.stop && els.stop,
+		brk:    body.brk && els.brk,
+		mayBrk: body.brk || body.mayBrk || els.brk || els.mayBrk,
+	}
 }
 
 func (p *Program) switchReachMCPFlow(pkg *packages.Package, s *ast.SwitchStmt, depth int, seen map[token.Pos]bool, ctx mcpReachCtx) mcpFlow {
@@ -620,16 +651,34 @@ func (p *Program) switchReachMCPFlow(pkg *packages.Package, s *ast.SwitchStmt, d
 	mcp := false
 	allStop := true
 	n := 0
-	for i, c := range cases {
-		if !chosen[i] {
+	seenCase := make([]bool, len(cases))
+	for i := range cases {
+		if !chosen[i] || seenCase[i] {
 			continue
 		}
-		got := p.stmtsReachMCPFlow(pkg, c.body, depth, seen, ctx)
 		n++
-		if got.mcp {
-			mcp = true
+		chainStop := false
+		chainBrk := false
+		chainMayBrk := false
+		for j := i; j < len(cases); j++ {
+			seenCase[j] = true
+			got := p.stmtsReachMCPFlow(pkg, cases[j].body, depth, seen, ctx)
+			if got.mcp {
+				mcp = true
+			}
+			if got.brk {
+				chainBrk = true
+				chainMayBrk = true
+			}
+			if got.mayBrk {
+				chainMayBrk = true
+			}
+			if !caseEndsWithFallthrough(cases[j].body) {
+				chainStop = got.stop && !got.brk
+				break
+			}
 		}
-		if got.brk || !got.stop {
+		if chainBrk || chainMayBrk || !chainStop {
 			allStop = false
 		}
 	}
@@ -804,12 +853,12 @@ func (p *Program) handlerFieldInits(pkg *packages.Package, sel *ast.SelectorExpr
 	if inits, ok := p.instanceFieldInits(pkg, sel); ok && len(inits) > 0 {
 		return inits
 	}
-	if ctx.recvExpr != nil && ctx.recvParam != nil && p.objectOf(pkg, sel.X) == ctx.recvParam {
-		fake := &ast.SelectorExpr{X: ctx.recvExpr, Sel: sel.Sel}
-		if inits, ok := p.instanceFieldInits(pkg, fake); ok && len(inits) > 0 {
-			return inits
-		}
-		if inits := p.recvExprFieldInits(pkg, ctx.recvExpr, sel.Sel.Name); len(inits) > 0 {
+	if inits := p.recvBindFieldInits(pkg, sel, ctx.recvExpr, ctx.recvPkg, ctx.recvParam); len(inits) > 0 {
+		return inits
+	}
+	for i := len(ctx.outer) - 1; i >= 0; i-- {
+		b := ctx.outer[i]
+		if inits := p.recvBindFieldInits(pkg, sel, b.expr, b.pkg, b.param); len(inits) > 0 {
 			return inits
 		}
 	}
@@ -817,6 +866,24 @@ func (p *Program) handlerFieldInits(pkg *packages.Package, sel *ast.SelectorExpr
 		return p.fieldInitsOf(t, sel.Sel.Name)
 	}
 	return nil
+}
+
+func (p *Program) recvBindFieldInits(pkg *packages.Package, sel *ast.SelectorExpr, recvExpr ast.Expr, recvPkg *packages.Package, recvParam types.Object) []fieldInit {
+	if sel == nil || sel.Sel == nil || recvExpr == nil || recvParam == nil {
+		return nil
+	}
+	if p.objectOf(pkg, sel.X) != recvParam {
+		return nil
+	}
+	lookupPkg := recvPkg
+	if lookupPkg == nil {
+		lookupPkg = pkg
+	}
+	fake := &ast.SelectorExpr{X: recvExpr, Sel: sel.Sel}
+	if inits, ok := p.instanceFieldInits(lookupPkg, fake); ok && len(inits) > 0 {
+		return inits
+	}
+	return p.recvExprFieldInits(lookupPkg, recvExpr, sel.Sel.Name)
 }
 
 func (p *Program) recvExprFieldInits(pkg *packages.Package, recv ast.Expr, field string) []fieldInit {
