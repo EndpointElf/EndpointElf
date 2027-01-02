@@ -80,6 +80,9 @@ type handlerInfo struct {
 	// skipped). applyAuthSecurity must not fall back to inspector OR
 	// alternatives, even when the sequential result is empty.
 	sequentialAuth bool
+	// queryDirty is true when this function mutated a captured or
+	// argument query container. Callers inherit that state.
+	queryDirty bool
 }
 
 type resolvedHandler struct {
@@ -602,6 +605,7 @@ func (p *Program) inspectResolvedBoundIn(h resolvedHandler, schemas map[string]*
 	info.auth = in.auth
 	info.onPathHeaders = in.onPathHeaders
 	info.onPathAuthGate = in.onPathAuthGate
+	info.queryDirty = in.queryValuesDirty
 	visited.finish(key, info)
 	return info
 }
@@ -682,6 +686,11 @@ func captureFingerprint(bind *argBindings) string {
 	b.WriteString(objBoolFingerprint(bind.ginCtxVars))
 	b.WriteByte('|')
 	b.WriteString(objBoolFingerprint(bind.nextHandlers))
+	if bind.queryValuesDirty {
+		b.WriteByte('d')
+	} else {
+		b.WriteByte('c')
+	}
 	return b.String()
 }
 
@@ -874,6 +883,10 @@ type inspector struct {
 	// only at depth 0, so a missing check nested in another branch stays
 	// optional.
 	branchDepth int
+	// queryReqCond is the number of enclosing short-circuit or later
+	// switch-case expressions that may or may not run. It suppresses
+	// inferred query requiredness without changing other extraction.
+	queryReqCond int
 	// queryReqLive is true until a path returns without a client error.
 	// Later empty checks on that continuation stay optional. Consecutive
 	// 4xx missing-query rejects leave this true.
@@ -1185,6 +1198,8 @@ type argBindings struct {
 	reqVars      map[types.Object]bool
 	ginCtxVars   map[types.Object]bool
 	nextHandlers map[types.Object]bool
+	// queryValuesDirty is inherited by captured closures and query children.
+	queryValuesDirty bool
 }
 
 func (in *inspector) markDiscardedCall(expr ast.Expr) {
@@ -1910,6 +1925,7 @@ func (in *inspector) walkSwitchStmt(s *ast.SwitchStmt) {
 	fellThrough := false
 	var fallHdr []Header
 	if s.Body != nil {
+		caseIdx := 0
 		for _, stmt := range s.Body.List {
 			cc, ok := stmt.(*ast.CaseClause)
 			if !ok {
@@ -1944,8 +1960,15 @@ func (in *inspector) walkSwitchStmt(s *ast.SwitchStmt) {
 				} else if _, _, ok := in.methodEquality(e); ok {
 					methodSwitch = true
 				}
+				if caseIdx > 0 {
+					in.queryReqCond++
+				}
 				in.walkExpr(e)
+				if caseIdx > 0 {
+					in.queryReqCond--
+				}
 			}
+			caseIdx++
 			in.branchDepth++
 			for _, b := range cc.Body {
 				in.walkStmt(b)
@@ -2446,8 +2469,14 @@ func (in *inspector) walkTaglessSwitchFiltered(s *ast.SwitchStmt) {
 func (in *inspector) walkSwitchCasesFrom(cases []*ast.CaseClause, start int) {
 	for i := start; i < len(cases); i++ {
 		cc := cases[i]
+		if i > 0 {
+			in.queryReqCond++
+		}
 		for _, e := range cc.List {
 			in.walkCondEffects(e)
+		}
+		if i > 0 {
+			in.queryReqCond--
 		}
 		body := cc.Body
 		ft := caseEndsWithFallthrough(body)
@@ -3032,14 +3061,15 @@ func (in *inspector) inspectNestedFuncLit(lit *ast.FuncLit) handlerInfo {
 	// Share the enclosing status-bind map so captured helper params
 	// invalidated inside the literal stay invalidated (PR #71).
 	litBind := &argBindings{
-		rangeLists:  in.rangeLists,
-		stringLists: in.stringLists,
-		listAliases: in.stringListStores,
-		copyLists:   true,
-		queryVars:   in.queryVars,
-		urlVars:     in.urlVars,
-		reqVars:     in.reqVars,
-		ginCtxVars:  in.ginCtxVars,
+		rangeLists:       in.rangeLists,
+		stringLists:      in.stringLists,
+		listAliases:      in.stringListStores,
+		copyLists:        true,
+		queryVars:        in.queryVars,
+		urlVars:          in.urlVars,
+		reqVars:          in.reqVars,
+		ginCtxVars:       in.ginCtxVars,
+		queryValuesDirty: in.queryValuesDirty,
 	}
 	if in.statusBinds != nil {
 		litBind.statusBinds = in.statusBinds
@@ -3223,6 +3253,12 @@ func (in *inspector) mergeChildKeepQuery(child handlerInfo, applyWrite, keepInfe
 	}
 	if applyWrite && child.alwaysWrites {
 		in.definiteWrite()
+	}
+	if child.queryDirty {
+		in.markQueryValuesDirty()
+	}
+	if applyWrite && childHasNonClientResponse(child) {
+		in.nonClientReturns++
 	}
 }
 
@@ -3624,6 +3660,7 @@ func (in *inspector) inspectCallee(call *ast.CallExpr, sc staticCall) {
 			bind.reqVars = in.reqVars
 			bind.ginCtxVars = in.ginCtxVars
 			bind.nextHandlers = in.nextHandlers
+			bind.queryValuesDirty = in.queryValuesDirty
 		}
 		var sharedBefore map[types.Object]int
 		if shared {
@@ -3760,6 +3797,9 @@ func (in *inspector) bindingsForCallee(call *ast.CallExpr, h resolvedHandler) *a
 func (in *inspector) applyArgBindings(b *argBindings) {
 	if b == nil {
 		return
+	}
+	if b.queryValuesDirty {
+		in.queryValuesDirty = true
 	}
 	for k, v := range b.types {
 		if in.argTypes == nil {
@@ -8179,6 +8219,7 @@ type queryHelperResult struct {
 	params         []Param
 	onPathHeaders  []string
 	onPathAuthGate bool
+	queryDirty     bool
 }
 
 func (in *inspector) followQueryHelper(call *ast.CallExpr, sc staticCall) {
@@ -8214,6 +8255,7 @@ func (in *inspector) followQueryHelper(call *ast.CallExpr, sc staticCall) {
 			params:         append([]Param(nil), child.params...),
 			onPathHeaders:  append([]string(nil), child.onPathHeaders...),
 			onPathAuthGate: child.onPathAuthGate,
+			queryDirty:     child.queryValuesDirty,
 		}
 		if in.p != nil && in.p.sharedHelperCacheOK() {
 			if in.p.queryHelperCache == nil {
@@ -8230,6 +8272,9 @@ func (in *inspector) applyQueryHelperResult(res queryHelperResult) {
 	in.mergeHelperParams(res.params)
 	in.onPathHeaders = mergeHeaderNames(in.onPathHeaders, res.onPathHeaders)
 	in.onPathAuthGate = in.onPathAuthGate || res.onPathAuthGate
+	if res.queryDirty {
+		in.markQueryValuesDirty()
+	}
 }
 
 func (in *inspector) methodExprArgOffset(call *ast.CallExpr) int {
@@ -8650,12 +8695,12 @@ func (in *inspector) walkCondEffectsSkip(expr ast.Expr, skip bool) {
 	case *ast.BinaryExpr:
 		if e.Op == token.LAND {
 			in.walkCondEffectsSkip(e.X, false)
-			in.walkCondEffectsSkip(e.Y, in.condReachable(e.X) == triFalse)
+			in.walkShortCircuitOperand(e.Y, in.condReachable(e.X), triFalse)
 			return
 		}
 		if e.Op == token.LOR {
 			in.walkCondEffectsSkip(e.X, false)
-			in.walkCondEffectsSkip(e.Y, in.condReachable(e.X) == triTrue)
+			in.walkShortCircuitOperand(e.Y, in.condReachable(e.X), triTrue)
 			return
 		}
 	case *ast.UnaryExpr:
@@ -8668,6 +8713,19 @@ func (in *inspector) walkCondEffectsSkip(expr ast.Expr, skip bool) {
 		return
 	}
 	in.walkExpr(expr)
+}
+
+func (in *inspector) walkShortCircuitOperand(expr ast.Expr, left, skipWhen tribool) {
+	if left == skipWhen {
+		return
+	}
+	if left == triUnknown {
+		in.queryReqCond++
+		in.walkCondEffectsSkip(expr, false)
+		in.queryReqCond--
+		return
+	}
+	in.walkCondEffectsSkip(expr, false)
 }
 
 func (in *inspector) inferMethodsFromIfElse(s *ast.IfStmt) {

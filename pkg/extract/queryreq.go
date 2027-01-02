@@ -15,7 +15,18 @@ type queryRejectArm struct {
 }
 
 func (in *inspector) queryReqEligible() bool {
-	return in.branchDepth == 0 && in.queryReqLive && in.deferDepth == 0 && !in.queryHasGoto
+	return in.branchDepth == 0 && in.queryReqLive && in.deferDepth == 0 && in.queryReqCond == 0 && !in.queryHasGoto && !in.committedNonClientWrite()
+}
+
+func (in *inspector) committedNonClientWrite() bool {
+	return committedNonClientState(in.sawWrite, in.activeStatus, in.statusChoices)
+}
+
+func committedNonClientState(saw bool, status int, choices []int) bool {
+	if !saw {
+		return false
+	}
+	return !clientErrorStatusState(status, choices)
 }
 
 func (in *inspector) queryReqSrcOK(src queryReqSrc) bool {
@@ -47,13 +58,17 @@ func (in *inspector) noteNonClientReturn() {
 }
 
 func (in *inspector) returnIsClientError() bool {
-	if isClientErrorStatus(in.activeStatus) {
+	return clientErrorStatusState(in.activeStatus, in.statusChoices)
+}
+
+func clientErrorStatusState(status int, choices []int) bool {
+	if isClientErrorStatus(status) {
 		return true
 	}
-	if in.activeStatus != 0 || len(in.statusChoices) == 0 {
+	if status != 0 || len(choices) == 0 {
 		return false
 	}
-	for _, c := range in.statusChoices {
+	for _, c := range choices {
 		if !isClientErrorStatus(c) {
 			return false
 		}
@@ -66,7 +81,10 @@ func (in *inspector) returnIsClientError() bool {
 // arm writes a 4xx status on every exit. Compound conditions (AND/OR),
 // nested branches, defaults, and non-terminating writes stay optional.
 func (in *inspector) noteRequiredQueryReject(name string, missingWhenTrue, ok, hasElse, liveBefore, form bool, thenArm, elseArm queryRejectArm, sawBefore bool, statusBefore int, choicesBefore []int) {
-	if in.branchDepth > 0 || !liveBefore || in.deferDepth > 0 || in.queryHasGoto {
+	if in.branchDepth > 0 || in.queryReqCond > 0 || !liveBefore || in.deferDepth > 0 || in.queryHasGoto {
+		return
+	}
+	if committedNonClientState(sawBefore, statusBefore, choicesBefore) {
 		return
 	}
 	if !ok || name == "" {
@@ -119,6 +137,23 @@ func branchWroteClientError(arm queryRejectArm, sawBefore bool, statusBefore int
 
 func isClientErrorStatus(code int) bool {
 	return code >= 400 && code <= 499
+}
+
+func childHasNonClientResponse(child handlerInfo) bool {
+	if child.finalStatus > 0 && !isClientErrorStatus(child.finalStatus) {
+		return true
+	}
+	for _, c := range child.finalStatuses {
+		if c > 0 && !isClientErrorStatus(c) {
+			return true
+		}
+	}
+	for _, r := range child.responses {
+		if r.Status > 0 && !isClientErrorStatus(r.Status) {
+			return true
+		}
+	}
+	return false
 }
 
 func intListsEqual(a, b []int) bool {

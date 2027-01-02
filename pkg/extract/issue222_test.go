@@ -941,3 +941,257 @@ func TestExtract_Issue222CodeRabbitRound3(t *testing.T) {
 		})
 	}
 }
+
+const issue222Round4Src = `package main
+
+import (
+	"net/http"
+	"net/url"
+	"strconv"
+)
+
+func rejectAllow(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("X-Allow") == "yes" {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	http.Error(w, "missing", http.StatusBadRequest)
+}
+
+func gated(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Query().Get("gate") == "" {
+		rejectAllow(w, r)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
+func validateSlot(w http.ResponseWriter, r *http.Request) bool {
+	if r.URL.Query().Get("slot") == "" {
+		http.Error(w, "missing slot", http.StatusBadRequest)
+		return false
+	}
+	return true
+}
+
+func bypass(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("X-Bypass") != "yes" && !validateSlot(w, r) {
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
+func validateChip(w http.ResponseWriter, r *http.Request) bool {
+	if r.URL.Query().Get("chip") == "" {
+		http.Error(w, "missing chip", http.StatusBadRequest)
+		return false
+	}
+	return true
+}
+
+func either(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("X-Skip") == "yes" || validateChip(w, r) {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+}
+
+func validatePick(w http.ResponseWriter, r *http.Request) string {
+	if r.URL.Query().Get("pick") == "" {
+		http.Error(w, "missing pick", http.StatusBadRequest)
+		return ""
+	}
+	return "ok"
+}
+
+func switched(w http.ResponseWriter, r *http.Request) {
+	switch r.Header.Get("X-Kind") {
+	case "plain":
+		w.WriteHeader(http.StatusOK)
+		return
+	case validatePick(w, r):
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
+func requireCode(q url.Values, w http.ResponseWriter) {
+	if q.Get("code") == "" {
+		http.Error(w, "missing code", http.StatusBadRequest)
+		return
+	}
+}
+
+func committed(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusOK)
+	requireCode(r.URL.Query(), w)
+}
+
+func afterWrite(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusOK)
+	if r.URL.Query().Get("late") == "" {
+		http.Error(w, "missing late", http.StatusBadRequest)
+		return
+	}
+}
+
+func validateDead(w http.ResponseWriter, r *http.Request) bool {
+	if r.URL.Query().Get("dead") == "" {
+		http.Error(w, "missing dead", http.StatusBadRequest)
+		return false
+	}
+	return true
+}
+
+func deadAnd(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodPost && !validateDead(w, r) {
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
+func validateOmit(w http.ResponseWriter, r *http.Request) bool {
+	if r.URL.Query().Get("omit") == "" {
+		http.Error(w, "missing omit", http.StatusBadRequest)
+		return false
+	}
+	return true
+}
+
+func deadOr(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet || validateOmit(w, r) {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+}
+
+func closed(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	func() {
+		q.Set("mark", "x")
+	}()
+	if q.Get("mark") == "" {
+		http.Error(w, "missing mark", http.StatusBadRequest)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
+func joined(w http.ResponseWriter, r *http.Request) {
+	var n string
+	if r.Header.Get("X-Alt") == "1" {
+		n = r.PostFormValue("num")
+	} else {
+		n = r.URL.Query().Get("num")
+	}
+	_, _ = strconv.Atoi(n)
+	w.WriteHeader(http.StatusOK)
+}
+
+func captured(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	q.Set("held", "default")
+	func() {
+		if q.Get("held") == "" {
+			http.Error(w, "missing held", http.StatusBadRequest)
+			return
+		}
+	}()
+	w.WriteHeader(http.StatusOK)
+}
+
+func fillCode(q url.Values) {
+	q.Set("fill", "default")
+}
+
+func defaulted(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	fillCode(q)
+	if q.Get("fill") == "" {
+		http.Error(w, "missing fill", http.StatusBadRequest)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
+func main() {
+	m := http.NewServeMux()
+	m.HandleFunc("GET /gated", gated)
+	m.HandleFunc("GET /bypass", bypass)
+	m.HandleFunc("GET /either", either)
+	m.HandleFunc("GET /switched", switched)
+	m.HandleFunc("GET /committed", committed)
+	m.HandleFunc("GET /after-write", afterWrite)
+	m.HandleFunc("GET /dead-and", deadAnd)
+	m.HandleFunc("GET /dead-or", deadOr)
+	m.HandleFunc("GET /closed", closed)
+	m.HandleFunc("GET /joined", joined)
+	m.HandleFunc("GET /captured", captured)
+	m.HandleFunc("GET /defaulted", defaulted)
+	http.ListenAndServe(":8080", m)
+}
+`
+
+func TestExtract_Issue222CodeRabbitRound4(t *testing.T) {
+	spec := extractStdlibSrc(t, issue222Round4Src)
+	got := indexRoutes(spec)
+
+	gated := got["GET /gated"]
+	require.True(t, hasParam(gated, extract.InQuery, "gate"))
+	require.False(t, paramRequired(gated, extract.InQuery, "gate"),
+		"a missing-value helper that can return 200 must not mark the parameter required")
+
+	bypass := got["GET /bypass"]
+	require.True(t, hasParam(bypass, extract.InQuery, "slot"))
+	require.False(t, paramRequired(bypass, extract.InQuery, "slot"),
+		"a short-circuit && helper call must not infer requiredness")
+
+	either := got["GET /either"]
+	require.True(t, hasParam(either, extract.InQuery, "chip"))
+	require.False(t, paramRequired(either, extract.InQuery, "chip"),
+		"a short-circuit || helper call must not infer requiredness")
+
+	switched := got["GET /switched"]
+	require.True(t, hasParam(switched, extract.InQuery, "pick"))
+	require.False(t, paramRequired(switched, extract.InQuery, "pick"),
+		"a later switch-case helper expression must not infer requiredness")
+
+	committed := got["GET /committed"]
+	require.True(t, hasParam(committed, extract.InQuery, "code"))
+	require.False(t, paramRequired(committed, extract.InQuery, "code"),
+		"a query helper after WriteHeader(200) must not infer requiredness")
+
+	afterWrite := got["GET /after-write"]
+	require.True(t, hasParam(afterWrite, extract.InQuery, "late"))
+	require.False(t, paramRequired(afterWrite, extract.InQuery, "late"),
+		"a direct missing-query check after WriteHeader(200) must stay optional")
+
+	deadAnd := got["GET /dead-and"]
+	require.False(t, hasParam(deadAnd, extract.InQuery, "dead"),
+		"a definitely skipped && operand must not be walked")
+
+	deadOr := got["GET /dead-or"]
+	require.False(t, hasParam(deadOr, extract.InQuery, "omit"),
+		"a definitely skipped || operand must not be walked")
+
+	closed := got["GET /closed"]
+	require.True(t, hasParam(closed, extract.InQuery, "mark"))
+	require.False(t, paramRequired(closed, extract.InQuery, "mark"),
+		"an invoked closure that Set()s a captured query collection must mark it dirty")
+
+	joined := got["GET /joined"]
+	require.True(t, hasParam(joined, extract.InQuery, "num"))
+	require.Equal(t, "integer", paramSchemaType(joined, extract.InQuery, "num"),
+		"joined Query/PostFormValue bindings must keep the name for strconv conversion")
+	require.False(t, paramRequired(joined, extract.InQuery, "num"))
+
+	captured := got["GET /captured"]
+	require.True(t, hasParam(captured, extract.InQuery, "held"))
+	require.False(t, paramRequired(captured, extract.InQuery, "held"),
+		"captured closures must inherit query mutation state")
+
+	defaulted := got["GET /defaulted"]
+	require.True(t, hasParam(defaulted, extract.InQuery, "fill"))
+	require.False(t, paramRequired(defaulted, extract.InQuery, "fill"),
+		"a followed helper that Set()s a query collection must return mutation state")
+}

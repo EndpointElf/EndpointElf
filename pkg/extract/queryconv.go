@@ -288,10 +288,19 @@ func (in *inspector) invalidateCapturedQueryValues(lit *ast.FuncLit) {
 		case *ast.AssignStmt:
 			for _, lhs := range e.Lhs {
 				in.invalidateQueryValueVar(lhs)
+				in.noteQueryIndexMutation(lhs)
 			}
 		case *ast.UnaryExpr:
 			if e.Op == token.AND {
 				in.invalidateQueryValueVar(e.X)
+			}
+		case *ast.CallExpr:
+			if in.p == nil {
+				break
+			}
+			sc := in.p.resolveCall(in.pkg, e)
+			if (sc.Name == "Set" || sc.Name == "Add" || sc.Name == "Del") && in.isQueryValues(sc.RecvExpr) {
+				in.noteQueryValuesMutation(sc.RecvExpr)
 			}
 		}
 		return true
@@ -357,10 +366,14 @@ func joinQueryValueVars(a, b map[types.Object]queryValueBind) map[types.Object]q
 	out := map[types.Object]queryValueBind{}
 	for k, va := range a {
 		vb, ok := b[k]
-		if !ok || va.name == "" || va.name != vb.name || va.src != vb.src {
+		if !ok || va.name == "" || va.name != vb.name {
 			continue
 		}
-		out[k] = va
+		bind := va
+		if va.src != vb.src {
+			bind.src = queryReqSrcOther
+		}
+		out[k] = bind
 	}
 	return out
 }
