@@ -21,12 +21,18 @@ import (
 // Parameters that exist in both documents keep the base definition
 // (description, example/examples, schema constraints). Empty fields are
 // filled from the generated parameter when they are compatible with the
-// retained base schema. Generated-only parameters are added. Parameter
-// $refs are left as $refs. When a retained base $ref would resolve to a
-// merged component whose name or location no longer matches the original
-// base parameter, the original base parameter is inlined. Merging never
-// writes both example and examples, or both schema and content, onto one
-// parameter.
+// retained base schema. A generated operation parameter with no matching
+// base operation parameter inherits the path-item parameter of the same
+// name and location, including when the generated method is new on an
+// existing path. Explicit base operation parameters remain overrides.
+// Generated schema constraints are omitted when they would reject a
+// retained base example, default, or enum value. Style and explode are
+// copied from generated only when the pair stays a valid serialization
+// method. Generated-only parameters are added. Parameter $refs are left
+// as $refs. When a retained base $ref would resolve to a merged component
+// whose name or location no longer matches the original base parameter,
+// the original base parameter is inlined. Merging never writes both
+// example and examples, or both schema and content, onto one parameter.
 //
 // When merging into an existing base response, a generated Content-Type
 // header is dropped: the media type is already in response.content. A
@@ -1211,9 +1217,15 @@ func mergeOperation(base, gen *openapi3.Operation, pathParams openapi3.Parameter
 	}
 	if base == nil {
 		if inheritDocSecurity {
-			return clearInferredOp(gen)
+			gen = clearInferredOp(gen)
 		}
-		return gen
+		if len(pathParams) == 0 {
+			return gen
+		}
+		params := mergeOperationParameters(nil, gen.Parameters, pathParams, paramOrigins(ctx))
+		cp := *gen
+		cp.Parameters = params
+		return &cp
 	}
 	out := *gen
 	out.Summary = firstNonEmpty(base.Summary, gen.Summary)
@@ -1243,7 +1255,7 @@ func mergeOperation(base, gen *openapi3.Operation, pathParams openapi3.Parameter
 	if base.ExternalDocs != nil {
 		out.ExternalDocs = base.ExternalDocs
 	}
-	out.Parameters = mergeOperationParameters(base.Parameters, gen.Parameters, paramOrigins(ctx))
+	out.Parameters = mergeOperationParameters(base.Parameters, gen.Parameters, pathParams, paramOrigins(ctx))
 	if clearedInferred {
 		restoreMatcherHeaderParams(&out)
 	}
@@ -1388,12 +1400,40 @@ func mergeOperationCallbacks(base, gen openapi3.Callbacks) openapi3.Callbacks {
 	return mergeComponentMap(base, gen)
 }
 
-// mergeOperationParameters keeps matching base parameters, filling empty
-// fields from generated, then appends generated-only and leftover base
-// parameters. Path-level duplicates are stripped later by
-// withoutPathItemParameters.
-func mergeOperationParameters(base, gen openapi3.Parameters, origins *paramRefOrigins) openapi3.Parameters {
-	return mergeParametersKeepExtra(base, gen, origins)
+// mergeOperationParameters keeps matching base operation parameters, filling
+// empty fields from generated, then appends generated-only and leftover base
+// operation parameters. When the base operation has no matching parameter,
+// inherited (path-item) parameters of the same name and location are used so
+// a generated operation parameter does not shadow the path-level definition.
+// Path-level duplicates are stripped later by withoutPathItemParameters.
+func mergeOperationParameters(base, gen, inherited openapi3.Parameters, origins *paramRefOrigins) openapi3.Parameters {
+	seen := map[string]bool{}
+	var out openapi3.Parameters
+	for _, g := range gen {
+		key, ok := parameterIdentity(g)
+		if !ok || seen[key] {
+			continue
+		}
+		seen[key] = true
+		if b := parameterByIdentity(base, key); b != nil {
+			out = append(out, mergeParameterRef(b, g, origins))
+			continue
+		}
+		if b := parameterByIdentity(inherited, key); b != nil {
+			out = append(out, mergeParameterRef(b, g, origins))
+			continue
+		}
+		out = append(out, g)
+	}
+	for _, b := range base {
+		key, ok := parameterIdentity(b)
+		if !ok || seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, b)
+	}
+	return out
 }
 
 func parameterByIdentity(params openapi3.Parameters, key string) *openapi3.ParameterRef {
@@ -1727,11 +1767,11 @@ func fillParameterValue(base, gen *openapi3.Parameter, origins *paramRefOrigins)
 		cp.Description = gen.Description
 		changed = true
 	}
-	if cp.Style == "" && gen.Style != "" {
+	if cp.Style == "" && gen.Style != "" && styleExplodeCompatible(gen.Style, cp.Explode) {
 		cp.Style = gen.Style
 		changed = true
 	}
-	if cp.Explode == nil && gen.Explode != nil {
+	if cp.Explode == nil && gen.Explode != nil && styleExplodeCompatible(cp.Style, gen.Explode) {
 		cp.Explode = gen.Explode
 		changed = true
 	}
@@ -1744,7 +1784,7 @@ func fillParameterValue(base, gen *openapi3.Parameter, origins *paramRefOrigins)
 			changed = true
 		}
 	} else if cp.Schema != nil && gen.Schema != nil && len(cp.Content) == 0 {
-		merged := mergeParameterSchemaRef(cp.Schema, gen.Schema, origins)
+		merged := mergeParameterSchemaRef(cp.Schema, gen.Schema, origins, parameterValueExamples(base))
 		if merged != cp.Schema {
 			cp.Schema = merged
 			changed = true
@@ -1784,7 +1824,7 @@ func fillParameterValue(base, gen *openapi3.Parameter, origins *paramRefOrigins)
 	return &cp, true
 }
 
-func mergeParameterSchemaRef(base, gen *openapi3.SchemaRef, origins *paramRefOrigins) *openapi3.SchemaRef {
+func mergeParameterSchemaRef(base, gen *openapi3.SchemaRef, origins *paramRefOrigins, extra []any) *openapi3.SchemaRef {
 	if gen == nil {
 		return base
 	}
@@ -1800,7 +1840,7 @@ func mergeParameterSchemaRef(base, gen *openapi3.SchemaRef, origins *paramRefOri
 	if gen.Value == nil {
 		return base
 	}
-	filled, ok := fillSchemaConstraints(base.Value, gen.Value)
+	filled, ok := fillSchemaConstraints(base.Value, gen.Value, extra)
 	if !ok {
 		return base
 	}
@@ -1811,7 +1851,7 @@ func mergeParameterSchemaRef(base, gen *openapi3.SchemaRef, origins *paramRefOri
 	return out
 }
 
-func fillSchemaConstraints(base, gen *openapi3.Schema) (*openapi3.Schema, bool) {
+func fillSchemaConstraints(base, gen *openapi3.Schema, extra []any) (*openapi3.Schema, bool) {
 	if base == nil || gen == nil {
 		return base, false
 	}
@@ -1830,7 +1870,9 @@ func fillSchemaConstraints(base, gen *openapi3.Schema) (*openapi3.Schema, bool) 
 		changed = true
 	}
 	if schemaTypesCompatible(&cp, gen) {
-		if fillCompatibleSchemaConstraints(&cp, gen) {
+		trial := cp
+		if fillCompatibleSchemaConstraints(&trial, gen) && schemaAdmitsExistingValues(&trial, base, extra) {
+			cp = trial
 			changed = true
 		}
 	}
@@ -1886,8 +1928,10 @@ func fillCompatibleSchemaConstraints(cp, gen *openapi3.Schema) bool {
 		changed = true
 	}
 	if len(cp.Enum) == 0 && len(gen.Enum) > 0 {
-		cp.Enum = gen.Enum
-		changed = true
+		if fitted := enumValuesFittingSchema(gen.Enum, cp); len(fitted) > 0 {
+			cp.Enum = fitted
+			changed = true
+		}
 	}
 	if cp.Default == nil && gen.Default != nil && valueFitsSchema(cp, gen.Default) {
 		cp.Default = gen.Default
@@ -2136,6 +2180,77 @@ func valueFitsSchema(s *openapi3.Schema, v any) bool {
 		return true
 	}
 	return s.VisitJSON(v) == nil
+}
+
+func styleExplodeCompatible(style string, explode *bool) bool {
+	if style == openapi3.SerializationDeepObject && explode != nil && !*explode {
+		return false
+	}
+	return true
+}
+
+func parameterValueExamples(p *openapi3.Parameter) []any {
+	if p == nil {
+		return nil
+	}
+	var out []any
+	if p.Example != nil {
+		out = append(out, p.Example)
+	}
+	for _, ref := range p.Examples {
+		if ref == nil || ref.Value == nil || ref.Value.Value == nil {
+			continue
+		}
+		out = append(out, ref.Value.Value)
+	}
+	return out
+}
+
+func schemaAdmitsExistingValues(candidate, base *openapi3.Schema, extra []any) bool {
+	if candidate == nil {
+		return true
+	}
+	for _, v := range existingSchemaValues(base, extra) {
+		if !valueFitsSchema(candidate, v) {
+			return false
+		}
+	}
+	return true
+}
+
+func existingSchemaValues(base *openapi3.Schema, extra []any) []any {
+	var out []any
+	if base != nil {
+		if base.Example != nil {
+			out = append(out, base.Example)
+		}
+		if base.Default != nil {
+			out = append(out, base.Default)
+		}
+		out = append(out, base.Enum...)
+		out = append(out, base.Examples...)
+	}
+	out = append(out, extra...)
+	return out
+}
+
+func enumValuesFittingSchema(enum []any, s *openapi3.Schema) []any {
+	if len(enum) == 0 {
+		return nil
+	}
+	out := make([]any, 0, len(enum))
+	for _, v := range enum {
+		if valueFitsSchema(s, v) {
+			out = append(out, v)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	if len(out) == len(enum) {
+		return enum
+	}
+	return out
 }
 
 func valueFitsParameterSchema(schema *openapi3.SchemaRef, v any) bool {
