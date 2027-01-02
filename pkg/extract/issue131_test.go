@@ -244,6 +244,165 @@ func makeHandler() http.Handler {
 	})
 }
 
+func TestExtract_Issue131SiblingLoopBudgetFallbackTargets(t *testing.T) {
+	t.Run("goto_done_return", func(t *testing.T) {
+		spec := extractStdlibSrc(t, issue131Listen(fmt.Sprintf(`
+func makeHandler() http.Handler {
+	v := http.HandlerFunc(b)
+	h := http.HandlerFunc(a)
+	dummy := v
+	for i := 0; i < 2; i = i + 1 {
+		for j := 0; j < 2; j = j + 1 {
+%s
+			for k := 0; k < 10; k = k + 1 {
+				if k == 8 && i == 1 && j == 1 {
+					goto Done
+				}
+				h = v
+				continue
+			Done:
+				return h
+			}
+		}
+	}
+	return http.HandlerFunc(a)
+}
+`, issue131TenSiblingLoops())))
+		requireIssue131Both(t, spec, "budget fallback must resume at goto Done and mark return h with loop-carried b")
+	})
+
+	t.Run("labeled_switch_break_then_return", func(t *testing.T) {
+		spec := extractStdlibSrc(t, issue131Listen(fmt.Sprintf(`
+func makeHandler() http.Handler {
+	v := http.HandlerFunc(b)
+	h := http.HandlerFunc(a)
+	dummy := v
+	for i := 0; i < 2; i = i + 1 {
+		for j := 0; j < 2; j = j + 1 {
+%s
+			for k := 0; k < 10; k = k + 1 {
+				if k == 1 {
+					S:
+					switch {
+					default:
+						break S
+					}
+					return h
+				}
+				h = v
+			}
+		}
+	}
+	return http.HandlerFunc(a)
+}
+`, issue131TenSiblingLoops())))
+		requireIssue131Both(t, spec, "budget fallback must resume after labeled switch break and mark return h")
+	})
+
+	t.Run("nested_for_return", func(t *testing.T) {
+		spec := extractStdlibSrc(t, issue131Listen(fmt.Sprintf(`
+func makeHandler() http.Handler {
+	v := http.HandlerFunc(b)
+	h := http.HandlerFunc(a)
+	dummy := v
+	for i := 0; i < 2; i = i + 1 {
+		for j := 0; j < 2; j = j + 1 {
+%s
+			for k := 0; k < 10; k = k + 1 {
+				for q := 0; q < 1; q = q + 1 {
+					if k == 8 && i == 1 && j == 1 {
+						return h
+					}
+				}
+				h = v
+			}
+		}
+	}
+	return http.HandlerFunc(a)
+}
+`, issue131TenSiblingLoops())))
+		requireIssue131Both(t, spec, "budget fallback must carry loop-carried b into return h inside a nested for")
+	})
+
+	t.Run("nested_range_return", func(t *testing.T) {
+		spec := extractStdlibSrc(t, issue131Listen(fmt.Sprintf(`
+func makeHandler() http.Handler {
+	v := http.HandlerFunc(b)
+	h := http.HandlerFunc(a)
+	dummy := v
+	for i := 0; i < 2; i = i + 1 {
+		for j := 0; j < 2; j = j + 1 {
+%s
+			for k := 0; k < 10; k = k + 1 {
+				for range []int{0} {
+					if k == 1 {
+						return h
+					}
+				}
+				h = v
+			}
+		}
+	}
+	return http.HandlerFunc(a)
+}
+`, issue131TenSiblingLoops())))
+		requireIssue131Both(t, spec, "budget fallback must carry loop-carried b into return h inside a nested range")
+	})
+
+	t.Run("goto_terminating_assign_stays_off_exit", func(t *testing.T) {
+		spec := extractStdlibSrc(t, issue131Listen(fmt.Sprintf(`
+func makeHandler() http.Handler {
+	v := http.HandlerFunc(b)
+	h := http.HandlerFunc(a)
+	dummy := v
+	for i := 0; i < 2; i = i + 1 {
+		for j := 0; j < 2; j = j + 1 {
+%s
+			for k := 0; k < 10; k = k + 1 {
+				if k == 1 {
+					h = v
+					goto Done
+				}
+				h = http.HandlerFunc(a)
+				continue
+			Done:
+				return http.HandlerFunc(a)
+			}
+		}
+	}
+	return h
+}
+`, issue131TenSiblingLoops())))
+		requireIssue131OnlyA(t, spec, "budget fallback goto must not leak terminating h = b into return h")
+	})
+
+	t.Run("nested_for_terminating_assign_stays_off_exit", func(t *testing.T) {
+		spec := extractStdlibSrc(t, issue131Listen(fmt.Sprintf(`
+func makeHandler() http.Handler {
+	v := http.HandlerFunc(b)
+	h := http.HandlerFunc(a)
+	dummy := v
+	for i := 0; i < 2; i = i + 1 {
+		for j := 0; j < 2; j = j + 1 {
+%s
+			for k := 0; k < 10; k = k + 1 {
+				for q := 0; q < 1; q = q + 1 {
+					if k == 1 {
+						h = v
+						return http.HandlerFunc(a)
+					}
+				}
+				h = http.HandlerFunc(a)
+			}
+		}
+	}
+	return h
+}
+`, issue131TenSiblingLoops())))
+		requireIssue131OnlyA(t, spec, "budget fallback nested for must not leak terminating h = b into return h")
+	})
+}
+
 func TestExtract_Issue131LabeledContinueNextPass(t *testing.T) {
 	t.Run("same_loop", func(t *testing.T) {
 		spec := extractStdlibSrc(t, issue131Listen(`
