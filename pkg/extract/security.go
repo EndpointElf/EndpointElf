@@ -413,10 +413,20 @@ func (p *Program) ifSequentialGate(pkg *packages.Package, ifs *ast.IfStmt, filte
 		return nil, false, false
 	}
 	schemes, orCombined := p.ifAuthSchemes(pkg, ifs)
+	reject := p.blockWritesAuthReject(pkg, ifs.Body, live)
 	if orCombined && len(schemes) > 1 {
+		if !reject {
+			return nil, false, false
+		}
 		return nil, false, true
 	}
-	if !p.blockWritesAuthReject(pkg, ifs.Body, live) {
+	if !reject {
+		return nil, false, false
+	}
+	if len(schemes) > 1 {
+		if hasCookieScheme(schemes) && p.ifIsPureAuthReject(pkg, ifs, filterMethod) {
+			return schemesAsORGate(schemes), true, false
+		}
 		return nil, false, false
 	}
 	if len(schemes) != 1 {
@@ -426,6 +436,46 @@ func (p *Program) ifSequentialGate(pkg *packages.Package, ifs *ast.IfStmt, filte
 		return nil, false, false
 	}
 	return []SecurityRequirement{{schemes[0]: {}}}, true, false
+}
+
+func schemesAsORGate(schemes []string) []SecurityRequirement {
+	reqs := make([]SecurityRequirement, 0, len(schemes))
+	for _, s := range schemes {
+		if s == "" {
+			continue
+		}
+		reqs = append(reqs, SecurityRequirement{s: {}})
+	}
+	return uniqueSecurityReqs(reqs)
+}
+
+func (p *Program) lorCombinesDistinctSchemes(pkg *packages.Package, bin *ast.BinaryExpr) bool {
+	if bin == nil || bin.Op != token.LOR {
+		return false
+	}
+	l, _ := p.condAuthSchemes(pkg, bin.X)
+	r, _ := p.condAuthSchemes(pkg, bin.Y)
+	return distinctAuthSchemes(l, r)
+}
+
+func distinctAuthSchemes(a, b []string) bool {
+	if len(a) == 0 || len(b) == 0 {
+		return false
+	}
+	return !schemeSetSubset(a, b) && !schemeSetSubset(b, a)
+}
+
+func schemeSetSubset(a, b []string) bool {
+	mb := make(map[string]bool, len(b))
+	for _, s := range b {
+		mb[s] = true
+	}
+	for _, s := range a {
+		if !mb[s] {
+			return false
+		}
+	}
+	return true
 }
 
 func (p *Program) ifAuthSchemes(pkg *packages.Package, ifs *ast.IfStmt) (schemes []string, orCombined bool) {
@@ -450,7 +500,9 @@ func (p *Program) stmtAuthSchemes(pkg *packages.Package, stmt ast.Stmt) (schemes
 			return false
 		}
 		if bin, ok := n.(*ast.BinaryExpr); ok && bin.Op == token.LOR {
-			orCombined = true
+			if p.lorCombinesDistinctSchemes(pkg, bin) {
+				orCombined = true
+			}
 		}
 		if call, ok := n.(*ast.CallExpr); ok {
 			if p.isStringsPrefixFunc(pkg, call) {
@@ -3157,7 +3209,9 @@ func (p *Program) condAuthSchemes(pkg *packages.Package, expr ast.Expr) (schemes
 			return false
 		}
 		if bin, ok := n.(*ast.BinaryExpr); ok && bin.Op == token.LOR {
-			orCombined = true
+			if p.lorCombinesDistinctSchemes(pkg, bin) {
+				orCombined = true
+			}
 		}
 		if call, ok := n.(*ast.CallExpr); ok {
 			if p.isStringsPrefixFunc(pkg, call) {
@@ -3561,7 +3615,7 @@ func (p *Program) isPureAuthCondition(pkg *packages.Package, expr ast.Expr, filt
 			if p.isMethodComparison(pkg, e) {
 				return false
 			}
-			return p.isAuthEmptinessCompare(pkg, e) || p.isAuthNilCompare(pkg, e)
+			return p.isAuthMissingCompare(pkg, e)
 		}
 		return false
 	case *ast.UnaryExpr:
@@ -3575,10 +3629,56 @@ func (p *Program) isPureAuthCondition(pkg *packages.Package, expr ast.Expr, filt
 	case *ast.CallExpr:
 		return len(p.authSchemesFromCall(pkg, e)) > 0
 	case *ast.Ident:
-		return len(p.authSchemesFromIdent(pkg, e)) == 1
+		return p.authValueIsCredential(pkg, e)
 	default:
 		return false
 	}
+}
+
+func (p *Program) isAuthMissingCompare(pkg *packages.Package, bin *ast.BinaryExpr) bool {
+	if bin == nil || (bin.Op != token.EQL && bin.Op != token.NEQ) {
+		return false
+	}
+	var val ast.Expr
+	switch {
+	case p.isEmptyStringLit(bin.Y):
+		val = bin.X
+	case p.isEmptyStringLit(bin.X):
+		val = bin.Y
+	}
+	if val != nil {
+		if !p.authValueIsCredential(pkg, val) {
+			return false
+		}
+		return bin.Op == token.EQL
+	}
+	switch {
+	case p.isNilIdent(bin.Y):
+		val = bin.X
+	case p.isNilIdent(bin.X):
+		val = bin.Y
+	default:
+		return false
+	}
+	if !p.authValueIsCredential(pkg, val) {
+		return false
+	}
+	if p.exprIsErrorType(pkg, val) {
+		return bin.Op == token.NEQ
+	}
+	return bin.Op == token.EQL
+}
+
+func (p *Program) authValueIsCredential(pkg *packages.Package, expr ast.Expr) bool {
+	schemes := p.authSchemesFromValue(pkg, expr)
+	if len(schemes) == 1 {
+		return true
+	}
+	return onlyCookieSchemes(schemes)
+}
+
+func (p *Program) exprIsErrorType(pkg *packages.Package, expr ast.Expr) bool {
+	return isErrorType(p.typeOf(pkg, expr))
 }
 
 func (p *Program) isAuthEmptinessCompare(pkg *packages.Package, bin *ast.BinaryExpr) bool {
@@ -3587,9 +3687,9 @@ func (p *Program) isAuthEmptinessCompare(pkg *packages.Package, bin *ast.BinaryE
 	}
 	switch {
 	case p.isEmptyStringLit(bin.Y):
-		return len(p.authSchemesFromValue(pkg, bin.X)) == 1
+		return p.authValueIsCredential(pkg, bin.X)
 	case p.isEmptyStringLit(bin.X):
-		return len(p.authSchemesFromValue(pkg, bin.Y)) == 1
+		return p.authValueIsCredential(pkg, bin.Y)
 	default:
 		return false
 	}
@@ -3601,9 +3701,9 @@ func (p *Program) isAuthNilCompare(pkg *packages.Package, bin *ast.BinaryExpr) b
 	}
 	switch {
 	case p.isNilIdent(bin.Y):
-		return len(p.authSchemesFromValue(pkg, bin.X)) == 1
+		return p.authValueIsCredential(pkg, bin.X)
 	case p.isNilIdent(bin.X):
-		return len(p.authSchemesFromValue(pkg, bin.Y)) == 1
+		return p.authValueIsCredential(pkg, bin.Y)
 	default:
 		return false
 	}
@@ -3669,18 +3769,67 @@ func (p *Program) authSchemesFromIdentSeen(pkg *packages.Package, id *ast.Ident,
 		seen = map[types.Object]bool{}
 	}
 	seen[obj] = true
-	skip := map[ast.Expr]bool{}
-	for {
-		init, ok := p.varInitAtSkipping(obj, id.Pos(), skip)
-		if !ok || init == nil || init == id {
-			return nil
+	inits := p.credentialInitsBefore(pkg, obj, id.Pos())
+	switch len(inits) {
+	case 0:
+		return nil
+	case 1:
+		return p.authSchemesFromValueSeen(pkg, inits[0], seen, depth+1)
+	default:
+		if isErrorType(obj.Type()) {
+			init, ok := p.varInitAt(obj, id.Pos())
+			if !ok || init == nil || init == id {
+				return nil
+			}
+			return p.authSchemesFromValueSeen(pkg, init, seen, depth+1)
 		}
-		if p.isSelfStringNormalization(pkg, obj, init) {
-			skip[init] = true
+		var cookie []string
+		for _, init := range inits {
+			if init == nil || init == id {
+				return nil
+			}
+			schemes := p.authSchemesFromValueSeen(pkg, init, cloneObjSeen(seen), depth+1)
+			if !onlyCookieSchemes(schemes) {
+				return nil
+			}
+			cookie = append(cookie, schemes...)
+		}
+		return uniqueStrings(cookie)
+	}
+}
+
+func (p *Program) credentialInitsBefore(pkg *packages.Package, obj types.Object, at token.Pos) []ast.Expr {
+	var out []ast.Expr
+	for _, expr := range p.varInitExprsBefore(obj, at) {
+		if expr == nil || p.isSelfStringNormalization(pkg, obj, expr) {
 			continue
 		}
-		return p.authSchemesFromValueSeen(pkg, init, seen, depth+1)
+		out = append(out, expr)
 	}
+	return out
+}
+
+func cloneObjSeen(seen map[types.Object]bool) map[types.Object]bool {
+	if seen == nil {
+		return nil
+	}
+	out := make(map[types.Object]bool, len(seen))
+	for k, v := range seen {
+		out[k] = v
+	}
+	return out
+}
+
+func onlyCookieSchemes(schemes []string) bool {
+	if len(schemes) == 0 {
+		return false
+	}
+	for _, s := range schemes {
+		if _, ok := cookieNameFromSchemeKey(s); !ok {
+			return false
+		}
+	}
+	return true
 }
 
 func (p *Program) assignedRequestMethod(pkg *packages.Package, s *ast.AssignStmt) (method string, known bool, isAssign bool) {

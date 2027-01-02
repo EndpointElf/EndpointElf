@@ -18,6 +18,10 @@ func TestExtract_StdlibCookieAuth(t *testing.T) {
 	require.Contains(t, got, "GET /keys")
 	require.Contains(t, got, "GET /prefs")
 	require.Contains(t, got, "GET /anon")
+	require.Contains(t, got, "GET /emptyval")
+	require.Contains(t, got, "GET /altcookies")
+	require.Contains(t, got, "GET /eithercookie")
+	require.Contains(t, got, "GET /cookieorkey")
 	require.Contains(t, got, "GET /public")
 
 	items := got["GET /items"]
@@ -45,6 +49,31 @@ func TestExtract_StdlibCookieAuth(t *testing.T) {
 		require.False(t, hasStatus(r, http.StatusUnauthorized), key)
 		require.False(t, hasStatus(r, http.StatusForbidden), key)
 	}
+
+	emptyval := got["GET /emptyval"]
+	require.Empty(t, emptyval.Security, "present empty cookie reject must stay public")
+	require.False(t, hasSecurityScheme(emptyval, "cookieAuth"))
+	require.True(t, hasStatus(emptyval, http.StatusForbidden))
+	require.True(t, hasStatus(emptyval, http.StatusOK))
+
+	cookieAlts := []extract.SecurityRequirement{{"cookieAuth": {}}, {"cookieAuth2": {}}}
+	altcookies := got["GET /altcookies"]
+	require.Equal(t, cookieAlts, altcookies.Security)
+	require.True(t, hasStatus(altcookies, http.StatusForbidden))
+	require.True(t, hasStatus(altcookies, http.StatusOK))
+
+	eithercookie := got["GET /eithercookie"]
+	require.Equal(t, cookieAlts, eithercookie.Security)
+	require.True(t, hasStatus(eithercookie, http.StatusForbidden))
+	require.True(t, hasStatus(eithercookie, http.StatusOK))
+
+	cookieorkey := got["GET /cookieorkey"]
+	require.Equal(t, []extract.SecurityRequirement{
+		{"apiKeyAuth": {}},
+		{"cookieAuth": {}},
+	}, cookieorkey.Security)
+	require.True(t, hasStatus(cookieorkey, http.StatusForbidden))
+	require.True(t, hasStatus(cookieorkey, http.StatusOK))
 
 	names := map[string]extract.SecurityScheme{}
 	for _, s := range spec.SecuritySchemes {
@@ -152,6 +181,8 @@ func TestExtract_StdlibAuthSecurity(t *testing.T) {
 	require.Contains(t, got, "GET /ratelimit")
 	require.Contains(t, got, "GET /payment")
 	require.Contains(t, got, "GET /passthrough")
+	require.Contains(t, got, "GET /headerpair")
+	require.Contains(t, got, "GET /orskip")
 	require.Contains(t, got, "GET /public")
 
 	apikey := got["GET /apikey"]
@@ -208,7 +239,22 @@ func TestExtract_StdlibAuthSecurity(t *testing.T) {
 	require.Empty(t, public.Security)
 	require.Empty(t, public.Params)
 
-	require.Len(t, spec.SecuritySchemes, 3)
+	headerpair := got["GET /headerpair"]
+	require.Equal(t, []extract.SecurityRequirement{
+		{"apiKeyAuth": {}},
+		{"xAuthToken": {}},
+	}, headerpair.Security)
+	require.True(t, hasStatus(headerpair, http.StatusForbidden))
+	require.True(t, hasStatus(headerpair, http.StatusOK))
+
+	orskip := got["GET /orskip"]
+	requireBearerAuth(t, orskip)
+	require.False(t, hasSecurityScheme(orskip, "apiKeyAuth"))
+	require.False(t, hasSecurityScheme(orskip, "xAuthToken"))
+	require.True(t, hasStatus(orskip, http.StatusUnauthorized))
+	require.True(t, hasStatus(orskip, http.StatusOK))
+
+	require.Len(t, spec.SecuritySchemes, 4)
 	names := map[string]extract.SecurityScheme{}
 	for _, s := range spec.SecuritySchemes {
 		names[s.Name] = s
@@ -220,6 +266,9 @@ func TestExtract_StdlibAuthSecurity(t *testing.T) {
 	require.Equal(t, "apiKey", names["apiKeyAuth"].Type)
 	require.Equal(t, "header", names["apiKeyAuth"].In)
 	require.Equal(t, "X-Api-Key", names["apiKeyAuth"].HeaderName)
+	require.Equal(t, "apiKey", names["xAuthToken"].Type)
+	require.Equal(t, "header", names["xAuthToken"].In)
+	require.Equal(t, "X-Auth-Token", names["xAuthToken"].HeaderName)
 }
 
 func TestExtract_GorillaAuthSecurity(t *testing.T) {
