@@ -25,6 +25,8 @@ func main() {
 	mux.Handle("GET /ratelimit", rateLimitMiddleware(http.HandlerFunc(ok)))
 	mux.Handle("GET /payment", paymentMiddleware(http.HandlerFunc(ok)))
 	mux.Handle("GET /passthrough", passthroughMiddleware(http.HandlerFunc(ok)))
+	mux.Handle("GET /headerpair", headerPairMiddleware(http.HandlerFunc(ok)))
+	mux.Handle("GET /orskip", orSkipThenBearer(http.HandlerFunc(ok)))
 	mux.HandleFunc("GET /public", ok)
 	http.ListenAndServe(":8080", mux)
 }
@@ -96,6 +98,33 @@ func paymentMiddleware(next http.Handler) http.Handler {
 
 func passthroughMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		next.ServeHTTP(w, r)
+	})
+}
+
+func headerPairMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		token := r.Header.Get("X-API-Key")
+		if token == "" {
+			token = r.Header.Get("X-Auth-Token")
+		}
+		if token == "" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func orSkipThenBearer(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-API-Key") == "" || r.Header.Get("X-Auth-Token") == "" {
+			_ = r.Header.Get("X-Debug")
+		}
+		if r.Header.Get("Authorization") == "" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
 		next.ServeHTTP(w, r)
 	})
 }

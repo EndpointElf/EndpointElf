@@ -9,6 +9,232 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestExtract_StdlibCookieAuth(t *testing.T) {
+	spec := mustExtract(t, "stdlib/cookieauth", extract.Options{Engine: "stdlib"})
+	got := indexRoutes(spec)
+
+	require.Contains(t, got, "GET /items")
+	require.Contains(t, got, "GET /pair")
+	require.Contains(t, got, "GET /keys")
+	require.Contains(t, got, "GET /prefs")
+	require.Contains(t, got, "GET /anon")
+	require.Contains(t, got, "GET /emptyval")
+	require.Contains(t, got, "GET /altcookies")
+	require.Contains(t, got, "GET /eithercookie")
+	require.Contains(t, got, "GET /cookieorkey")
+	require.Contains(t, got, "GET /reassignboth")
+	require.Contains(t, got, "GET /errfallback")
+	require.Contains(t, got, "GET /nestedalt")
+	require.Contains(t, got, "GET /overlap")
+	require.Contains(t, got, "GET /longor")
+	require.Contains(t, got, "GET /orboth")
+	require.Contains(t, got, "GET /orerr")
+	require.Contains(t, got, "GET /initreassign")
+	require.Contains(t, got, "GET /branchreassign")
+	require.Contains(t, got, "GET /nocookie")
+	require.Contains(t, got, "GET /nocookieis")
+	require.Contains(t, got, "GET /public")
+
+	items := got["GET /items"]
+	require.Equal(t, []extract.SecurityRequirement{{"cookieAuth": {}}}, items.Security)
+	require.True(t, hasStatus(items, http.StatusUnauthorized))
+	require.True(t, hasStatus(items, http.StatusOK))
+
+	pair := got["GET /pair"]
+	require.Equal(t, []extract.SecurityRequirement{
+		{"cookieAuth": {}, "cookieAuth2": {}},
+	}, pair.Security)
+	require.True(t, hasStatus(pair, http.StatusForbidden))
+	require.True(t, hasStatus(pair, http.StatusOK))
+
+	keys := got["GET /keys"]
+	requireAPIKeyAuth(t, keys)
+	require.False(t, hasSecurityScheme(keys, "cookieAuth"))
+	require.True(t, hasStatus(keys, http.StatusUnauthorized))
+
+	for _, key := range []string{"GET /prefs", "GET /anon", "GET /public"} {
+		r := got[key]
+		require.Empty(t, r.Security, "%s must stay public", key)
+		require.False(t, hasSecurityScheme(r, "cookieAuth"), key)
+		require.True(t, hasStatus(r, http.StatusOK), key)
+		require.False(t, hasStatus(r, http.StatusUnauthorized), key)
+		require.False(t, hasStatus(r, http.StatusForbidden), key)
+	}
+
+	emptyval := got["GET /emptyval"]
+	require.Empty(t, emptyval.Security, "present empty cookie reject must stay public")
+	require.False(t, hasSecurityScheme(emptyval, "cookieAuth"))
+	require.True(t, hasStatus(emptyval, http.StatusForbidden))
+	require.True(t, hasStatus(emptyval, http.StatusOK))
+
+	cookieAlts := []extract.SecurityRequirement{{"cookieAuth": {}}, {"cookieAuth2": {}}}
+	altcookies := got["GET /altcookies"]
+	require.Equal(t, cookieAlts, altcookies.Security)
+	require.True(t, hasStatus(altcookies, http.StatusForbidden))
+	require.True(t, hasStatus(altcookies, http.StatusOK))
+
+	eithercookie := got["GET /eithercookie"]
+	require.Equal(t, cookieAlts, eithercookie.Security)
+	require.True(t, hasStatus(eithercookie, http.StatusForbidden))
+	require.True(t, hasStatus(eithercookie, http.StatusOK))
+
+	cookieorkey := got["GET /cookieorkey"]
+	require.Equal(t, []extract.SecurityRequirement{
+		{"apiKeyAuth": {}},
+		{"cookieAuth": {}},
+	}, cookieorkey.Security)
+	require.True(t, hasStatus(cookieorkey, http.StatusForbidden))
+	require.True(t, hasStatus(cookieorkey, http.StatusOK))
+
+	reassignboth := got["GET /reassignboth"]
+	require.Equal(t, []extract.SecurityRequirement{
+		{"cookieAuth": {}, "cookieAuth2": {}},
+	}, reassignboth.Security)
+	require.True(t, hasStatus(reassignboth, http.StatusForbidden))
+	require.True(t, hasStatus(reassignboth, http.StatusOK))
+
+	errfallback := got["GET /errfallback"]
+	require.Equal(t, cookieAlts, errfallback.Security)
+	require.True(t, hasStatus(errfallback, http.StatusForbidden))
+	require.True(t, hasStatus(errfallback, http.StatusOK))
+
+	nestedalt := got["GET /nestedalt"]
+	require.Equal(t, cookieAlts, nestedalt.Security)
+	require.True(t, hasStatus(nestedalt, http.StatusForbidden))
+	require.True(t, hasStatus(nestedalt, http.StatusOK))
+
+	overlap := got["GET /overlap"]
+	require.Equal(t, []extract.SecurityRequirement{{"cookieAuth": {}}}, overlap.Security)
+	require.False(t, hasSecurityScheme(overlap, "cookieAuth2"))
+	require.True(t, hasStatus(overlap, http.StatusForbidden))
+	require.True(t, hasStatus(overlap, http.StatusOK))
+
+	longor := got["GET /longor"]
+	require.Empty(t, longor.Security, "path OR chain must stay public")
+	require.False(t, hasSecurityScheme(longor, "cookieAuth"))
+	require.True(t, hasStatus(longor, http.StatusForbidden))
+	require.True(t, hasStatus(longor, http.StatusOK))
+
+	bothCookies := []extract.SecurityRequirement{
+		{"cookieAuth": {}, "cookieAuth2": {}},
+	}
+	for _, key := range []string{"GET /orboth", "GET /orerr", "GET /initreassign", "GET /branchreassign"} {
+		r := got[key]
+		require.Equal(t, bothCookies, r.Security, key)
+		require.True(t, hasStatus(r, http.StatusForbidden), key)
+		require.True(t, hasStatus(r, http.StatusOK), key)
+	}
+
+	for _, key := range []string{"GET /nocookie", "GET /nocookieis"} {
+		r := got[key]
+		require.Equal(t, []extract.SecurityRequirement{{"cookieAuth": {}}}, r.Security, key)
+		require.False(t, hasSecurityScheme(r, "cookieAuth2"), key)
+		require.True(t, hasStatus(r, http.StatusForbidden), key)
+		require.True(t, hasStatus(r, http.StatusOK), key)
+	}
+
+	names := map[string]extract.SecurityScheme{}
+	for _, s := range spec.SecuritySchemes {
+		names[s.Name] = s
+	}
+	require.Equal(t, "apiKey", names["cookieAuth"].Type)
+	require.Equal(t, "cookie", names["cookieAuth"].In)
+	require.Equal(t, "session", names["cookieAuth"].HeaderName)
+	require.Equal(t, "apiKey", names["cookieAuth2"].Type)
+	require.Equal(t, "cookie", names["cookieAuth2"].In)
+	require.Equal(t, "token", names["cookieAuth2"].HeaderName)
+	require.Equal(t, "apiKey", names["apiKeyAuth"].Type)
+	require.Equal(t, "header", names["apiKeyAuth"].In)
+}
+
+func TestExtract_GorillaCookieAuth(t *testing.T) {
+	spec := mustExtract(t, "gorilla/cookieauth", extract.Options{Engine: "gorilla"})
+	got := indexRoutes(spec)
+
+	require.Contains(t, got, "GET /items")
+	require.Contains(t, got, "GET /accounts")
+	require.Contains(t, got, "GET /held")
+	require.Contains(t, got, "GET /roster")
+	require.Contains(t, got, "GET /members")
+	require.Contains(t, got, "GET /keys")
+	require.Contains(t, got, "GET /prefs")
+	require.Contains(t, got, "GET /theme")
+	require.Contains(t, got, "GET /start")
+	require.Contains(t, got, "GET /guest")
+	require.Contains(t, got, "GET /callback")
+	require.Contains(t, got, "GET /decoy")
+	require.Contains(t, got, "GET /public")
+
+	cookieReq := []extract.SecurityRequirement{{"cookieAuth": {}}}
+	items := got["GET /items"]
+	require.Equal(t, cookieReq, items.Security)
+	require.True(t, hasStatus(items, http.StatusForbidden))
+	require.True(t, hasStatus(items, http.StatusOK))
+
+	accounts := got["GET /accounts"]
+	require.Equal(t, cookieReq, accounts.Security)
+	require.True(t, hasStatus(accounts, http.StatusForbidden))
+	require.True(t, hasStatus(accounts, http.StatusOK))
+
+	held := got["GET /held"]
+	require.Equal(t, cookieReq, held.Security)
+	require.True(t, hasStatus(held, http.StatusForbidden))
+	require.True(t, hasStatus(held, http.StatusOK))
+
+	roster := got["GET /roster"]
+	require.Equal(t, cookieReq, roster.Security)
+	require.True(t, hasStatus(roster, http.StatusForbidden))
+	require.True(t, hasStatus(roster, http.StatusOK))
+
+	members := got["GET /members"]
+	require.Equal(t, cookieReq, members.Security)
+	require.True(t, hasStatus(members, http.StatusForbidden))
+	require.True(t, hasStatus(members, http.StatusOK))
+
+	keys := got["GET /keys"]
+	requireAPIKeyAuth(t, keys)
+	require.False(t, hasSecurityScheme(keys, "cookieAuth"))
+	require.True(t, hasStatus(keys, http.StatusForbidden))
+
+	for _, key := range []string{"GET /prefs", "GET /theme", "GET /public"} {
+		r := got[key]
+		require.Empty(t, r.Security, "%s must stay public", key)
+		require.False(t, hasSecurityScheme(r, "cookieAuth"), key)
+		require.True(t, hasStatus(r, http.StatusOK), key)
+		require.False(t, hasStatus(r, http.StatusUnauthorized), key)
+		require.False(t, hasStatus(r, http.StatusForbidden), key)
+	}
+
+	for _, key := range []string{"GET /start", "GET /callback", "GET /decoy"} {
+		r := got[key]
+		require.Empty(t, r.Security, "%s must stay public", key)
+		require.False(t, hasSecurityScheme(r, "cookieAuth"), key)
+		require.False(t, hasSecurityScheme(r, "cookieAuth2"), key)
+		require.True(t, hasStatus(r, http.StatusForbidden), key)
+	}
+
+	guest := got["GET /guest"]
+	require.Empty(t, guest.Security, "guest-only loggedIn reject must stay public")
+	require.False(t, hasSecurityScheme(guest, "cookieAuth"))
+	require.True(t, hasStatus(guest, http.StatusForbidden))
+	require.True(t, hasStatus(guest, http.StatusOK))
+	require.True(t, hasStatus(got["GET /start"], http.StatusTemporaryRedirect))
+	require.True(t, hasStatus(got["GET /callback"], http.StatusOK))
+	require.True(t, hasStatus(got["GET /decoy"], http.StatusOK))
+
+	require.Len(t, spec.SecuritySchemes, 2)
+	names := map[string]extract.SecurityScheme{}
+	for _, s := range spec.SecuritySchemes {
+		names[s.Name] = s
+	}
+	require.Equal(t, "apiKey", names["cookieAuth"].Type)
+	require.Equal(t, "cookie", names["cookieAuth"].In)
+	require.Equal(t, "session", names["cookieAuth"].HeaderName)
+	require.Equal(t, "apiKey", names["apiKeyAuth"].Type)
+	require.Equal(t, "header", names["apiKeyAuth"].In)
+	require.Equal(t, "X-Api-Key", names["apiKeyAuth"].HeaderName)
+}
+
 func TestExtract_StdlibAuthSecurity(t *testing.T) {
 	spec := mustExtract(t, "stdlib/authsecurity", extract.Options{Engine: "stdlib"})
 	got := indexRoutes(spec)
@@ -20,6 +246,8 @@ func TestExtract_StdlibAuthSecurity(t *testing.T) {
 	require.Contains(t, got, "GET /ratelimit")
 	require.Contains(t, got, "GET /payment")
 	require.Contains(t, got, "GET /passthrough")
+	require.Contains(t, got, "GET /headerpair")
+	require.Contains(t, got, "GET /orskip")
 	require.Contains(t, got, "GET /public")
 
 	apikey := got["GET /apikey"]
@@ -76,7 +304,22 @@ func TestExtract_StdlibAuthSecurity(t *testing.T) {
 	require.Empty(t, public.Security)
 	require.Empty(t, public.Params)
 
-	require.Len(t, spec.SecuritySchemes, 3)
+	headerpair := got["GET /headerpair"]
+	require.Equal(t, []extract.SecurityRequirement{
+		{"apiKeyAuth": {}},
+		{"xAuthToken": {}},
+	}, headerpair.Security)
+	require.True(t, hasStatus(headerpair, http.StatusForbidden))
+	require.True(t, hasStatus(headerpair, http.StatusOK))
+
+	orskip := got["GET /orskip"]
+	requireBearerAuth(t, orskip)
+	require.False(t, hasSecurityScheme(orskip, "apiKeyAuth"))
+	require.False(t, hasSecurityScheme(orskip, "xAuthToken"))
+	require.True(t, hasStatus(orskip, http.StatusUnauthorized))
+	require.True(t, hasStatus(orskip, http.StatusOK))
+
+	require.Len(t, spec.SecuritySchemes, 4)
 	names := map[string]extract.SecurityScheme{}
 	for _, s := range spec.SecuritySchemes {
 		names[s.Name] = s
@@ -88,6 +331,9 @@ func TestExtract_StdlibAuthSecurity(t *testing.T) {
 	require.Equal(t, "apiKey", names["apiKeyAuth"].Type)
 	require.Equal(t, "header", names["apiKeyAuth"].In)
 	require.Equal(t, "X-Api-Key", names["apiKeyAuth"].HeaderName)
+	require.Equal(t, "apiKey", names["xAuthToken"].Type)
+	require.Equal(t, "header", names["xAuthToken"].In)
+	require.Equal(t, "X-Auth-Token", names["xAuthToken"].HeaderName)
 }
 
 func TestExtract_GorillaAuthSecurity(t *testing.T) {

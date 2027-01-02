@@ -155,6 +155,21 @@ func TestApplyAuthSecurity_IndependentGatesAND(t *testing.T) {
 	}, orAnd.Security)
 }
 
+func TestCollectSecuritySchemes_CookieNames(t *testing.T) {
+	routes := []Route{
+		{Security: []SecurityRequirement{{cookieSchemeKey("session"): {}}}},
+		{Security: []SecurityRequirement{{cookieSchemeKey("token"): {}, schemeAPIKeyAuth: {}}}},
+	}
+	got := collectSecuritySchemes(routes)
+	require.Equal(t, []SecurityScheme{
+		{Name: schemeAPIKeyAuth, Type: "apiKey", In: InHeader, HeaderName: "X-Api-Key"},
+		{Name: schemeCookieAuth, Type: "apiKey", In: InCookie, HeaderName: "session"},
+		{Name: schemeCookieAuth + "2", Type: "apiKey", In: InCookie, HeaderName: "token"},
+	}, got)
+	require.Equal(t, []SecurityRequirement{{schemeCookieAuth: {}}}, routes[0].Security)
+	require.Equal(t, []SecurityRequirement{{schemeAPIKeyAuth: {}, schemeCookieAuth + "2": {}}}, routes[1].Security)
+}
+
 func TestMergeSecurity_PublicOrProtected(t *testing.T) {
 	protected := []SecurityRequirement{{"bearerAuth": {}}}
 	empty := []SecurityRequirement(nil)

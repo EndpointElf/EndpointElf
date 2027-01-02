@@ -56,9 +56,9 @@ type SecurityScheme struct {
 	Type string
 	// Scheme is "bearer" or "basic" when Type is "http".
 	Scheme string
-	// In is "header" when Type is "apiKey".
+	// In is "header" or "cookie" when Type is "apiKey".
 	In string
-	// HeaderName is the header name when Type is "apiKey".
+	// HeaderName is the header or cookie name when Type is "apiKey".
 	HeaderName  string
 	Description string
 }
@@ -178,4 +178,5 @@ const (
 	InPath   = "path"
 	InQuery  = "query"
 	InHeader = "header"
+	InCookie = "cookie"
 )
