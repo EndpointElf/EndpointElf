@@ -218,6 +218,30 @@ func makeHandler() http.Handler {
 `, issue131TenSiblingLoops())))
 		requireIssue131OnlyA(t, spec, "budget fallback must not leak terminating h = b into return h")
 	})
+
+	t.Run("local_assign_before_return", func(t *testing.T) {
+		spec := extractStdlibSrc(t, issue131Listen(fmt.Sprintf(`
+func makeHandler() http.Handler {
+	v := http.HandlerFunc(b)
+	h := http.HandlerFunc(a)
+	dummy := v
+	for i := 0; i < 2; i = i + 1 {
+		for j := 0; j < 2; j = j + 1 {
+%s
+			for k := 0; k < 10; k = k + 1 {
+				if k == 1 {
+					h = http.HandlerFunc(a)
+					return h
+				}
+				h = v
+			}
+		}
+	}
+	return http.HandlerFunc(a)
+}
+`, issue131TenSiblingLoops())))
+		requireIssue131OnlyA(t, spec, "budget fallback must apply h = a before return h, not mark continuing h = b")
+	})
 }
 
 func TestExtract_Issue131LabeledContinueNextPass(t *testing.T) {
