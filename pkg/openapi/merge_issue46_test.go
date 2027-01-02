@@ -569,3 +569,403 @@ paths:
 	_, hasBaseHeader := genHeaders["X-Total-Count"]
 	require.False(t, hasBaseHeader)
 }
+
+func TestMergePreserving_IncompatibleParameterComponentRefInlined(t *testing.T) {
+	base := loadOpenAPI(t, `
+openapi: 3.0.3
+info:
+  title: API
+  version: 1.0.0
+paths:
+  /x/{id}:
+    get:
+      operationId: getX
+      parameters:
+        - $ref: '#/components/parameters/ID'
+      responses:
+        '200':
+          description: ok
+  /y/{id}:
+    get:
+      operationId: getY
+      parameters:
+        - $ref: '#/components/parameters/ID'
+      responses:
+        '200':
+          description: ok
+components:
+  parameters:
+    ID:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
+`)
+	generated := loadOpenAPI(t, `
+openapi: 3.0.3
+info:
+  title: API
+  version: 1.0.0
+paths:
+  /x/{id}:
+    get:
+      operationId: getX
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: OK
+  /search:
+    get:
+      operationId: search
+      parameters:
+        - $ref: '#/components/parameters/ID'
+      responses:
+        '200':
+          description: OK
+components:
+  parameters:
+    ID:
+      name: q
+      in: query
+      schema:
+        type: string
+`)
+	assertInputsUnchanged(t, base, generated, func() *openapi3.T {
+		return MergePreserving(base, generated)
+	})
+	merged := MergePreserving(base, generated)
+
+	x := merged.Paths.Value("/x/{id}").Get.Parameters
+	require.Len(t, x, 1)
+	require.Empty(t, x[0].Ref)
+	require.Equal(t, "id", x[0].Value.Name)
+	require.Equal(t, openapi3.ParameterInPath, x[0].Value.In)
+	require.True(t, x[0].Value.Required)
+
+	y := merged.Paths.Value("/y/{id}").Get.Parameters
+	require.Len(t, y, 1)
+	require.Empty(t, y[0].Ref)
+	require.Equal(t, "id", y[0].Value.Name)
+	require.Equal(t, openapi3.ParameterInPath, y[0].Value.In)
+
+	search := merged.Paths.Value("/search").Get.Parameters
+	require.Len(t, search, 1)
+	require.Equal(t, "#/components/parameters/ID", search[0].Ref)
+	require.Equal(t, "q", search[0].Value.Name)
+	require.Equal(t, openapi3.ParameterInQuery, search[0].Value.In)
+
+	id := merged.Components.Parameters["ID"]
+	require.NotNil(t, id)
+	require.Equal(t, "q", id.Value.Name)
+	require.Equal(t, openapi3.ParameterInQuery, id.Value.In)
+
+	require.Equal(t, "#/components/parameters/ID", base.Paths.Value("/x/{id}").Get.Parameters[0].Ref)
+	require.Equal(t, "id", base.Components.Parameters["ID"].Value.Name)
+	requireRoundTripValidate(t, merged)
+}
+
+func TestMergePreserving_SkipsGeneratedSchemaValuesWhenTypesDiffer(t *testing.T) {
+	base := loadOpenAPI(t, `
+openapi: 3.0.3
+info:
+  title: API
+  version: 1.0.0
+paths:
+  /items:
+    get:
+      operationId: listItems
+      parameters:
+        - name: limit
+          in: query
+          schema:
+            type: integer
+        - name: offset
+          in: query
+          schema:
+            type: number
+        - name: page
+          in: query
+          schema:
+            type: integer
+            maximum: 5
+      responses:
+        '200':
+          description: ok
+`)
+	generated := loadOpenAPI(t, `
+openapi: 3.0.3
+info:
+  title: API
+  version: 1.0.0
+paths:
+  /items:
+    get:
+      operationId: listItems
+      parameters:
+        - name: limit
+          in: query
+          example: "10"
+          schema:
+            type: string
+            example: "10"
+            default: "10"
+            enum: ["10", "20"]
+            format: byte
+            minLength: 1
+        - name: offset
+          in: query
+          schema:
+            type: integer
+            example: 2
+            minimum: 0
+        - name: page
+          in: query
+          example: 10
+          schema:
+            type: integer
+            example: 10
+      responses:
+        '200':
+          description: OK
+`)
+	merged := MergePreserving(base, generated)
+	params := merged.Paths.Value("/items").Get.Parameters
+
+	limit := params.GetByInAndName(openapi3.ParameterInQuery, "limit")
+	require.NotNil(t, limit)
+	require.Nil(t, limit.Example)
+	require.True(t, limit.Schema.Value.Type.Is(openapi3.TypeInteger))
+	require.Nil(t, limit.Schema.Value.Example)
+	require.Nil(t, limit.Schema.Value.Default)
+	require.Empty(t, limit.Schema.Value.Enum)
+	require.Empty(t, limit.Schema.Value.Format)
+	require.Equal(t, uint64(0), limit.Schema.Value.MinLength)
+
+	offset := params.GetByInAndName(openapi3.ParameterInQuery, "offset")
+	require.NotNil(t, offset)
+	require.True(t, offset.Schema.Value.Type.Is(openapi3.TypeNumber))
+	require.EqualValues(t, 2, offset.Schema.Value.Example)
+	require.NotNil(t, offset.Schema.Value.Min)
+	require.Equal(t, float64(0), *offset.Schema.Value.Min)
+
+	page := params.GetByInAndName(openapi3.ParameterInQuery, "page")
+	require.NotNil(t, page)
+	require.Nil(t, page.Example)
+	require.True(t, page.Schema.Value.Type.Is(openapi3.TypeInteger))
+	require.Nil(t, page.Schema.Value.Example)
+	require.NotNil(t, page.Schema.Value.Max)
+	require.Equal(t, float64(5), *page.Schema.Value.Max)
+
+	requireRoundTripValidate(t, merged)
+}
+
+func TestMergePreserving_FillsMissingObjectStructureFromGenerated(t *testing.T) {
+	base := loadOpenAPI(t, `
+openapi: 3.0.3
+info:
+  title: API
+  version: 1.0.0
+paths:
+  /items:
+    get:
+      operationId: listItems
+      parameters:
+        - name: filter
+          in: query
+          schema:
+            type: object
+        - name: q
+          in: query
+          schema:
+            type: object
+            properties:
+              name:
+                type: string
+        - name: wrap
+          in: query
+          schema:
+            type: object
+      responses:
+        '200':
+          description: ok
+`)
+	generated := loadOpenAPI(t, `
+openapi: 3.0.3
+info:
+  title: API
+  version: 1.0.0
+paths:
+  /items:
+    get:
+      operationId: listItems
+      parameters:
+        - name: filter
+          in: query
+          schema:
+            type: object
+            properties:
+              id:
+                type: integer
+            required: [id]
+            additionalProperties: false
+        - name: q
+          in: query
+          schema:
+            type: object
+            properties:
+              id:
+                type: integer
+            required: [id]
+        - name: wrap
+          in: query
+          schema:
+            allOf:
+              - type: object
+                properties:
+                  id:
+                    type: integer
+      responses:
+        '200':
+          description: OK
+`)
+	merged := MergePreserving(base, generated)
+	params := merged.Paths.Value("/items").Get.Parameters
+
+	filter := params.GetByInAndName(openapi3.ParameterInQuery, "filter")
+	require.NotNil(t, filter.Schema.Value.Properties)
+	require.Contains(t, filter.Schema.Value.Properties, "id")
+	require.Equal(t, []string{"id"}, filter.Schema.Value.Required)
+	require.NotNil(t, filter.Schema.Value.AdditionalProperties.Has)
+	require.False(t, *filter.Schema.Value.AdditionalProperties.Has)
+
+	q := params.GetByInAndName(openapi3.ParameterInQuery, "q")
+	require.Contains(t, q.Schema.Value.Properties, "name")
+	require.NotContains(t, q.Schema.Value.Properties, "id")
+	require.Empty(t, q.Schema.Value.Required)
+
+	wrap := params.GetByInAndName(openapi3.ParameterInQuery, "wrap")
+	require.Len(t, wrap.Schema.Value.AllOf, 1)
+	require.Contains(t, wrap.Schema.Value.AllOf[0].Value.Properties, "id")
+
+	requireRoundTripValidate(t, merged)
+}
+
+func TestMergePreserving_RejectsGeneratedBoundsThatConflictWithBase(t *testing.T) {
+	base := loadOpenAPI(t, `
+openapi: 3.0.3
+info:
+  title: API
+  version: 1.0.0
+paths:
+  /items:
+    get:
+      operationId: listItems
+      parameters:
+        - name: code
+          in: query
+          schema:
+            type: string
+            minLength: 5
+        - name: amount
+          in: query
+          schema:
+            type: number
+            minimum: 10
+        - name: tags
+          in: query
+          schema:
+            type: array
+            minItems: 5
+            items:
+              type: string
+        - name: score
+          in: query
+          schema:
+            type: number
+            minimum: 5
+            exclusiveMinimum: true
+        - name: name
+          in: query
+          schema:
+            type: string
+            minLength: 3
+      responses:
+        '200':
+          description: ok
+`)
+	generated := loadOpenAPI(t, `
+openapi: 3.0.3
+info:
+  title: API
+  version: 1.0.0
+paths:
+  /items:
+    get:
+      operationId: listItems
+      parameters:
+        - name: code
+          in: query
+          schema:
+            type: string
+            maxLength: 3
+        - name: amount
+          in: query
+          schema:
+            type: number
+            maximum: 5
+        - name: tags
+          in: query
+          schema:
+            type: array
+            maxItems: 2
+            items:
+              type: string
+        - name: score
+          in: query
+          schema:
+            type: number
+            maximum: 5
+        - name: name
+          in: query
+          schema:
+            type: string
+            maxLength: 10
+      responses:
+        '200':
+          description: OK
+`)
+	merged := MergePreserving(base, generated)
+	params := merged.Paths.Value("/items").Get.Parameters
+
+	code := params.GetByInAndName(openapi3.ParameterInQuery, "code")
+	require.Equal(t, uint64(5), code.Schema.Value.MinLength)
+	require.Nil(t, code.Schema.Value.MaxLength)
+
+	amount := params.GetByInAndName(openapi3.ParameterInQuery, "amount")
+	require.NotNil(t, amount.Schema.Value.Min)
+	require.Equal(t, float64(10), *amount.Schema.Value.Min)
+	require.Nil(t, amount.Schema.Value.Max)
+
+	tags := params.GetByInAndName(openapi3.ParameterInQuery, "tags")
+	require.Equal(t, uint64(5), tags.Schema.Value.MinItems)
+	require.Nil(t, tags.Schema.Value.MaxItems)
+
+	score := params.GetByInAndName(openapi3.ParameterInQuery, "score")
+	require.NotNil(t, score.Schema.Value.Min)
+	require.Equal(t, float64(5), *score.Schema.Value.Min)
+	require.True(t, score.Schema.Value.ExclusiveMin.IsTrue())
+	require.Nil(t, score.Schema.Value.Max)
+
+	name := params.GetByInAndName(openapi3.ParameterInQuery, "name")
+	require.Equal(t, uint64(3), name.Schema.Value.MinLength)
+	require.NotNil(t, name.Schema.Value.MaxLength)
+	require.Equal(t, uint64(10), *name.Schema.Value.MaxLength)
+
+	requireRoundTripValidate(t, merged)
+}

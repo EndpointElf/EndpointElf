@@ -20,9 +20,13 @@ import (
 //
 // Parameters that exist in both documents keep the base definition
 // (description, example/examples, schema constraints). Empty fields are
-// filled from the generated parameter. Generated-only parameters are added.
-// Parameter $refs are left as $refs. Merging never writes both example and
-// examples, or both schema and content, onto one parameter.
+// filled from the generated parameter when they are compatible with the
+// retained base schema. Generated-only parameters are added. Parameter
+// $refs are left as $refs. When a retained base $ref would resolve to a
+// merged component whose name or location no longer matches the original
+// base parameter, the original base parameter is inlined. Merging never
+// writes both example and examples, or both schema and content, onto one
+// parameter.
 //
 // When merging into an existing base response, a generated Content-Type
 // header is dropped: the media type is already in response.content. A
@@ -144,6 +148,7 @@ func MergePreserving(base, generated *openapi3.T) *openapi3.T {
 	}
 
 	out.Components = mergeComponents(base.Components, generated.Components, ctx)
+	restoreIncompatibleBaseParameterRefs(&out, base, baseOrigins)
 	rebindLocalComponentRefs(&out, baseOrigins)
 	if reconcileComponentRequiredWithExamples(&out, base) {
 		rebindLocalComponentRefs(&out, baseOrigins)
@@ -1679,7 +1684,9 @@ func paramOrigins(ctx *schemaMergeCtx) *paramRefOrigins {
 }
 
 // mergeParameterRef keeps the base parameter and fills fields the base leaves
-// empty from gen. A base $ref is returned unchanged. Inputs are not mutated.
+// empty from gen. A base $ref is returned unchanged; restoreIncompatibleBaseParameterRefs
+// inlines it later if the merged component target is incompatible. Inputs are
+// not mutated.
 func mergeParameterRef(base, gen *openapi3.ParameterRef, origins *paramRefOrigins) *openapi3.ParameterRef {
 	if gen == nil {
 		return base
@@ -1728,15 +1735,6 @@ func fillParameterValue(base, gen *openapi3.Parameter, origins *paramRefOrigins)
 		cp.Explode = gen.Explode
 		changed = true
 	}
-	if cp.Example == nil && len(cp.Examples) == 0 {
-		if gen.Example != nil {
-			cp.Example = gen.Example
-			changed = true
-		} else if len(gen.Examples) > 0 {
-			cp.Examples = gen.Examples
-			changed = true
-		}
-	}
 	if cp.Schema == nil && len(cp.Content) == 0 {
 		if gen.Schema != nil {
 			cp.Schema = gen.Schema
@@ -1750,6 +1748,18 @@ func fillParameterValue(base, gen *openapi3.Parameter, origins *paramRefOrigins)
 		if merged != cp.Schema {
 			cp.Schema = merged
 			changed = true
+		}
+	}
+	if schemaTypesCompatible(schemaRefValue(cp.Schema), schemaRefValue(gen.Schema)) &&
+		cp.Example == nil && len(cp.Examples) == 0 {
+		if gen.Example != nil && valueFitsParameterSchema(cp.Schema, gen.Example) {
+			cp.Example = gen.Example
+			changed = true
+		} else if len(gen.Examples) > 0 {
+			if fitted := examplesFittingSchema(gen.Examples, cp.Schema); len(fitted) > 0 {
+				cp.Examples = fitted
+				changed = true
+			}
 		}
 	}
 	if cp.Example != nil && len(cp.Examples) > 0 {
@@ -1819,62 +1829,633 @@ func fillSchemaConstraints(base, gen *openapi3.Schema) (*openapi3.Schema, bool) 
 		cp.Type = gen.Type
 		changed = true
 	}
+	if schemaTypesCompatible(&cp, gen) {
+		if fillCompatibleSchemaConstraints(&cp, gen) {
+			changed = true
+		}
+	}
+	if !changed {
+		return base, false
+	}
+	return &cp, true
+}
+
+func fillCompatibleSchemaConstraints(cp, gen *openapi3.Schema) bool {
+	changed := false
 	if cp.Format == "" && gen.Format != "" {
 		cp.Format = gen.Format
 		changed = true
 	}
-	if cp.Pattern == "" && gen.Pattern != "" {
-		cp.Pattern = gen.Pattern
-		changed = true
+	if schemaPermitsType(cp, openapi3.TypeString) {
+		if cp.Pattern == "" && gen.Pattern != "" {
+			cp.Pattern = gen.Pattern
+			changed = true
+		}
+		if fillLengthBounds(cp, gen) {
+			changed = true
+		}
 	}
-	if cp.Example == nil && gen.Example != nil {
-		cp.Example = gen.Example
+	if schemaPermitsType(cp, openapi3.TypeNumber) || schemaPermitsType(cp, openapi3.TypeInteger) {
+		if fillNumericBounds(cp, gen) {
+			changed = true
+		}
+		if cp.MultipleOf == nil && gen.MultipleOf != nil {
+			cp.MultipleOf = gen.MultipleOf
+			changed = true
+		}
+	}
+	if schemaPermitsType(cp, openapi3.TypeArray) {
+		if fillItemBounds(cp, gen) {
+			changed = true
+		}
+		if cp.Items == nil && gen.Items != nil {
+			cp.Items = gen.Items
+			changed = true
+		}
+	}
+	if schemaPermitsType(cp, openapi3.TypeObject) {
+		if fillObjectStructure(cp, gen) {
+			changed = true
+		}
+	}
+	if !schemaHasComposition(cp) && schemaHasComposition(gen) {
+		cp.AllOf = gen.AllOf
+		cp.OneOf = gen.OneOf
+		cp.AnyOf = gen.AnyOf
+		cp.Not = gen.Not
 		changed = true
 	}
 	if len(cp.Enum) == 0 && len(gen.Enum) > 0 {
 		cp.Enum = gen.Enum
 		changed = true
 	}
-	if cp.Default == nil && gen.Default != nil {
+	if cp.Default == nil && gen.Default != nil && valueFitsSchema(cp, gen.Default) {
 		cp.Default = gen.Default
 		changed = true
 	}
-	if cp.Min == nil && gen.Min != nil {
-		cp.Min = gen.Min
+	if cp.Example == nil && gen.Example != nil && valueFitsSchema(cp, gen.Example) {
+		cp.Example = gen.Example
 		changed = true
 	}
-	if cp.Max == nil && gen.Max != nil {
-		cp.Max = gen.Max
+	return changed
+}
+
+func fillObjectStructure(cp, gen *openapi3.Schema) bool {
+	changed := false
+	if len(cp.Properties) == 0 && len(gen.Properties) > 0 {
+		cp.Properties = gen.Properties
 		changed = true
 	}
-	if cp.MultipleOf == nil && gen.MultipleOf != nil {
-		cp.MultipleOf = gen.MultipleOf
+	if len(cp.Required) == 0 && len(gen.Required) > 0 {
+		if req := requiredInProperties(gen.Required, cp.Properties); len(req) > 0 {
+			cp.Required = req
+			changed = true
+		}
+	}
+	if additionalPropertiesUnset(cp.AdditionalProperties) && !additionalPropertiesUnset(gen.AdditionalProperties) {
+		cp.AdditionalProperties = gen.AdditionalProperties
 		changed = true
 	}
-	if cp.MinLength == 0 && gen.MinLength > 0 {
+	return changed
+}
+
+func requiredInProperties(required []string, props openapi3.Schemas) []string {
+	if len(required) == 0 || len(props) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(required))
+	seen := make(map[string]bool, len(required))
+	for _, name := range required {
+		if name == "" || seen[name] {
+			continue
+		}
+		if _, ok := props[name]; !ok {
+			continue
+		}
+		seen[name] = true
+		out = append(out, name)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func additionalPropertiesUnset(ap openapi3.AdditionalProperties) bool {
+	return ap.Has == nil && ap.Schema == nil
+}
+
+func schemaHasComposition(s *openapi3.Schema) bool {
+	return s != nil && (len(s.AllOf) > 0 || len(s.OneOf) > 0 || len(s.AnyOf) > 0 || s.Not != nil)
+}
+
+func fillLengthBounds(cp, gen *openapi3.Schema) bool {
+	min := cp.MinLength
+	max := cp.MaxLength
+	takeMin := min == 0 && gen.MinLength > 0
+	takeMax := max == nil && gen.MaxLength != nil
+	if takeMin {
+		min = gen.MinLength
+	}
+	if takeMax {
+		max = gen.MaxLength
+	}
+	if uintBoundsConflict(min, max) {
+		return false
+	}
+	changed := false
+	if takeMin {
 		cp.MinLength = gen.MinLength
 		changed = true
 	}
-	if cp.MaxLength == nil && gen.MaxLength != nil {
+	if takeMax {
 		cp.MaxLength = gen.MaxLength
 		changed = true
 	}
-	if cp.MinItems == 0 && gen.MinItems > 0 {
+	return changed
+}
+
+func fillItemBounds(cp, gen *openapi3.Schema) bool {
+	min := cp.MinItems
+	max := cp.MaxItems
+	takeMin := min == 0 && gen.MinItems > 0
+	takeMax := max == nil && gen.MaxItems != nil
+	if takeMin {
+		min = gen.MinItems
+	}
+	if takeMax {
+		max = gen.MaxItems
+	}
+	if uintBoundsConflict(min, max) {
+		return false
+	}
+	changed := false
+	if takeMin {
 		cp.MinItems = gen.MinItems
 		changed = true
 	}
-	if cp.MaxItems == nil && gen.MaxItems != nil {
+	if takeMax {
 		cp.MaxItems = gen.MaxItems
 		changed = true
 	}
-	if cp.Items == nil && gen.Items != nil {
-		cp.Items = gen.Items
+	return changed
+}
+
+func uintBoundsConflict(min uint64, max *uint64) bool {
+	return max != nil && min > *max
+}
+
+func fillNumericBounds(cp, gen *openapi3.Schema) bool {
+	min := cp.Min
+	max := cp.Max
+	exclMin := cp.ExclusiveMin
+	exclMax := cp.ExclusiveMax
+	takeMin := min == nil && gen.Min != nil
+	takeMax := max == nil && gen.Max != nil
+	takeExclMin := !exclMin.IsSet() && gen.ExclusiveMin.IsSet()
+	takeExclMax := !exclMax.IsSet() && gen.ExclusiveMax.IsSet()
+	if takeMin {
+		min = gen.Min
+	}
+	if takeMax {
+		max = gen.Max
+	}
+	if takeExclMin {
+		exclMin = gen.ExclusiveMin
+	}
+	if takeExclMax {
+		exclMax = gen.ExclusiveMax
+	}
+	if numericBoundsConflict(min, exclMin, max, exclMax) {
+		return false
+	}
+	changed := false
+	if takeMin {
+		cp.Min = gen.Min
 		changed = true
 	}
-	if !changed {
-		return base, false
+	if takeMax {
+		cp.Max = gen.Max
+		changed = true
 	}
-	return &cp, true
+	if takeExclMin {
+		cp.ExclusiveMin = gen.ExclusiveMin
+		changed = true
+	}
+	if takeExclMax {
+		cp.ExclusiveMax = gen.ExclusiveMax
+		changed = true
+	}
+	return changed
+}
+
+func numericBoundsConflict(min *float64, exclMin openapi3.ExclusiveBound, max *float64, exclMax openapi3.ExclusiveBound) bool {
+	lo, loEx, loOK := numericLowerBound(min, exclMin)
+	hi, hiEx, hiOK := numericUpperBound(max, exclMax)
+	if !loOK || !hiOK {
+		return false
+	}
+	if lo > hi {
+		return true
+	}
+	return lo == hi && (loEx || hiEx)
+}
+
+func numericLowerBound(min *float64, excl openapi3.ExclusiveBound) (float64, bool, bool) {
+	if excl.Value != nil {
+		return *excl.Value, true, true
+	}
+	if min == nil {
+		return 0, false, false
+	}
+	return *min, excl.IsTrue(), true
+}
+
+func numericUpperBound(max *float64, excl openapi3.ExclusiveBound) (float64, bool, bool) {
+	if excl.Value != nil {
+		return *excl.Value, true, true
+	}
+	if max == nil {
+		return 0, false, false
+	}
+	return *max, excl.IsTrue(), true
+}
+
+func schemaTypesCompatible(base, gen *openapi3.Schema) bool {
+	bTypes := schemaNonNullTypes(base)
+	gTypes := schemaNonNullTypes(gen)
+	if len(bTypes) == 0 || len(gTypes) == 0 {
+		return true
+	}
+	for _, bt := range bTypes {
+		for _, gt := range gTypes {
+			if bt == gt {
+				return true
+			}
+			if bt == openapi3.TypeNumber && gt == openapi3.TypeInteger {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func schemaNonNullTypes(s *openapi3.Schema) []string {
+	if s == nil || s.Type == nil {
+		return nil
+	}
+	out := make([]string, 0, len(*s.Type))
+	for _, t := range *s.Type {
+		if t == "" || t == openapi3.TypeNull {
+			continue
+		}
+		out = append(out, t)
+	}
+	return out
+}
+
+func schemaPermitsType(s *openapi3.Schema, typ string) bool {
+	if s == nil || s.Type == nil || len(*s.Type) == 0 {
+		return true
+	}
+	if s.Type.Permits(typ) {
+		return true
+	}
+	return typ == openapi3.TypeInteger && s.Type.Permits(openapi3.TypeNumber)
+}
+
+func schemaRefValue(ref *openapi3.SchemaRef) *openapi3.Schema {
+	if ref == nil {
+		return nil
+	}
+	return ref.Value
+}
+
+func valueFitsSchema(s *openapi3.Schema, v any) bool {
+	if s == nil || v == nil {
+		return true
+	}
+	return s.VisitJSON(v) == nil
+}
+
+func valueFitsParameterSchema(schema *openapi3.SchemaRef, v any) bool {
+	if v == nil || schema == nil || schema.Value == nil {
+		return true
+	}
+	return valueFitsSchema(schema.Value, v)
+}
+
+func examplesFittingSchema(examples openapi3.Examples, schema *openapi3.SchemaRef) openapi3.Examples {
+	if len(examples) == 0 {
+		return nil
+	}
+	out := make(openapi3.Examples, len(examples))
+	for k, ref := range examples {
+		if ref != nil && ref.Value != nil && !valueFitsParameterSchema(schema, ref.Value.Value) {
+			continue
+		}
+		out[k] = ref
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// restoreIncompatibleBaseParameterRefs inlines a retained base parameter $ref
+// when mergeComponentMap replaced that component with an incompatible
+// definition (different name or location). Generated $refs to the same
+// name keep pointing at the merged component. Inputs are not mutated.
+func restoreIncompatibleBaseParameterRefs(doc, base *openapi3.T, origins *paramRefOrigins) {
+	incompatible := incompatibleParameterComponents(base, doc)
+	if len(incompatible) == 0 || doc == nil {
+		return
+	}
+	w := &incompatibleParamRestorer{
+		orig:     incompatible,
+		origins:  origins,
+		seenItem: map[*openapi3.PathItem]*openapi3.PathItem{},
+		seenOp:   map[*openapi3.Operation]*openapi3.Operation{},
+		seenCB:   map[*openapi3.Callback]*openapi3.Callback{},
+	}
+	if doc.Paths != nil {
+		for _, path := range append([]string(nil), doc.Paths.Keys()...) {
+			item := doc.Paths.Value(path)
+			if next := w.pathItem(item); next != item {
+				doc.Paths.Set(path, next)
+			}
+		}
+	}
+	if len(doc.Webhooks) > 0 {
+		changed := false
+		out := make(map[string]*openapi3.PathItem, len(doc.Webhooks))
+		for k, v := range doc.Webhooks {
+			next := w.pathItem(v)
+			out[k] = next
+			if next != v {
+				changed = true
+			}
+		}
+		if changed {
+			doc.Webhooks = out
+		}
+	}
+	if doc.Components == nil {
+		return
+	}
+	params, pChanged := w.parameterMap(doc.Components.Parameters)
+	cbs, cChanged := w.callbackMap(doc.Components.Callbacks)
+	if !pChanged && !cChanged {
+		return
+	}
+	comps := *doc.Components
+	if pChanged {
+		comps.Parameters = params
+	}
+	if cChanged {
+		comps.Callbacks = cbs
+	}
+	doc.Components = &comps
+}
+
+func incompatibleParameterComponents(base, doc *openapi3.T) map[string]*openapi3.ParameterRef {
+	if base == nil || base.Components == nil || len(base.Components.Parameters) == 0 {
+		return nil
+	}
+	var merged openapi3.ParametersMap
+	if doc != nil && doc.Components != nil {
+		merged = doc.Components.Parameters
+	}
+	out := map[string]*openapi3.ParameterRef{}
+	for name, orig := range base.Components.Parameters {
+		if orig == nil || orig.Value == nil {
+			continue
+		}
+		var mv *openapi3.Parameter
+		if cur := merged[name]; cur != nil {
+			mv = cur.Value
+		}
+		if parameterComponentCompatible(orig.Value, mv) {
+			continue
+		}
+		out[name] = orig
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func parameterComponentCompatible(orig, merged *openapi3.Parameter) bool {
+	if orig == nil {
+		return true
+	}
+	if merged == nil {
+		return false
+	}
+	return orig.Name == merged.Name && orig.In == merged.In
+}
+
+type incompatibleParamRestorer struct {
+	orig     map[string]*openapi3.ParameterRef
+	origins  *paramRefOrigins
+	seenItem map[*openapi3.PathItem]*openapi3.PathItem
+	seenOp   map[*openapi3.Operation]*openapi3.Operation
+	seenCB   map[*openapi3.Callback]*openapi3.Callback
+}
+
+func (w *incompatibleParamRestorer) pathItem(in *openapi3.PathItem) *openapi3.PathItem {
+	if in == nil {
+		return nil
+	}
+	if prev, ok := w.seenItem[in]; ok {
+		return prev
+	}
+	w.seenItem[in] = in
+	params, pChanged := w.parameters(in.Parameters)
+	changed := pChanged
+	type opPair struct {
+		method string
+		op     *openapi3.Operation
+	}
+	var ops []opPair
+	for method, op := range in.Operations() {
+		next := w.operation(op)
+		ops = append(ops, opPair{method, next})
+		if next != op {
+			changed = true
+		}
+	}
+	if !changed {
+		return in
+	}
+	out := *in
+	out.Parameters = params
+	out.Get, out.Put, out.Post, out.Delete = nil, nil, nil, nil
+	out.Options, out.Head, out.Patch, out.Trace = nil, nil, nil, nil
+	out.Query = nil
+	out.AdditionalOperations = nil
+	for _, p := range ops {
+		out.SetOperation(p.method, p.op)
+	}
+	w.seenItem[in] = &out
+	return &out
+}
+
+func (w *incompatibleParamRestorer) operation(in *openapi3.Operation) *openapi3.Operation {
+	if in == nil {
+		return nil
+	}
+	if prev, ok := w.seenOp[in]; ok {
+		return prev
+	}
+	w.seenOp[in] = in
+	params, pChanged := w.parameters(in.Parameters)
+	cbs, cChanged := w.callbackMap(in.Callbacks)
+	if !pChanged && !cChanged {
+		return in
+	}
+	out := *in
+	if pChanged {
+		out.Parameters = params
+	}
+	if cChanged {
+		out.Callbacks = cbs
+	}
+	w.seenOp[in] = &out
+	return &out
+}
+
+func (w *incompatibleParamRestorer) parameters(in openapi3.Parameters) (openapi3.Parameters, bool) {
+	if len(in) == 0 {
+		return in, false
+	}
+	out := make(openapi3.Parameters, len(in))
+	changed := false
+	for i, p := range in {
+		next, c := w.parameterRef(p)
+		out[i] = next
+		if c {
+			changed = true
+		}
+	}
+	if !changed {
+		return in, false
+	}
+	return out, true
+}
+
+func (w *incompatibleParamRestorer) parameterMap(in openapi3.ParametersMap) (openapi3.ParametersMap, bool) {
+	if len(in) == 0 {
+		return in, false
+	}
+	out := make(openapi3.ParametersMap, len(in))
+	changed := false
+	for k, v := range in {
+		next, c := w.parameterRef(v)
+		out[k] = next
+		if c {
+			changed = true
+		}
+	}
+	if !changed {
+		return in, false
+	}
+	return out, true
+}
+
+func (w *incompatibleParamRestorer) parameterRef(in *openapi3.ParameterRef) (*openapi3.ParameterRef, bool) {
+	if in == nil {
+		return nil, false
+	}
+	name, ok := localComponentName(in.Ref, "parameters")
+	if !ok {
+		return in, false
+	}
+	orig, bad := w.orig[name]
+	if !bad || orig == nil || orig.Value == nil {
+		return in, false
+	}
+	if !w.shouldInline(in, orig.Value) {
+		return in, false
+	}
+	cp := cloneParameterRef(orig)
+	if cp == nil {
+		return in, false
+	}
+	cp.Ref = ""
+	w.origins.adoptParam(in, cp)
+	return cp, true
+}
+
+func (w *incompatibleParamRestorer) shouldInline(in *openapi3.ParameterRef, orig *openapi3.Parameter) bool {
+	if in.Value != nil {
+		return in.Value.Name == orig.Name && in.Value.In == orig.In
+	}
+	return w.origins.isBaseParam(in)
+}
+
+func (w *incompatibleParamRestorer) callbackMap(in openapi3.Callbacks) (openapi3.Callbacks, bool) {
+	if len(in) == 0 {
+		return in, false
+	}
+	out := make(openapi3.Callbacks, len(in))
+	changed := false
+	for k, v := range in {
+		next := w.callbackRef(v)
+		out[k] = next
+		if next != v {
+			changed = true
+		}
+	}
+	if !changed {
+		return in, false
+	}
+	return out, true
+}
+
+func (w *incompatibleParamRestorer) callbackRef(in *openapi3.CallbackRef) *openapi3.CallbackRef {
+	if in == nil || in.Value == nil {
+		return in
+	}
+	cb := w.callback(in.Value)
+	if cb == in.Value {
+		return in
+	}
+	out := *in
+	out.Value = cb
+	return &out
+}
+
+func (w *incompatibleParamRestorer) callback(in *openapi3.Callback) *openapi3.Callback {
+	if in == nil {
+		return nil
+	}
+	if prev, ok := w.seenCB[in]; ok {
+		return prev
+	}
+	w.seenCB[in] = in
+	changed := false
+	nextItems := make(map[string]*openapi3.PathItem, in.Len())
+	for _, k := range in.Keys() {
+		item := in.Value(k)
+		next := w.pathItem(item)
+		nextItems[k] = next
+		if next != item {
+			changed = true
+		}
+	}
+	if !changed {
+		return in
+	}
+	out := openapi3.NewCallbackWithCapacity(len(nextItems))
+	out.Extensions = in.Extensions
+	out.Origin = in.Origin
+	for _, k := range in.Keys() {
+		out.Set(k, nextItems[k])
+	}
+	w.seenCB[in] = out
+	return out
 }
 
 func parameterIdentity(p *openapi3.ParameterRef) (string, bool) {
