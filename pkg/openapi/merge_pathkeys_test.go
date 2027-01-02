@@ -332,12 +332,11 @@ components:
 	require.Equal(t, "widget_id", item.Parameters[0].Value.Name)
 	require.Equal(t, "base widget", item.Parameters[0].Value.Description)
 	require.Equal(t, "widgetID", loaded.Components.Parameters["WID"].Value.Name)
-	if item.Post != nil {
-		for _, p := range item.Post.Parameters {
-			if p.Value != nil && p.Value.In == openapi3.ParameterInPath {
-				require.Empty(t, p.Ref)
-				require.Equal(t, "widget_id", p.Value.Name)
-			}
+	require.NotNil(t, item.Post)
+	for _, p := range item.Post.Parameters {
+		if p.Value != nil && p.Value.In == openapi3.ParameterInPath {
+			require.Empty(t, p.Ref)
+			require.Equal(t, "widget_id", p.Value.Name)
 		}
 	}
 }
@@ -578,4 +577,204 @@ paths:
 	raw, err := MarshalYAML(merged)
 	require.NoError(t, err)
 	require.Equal(t, []string{"/zebra", "/widgets/{widget_id}", "/alpha"}, pathKeysFromDocumentBytes(raw))
+}
+
+func TestMergePreserving_BaseLinkPathParamsKeepBaseNamesWhenGeneratedOverlaps(t *testing.T) {
+	base := loadOpenAPI(t, `
+openapi: 3.0.3
+info:
+  title: p
+  version: 1.0.0
+paths:
+  /p/{b}/{c}:
+    parameters:
+      - name: b
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: c
+        in: path
+        required: true
+        schema:
+          type: string
+    get:
+      operationId: target
+      responses:
+        "200":
+          description: ok
+          links:
+            toTarget:
+              operationId: target
+              parameters:
+                b: first
+components:
+  links:
+    BaseTarget:
+      operationId: target
+      parameters:
+        b: first
+`)
+	generated := loadOpenAPI(t, `
+openapi: 3.0.3
+info:
+  title: p
+  version: 1.0.0
+paths:
+  /p/{a}/{b}:
+    parameters:
+      - name: a
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: b
+        in: path
+        required: true
+        schema:
+          type: string
+    get:
+      operationId: target
+      responses:
+        "200":
+          description: ok
+          links:
+            fromGen:
+              operationId: target
+              parameters:
+                a: first
+                b: second
+            fromGenRef:
+              operationRef: "#/paths/~1p~1{a}~1{b}/get"
+              parameters:
+                a: first
+                b: second
+components:
+  links:
+    GenTarget:
+      operationId: target
+      parameters:
+        a: first
+        b: second
+`)
+	assertInputsUnchanged(t, base, generated, func() *openapi3.T {
+		return MergePreserving(base, generated)
+	})
+	require.Equal(t, "first", base.Paths.Value("/p/{b}/{c}").Get.Responses.Value("200").Value.Links["toTarget"].Value.Parameters["b"])
+	require.Equal(t, "first", generated.Paths.Value("/p/{a}/{b}").Get.Responses.Value("200").Value.Links["fromGen"].Value.Parameters["a"])
+
+	merged := MergePreserving(base, generated)
+	require.Contains(t, merged.Paths.Map(), "/p/{b}/{c}")
+	require.NotContains(t, merged.Paths.Map(), "/p/{a}/{b}")
+
+	links := merged.Paths.Value("/p/{b}/{c}").Get.Responses.Value("200").Value.Links
+	require.Equal(t, map[string]any{"b": "first"}, links["toTarget"].Value.Parameters)
+	require.Equal(t, map[string]any{"b": "first", "c": "second"}, links["fromGen"].Value.Parameters)
+	require.Equal(t, map[string]any{"b": "first", "c": "second"}, links["fromGenRef"].Value.Parameters)
+	require.Equal(t, map[string]any{"b": "first"}, merged.Components.Links["BaseTarget"].Value.Parameters)
+	require.Equal(t, map[string]any{"b": "first", "c": "second"}, merged.Components.Links["GenTarget"].Value.Parameters)
+
+	loaded := requireRoundTripValidate(t, merged)
+	got := loaded.Paths.Value("/p/{b}/{c}").Get.Responses.Value("200").Value.Links
+	require.Equal(t, map[string]any{"b": "first"}, got["toTarget"].Value.Parameters)
+	require.Equal(t, map[string]any{"b": "first", "c": "second"}, got["fromGen"].Value.Parameters)
+	require.Equal(t, map[string]any{"b": "first", "c": "second"}, got["fromGenRef"].Value.Parameters)
+	require.Equal(t, map[string]any{"b": "first"}, loaded.Components.Links["BaseTarget"].Value.Parameters)
+	require.Equal(t, map[string]any{"b": "first", "c": "second"}, loaded.Components.Links["GenTarget"].Value.Parameters)
+}
+
+func TestMergePreserving_RewritesGeneratedRequestPathExprsOnSourceRename(t *testing.T) {
+	base := loadOpenAPI(t, `
+openapi: 3.0.3
+info:
+  title: p
+  version: 1.0.0
+paths:
+  /p/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+    get:
+      operationId: getP
+      responses:
+        "200":
+          description: ok
+          links:
+            fromBase:
+              operationId: getP
+              parameters:
+                id: "$request.path.id"
+              requestBody: "$request.path.id"
+`)
+	generated := loadOpenAPI(t, `
+openapi: 3.0.3
+info:
+  title: p
+  version: 1.0.0
+paths:
+  /p/{generatedID}:
+    parameters:
+      - name: generatedID
+        in: path
+        required: true
+        schema:
+          type: string
+    get:
+      operationId: getP
+      responses:
+        "200":
+          description: ok
+          links:
+            fromGen:
+              operationId: getP
+              parameters:
+                generatedID: "$request.path.generatedID"
+                query.generatedID: "$request.query.generatedID"
+                bodyKeep: "$response.body#/generatedID"
+              requestBody: "$request.path.generatedID"
+components:
+  links:
+    CompGen:
+      operationId: getP
+      parameters:
+        generatedID: "$request.path.generatedID"
+      requestBody: "$request.path.generatedID"
+`)
+	assertInputsUnchanged(t, base, generated, func() *openapi3.T {
+		return MergePreserving(base, generated)
+	})
+	require.Equal(t, "$request.path.id", base.Paths.Value("/p/{id}").Get.Responses.Value("200").Value.Links["fromBase"].Value.Parameters["id"])
+	require.Equal(t, "$request.path.generatedID", generated.Paths.Value("/p/{generatedID}").Get.Responses.Value("200").Value.Links["fromGen"].Value.Parameters["generatedID"])
+
+	merged := MergePreserving(base, generated)
+	require.Contains(t, merged.Paths.Map(), "/p/{id}")
+	require.NotContains(t, merged.Paths.Map(), "/p/{generatedID}")
+
+	links := merged.Paths.Value("/p/{id}").Get.Responses.Value("200").Value.Links
+	require.Equal(t, map[string]any{"id": "$request.path.id"}, links["fromBase"].Value.Parameters)
+	require.Equal(t, "$request.path.id", links["fromBase"].Value.RequestBody)
+	require.Equal(t, map[string]any{
+		"id":                "$request.path.id",
+		"query.generatedID": "$request.query.generatedID",
+		"bodyKeep":          "$response.body#/generatedID",
+	}, links["fromGen"].Value.Parameters)
+	require.Equal(t, "$request.path.id", links["fromGen"].Value.RequestBody)
+	require.Equal(t, map[string]any{"id": "$request.path.generatedID"}, merged.Components.Links["CompGen"].Value.Parameters)
+	require.Equal(t, "$request.path.generatedID", merged.Components.Links["CompGen"].Value.RequestBody)
+
+	loaded := requireRoundTripValidate(t, merged)
+	got := loaded.Paths.Value("/p/{id}").Get.Responses.Value("200").Value.Links
+	require.Equal(t, map[string]any{"id": "$request.path.id"}, got["fromBase"].Value.Parameters)
+	require.Equal(t, "$request.path.id", got["fromBase"].Value.RequestBody)
+	require.Equal(t, map[string]any{
+		"id":                "$request.path.id",
+		"query.generatedID": "$request.query.generatedID",
+		"bodyKeep":          "$response.body#/generatedID",
+	}, got["fromGen"].Value.Parameters)
+	require.Equal(t, "$request.path.id", got["fromGen"].Value.RequestBody)
+	require.Equal(t, map[string]any{"id": "$request.path.generatedID"}, loaded.Components.Links["CompGen"].Value.Parameters)
+	require.Equal(t, "$request.path.generatedID", loaded.Components.Links["CompGen"].Value.RequestBody)
 }

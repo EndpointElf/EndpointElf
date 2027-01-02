@@ -172,10 +172,31 @@ func MergePreserving(base, generated *openapi3.T) *openapi3.T {
 	// runs after uniqueness so operationId -> path ownership used by link
 	// parameter key rewrites is the final assignment, not a temporary
 	// generated id that uniqueness will give back to a base-authored op.
+	// Link parameter keys and $request.path.* values are rewritten using
+	// the remaps of the document that authored the link, not every remap
+	// that happens to target the same canonical path.
+	genRemaps := droppedPathKeys(generated.Paths, out.Paths)
+	baseRemaps := droppedPathKeys(base.Paths, out.Paths)
 	remaps := droppedPathKeyRemaps(base.Paths, generated.Paths, out.Paths)
-	assignUniqueOperationIDs(&out, baseAuthoredOperations(base, &out), remaps)
+	genLinks := collectLinkValues(generated)
+	baseLinks := collectLinkValues(base)
+	linkCopies := map[*openapi3.Link]*openapi3.Link{}
+	assignUniqueOperationIDs(&out, baseAuthoredOperations(base, &out), remaps, linkCopies)
+	for orig, cp := range linkCopies {
+		if _, ok := genLinks[orig]; ok {
+			genLinks[cp] = struct{}{}
+		}
+		if _, ok := baseLinks[orig]; ok {
+			baseLinks[cp] = struct{}{}
+		}
+	}
 	if len(remaps) > 0 {
-		retargetLocalPathRefs(&out, remaps)
+		retargetLocalPathRefs(&out, remaps, &linkRewriteOrigin{
+			genRemaps:  genRemaps,
+			baseRemaps: baseRemaps,
+			genLinks:   genLinks,
+			baseLinks:  baseLinks,
+		})
 	}
 	filterDocumentPathParams(&out, generatedPaths, paramRemaps)
 	// Index remaps are original-array -> final-array by parameter identity,
@@ -225,27 +246,42 @@ func droppedPathKeyRemaps(base, generated, out *openapi3.Paths) map[string]strin
 		return nil
 	}
 	remaps := map[string]string{}
-	record := func(paths *openapi3.Paths) {
-		if paths == nil {
-			return
-		}
-		for _, old := range paths.Keys() {
-			if out.Value(old) != nil {
-				continue
-			}
-			canonical, item := findPathByTemplate(out, old)
-			if item == nil || canonical == "" || canonical == old {
-				continue
-			}
-			remaps[old] = canonical
-		}
-	}
-	record(base)
-	record(generated)
+	recordDroppedPathKeys(remaps, base, out)
+	recordDroppedPathKeys(remaps, generated, out)
 	if len(remaps) == 0 {
 		return nil
 	}
 	return remaps
+}
+
+// droppedPathKeys records old keys from paths that are absent on out but
+// have a same-shape canonical key that is.
+func droppedPathKeys(paths, out *openapi3.Paths) map[string]string {
+	if out == nil || paths == nil {
+		return nil
+	}
+	remaps := map[string]string{}
+	recordDroppedPathKeys(remaps, paths, out)
+	if len(remaps) == 0 {
+		return nil
+	}
+	return remaps
+}
+
+func recordDroppedPathKeys(remaps map[string]string, paths, out *openapi3.Paths) {
+	if remaps == nil || paths == nil || out == nil {
+		return
+	}
+	for _, old := range paths.Keys() {
+		if out.Value(old) != nil {
+			continue
+		}
+		canonical, item := findPathByTemplate(out, old)
+		if item == nil || canonical == "" || canonical == old {
+			continue
+		}
+		remaps[old] = canonical
+	}
 }
 
 // retargetLocalPathRefs rewrites same-document path pointers that still
@@ -253,7 +289,7 @@ func droppedPathKeyRemaps(base, generated, out *openapi3.Paths) map[string]strin
 // updated, locally owned PathItem aliases are rebound so in-memory
 // operations match the retargeted target. External PathItem chains are
 // not rebound.
-func retargetLocalPathRefs(doc *openapi3.T, remaps map[string]string) {
+func retargetLocalPathRefs(doc *openapi3.T, remaps map[string]string, origin *linkRewriteOrigin) {
 	if doc == nil || len(remaps) == 0 {
 		return
 	}
@@ -263,6 +299,12 @@ func retargetLocalPathRefs(doc *openapi3.T, remaps map[string]string) {
 		seen:    make(map[*openapi3.Callback]*openapi3.Callback),
 		walking: make(map[*openapi3.Callback]struct{}),
 		opIDs:   operationIDPaths(doc),
+	}
+	if origin != nil {
+		rt.genRemaps = origin.genRemaps
+		rt.baseRemaps = origin.baseRemaps
+		rt.genLinks = origin.genLinks
+		rt.baseLinks = origin.baseLinks
 	}
 	if doc.Components != nil {
 		cbs, cbsChanged := retargetCallbackMap(doc.Components.Callbacks, rt)
@@ -278,11 +320,13 @@ func retargetLocalPathRefs(doc *openapi3.T, remaps map[string]string) {
 	}
 	if doc.Paths != nil {
 		for _, path := range append([]string(nil), doc.Paths.Keys()...) {
+			rt.sourcePath = path
 			item := doc.Paths.Value(path)
 			if next := retargetPathItemRefs(item, rt); next != item {
 				doc.Paths.Set(path, next)
 			}
 		}
+		rt.sourcePath = ""
 	}
 	if len(doc.Webhooks) > 0 {
 		names := make([]string, 0, len(doc.Webhooks))
@@ -308,11 +352,138 @@ func retargetLocalPathRefs(doc *openapi3.T, remaps map[string]string) {
 }
 
 type pathRefRetarget struct {
-	doc     *openapi3.T
-	remaps  map[string]string
-	seen    map[*openapi3.Callback]*openapi3.Callback
-	walking map[*openapi3.Callback]struct{}
-	opIDs   map[string]string
+	doc        *openapi3.T
+	remaps     map[string]string
+	genRemaps  map[string]string
+	baseRemaps map[string]string
+	genLinks   map[*openapi3.Link]struct{}
+	baseLinks  map[*openapi3.Link]struct{}
+	sourcePath string
+	seen       map[*openapi3.Callback]*openapi3.Callback
+	walking    map[*openapi3.Callback]struct{}
+	opIDs      map[string]string
+}
+
+// linkRewriteOrigin tracks which document authored each link and which
+// path keys that document dropped, so parameter-key and $request.path.*
+// rewrites use only that document's remaps.
+type linkRewriteOrigin struct {
+	genRemaps  map[string]string
+	baseRemaps map[string]string
+	genLinks   map[*openapi3.Link]struct{}
+	baseLinks  map[*openapi3.Link]struct{}
+}
+
+func collectLinkValues(doc *openapi3.T) map[*openapi3.Link]struct{} {
+	if doc == nil {
+		return nil
+	}
+	c := &linkValueCollector{
+		out:      map[*openapi3.Link]struct{}{},
+		seenItem: map[*openapi3.PathItem]struct{}{},
+		seenOp:   map[*openapi3.Operation]struct{}{},
+		seenCB:   map[*openapi3.Callback]struct{}{},
+	}
+	if doc.Paths != nil {
+		for _, path := range doc.Paths.Keys() {
+			c.pathItem(doc.Paths.Value(path))
+		}
+	}
+	if doc.Components != nil {
+		c.links(doc.Components.Links)
+		for _, ref := range doc.Components.Responses {
+			c.responseRef(ref)
+		}
+		for _, ref := range doc.Components.Callbacks {
+			c.callbackRef(ref)
+		}
+	}
+	for _, item := range doc.Webhooks {
+		c.pathItem(item)
+	}
+	if len(c.out) == 0 {
+		return nil
+	}
+	return c.out
+}
+
+type linkValueCollector struct {
+	out      map[*openapi3.Link]struct{}
+	seenItem map[*openapi3.PathItem]struct{}
+	seenOp   map[*openapi3.Operation]struct{}
+	seenCB   map[*openapi3.Callback]struct{}
+}
+
+func (c *linkValueCollector) pathItem(item *openapi3.PathItem) {
+	if item == nil {
+		return
+	}
+	if _, ok := c.seenItem[item]; ok {
+		return
+	}
+	c.seenItem[item] = struct{}{}
+	for _, op := range item.Operations() {
+		c.operation(op)
+	}
+}
+
+func (c *linkValueCollector) operation(op *openapi3.Operation) {
+	if op == nil {
+		return
+	}
+	if _, ok := c.seenOp[op]; ok {
+		return
+	}
+	c.seenOp[op] = struct{}{}
+	c.responses(op.Responses)
+	for _, ref := range op.Callbacks {
+		c.callbackRef(ref)
+	}
+}
+
+func (c *linkValueCollector) callbackRef(ref *openapi3.CallbackRef) {
+	if ref == nil || ref.Value == nil {
+		return
+	}
+	c.callback(ref.Value)
+}
+
+func (c *linkValueCollector) callback(cb *openapi3.Callback) {
+	if cb == nil {
+		return
+	}
+	if _, ok := c.seenCB[cb]; ok {
+		return
+	}
+	c.seenCB[cb] = struct{}{}
+	for _, k := range cb.Keys() {
+		c.pathItem(cb.Value(k))
+	}
+}
+
+func (c *linkValueCollector) responses(resps *openapi3.Responses) {
+	if resps == nil {
+		return
+	}
+	for _, ref := range resps.Map() {
+		c.responseRef(ref)
+	}
+}
+
+func (c *linkValueCollector) responseRef(ref *openapi3.ResponseRef) {
+	if ref == nil || ref.Value == nil {
+		return
+	}
+	c.links(ref.Value.Links)
+}
+
+func (c *linkValueCollector) links(links openapi3.Links) {
+	for _, ref := range links {
+		if ref == nil || ref.Value == nil {
+			continue
+		}
+		c.out[ref.Value] = struct{}{}
+	}
 }
 
 func operationIDPaths(doc *openapi3.T) map[string]string {
@@ -842,7 +1013,12 @@ func retargetOperationRefs(op *openapi3.Operation, rt *pathRefRetarget) *openapi
 	if op == nil {
 		return nil
 	}
+	// Callback requests are not the parent operation; $request.path.*
+	// rewrites must not use the parent path's source rename.
+	saved := rt.sourcePath
+	rt.sourcePath = ""
 	cbs, cbsChanged := retargetCallbackMap(op.Callbacks, rt)
+	rt.sourcePath = saved
 	resps := retargetResponses(op.Responses, rt)
 	if !cbsChanged && resps == op.Responses {
 		return op
@@ -981,34 +1157,44 @@ func retargetLinkValue(link *openapi3.Link, rt *pathRefRetarget) (*openapi3.Link
 	}
 	nextOp, opChanged := rewriteLocalPathPointer(link.OperationRef, rt.remaps)
 	params, paramsChanged := rewriteLinkParameterKeys(link.Parameters, linkTargetPathParamRenames(link, rt))
-	if !opChanged && !paramsChanged {
+	params, body, exprChanged := rewriteLinkRequestPathExprs(params, link.RequestBody, linkSourcePathParamRenames(link, rt))
+	if !opChanged && !paramsChanged && !exprChanged {
 		return link, false
 	}
 	cp := *link
 	if opChanged {
 		cp.OperationRef = nextOp
 	}
-	if paramsChanged {
+	if paramsChanged || exprChanged {
 		cp.Parameters = params
+	}
+	if exprChanged {
+		cp.RequestBody = body
 	}
 	return &cp, true
 }
 
 func linkTargetPathParamRenames(link *openapi3.Link, rt *pathRefRetarget) map[string]string {
-	if link == nil || rt == nil || len(rt.remaps) == 0 {
+	if link == nil || rt == nil {
+		return nil
+	}
+	remaps := linkOriginRemaps(link, rt)
+	if len(remaps) == 0 {
 		return nil
 	}
 	var oldPath, newPath string
 	if key, ok := localPathFromPointer(link.OperationRef); ok {
-		if neu, mapped := rt.remaps[key]; mapped {
+		if neu, mapped := remaps[key]; mapped {
 			oldPath, newPath = key, neu
 		}
 	} else if link.OperationID != "" && rt.opIDs != nil {
 		if path, ok := rt.opIDs[link.OperationID]; ok {
-			for old, neu := range rt.remaps {
-				if neu == path {
+			for old, neu := range remaps {
+				if neu != path {
+					continue
+				}
+				if oldPath == "" || old < oldPath {
 					oldPath, newPath = old, neu
-					break
 				}
 			}
 		}
@@ -1019,18 +1205,128 @@ func linkTargetPathParamRenames(link *openapi3.Link, rt *pathRefRetarget) map[st
 	return pathParamNameMapping(oldPath, newPath)
 }
 
+func linkSourcePathParamRenames(link *openapi3.Link, rt *pathRefRetarget) map[string]string {
+	if link == nil || rt == nil || rt.sourcePath == "" {
+		return nil
+	}
+	if !linkFromGenerated(link, rt) {
+		return nil
+	}
+	return remapNamesForNewPath(rt.genRemaps, rt.sourcePath)
+}
+
+func linkFromGenerated(link *openapi3.Link, rt *pathRefRetarget) bool {
+	if link == nil || rt == nil {
+		return false
+	}
+	if len(rt.genLinks) == 0 && len(rt.baseLinks) == 0 {
+		return false
+	}
+	_, ok := rt.genLinks[link]
+	return ok
+}
+
+func linkOriginRemaps(link *openapi3.Link, rt *pathRefRetarget) map[string]string {
+	if rt == nil {
+		return nil
+	}
+	if len(rt.genLinks) == 0 && len(rt.baseLinks) == 0 {
+		return rt.remaps
+	}
+	if _, ok := rt.genLinks[link]; ok {
+		// Generated keys use generated names; the target may also have
+		// moved because a base path was dropped. Use every remap.
+		return rt.remaps
+	}
+	if _, ok := rt.baseLinks[link]; ok {
+		return rt.baseRemaps
+	}
+	return nil
+}
+
+func remapNamesForNewPath(remaps map[string]string, newPath string) map[string]string {
+	if len(remaps) == 0 || newPath == "" {
+		return nil
+	}
+	var oldPath string
+	for old, neu := range remaps {
+		if neu != newPath {
+			continue
+		}
+		if oldPath == "" || old < oldPath {
+			oldPath = old
+		}
+	}
+	if oldPath == "" {
+		return nil
+	}
+	return pathParamNameMapping(oldPath, newPath)
+}
+
+const requestPathExprPrefix = "$request.path."
+
+func rewriteLinkRequestPathExprs(params map[string]any, body any, names map[string]string) (map[string]any, any, bool) {
+	if len(names) == 0 {
+		return params, body, false
+	}
+	changed := false
+	nextParams := params
+	if len(params) > 0 {
+		nextParams = make(map[string]any, len(params))
+		for k, v := range params {
+			nv, ok := rewriteRequestPathExpr(v, names)
+			if ok {
+				changed = true
+			}
+			nextParams[k] = nv
+		}
+		if !changed {
+			nextParams = params
+		}
+	}
+	nextBody, bodyChanged := rewriteRequestPathExpr(body, names)
+	if !bodyChanged {
+		nextBody = body
+	}
+	return nextParams, nextBody, changed || bodyChanged
+}
+
+func rewriteRequestPathExpr(v any, names map[string]string) (any, bool) {
+	s, ok := v.(string)
+	if !ok || !strings.HasPrefix(s, requestPathExprPrefix) {
+		return v, false
+	}
+	old := s[len(requestPathExprPrefix):]
+	if neu, mapped := names[old]; mapped {
+		return requestPathExprPrefix + neu, true
+	}
+	return v, false
+}
+
 func rewriteLinkParameterKeys(params map[string]any, names map[string]string) (map[string]any, bool) {
 	if len(params) == 0 || len(names) == 0 {
+		return params, false
+	}
+	nextKeys := make(map[string]string, len(params))
+	targetCount := map[string]int{}
+	anyMapped := false
+	for k := range params {
+		next := rewriteLinkParameterKey(k, names)
+		nextKeys[k] = next
+		if next != k {
+			anyMapped = true
+			targetCount[next]++
+		}
+	}
+	if !anyMapped {
 		return params, false
 	}
 	out := make(map[string]any, len(params))
 	changed := false
 	for k, v := range params {
-		next := rewriteLinkParameterKey(k, names)
-		if next != k {
-			if _, exists := params[next]; exists {
-				next = k
-			}
+		next := nextKeys[k]
+		if next != k && (targetCount[next] > 1 || linkParamKeyStays(next, nextKeys)) {
+			next = k
 		}
 		if next != k {
 			changed = true
@@ -1041,6 +1337,13 @@ func rewriteLinkParameterKeys(params map[string]any, names map[string]string) (m
 		return params, false
 	}
 	return out, true
+}
+
+// linkParamKeyStays reports whether key is present and not itself being renamed,
+// so another rename must not occupy it.
+func linkParamKeyStays(key string, nextKeys map[string]string) bool {
+	cur, ok := nextKeys[key]
+	return ok && cur == key
 }
 
 func rewriteLinkParameterKey(key string, names map[string]string) string {

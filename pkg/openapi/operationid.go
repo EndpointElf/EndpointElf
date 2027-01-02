@@ -68,7 +68,7 @@ import (
 // them to a generated document before MergePreserving. Link.operationRef
 // is a path pointer and is not rewritten here.
 func ensureUniqueOperationIDs(doc *openapi3.T) {
-	assignUniqueOperationIDs(doc, nil, nil)
+	assignUniqueOperationIDs(doc, nil, nil, nil)
 }
 
 // pathMethod identifies one operation on a path key in a document.
@@ -113,7 +113,11 @@ type assignedOperationID struct {
 // resolve same-document pointers through those old keys; $ref strings
 // are not rewritten here. MergePreserving passes remaps computed before
 // uniqueness; ensureUniqueOperationIDs passes nil.
-func assignUniqueOperationIDs(doc *openapi3.T, prefer map[pathMethod]struct{}, pathRemaps map[string]string) {
+//
+// linkCopies, when non-nil, records each Link that this pass copy-on-write
+// updates (original -> copy) so merge can keep document-origin tracking
+// across the uniqueness rewrite.
+func assignUniqueOperationIDs(doc *openapi3.T, prefer map[pathMethod]struct{}, pathRemaps map[string]string, linkCopies map[*openapi3.Link]*openapi3.Link) {
 	if doc == nil || doc.Paths == nil {
 		return
 	}
@@ -222,7 +226,7 @@ func assignUniqueOperationIDs(doc *openapi3.T, prefer map[pathMethod]struct{}, p
 	}
 	materializeRetainedPathAliases(doc, copiedItems, originalItems, originalOps)
 	retargetPathAliasOperations(doc, copiedItems)
-	rewriteStaleLinkOperationIDs(doc, staleLinkOperationIDMap(assigned, doc), pathRemaps)
+	rewriteStaleLinkOperationIDs(doc, staleLinkOperationIDMap(assigned, doc), pathRemaps, linkCopies)
 }
 
 // copyPathItemForOperationRename returns a shallow copy of orig with
@@ -1124,7 +1128,7 @@ func collectLiveOperationIDs(doc *openapi3.T) map[string]struct{} {
 // pointers through dropped path keys (link-ID rewrite runs before path
 // retarget); stored $ref strings are left unchanged here. Rebuilt
 // Responses keep Extensions and Origin.
-func rewriteStaleLinkOperationIDs(doc *openapi3.T, mapping, pathRemaps map[string]string) {
+func rewriteStaleLinkOperationIDs(doc *openapi3.T, mapping, pathRemaps map[string]string, linkCopies map[*openapi3.Link]*openapi3.Link) {
 	if doc == nil || len(mapping) == 0 {
 		return
 	}
@@ -1132,6 +1136,7 @@ func rewriteStaleLinkOperationIDs(doc *openapi3.T, mapping, pathRemaps map[strin
 		doc:        doc,
 		mapping:    mapping,
 		pathRemaps: pathRemaps,
+		linkCopies: linkCopies,
 		seenOp:     make(map[*openapi3.Operation]*openapi3.Operation),
 		seenItem:   make(map[*openapi3.PathItem]*openapi3.PathItem),
 		seenCB:     make(map[*openapi3.Callback]*openapi3.Callback),
@@ -1188,6 +1193,7 @@ type linkIDRewriter struct {
 	doc        *openapi3.T
 	mapping    map[string]string
 	pathRemaps map[string]string
+	linkCopies map[*openapi3.Link]*openapi3.Link
 	seenOp     map[*openapi3.Operation]*openapi3.Operation
 	seenItem   map[*openapi3.PathItem]*openapi3.PathItem
 	seenCB     map[*openapi3.Callback]*openapi3.Callback
@@ -1464,6 +1470,9 @@ func (w *linkIDRewriter) link(l *openapi3.Link) (*openapi3.Link, bool) {
 		return l, false
 	}
 	placeholder.OperationID = nextID
+	if w.linkCopies != nil {
+		w.linkCopies[l] = &placeholder
+	}
 	return &placeholder, true
 }
 
