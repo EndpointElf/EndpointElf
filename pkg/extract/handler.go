@@ -713,6 +713,7 @@ func (p *Program) newInspector(h resolvedHandler, schemas map[string]*Schema, vi
 		cName:              cName,
 		depth:              depth,
 		queryReqLive:       true,
+		queryHasGoto:       stmtContainsGoto(h.body),
 		filterMethod:       filterMethod,
 		encoderVars:        map[string]string{},
 		encoderBufVars:     map[types.Object]bool{},
@@ -877,6 +878,16 @@ type inspector struct {
 	// Later empty checks on that continuation stay optional. Consecutive
 	// 4xx missing-query rejects leave this true.
 	queryReqLive bool
+	// deferDepth is the number of enclosing defer statements being walked.
+	// Deferred checks are not live request-path rejects.
+	deferDepth int
+	// queryHasGoto is true when this function contains goto, which can
+	// skip a missing-value check. Inference is suppressed for the whole
+	// function.
+	queryHasGoto bool
+	// queryValuesDirty is true after a stored query container is mutated
+	// (Set/Add/Del or index write), including through aliases.
+	queryValuesDirty bool
 	// nonClientReturns counts returns whose status is not a 4xx. Used to
 	// tell whether a missing-value arm had a successful exit.
 	nonClientReturns int
@@ -1325,7 +1336,9 @@ func (in *inspector) walkStmt(stmt ast.Stmt) {
 	case *ast.GoStmt:
 		in.walkExpr(s.Call)
 	case *ast.DeferStmt:
+		in.deferDepth++
 		in.walkExpr(s.Call)
+		in.deferDepth--
 	case *ast.IncDecStmt:
 		in.invalidateStatusExpr(s.X)
 		in.invalidateArgIntExpr(s.X)
@@ -2958,6 +2971,7 @@ func (in *inspector) walkExpr(expr ast.Expr) {
 		if e.Op == token.AND {
 			in.invalidateStatusExpr(e.X)
 			in.invalidateArgIntExpr(e.X)
+			in.invalidateQueryValueVar(e.X)
 		}
 		in.walkExpr(e.X)
 	case *ast.StarExpr:
@@ -3229,6 +3243,9 @@ func (in *inspector) handleCall(call *ast.CallExpr) {
 	sc := in.p.resolveCall(in.pkg, call)
 	in.walkCallArgs(call)
 	in.noteStrconvQueryConv(call)
+	if (sc.Name == "Set" || sc.Name == "Add" || sc.Name == "Del") && in.isQueryValues(sc.RecvExpr) {
+		in.noteQueryValuesMutation(sc.RecvExpr)
+	}
 	in.observeDelegation(call, sc)
 	in.observeAuthPrefixCall(sc)
 	if sc.Name == "BasicAuth" && in.isRequestIdent(sc.RecvExpr) {
@@ -3630,6 +3647,9 @@ func (in *inspector) inspectCallee(call *ast.CallExpr, sc staticCall) {
 			child.securityGates = nil
 		}
 		in.mergeChild(child)
+		if captures {
+			in.invalidateCapturedQueryCall(call)
+		}
 		in.noteCalleeReturnedStatus(child)
 		if in.filterMethod != "" {
 			if !hadMethod {
@@ -4643,6 +4663,7 @@ func (in *inspector) recordAssign(stmt *ast.AssignStmt) {
 	}
 	for _, lhs := range stmt.Lhs {
 		in.invalidateStatusExpr(lhs)
+		in.noteQueryIndexMutation(lhs)
 	}
 	ident, ok := stmt.Lhs[0].(*ast.Ident)
 	if ok && ident.Name != "_" {
@@ -4899,6 +4920,7 @@ type objTrack struct {
 	encoderBufVars   map[types.Object]bool
 	encoderBufObjs   map[types.Object][]types.Object
 	queryValue       map[types.Object]queryValueBind
+	queryDirty       bool
 }
 
 func emptyTrack() objTrack {
@@ -4988,6 +5010,7 @@ func (in *inspector) snapshotTrack() objTrack {
 		encoderBufVars:   cloneObjBoolMap(in.encoderBufVars),
 		encoderBufObjs:   cloneObjObjSliceMap(in.encoderBufObjs),
 		queryValue:       cloneQueryValueVars(in.queryValueVars),
+		queryDirty:       in.queryValuesDirty,
 	}
 }
 
@@ -5275,6 +5298,7 @@ func (in *inspector) restoreTrack(t objTrack) {
 	in.encoderBufVars = cloneObjBoolMap(t.encoderBufVars)
 	in.encoderBufObjs = cloneObjObjSliceMap(t.encoderBufObjs)
 	in.queryValueVars = cloneQueryValueVars(t.queryValue)
+	in.queryValuesDirty = t.queryDirty
 }
 
 func unionTrack(a, b objTrack) objTrack {
@@ -5301,6 +5325,7 @@ func unionTrack(a, b objTrack) objTrack {
 		encoderBufVars:   unionObjBoolMap(a.encoderBufVars, b.encoderBufVars),
 		encoderBufObjs:   joinEncoderBufObjMap(a.encoderBufObjs, b.encoderBufObjs),
 		queryValue:       joinQueryValueVars(a.queryValue, b.queryValue),
+		queryDirty:       a.queryDirty || b.queryDirty,
 	}
 }
 
@@ -5541,6 +5566,7 @@ func joinTrack(a, b objTrack) objTrack {
 		encoderBufVars:   joinEncoderBufVars(a.encoderBufVars, b.encoderBufVars),
 		encoderBufObjs:   joinEncoderBufObjMap(a.encoderBufObjs, b.encoderBufObjs),
 		queryValue:       joinQueryValueVars(a.queryValue, b.queryValue),
+		queryDirty:       a.queryDirty || b.queryDirty,
 	}
 }
 
@@ -8268,11 +8294,21 @@ func (in *inspector) queryHelperVisitKey(h resolvedHandler, call *ast.CallExpr, 
 			b.WriteByte('R')
 		default:
 			if arg != nil {
-				if name, ok := in.queryValueName(arg); ok && name != "" {
+				if bind, ok := in.queryValueBindOf(arg); ok && bind.name != "" {
 					b.WriteByte('V')
-					b.WriteString(strconv.Itoa(len(name)))
+					switch bind.src {
+					case queryReqSrcQuery:
+						b.WriteByte('q')
+					case queryReqSrcForm:
+						b.WriteByte('f')
+					case queryReqSrcOther:
+						b.WriteByte('o')
+					default:
+						b.WriteByte('o')
+					}
+					b.WriteString(strconv.Itoa(len(bind.name)))
 					b.WriteByte(':')
-					b.WriteString(name)
+					b.WriteString(bind.name)
 					break
 				}
 				if s, ok := in.queryArgString(arg); ok {
@@ -8314,6 +8350,8 @@ func (in *inspector) newQueryChild(h resolvedHandler) *inspector {
 		cName:              cName,
 		depth:              in.depth + 1,
 		queryReqLive:       true,
+		queryHasGoto:       stmtContainsGoto(h.body),
+		queryValuesDirty:   in.queryValuesDirty,
 		queryDepth:         in.queryDepth + 1,
 		encoderVars:        map[string]string{},
 		encoderBufVars:     map[types.Object]bool{},

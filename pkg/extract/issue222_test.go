@@ -580,3 +580,284 @@ func TestExtract_Issue222GinQueryRequired(t *testing.T) {
 	bindOK := got["GET /bind-ok"]
 	require.True(t, paramRequired(bindOK, extract.InQuery, "field"))
 }
+
+const issue222Round2Src = `package main
+
+import (
+	"net/http"
+)
+
+func delayed(w http.ResponseWriter, r *http.Request) {
+	defer func() {
+		if r.URL.Query().Get("later") == "" {
+			http.Error(w, "missing later", http.StatusBadRequest)
+		}
+	}()
+	w.WriteHeader(http.StatusOK)
+}
+
+func delayedHelper(w http.ResponseWriter, r *http.Request) {
+	defer requireHold(w, r)
+	w.WriteHeader(http.StatusOK)
+}
+
+func requireHold(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Query().Get("hold") == "" {
+		http.Error(w, "missing hold", http.StatusBadRequest)
+		return
+	}
+}
+
+func stained(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	q.Set("stain", "x")
+	v := q.Get("stain")
+	if v == "" {
+		http.Error(w, "missing stain", http.StatusBadRequest)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
+func aliased(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	a := q
+	a.Add("extra", "x")
+	v := q.Get("extra")
+	if v == "" {
+		http.Error(w, "missing extra", http.StatusBadRequest)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
+func wiped(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	q.Del("wipe")
+	v := q.Get("wipe")
+	if v == "" {
+		http.Error(w, "missing wipe", http.StatusBadRequest)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
+func indexed(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	q["index"] = []string{"x"}
+	v := q.Get("index")
+	if v == "" {
+		http.Error(w, "missing index", http.StatusBadRequest)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
+func poked(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	q.Set("nudge", "1")
+	v := r.URL.Query().Get("poke")
+	if v == "" {
+		http.Error(w, "missing poke", http.StatusBadRequest)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
+func ptrWrite(w http.ResponseWriter, r *http.Request) {
+	v := r.URL.Query().Get("slot")
+	p := &v
+	*p = "x"
+	if v == "" {
+		http.Error(w, "missing slot", http.StatusBadRequest)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
+func closureWrite(w http.ResponseWriter, r *http.Request) {
+	v := r.URL.Query().Get("mark")
+	func() {
+		v = "x"
+	}()
+	if v == "" {
+		http.Error(w, "missing mark", http.StatusBadRequest)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
+func storedWrite(w http.ResponseWriter, r *http.Request) {
+	v := r.URL.Query().Get("note")
+	set := func() {
+		v = "x"
+	}
+	set()
+	if v == "" {
+		http.Error(w, "missing note", http.StatusBadRequest)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
+func requirePin(r *http.Request, v string, w http.ResponseWriter) {
+	if v == "" {
+		http.Error(w, "missing pin", http.StatusBadRequest)
+		return
+	}
+}
+
+func pinQuery(w http.ResponseWriter, r *http.Request) {
+	requirePin(r, r.URL.Query().Get("pin"), w)
+	w.WriteHeader(http.StatusOK)
+}
+
+func pinFormValue(w http.ResponseWriter, r *http.Request) {
+	requirePin(r, r.FormValue("pin"), w)
+	w.WriteHeader(http.StatusOK)
+}
+
+func pinPostForm(w http.ResponseWriter, r *http.Request) {
+	requirePin(r, r.PostFormValue("pin"), w)
+	w.WriteHeader(http.StatusOK)
+}
+
+func jumped(w http.ResponseWriter, r *http.Request) {
+	v := r.URL.Query().Get("jump")
+	if r.Header.Get("X-Skip") == "1" {
+		goto ok
+	}
+	if v == "" {
+		http.Error(w, "missing jump", http.StatusBadRequest)
+		return
+	}
+ok:
+	w.WriteHeader(http.StatusOK)
+}
+
+func gotoPresent(w http.ResponseWriter, r *http.Request) {
+	v := r.URL.Query().Get("token")
+	if v == "" {
+		http.Error(w, "missing token", http.StatusBadRequest)
+		return
+	}
+	if false {
+		goto done
+	}
+done:
+	w.WriteHeader(http.StatusOK)
+}
+
+func mixed(w http.ResponseWriter, r *http.Request) {
+	a := r.FormValue("mixed")
+	if a == "" {
+		http.Error(w, "missing mixed", http.StatusBadRequest)
+		return
+	}
+	b := r.URL.Query().Get("mixed")
+	if b == "" {
+		http.Error(w, "missing mixed", http.StatusBadRequest)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
+func main() {
+	m := http.NewServeMux()
+	m.HandleFunc("GET /delayed", delayed)
+	m.HandleFunc("GET /delayed-helper", delayedHelper)
+	m.HandleFunc("GET /stained", stained)
+	m.HandleFunc("GET /aliased", aliased)
+	m.HandleFunc("GET /wiped", wiped)
+	m.HandleFunc("GET /indexed", indexed)
+	m.HandleFunc("GET /poked", poked)
+	m.HandleFunc("GET /ptr", ptrWrite)
+	m.HandleFunc("GET /closure", closureWrite)
+	m.HandleFunc("GET /stored", storedWrite)
+	m.HandleFunc("GET /pin-query", pinQuery)
+	m.HandleFunc("GET /pin-formvalue", pinFormValue)
+	m.HandleFunc("POST /pin-formvalue", pinFormValue)
+	m.HandleFunc("GET /pin-form", pinPostForm)
+	m.HandleFunc("GET /jumped", jumped)
+	m.HandleFunc("GET /goto-present", gotoPresent)
+	m.HandleFunc("GET /mixed", mixed)
+	m.HandleFunc("POST /mixed", mixed)
+	http.ListenAndServe(":8080", m)
+}
+`
+
+func TestExtract_Issue222CodeRabbitRound2(t *testing.T) {
+	spec := extractStdlibSrc(t, issue222Round2Src)
+	got := indexRoutes(spec)
+
+	delayed := got["GET /delayed"]
+	require.True(t, hasParam(delayed, extract.InQuery, "later"))
+	require.False(t, paramRequired(delayed, extract.InQuery, "later"))
+
+	delayedHelper := got["GET /delayed-helper"]
+	require.True(t, hasParam(delayedHelper, extract.InQuery, "hold"))
+	require.False(t, paramRequired(delayedHelper, extract.InQuery, "hold"))
+
+	stained := got["GET /stained"]
+	require.True(t, hasParam(stained, extract.InQuery, "stain"))
+	require.False(t, paramRequired(stained, extract.InQuery, "stain"))
+
+	aliased := got["GET /aliased"]
+	require.True(t, hasParam(aliased, extract.InQuery, "extra"))
+	require.False(t, paramRequired(aliased, extract.InQuery, "extra"))
+
+	wiped := got["GET /wiped"]
+	require.True(t, hasParam(wiped, extract.InQuery, "wipe"))
+	require.False(t, paramRequired(wiped, extract.InQuery, "wipe"))
+
+	indexed := got["GET /indexed"]
+	require.True(t, hasParam(indexed, extract.InQuery, "index"))
+	require.False(t, paramRequired(indexed, extract.InQuery, "index"))
+
+	poked := got["GET /poked"]
+	require.True(t, paramRequired(poked, extract.InQuery, "poke"),
+		"a fresh Query() copy stays required after a different copy is mutated")
+
+	ptrWrite := got["GET /ptr"]
+	require.True(t, hasParam(ptrWrite, extract.InQuery, "slot"))
+	require.False(t, paramRequired(ptrWrite, extract.InQuery, "slot"))
+
+	closureWrite := got["GET /closure"]
+	require.True(t, hasParam(closureWrite, extract.InQuery, "mark"))
+	require.False(t, paramRequired(closureWrite, extract.InQuery, "mark"))
+
+	storedWrite := got["GET /stored"]
+	require.True(t, hasParam(storedWrite, extract.InQuery, "note"))
+	require.False(t, paramRequired(storedWrite, extract.InQuery, "note"))
+
+	pinQuery := got["GET /pin-query"]
+	require.True(t, paramRequired(pinQuery, extract.InQuery, "pin"))
+
+	pinFormGet := got["GET /pin-formvalue"]
+	require.True(t, paramRequired(pinFormGet, extract.InQuery, "pin"))
+
+	pinFormPost := got["POST /pin-formvalue"]
+	require.True(t, hasParam(pinFormPost, extract.InQuery, "pin"))
+	require.False(t, paramRequired(pinFormPost, extract.InQuery, "pin"),
+		"FormValue cache entries must not reuse Query.Get requiredness")
+
+	pinPost := got["GET /pin-form"]
+	require.True(t, hasParam(pinPost, extract.InQuery, "pin"))
+	require.False(t, paramRequired(pinPost, extract.InQuery, "pin"))
+
+	jumped := got["GET /jumped"]
+	require.True(t, hasParam(jumped, extract.InQuery, "jump"))
+	require.False(t, paramRequired(jumped, extract.InQuery, "jump"))
+
+	gotoPresent := got["GET /goto-present"]
+	require.True(t, hasParam(gotoPresent, extract.InQuery, "token"))
+	require.False(t, paramRequired(gotoPresent, extract.InQuery, "token"),
+		"any goto in the function suppresses query requiredness")
+
+	mixedGet := got["GET /mixed"]
+	require.True(t, paramRequired(mixedGet, extract.InQuery, "mixed"))
+
+	mixedPost := got["POST /mixed"]
+	require.True(t, paramRequired(mixedPost, extract.InQuery, "mixed"),
+		"direct Query.Get requiredness survives a FormValue merge on POST")
+}

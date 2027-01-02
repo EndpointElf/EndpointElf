@@ -179,7 +179,7 @@ func (in *inspector) queryValueBindOf(expr ast.Expr) (queryValueBind, bool) {
 	}
 	if sc.Name == "Get" && in.isQueryValues(sc.RecvExpr) {
 		src := queryReqSrcOther
-		if in.isNetURLValuesMethod(call, sc) {
+		if in.isNetURLValuesMethod(call, sc) && !in.queryValuesMutated(sc.RecvExpr) {
 			src = queryReqSrcQuery
 		}
 		return queryValueBind{name: name, src: src}, true
@@ -274,6 +274,73 @@ func (in *inspector) invalidateQueryValueVar(expr ast.Expr) {
 		return
 	}
 	delete(in.queryValueVars, obj)
+}
+
+func (in *inspector) invalidateCapturedQueryValues(lit *ast.FuncLit) {
+	if lit == nil || lit.Body == nil {
+		return
+	}
+	ast.Inspect(lit.Body, func(n ast.Node) bool {
+		if n == nil {
+			return false
+		}
+		switch e := n.(type) {
+		case *ast.AssignStmt:
+			for _, lhs := range e.Lhs {
+				in.invalidateQueryValueVar(lhs)
+			}
+		case *ast.UnaryExpr:
+			if e.Op == token.AND {
+				in.invalidateQueryValueVar(e.X)
+			}
+		}
+		return true
+	})
+}
+
+func (in *inspector) invalidateCapturedQueryCall(call *ast.CallExpr) {
+	if call == nil {
+		return
+	}
+	fun := unparen(call.Fun)
+	if lit, ok := fun.(*ast.FuncLit); ok {
+		in.invalidateCapturedQueryValues(lit)
+		return
+	}
+	id, ok := fun.(*ast.Ident)
+	if !ok || in.pkg == nil || in.pkg.TypesInfo == nil || in.p == nil {
+		return
+	}
+	lit := in.p.uniqueLocalFuncLit(in.pkg, in.pkg.TypesInfo.ObjectOf(id))
+	if lit != nil {
+		in.invalidateCapturedQueryValues(lit)
+	}
+}
+
+func (in *inspector) markQueryValuesDirty() {
+	in.queryValuesDirty = true
+}
+
+func (in *inspector) queryValuesMutated(expr ast.Expr) bool {
+	if !in.queryValuesDirty {
+		return false
+	}
+	return !in.isRequestQuery(expr)
+}
+
+func (in *inspector) noteQueryValuesMutation(expr ast.Expr) {
+	if expr == nil || in.isRequestQuery(expr) || !in.isQueryValues(expr) {
+		return
+	}
+	in.markQueryValuesDirty()
+}
+
+func (in *inspector) noteQueryIndexMutation(lhs ast.Expr) {
+	idx, ok := unparen(lhs).(*ast.IndexExpr)
+	if !ok {
+		return
+	}
+	in.noteQueryValuesMutation(idx.X)
 }
 
 func joinQueryValueVars(a, b map[types.Object]queryValueBind) map[types.Object]queryValueBind {

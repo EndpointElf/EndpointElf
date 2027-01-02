@@ -220,11 +220,13 @@ func (in *inspector) invalidateAddrTaken(expr ast.Expr) {
 		switch e := n.(type) {
 		case *ast.FuncLit:
 			in.invalidateCapturedErrNil(e)
+			in.invalidateCapturedQueryValues(e)
 			return false
 		case *ast.UnaryExpr:
 			if e.Op == token.AND {
 				in.invalidateStatusExpr(e.X)
 				in.invalidateErrNilExpr(e.X)
+				in.invalidateQueryValueVar(e.X)
 			}
 		}
 		return true

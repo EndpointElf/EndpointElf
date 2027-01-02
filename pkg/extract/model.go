@@ -80,8 +80,9 @@ type Param struct {
 	// mechanism already required the parameter, so later stripping of
 	// inferred requiredness leaves gin/gorilla required flags intact.
 	queryInferred bool
-	// formInferred is true when the missing-value check read FormValue.
-	// finishRoute keeps those parameters required only on GET/HEAD.
+	// formInferred is true when requiredness depends only on FormValue.
+	// Direct Query.Get evidence clears this so POST does not drop it.
+	// finishRoute keeps form-only parameters required only on GET/HEAD.
 	formInferred bool
 }
 

@@ -15,7 +15,7 @@ type queryRejectArm struct {
 }
 
 func (in *inspector) queryReqEligible() bool {
-	return in.branchDepth == 0 && in.queryReqLive
+	return in.branchDepth == 0 && in.queryReqLive && in.deferDepth == 0 && !in.queryHasGoto
 }
 
 func (in *inspector) queryReqSrcOK(src queryReqSrc) bool {
@@ -66,7 +66,7 @@ func (in *inspector) returnIsClientError() bool {
 // arm writes a 4xx status on every exit. Compound conditions (AND/OR),
 // nested branches, defaults, and non-terminating writes stay optional.
 func (in *inspector) noteRequiredQueryReject(name string, missingWhenTrue, ok, hasElse, liveBefore, form bool, thenArm, elseArm queryRejectArm, sawBefore bool, statusBefore int, choicesBefore []int) {
-	if in.branchDepth > 0 || !liveBefore {
+	if in.branchDepth > 0 || !liveBefore || in.deferDepth > 0 || in.queryHasGoto {
 		return
 	}
 	if !ok || name == "" {
@@ -166,6 +166,11 @@ func mergeRequiredFlags(dst, src Param) (required, inferred, form bool) {
 		return true, false, false
 	}
 	inferred = dst.queryInferred || src.queryInferred
+	dstQuery := dst.queryInferred && !dst.formInferred
+	srcQuery := src.queryInferred && !src.formInferred
+	if dstQuery || srcQuery {
+		return required, inferred, false
+	}
 	form = dst.formInferred || src.formInferred
 	return required, inferred, form
 }
@@ -266,6 +271,9 @@ func (in *inspector) queryHasName(expr ast.Expr) (string, bool) {
 	}
 	sc := in.p.resolveCall(in.pkg, call)
 	if sc.Name != "Has" || !in.isQueryValues(sc.RecvExpr) || !in.isNetURLValuesMethod(call, sc) || len(sc.Args) < 1 {
+		return "", false
+	}
+	if in.queryValuesMutated(sc.RecvExpr) {
 		return "", false
 	}
 	name, ok := in.queryArgString(sc.Args[0])
