@@ -1,0 +1,42 @@
+openapi: 3.0.3
+info:
+  title: merge
+  version: 1.0.0
+paths:
+  "/items/{id}":
+    get:
+      operationId: getItemsId
+      parameters:
+        - name: id
+          in: path
+          description: Item ID
+          required: true
+          example: item_123
+          schema:
+            type: string
+            example: item_123
+      responses:
+        "200":
+          description: The requested item
+          headers:
+            X-Total-Count:
+              schema:
+                type: integer
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Item"
+        "400":
+          description: Bad Request
+components:
+  schemas:
+    Item:
+      type: object
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+      required:
+        - id
+        - name

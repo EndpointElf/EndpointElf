@@ -18,6 +18,17 @@ import (
 // documentation fields from base: info, servers, tags, security, and per-operation
 // summary/description/tags/operationId/deprecated/examples.
 //
+// Parameters that exist in both documents keep the base definition
+// (description, example/examples, schema constraints). Empty fields are
+// filled from the generated parameter. Generated-only parameters are added.
+// Parameter $refs are left as $refs. Merging never writes both example and
+// examples, or both schema and content, onto one parameter.
+//
+// When merging into an existing base response, a generated Content-Type
+// header is dropped: the media type is already in response.content. A
+// Content-Type header the base response defines is kept, as are other
+// response headers. Generation without a base is unchanged.
+//
 // Request body and response schemas keep the richer hand-authored base form
 // whenever the generated schema is weaker (empty, untyped, generic object map).
 // Named #/components/schemas $refs count as concrete even when the target is
@@ -1168,7 +1179,7 @@ func mergePathItem(base, gen *openapi3.PathItem, ctx *schemaMergeCtx, inheritDoc
 	if base.Servers != nil {
 		out.Servers = base.Servers
 	}
-	out.Parameters = mergeParametersKeepExtra(base.Parameters, gen.Parameters)
+	out.Parameters = mergeParametersKeepExtra(base.Parameters, gen.Parameters, paramOrigins(ctx))
 
 	ops := map[string]*openapi3.Operation{}
 	for method, op := range gen.Operations() {
@@ -1227,7 +1238,7 @@ func mergeOperation(base, gen *openapi3.Operation, pathParams openapi3.Parameter
 	if base.ExternalDocs != nil {
 		out.ExternalDocs = base.ExternalDocs
 	}
-	out.Parameters = mergeOperationParameters(base.Parameters, gen.Parameters, pathParams)
+	out.Parameters = mergeOperationParameters(base.Parameters, gen.Parameters, paramOrigins(ctx))
 	if clearedInferred {
 		restoreMatcherHeaderParams(&out)
 	}
@@ -1372,34 +1383,12 @@ func mergeOperationCallbacks(base, gen openapi3.Callbacks) openapi3.Callbacks {
 	return mergeComponentMap(base, gen)
 }
 
-// mergeOperationParameters prefers generated parameters, but keeps a base
-// operation-level override when generated only rediscovered the path-level
-// definition.
-func mergeOperationParameters(base, gen, pathParams openapi3.Parameters) openapi3.Parameters {
-	seen := map[string]bool{}
-	var out openapi3.Parameters
-	for _, g := range gen {
-		key, ok := parameterIdentity(g)
-		if !ok || seen[key] {
-			continue
-		}
-		seen[key] = true
-		if b := parameterByIdentity(base, key); b != nil &&
-			parameterCoveredBy(g, pathParams) && !parameterCoveredBy(b, pathParams) {
-			out = append(out, b)
-			continue
-		}
-		out = append(out, g)
-	}
-	for _, b := range base {
-		key, ok := parameterIdentity(b)
-		if !ok || seen[key] {
-			continue
-		}
-		seen[key] = true
-		out = append(out, b)
-	}
-	return out
+// mergeOperationParameters keeps matching base parameters, filling empty
+// fields from generated, then appends generated-only and leftover base
+// parameters. Path-level duplicates are stripped later by
+// withoutPathItemParameters.
+func mergeOperationParameters(base, gen openapi3.Parameters, origins *paramRefOrigins) openapi3.Parameters {
+	return mergeParametersKeepExtra(base, gen, origins)
 }
 
 func parameterByIdentity(params openapi3.Parameters, key string) *openapi3.ParameterRef {
@@ -1656,26 +1645,236 @@ func cloneParameterRef(p *openapi3.ParameterRef) *openapi3.ParameterRef {
 	return &cp
 }
 
-func mergeParametersKeepExtra(base, gen openapi3.Parameters) openapi3.Parameters {
+func mergeParametersKeepExtra(base, gen openapi3.Parameters, origins *paramRefOrigins) openapi3.Parameters {
 	seen := map[string]bool{}
 	var out openapi3.Parameters
-	for _, p := range gen {
-		key, ok := parameterIdentity(p)
+	for _, g := range gen {
+		key, ok := parameterIdentity(g)
 		if !ok || seen[key] {
 			continue
 		}
 		seen[key] = true
-		out = append(out, p)
+		if b := parameterByIdentity(base, key); b != nil {
+			out = append(out, mergeParameterRef(b, g, origins))
+			continue
+		}
+		out = append(out, g)
 	}
-	for _, p := range base {
-		key, ok := parameterIdentity(p)
+	for _, b := range base {
+		key, ok := parameterIdentity(b)
 		if !ok || seen[key] {
 			continue
 		}
 		seen[key] = true
-		out = append(out, p)
+		out = append(out, b)
 	}
 	return out
+}
+
+func paramOrigins(ctx *schemaMergeCtx) *paramRefOrigins {
+	if ctx == nil {
+		return nil
+	}
+	return ctx.origins
+}
+
+// mergeParameterRef keeps the base parameter and fills fields the base leaves
+// empty from gen. A base $ref is returned unchanged. Inputs are not mutated.
+func mergeParameterRef(base, gen *openapi3.ParameterRef, origins *paramRefOrigins) *openapi3.ParameterRef {
+	if gen == nil {
+		return base
+	}
+	if base == nil {
+		return gen
+	}
+	if base.Ref != "" {
+		return base
+	}
+	if base.Value == nil {
+		return gen
+	}
+	if gen.Value == nil {
+		return base
+	}
+	filled, ok := fillParameterValue(base.Value, gen.Value, origins)
+	if !ok {
+		return base
+	}
+	out := &openapi3.ParameterRef{Value: filled}
+	if origins != nil {
+		origins.adoptParam(base, out)
+	}
+	return out
+}
+
+func fillParameterValue(base, gen *openapi3.Parameter, origins *paramRefOrigins) (*openapi3.Parameter, bool) {
+	if base == nil {
+		return gen, gen != nil
+	}
+	if gen == nil {
+		return base, false
+	}
+	cp := *base
+	changed := false
+	if cp.Description == "" && gen.Description != "" {
+		cp.Description = gen.Description
+		changed = true
+	}
+	if cp.Style == "" && gen.Style != "" {
+		cp.Style = gen.Style
+		changed = true
+	}
+	if cp.Explode == nil && gen.Explode != nil {
+		cp.Explode = gen.Explode
+		changed = true
+	}
+	if cp.Example == nil && len(cp.Examples) == 0 {
+		if gen.Example != nil {
+			cp.Example = gen.Example
+			changed = true
+		} else if len(gen.Examples) > 0 {
+			cp.Examples = gen.Examples
+			changed = true
+		}
+	}
+	if cp.Schema == nil && len(cp.Content) == 0 {
+		if gen.Schema != nil {
+			cp.Schema = gen.Schema
+			changed = true
+		} else if len(gen.Content) > 0 {
+			cp.Content = gen.Content
+			changed = true
+		}
+	} else if cp.Schema != nil && gen.Schema != nil && len(cp.Content) == 0 {
+		merged := mergeParameterSchemaRef(cp.Schema, gen.Schema, origins)
+		if merged != cp.Schema {
+			cp.Schema = merged
+			changed = true
+		}
+	}
+	if cp.Example != nil && len(cp.Examples) > 0 {
+		if base.Example != nil {
+			cp.Examples = nil
+		} else {
+			cp.Example = nil
+		}
+		changed = true
+	}
+	if cp.Schema != nil && len(cp.Content) > 0 {
+		if base.Schema != nil || len(base.Content) == 0 {
+			cp.Content = nil
+		} else {
+			cp.Schema = nil
+		}
+		changed = true
+	}
+	if !changed {
+		return base, false
+	}
+	return &cp, true
+}
+
+func mergeParameterSchemaRef(base, gen *openapi3.SchemaRef, origins *paramRefOrigins) *openapi3.SchemaRef {
+	if gen == nil {
+		return base
+	}
+	if base == nil {
+		return gen
+	}
+	if base.Ref != "" {
+		return base
+	}
+	if base.Value == nil {
+		return gen
+	}
+	if gen.Value == nil {
+		return base
+	}
+	filled, ok := fillSchemaConstraints(base.Value, gen.Value)
+	if !ok {
+		return base
+	}
+	out := &openapi3.SchemaRef{Value: filled}
+	if origins != nil {
+		origins.adoptSchema(base, out)
+	}
+	return out
+}
+
+func fillSchemaConstraints(base, gen *openapi3.Schema) (*openapi3.Schema, bool) {
+	if base == nil || gen == nil {
+		return base, false
+	}
+	cp := *base
+	changed := false
+	if cp.Title == "" && gen.Title != "" {
+		cp.Title = gen.Title
+		changed = true
+	}
+	if cp.Description == "" && gen.Description != "" {
+		cp.Description = gen.Description
+		changed = true
+	}
+	if (cp.Type == nil || len(*cp.Type) == 0) && gen.Type != nil && len(*gen.Type) > 0 {
+		cp.Type = gen.Type
+		changed = true
+	}
+	if cp.Format == "" && gen.Format != "" {
+		cp.Format = gen.Format
+		changed = true
+	}
+	if cp.Pattern == "" && gen.Pattern != "" {
+		cp.Pattern = gen.Pattern
+		changed = true
+	}
+	if cp.Example == nil && gen.Example != nil {
+		cp.Example = gen.Example
+		changed = true
+	}
+	if len(cp.Enum) == 0 && len(gen.Enum) > 0 {
+		cp.Enum = gen.Enum
+		changed = true
+	}
+	if cp.Default == nil && gen.Default != nil {
+		cp.Default = gen.Default
+		changed = true
+	}
+	if cp.Min == nil && gen.Min != nil {
+		cp.Min = gen.Min
+		changed = true
+	}
+	if cp.Max == nil && gen.Max != nil {
+		cp.Max = gen.Max
+		changed = true
+	}
+	if cp.MultipleOf == nil && gen.MultipleOf != nil {
+		cp.MultipleOf = gen.MultipleOf
+		changed = true
+	}
+	if cp.MinLength == 0 && gen.MinLength > 0 {
+		cp.MinLength = gen.MinLength
+		changed = true
+	}
+	if cp.MaxLength == nil && gen.MaxLength != nil {
+		cp.MaxLength = gen.MaxLength
+		changed = true
+	}
+	if cp.MinItems == 0 && gen.MinItems > 0 {
+		cp.MinItems = gen.MinItems
+		changed = true
+	}
+	if cp.MaxItems == nil && gen.MaxItems != nil {
+		cp.MaxItems = gen.MaxItems
+		changed = true
+	}
+	if cp.Items == nil && gen.Items != nil {
+		cp.Items = gen.Items
+		changed = true
+	}
+	if !changed {
+		return base, false
+	}
+	return &cp, true
 }
 
 func parameterIdentity(p *openapi3.ParameterRef) (string, bool) {
