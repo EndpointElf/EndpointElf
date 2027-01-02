@@ -19,12 +19,14 @@ import (
 // summary/description/tags/operationId/deprecated/examples.
 //
 // Parameters that exist in both documents keep the base definition
-// (description, example/examples, schema constraints). Empty fields are
-// filled from the generated parameter when they are compatible with the
-// retained base schema. A generated operation parameter with no matching
-// base operation parameter inherits the path-item parameter of the same
-// name and location, including when the generated method is new on an
-// existing path. Explicit base operation parameters remain overrides.
+// (name spelling, description, example/examples, schema constraints).
+// Header names match case-insensitively; query, path, and cookie names
+// are compared as written. Empty fields are filled from the generated
+// parameter when they are compatible with the retained base schema. A
+// generated operation parameter with no matching base operation
+// parameter inherits the path-item parameter of the same name and
+// location, including when the generated method is new on an existing
+// path. Explicit base operation parameters remain overrides.
 // Generated schema constraints are omitted when they would reject a
 // retained base example, default, or enum value. Style and explode are
 // copied from generated only when the pair stays a valid serialization
@@ -2511,7 +2513,13 @@ func (w *incompatibleParamRestorer) parameterRef(in *openapi3.ParameterRef) (*op
 
 func (w *incompatibleParamRestorer) shouldInline(in *openapi3.ParameterRef, orig *openapi3.Parameter) bool {
 	if in.Value != nil {
-		return in.Value.Name == orig.Name && in.Value.In == orig.In
+		if in.Value.In != orig.In || !parameterNamesEqual(orig.In, in.Value.Name, orig.Name) {
+			return false
+		}
+		if in.Value.Name == orig.Name {
+			return true
+		}
+		return w.origins.isBaseParam(in)
 	}
 	return w.origins.isBaseParam(in)
 }
@@ -2580,16 +2588,23 @@ func (w *incompatibleParamRestorer) callback(in *openapi3.Callback) *openapi3.Ca
 }
 
 func parameterIdentity(p *openapi3.ParameterRef) (string, bool) {
-	if p == nil {
-		return "", false
+	return parameterIdentityMapped(p, nil)
+}
+
+// parameterIdentityName is the name half of an in|name identity key.
+// Header names are HTTP field names, so they match case-insensitively.
+func parameterIdentityName(in, name string) string {
+	if in == openapi3.ParameterInHeader {
+		return strings.ToLower(name)
 	}
-	if p.Value != nil && p.Value.In != "" && p.Value.Name != "" {
-		return p.Value.In + "|" + p.Value.Name, true
+	return name
+}
+
+func parameterNamesEqual(in, a, b string) bool {
+	if in == openapi3.ParameterInHeader {
+		return strings.EqualFold(a, b)
 	}
-	if p.Ref != "" {
-		return "ref|" + p.Ref, true
-	}
-	return "", false
+	return a == b
 }
 
 func withoutPathItemParameters(op *openapi3.Operation, pathParams openapi3.Parameters) *openapi3.Operation {
@@ -2622,6 +2637,9 @@ func stripParametersPresent(params, present openapi3.Parameters) openapi3.Parame
 // parameterCoveredBy reports whether p is an equivalent duplicate of a
 // path-level parameter and can be omitted. A same-name/location parameter
 // with a different definition is an operation-level override and is kept.
+// A header whose name differs only in case from the path-level header is
+// kept when it has a non-empty description different from the path-level
+// one; a generated header with no description is still omitted.
 func parameterCoveredBy(p *openapi3.ParameterRef, present openapi3.Parameters) bool {
 	key, ok := parameterIdentity(p)
 	if !ok {
@@ -2635,9 +2653,25 @@ func parameterCoveredBy(p *openapi3.ParameterRef, present openapi3.Parameters) b
 		if !parametersEquivalent(p, q) {
 			return false
 		}
-		return !parameterExamplesDiffer(p.Value, q.Value)
+		if parameterExamplesDiffer(p.Value, q.Value) {
+			return false
+		}
+		return !headerCaseDescriptionOverride(p.Value, q.Value)
 	}
 	return false
+}
+
+func headerCaseDescriptionOverride(op, path *openapi3.Parameter) bool {
+	if op == nil || path == nil {
+		return false
+	}
+	if op.In != openapi3.ParameterInHeader || path.In != openapi3.ParameterInHeader {
+		return false
+	}
+	if op.Name == path.Name || op.Description == "" || op.Description == path.Description {
+		return false
+	}
+	return true
 }
 
 func parametersEquivalent(a, b *openapi3.ParameterRef) bool {
@@ -2660,7 +2694,7 @@ func parameterDefsEquivalent(a, b *openapi3.Parameter) bool {
 	// Description is documentation-only and ignored. Example/Examples are
 	// ignored here; parameterCoveredBy keeps an operation parameter that
 	// carries a differing example as an override.
-	if a.Name != b.Name || a.In != b.In {
+	if a.In != b.In || !parameterNamesEqual(a.In, a.Name, b.Name) {
 		return false
 	}
 	if a.Required != b.Required || a.Deprecated != b.Deprecated {

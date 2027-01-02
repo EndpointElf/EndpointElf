@@ -1,6 +1,6 @@
 ## Merge into an existing spec (stdlib)
 
-Hand-edited parameter descriptions, examples, and extra response headers stay on matching generated operations. A generated `Content-Type` response header is not added when the base response already exists; the media type is already in `response.content`. Existing paths stay in base document order (`/zebra` before `/items/{id}`); newly discovered routes such as `/alpha` are appended.
+Hand-edited parameter descriptions, examples, and extra response headers stay on matching generated operations. A header whose name differs only in case from the generated parameter (`X-Request-ID` vs `X-Request-Id`) is the same parameter; the base spelling and description are kept. A generated `Content-Type` response header is not added when the base response already exists; the media type is already in `response.content`. Existing paths stay in base document order (`/zebra` before `/items/{id}`); newly discovered routes such as `/alpha` are appended.
 
 From this directory:
 
@@ -44,6 +44,7 @@ func getItem(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
+	_ = r.Header.Get("X-Request-Id")
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	json.NewEncoder(w).Encode(Item{ID: id, Name: "widget"})
@@ -52,7 +53,7 @@ func getItem(w http.ResponseWriter, r *http.Request) {
 
 ### Existing spec (`base.yaml`)
 
-`/zebra` is listed before `/items/{id}` so the base order is not alphabetical. The path parameter is documented with a description, a parameter-level example, and a schema example. The `200` response has an `X-Total-Count` header and no `Content-Type` header.
+`/zebra` is listed before `/items/{id}` so the base order is not alphabetical. The path parameter is documented with a description, a parameter-level example, and a schema example. The request header is documented as `X-Request-ID`; the code reads `X-Request-Id`. The `200` response has an `X-Total-Count` header and no `Content-Type` header.
 
 ```yaml
 openapi: 3.0.3
@@ -78,6 +79,11 @@ paths:
           schema:
             type: string
             example: item_123
+        - name: X-Request-ID
+          in: header
+          description: Correlation id for the request
+          schema:
+            type: string
       responses:
         "200":
           description: The requested item
@@ -107,7 +113,7 @@ components:
 
 ### Merged result (`merged.yaml`)
 
-The generated `id` parameter does not replace the documented one. `X-Total-Count` stays; generated `Content-Type` is not added on the existing `200` response. `/zebra` stays first, `/items/{id}` stays second, and generated `/alpha` is appended.
+The generated `id` parameter does not replace the documented one. The generated `X-Request-Id` header merges into the documented `X-Request-ID` parameter. `X-Total-Count` stays; generated `Content-Type` is not added on the existing `200` response. `/zebra` stays first, `/items/{id}` stays second, and generated `/alpha` is appended.
 
 ```yaml
 openapi: 3.0.3
@@ -133,6 +139,11 @@ paths:
             type: string
             example: item_123
           example: item_123
+        - name: X-Request-ID
+          in: header
+          description: Correlation id for the request
+          schema:
+            type: string
       responses:
         "200":
           description: The requested item
