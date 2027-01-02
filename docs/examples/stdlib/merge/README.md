@@ -8,7 +8,7 @@ From this directory:
 endpointelf update --base base.yaml -o merged.yaml ./
 ```
 
-`--base` is the existing spec. `-o merged.yaml` writes a named result so the committed output is not reused as the next merge base (`api.yaml` would be).
+`--base` is the existing spec. The base must be OpenAPI 3; convert a Swagger 2.0 document first (for example with swagger2openapi). `-o merged.yaml` writes a named result so the committed output is not reused as the next merge base (`api.yaml` would be).
 
 `make examples` regenerates this the same way: it writes to a fresh temp file with `--base base.yaml`, then copies that over `merged.yaml`.
 

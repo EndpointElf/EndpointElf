@@ -45,7 +45,8 @@ Update flags belong after `update`. Flags placed before `update` (for example `e
 
 If `--base` is omitted and the output file already exists, that file is used as
 the base so hand-edited `info`, summaries, descriptions, and tags survive a
-second run.
+second run. The base must be OpenAPI 3. A Swagger 2.0 base is rejected; convert
+it first (for example with swagger2openapi).
 
 Flags override the config file. `--openapi-version` is applied before extraction;
 an unsupported value (for example `2.0` or `3.1.0`) fails and does not overwrite
