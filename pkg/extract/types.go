@@ -29,6 +29,7 @@ const (
 	pkgPflag           = "github.com/spf13/pflag"
 	pkgRegexp          = "regexp"
 	pkgStrconv         = "strconv"
+	pkgMCP             = "github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 func unparen(expr ast.Expr) ast.Expr {
