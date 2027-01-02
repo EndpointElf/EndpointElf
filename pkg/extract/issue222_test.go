@@ -861,3 +861,83 @@ func TestExtract_Issue222CodeRabbitRound2(t *testing.T) {
 	require.True(t, paramRequired(mixedPost, extract.InQuery, "mixed"),
 		"direct Query.Get requiredness survives a FormValue merge on POST")
 }
+
+func issue222Round3Src(cleanFirst bool) string {
+	const body = `package main
+
+import (
+	"net/http"
+	"net/url"
+)
+
+func requireCode(q url.Values, w http.ResponseWriter) {
+	if q.Get("code") == "" {
+		http.Error(w, "missing code", http.StatusBadRequest)
+		return
+	}
+}
+
+func clean(w http.ResponseWriter, r *http.Request) {
+	requireCode(r.URL.Query(), w)
+	w.WriteHeader(http.StatusOK)
+}
+
+func tainted(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	q.Set("code", "default")
+	requireCode(q, w)
+	w.WriteHeader(http.StatusOK)
+}
+
+func fresh(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	q.Set("nudge", "1")
+	requireCode(r.URL.Query(), w)
+	w.WriteHeader(http.StatusOK)
+}
+`
+	if cleanFirst {
+		return body + `
+func main() {
+	m := http.NewServeMux()
+	m.HandleFunc("GET /clean", clean)
+	m.HandleFunc("GET /tainted", tainted)
+	m.HandleFunc("GET /fresh", fresh)
+	http.ListenAndServe(":8080", m)
+}
+`
+	}
+	return body + `
+func main() {
+	m := http.NewServeMux()
+	m.HandleFunc("GET /tainted", tainted)
+	m.HandleFunc("GET /clean", clean)
+	m.HandleFunc("GET /fresh", fresh)
+	http.ListenAndServe(":8080", m)
+}
+`
+}
+
+func TestExtract_Issue222CodeRabbitRound3(t *testing.T) {
+	for _, cleanFirst := range []bool{true, false} {
+		name := "taintedFirst"
+		if cleanFirst {
+			name = "cleanFirst"
+		}
+		t.Run(name, func(t *testing.T) {
+			spec := extractStdlibSrc(t, issue222Round3Src(cleanFirst))
+			got := indexRoutes(spec)
+
+			clean := got["GET /clean"]
+			require.True(t, paramRequired(clean, extract.InQuery, "code"))
+
+			tainted := got["GET /tainted"]
+			require.True(t, hasParam(tainted, extract.InQuery, "code"))
+			require.False(t, paramRequired(tainted, extract.InQuery, "code"))
+
+			fresh := got["GET /fresh"]
+			require.True(t, paramRequired(fresh, extract.InQuery, "code"),
+				"a fresh Query() argument stays required after a different copy is mutated")
+		})
+	}
+}

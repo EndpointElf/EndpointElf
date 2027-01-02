@@ -335,6 +335,13 @@ func (in *inspector) noteQueryValuesMutation(expr ast.Expr) {
 	in.markQueryValuesDirty()
 }
 
+func (in *inspector) seedQueryValuesDirty(child *inspector, expr ast.Expr) {
+	if child == nil || !in.queryValuesMutated(expr) {
+		return
+	}
+	child.queryValuesDirty = true
+}
+
 func (in *inspector) noteQueryIndexMutation(lhs ast.Expr) {
 	idx, ok := unparen(lhs).(*ast.IndexExpr)
 	if !ok {

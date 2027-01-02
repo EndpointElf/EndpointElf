@@ -8261,13 +8261,19 @@ func (in *inspector) queryHelperVisitKey(h resolvedHandler, call *ast.CallExpr, 
 	b.WriteByte(':')
 	b.WriteString(strconv.Itoa(maxQueryHelperDepth - in.queryDepth))
 	b.WriteByte(':')
+	if in.queryValuesDirty {
+		b.WriteByte('d')
+	} else {
+		b.WriteByte('c')
+	}
+	b.WriteByte(':')
 	offset := in.methodExprArgOffset(call)
 	recvExpr := sc.RecvExpr
 	if offset > 0 && len(sc.Args) > 0 {
 		recvExpr = sc.Args[0]
 	}
 	if recvExpr != nil && in.isQueryValues(recvExpr) {
-		b.WriteByte('q')
+		in.writeQueryValuesKey(&b, recvExpr, 'q', 'f')
 	} else if recvExpr != nil && in.isTrackedURL(recvExpr) {
 		b.WriteByte('u')
 	} else if recvExpr != nil && (in.isTrackedRequest(recvExpr) || in.isHTTPContextExpr(recvExpr)) {
@@ -8287,7 +8293,7 @@ func (in *inspector) queryHelperVisitKey(h resolvedHandler, call *ast.CallExpr, 
 		}
 		switch {
 		case arg != nil && in.isQueryValues(arg):
-			b.WriteByte('Q')
+			in.writeQueryValuesKey(&b, arg, 'Q', 'F')
 		case arg != nil && in.isTrackedURL(arg):
 			b.WriteByte('U')
 		case arg != nil && in.isTrackedRequest(arg):
@@ -8325,6 +8331,14 @@ func (in *inspector) queryHelperVisitKey(h resolvedHandler, call *ast.CallExpr, 
 	return b.String()
 }
 
+func (in *inspector) writeQueryValuesKey(b *strings.Builder, expr ast.Expr, stored, fresh byte) {
+	if in.isRequestQuery(expr) {
+		b.WriteByte(fresh)
+		return
+	}
+	b.WriteByte(stored)
+}
+
 func (in *inspector) callPassesTrackedQuerySource(sc staticCall) bool {
 	if in.isQuerySourceExpr(sc.RecvExpr) {
 		return true
@@ -8351,7 +8365,6 @@ func (in *inspector) newQueryChild(h resolvedHandler) *inspector {
 		depth:              in.depth + 1,
 		queryReqLive:       true,
 		queryHasGoto:       stmtContainsGoto(h.body),
-		queryValuesDirty:   in.queryValuesDirty,
 		queryDepth:         in.queryDepth + 1,
 		encoderVars:        map[string]string{},
 		encoderBufVars:     map[types.Object]bool{},
@@ -8399,6 +8412,7 @@ func (in *inspector) seedQueryTracking(child *inspector, h resolvedHandler, call
 		switch {
 		case in.isQueryValues(arg):
 			child.queryVars[obj] = true
+			in.seedQueryValuesDirty(child, arg)
 		case in.isTrackedURL(arg):
 			child.urlVars[obj] = true
 		case in.isTrackedRequest(arg):
