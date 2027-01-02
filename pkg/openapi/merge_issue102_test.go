@@ -355,7 +355,7 @@ paths:
 	requireRoundTripValidate(t, merged)
 }
 
-func TestMergePreserving_HeaderParamCaseInsensitiveCompatibleComponent(t *testing.T) {
+func TestMergePreserving_HeaderParamCaseDifferingComponentInlined(t *testing.T) {
 	base := loadOpenAPI(t, `
 openapi: 3.0.3
 info:
@@ -375,9 +375,11 @@ components:
     RequestID:
       name: X-Request-ID
       in: header
+      required: true
       description: Correlation identifier
       schema:
         type: string
+        minLength: 8
 `)
 	generated := loadOpenAPI(t, `
 openapi: 3.0.3
@@ -409,15 +411,91 @@ components:
       schema:
         type: string
 `)
+	assertInputsUnchanged(t, base, generated, func() *openapi3.T {
+		return MergePreserving(base, generated)
+	})
 	merged := MergePreserving(base, generated)
 	items := merged.Paths.Value("/items").Get.Parameters
 	require.Len(t, items, 1)
-	require.Equal(t, "#/components/parameters/RequestID", items[0].Ref,
-		"header names that differ only in case stay compatible; the base $ref must not be inlined")
+	require.Empty(t, items[0].Ref)
+	require.Equal(t, "X-Request-ID", items[0].Value.Name)
 	require.Equal(t, openapi3.ParameterInHeader, items[0].Value.In)
+	require.True(t, items[0].Value.Required)
+	require.Equal(t, "Correlation identifier", items[0].Value.Description)
+	require.Equal(t, uint64(8), items[0].Value.Schema.Value.MinLength)
+
 	other := merged.Paths.Value("/other").Get.Parameters
 	require.Len(t, other, 1)
 	require.Equal(t, "#/components/parameters/RequestID", other[0].Ref)
+	require.Equal(t, "X-Request-Id", other[0].Value.Name)
+
+	comp := merged.Components.Parameters["RequestID"]
+	require.NotNil(t, comp)
+	require.Equal(t, "X-Request-Id", comp.Value.Name)
+	require.Empty(t, comp.Value.Description)
+	require.False(t, comp.Value.Required)
+	require.Equal(t, uint64(0), comp.Value.Schema.Value.MinLength)
+	requireRoundTripValidate(t, merged)
+}
+
+func TestMergePreserving_HeaderCaseKeepsOperationDescriptionOverride(t *testing.T) {
+	base := loadOpenAPI(t, `
+openapi: 3.0.3
+info:
+  title: API
+  version: 1.0.0
+paths:
+  /items:
+    parameters:
+      - name: X-Request-ID
+        in: header
+        description: Shared description
+        schema:
+          type: string
+    get:
+      operationId: listItems
+      parameters:
+        - name: X-Request-Id
+          in: header
+          description: Operation-specific description
+          schema:
+            type: string
+      responses:
+        '200':
+          description: ok
+`)
+	generated := loadOpenAPI(t, `
+openapi: 3.0.3
+info:
+  title: API
+  version: 1.0.0
+paths:
+  /items:
+    get:
+      operationId: listItems
+      parameters:
+        - name: X-Request-Id
+          in: header
+          schema:
+            type: string
+      responses:
+        '200':
+          description: OK
+`)
+	assertInputsUnchanged(t, base, generated, func() *openapi3.T {
+		return MergePreserving(base, generated)
+	})
+	merged := MergePreserving(base, generated)
+	item := merged.Paths.Value("/items")
+	pathHdr := item.Parameters.GetByInAndName(openapi3.ParameterInHeader, "X-Request-ID")
+	require.NotNil(t, pathHdr)
+	require.Equal(t, "X-Request-ID", pathHdr.Name)
+	require.Equal(t, "Shared description", pathHdr.Description)
+
+	opHdr := item.Get.Parameters.GetByInAndName(openapi3.ParameterInHeader, "X-Request-Id")
+	require.NotNil(t, opHdr)
+	require.Equal(t, "X-Request-Id", opHdr.Name)
+	require.Equal(t, "Operation-specific description", opHdr.Description)
 	requireRoundTripValidate(t, merged)
 }
 

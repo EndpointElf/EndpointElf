@@ -2376,7 +2376,7 @@ func parameterComponentCompatible(orig, merged *openapi3.Parameter) bool {
 	if merged == nil {
 		return false
 	}
-	return orig.In == merged.In && parameterNamesEqual(orig.In, orig.Name, merged.Name)
+	return orig.Name == merged.Name && orig.In == merged.In
 }
 
 type incompatibleParamRestorer struct {
@@ -2513,7 +2513,13 @@ func (w *incompatibleParamRestorer) parameterRef(in *openapi3.ParameterRef) (*op
 
 func (w *incompatibleParamRestorer) shouldInline(in *openapi3.ParameterRef, orig *openapi3.Parameter) bool {
 	if in.Value != nil {
-		return in.Value.In == orig.In && parameterNamesEqual(orig.In, in.Value.Name, orig.Name)
+		if in.Value.In != orig.In || !parameterNamesEqual(orig.In, in.Value.Name, orig.Name) {
+			return false
+		}
+		if in.Value.Name == orig.Name {
+			return true
+		}
+		return w.origins.isBaseParam(in)
 	}
 	return w.origins.isBaseParam(in)
 }
@@ -2631,6 +2637,9 @@ func stripParametersPresent(params, present openapi3.Parameters) openapi3.Parame
 // parameterCoveredBy reports whether p is an equivalent duplicate of a
 // path-level parameter and can be omitted. A same-name/location parameter
 // with a different definition is an operation-level override and is kept.
+// A header whose name differs only in case from the path-level header is
+// kept when it has a non-empty description different from the path-level
+// one; a generated header with no description is still omitted.
 func parameterCoveredBy(p *openapi3.ParameterRef, present openapi3.Parameters) bool {
 	key, ok := parameterIdentity(p)
 	if !ok {
@@ -2644,9 +2653,25 @@ func parameterCoveredBy(p *openapi3.ParameterRef, present openapi3.Parameters) b
 		if !parametersEquivalent(p, q) {
 			return false
 		}
-		return !parameterExamplesDiffer(p.Value, q.Value)
+		if parameterExamplesDiffer(p.Value, q.Value) {
+			return false
+		}
+		return !headerCaseDescriptionOverride(p.Value, q.Value)
 	}
 	return false
+}
+
+func headerCaseDescriptionOverride(op, path *openapi3.Parameter) bool {
+	if op == nil || path == nil {
+		return false
+	}
+	if op.In != openapi3.ParameterInHeader || path.In != openapi3.ParameterInHeader {
+		return false
+	}
+	if op.Name == path.Name || op.Description == "" || op.Description == path.Description {
+		return false
+	}
+	return true
 }
 
 func parametersEquivalent(a, b *openapi3.ParameterRef) bool {
