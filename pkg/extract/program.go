@@ -25,9 +25,11 @@ type Program struct {
 	loadErrors []packages.Error
 	// schemaKeys maps pkgPath.name to the OpenAPI component name we assigned.
 	schemaKeys map[string]string
-	// ginRequestNames maps a Gin request component (TypeRequest) to the
-	// original Go type name so a request-only type can reclaim Type.
-	ginRequestNames map[string]string
+	// schemaDisplay maps a schema cache key to the Go type's display name.
+	schemaDisplay map[string]string
+	// ginRequestComps records JSON components built for Gin request bodies
+	// whose required set differs from the default/response schema.
+	ginRequestComps map[string]ginRequestComp
 	// marshalJSONRecv is the stack of named types whose MarshalJSON bodies
 	// are being inferred. type Alias T (local or package-level) is expanded
 	// as T's underlying fields so json.Marshal(Alias(x)) cannot recurse.

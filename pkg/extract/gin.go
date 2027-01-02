@@ -1098,9 +1098,18 @@ func (in *inspector) applyGinBind(sc staticCall, kind string) {
 		if ct == "" {
 			return
 		}
+		tagKey := ginSchemaTag(kind)
+		var sch *Schema
+		if kind == "BSON" {
+			// Gin's BSON binder only calls bson.Unmarshal; it does not run
+			// the validator, so binding tags do not make properties required.
+			sch = in.p.schemaOfTag(t, in.schemas, tagKey)
+		} else {
+			sch = in.p.schemaOfGinRequest(t, in.schemas, tagKey)
+		}
 		in.setGinRequestBody(&Body{
 			ContentType: ct,
-			Schema:      in.p.schemaOfGinRequest(t, in.schemas, ginSchemaTag(kind)),
+			Schema:      sch,
 			Required:    true,
 		})
 	}
@@ -1310,27 +1319,67 @@ func ginParamName(tag, fieldName string, tagKeys []string) (string, bool) {
 	return fieldName, false
 }
 
-func ginBindingRequired(tag string) bool {
+func ginBindingTagValue(tag string) (string, bool) {
 	prefix := `binding:"`
 	i := strings.Index(tag, prefix)
 	if i < 0 {
-		return false
+		return "", false
 	}
 	rest := tag[i+len(prefix):]
 	end := strings.IndexByte(rest, '"')
 	if end < 0 {
+		return "", false
+	}
+	return rest[:end], true
+}
+
+// ginBindingRequired reports whether a query/header/path parameter is required.
+// Match master's exact "required" token: comma-split, no trim, no omitempty
+// short-circuit. Request bodies use ginBindingFieldRequired instead.
+func ginBindingRequired(tag string) bool {
+	rules, ok := ginBindingTagValue(tag)
+	if !ok {
 		return false
 	}
-	// go-playground/validator (Gin's engine) splits on comma with no trim.
-	// binding:"-" skips the field. required after dive applies to elements.
-	// omitempty/omitzero/omitnil skip later validators when the value is empty,
-	// so required after those is conditional. required_if and friends are not
-	// the required token.
-	rules := rest[:end]
-	if rules == "-" {
+	for _, p := range strings.Split(rules, ",") {
+		if p == "required" {
+			return true
+		}
+	}
+	return false
+}
+
+func ginBindingSkipped(tag string) bool {
+	rules, ok := ginBindingTagValue(tag)
+	return ok && rules == "-"
+}
+
+func ginBindingHasDive(tag string) bool {
+	rules, ok := ginBindingTagValue(tag)
+	if !ok || rules == "-" {
+		return false
+	}
+	for _, p := range strings.Split(rules, ",") {
+		if p == "dive" {
+			return true
+		}
+	}
+	return false
+}
+
+// ginBindingFieldRequired reports whether a Gin request-body field is
+// unconditionally required by binding validation.
+func ginBindingFieldRequired(tag string, ft types.Type) bool {
+	return ginBindingFieldRequiredSeen(tag, ft, "json", nil)
+}
+
+func ginBindingFieldRequiredSeen(tag string, ft types.Type, tagKey string, seen map[string]bool) bool {
+	rules, ok := ginBindingTagValue(tag)
+	if !ok || rules == "-" {
 		return false
 	}
 	skipRest := false
+	hasRequired := false
 	for _, p := range strings.Split(rules, ",") {
 		if p == "dive" {
 			break
@@ -1338,12 +1387,170 @@ func ginBindingRequired(tag string) bool {
 		if skipRest {
 			continue
 		}
-		if p == "omitempty" || p == "omitzero" || p == "omitnil" {
+		if p == "omitempty" || p == "omitzero" {
 			skipRest = true
 			continue
 		}
+		if p == "omitnil" {
+			if ginOmitNilApplies(ft) {
+				skipRest = true
+			}
+			continue
+		}
 		if p == "required" {
+			hasRequired = true
+		}
+	}
+	if !hasRequired {
+		return false
+	}
+	return ginRequiredAppliesToType(ft, tagKey, seen)
+}
+
+func ginOmitNilApplies(t types.Type) bool {
+	for t != nil {
+		t = types.Unalias(t)
+		switch x := t.(type) {
+		case *types.Pointer, *types.Slice, *types.Map, *types.Chan, *types.Signature:
 			return true
+		case *types.Interface:
+			return true
+		case *types.Named:
+			t = x.Underlying()
+		default:
+			return false
+		}
+	}
+	return false
+}
+
+func ginRequiredAppliesToType(t types.Type, tagKey string, seen map[string]bool) bool {
+	if t == nil {
+		return true
+	}
+	t = types.Unalias(t)
+	if _, ok := t.(*types.Pointer); ok {
+		return true
+	}
+	if ginIsTimeType(t) {
+		return true
+	}
+	if ginIsNonPointerStruct(t) {
+		if tagKey == "" {
+			tagKey = "json"
+		}
+		return ginStructEnforcesRequired(t, tagKey, seen)
+	}
+	return true
+}
+
+func ginIsTimeType(t types.Type) bool {
+	t = types.Unalias(t)
+	named, ok := t.(*types.Named)
+	if !ok || named.Obj() == nil {
+		return false
+	}
+	pkgPath := ""
+	if named.Obj().Pkg() != nil {
+		pkgPath = named.Obj().Pkg().Path()
+	}
+	return pkgPath == "time" && named.Obj().Name() == "Time"
+}
+
+func ginIsNonPointerStruct(t types.Type) bool {
+	t = types.Unalias(t)
+	if _, ok := t.(*types.Pointer); ok {
+		return false
+	}
+	if ginIsTimeType(t) {
+		return false
+	}
+	_, ok := t.Underlying().(*types.Struct)
+	return ok
+}
+
+func ginStructEnforcesRequired(t types.Type, tagKey string, seen map[string]bool) bool {
+	if t == nil {
+		return false
+	}
+	t = types.Unalias(t)
+	if named, ok := t.(*types.Named); ok {
+		if named.Obj() == nil {
+			return ginStructEnforcesRequired(named.Underlying(), tagKey, seen)
+		}
+		key, _ := namedSchemaIdentity(named)
+		if seen[key] {
+			return false
+		}
+		if seen == nil {
+			seen = map[string]bool{}
+		}
+		seen[key] = true
+		t = named.Underlying()
+	}
+	st, ok := t.(*types.Struct)
+	if !ok {
+		return false
+	}
+	if tagKey == "" {
+		tagKey = "json"
+	}
+	for i := 0; i < st.NumFields(); i++ {
+		field := st.Field(i)
+		if field.Name() == "XMLName" {
+			continue
+		}
+		if !field.Exported() && !field.Embedded() {
+			continue
+		}
+		tag := st.Tag(i)
+		jsonName, opts, skip := fieldNameForSchemaTag(tag, field.Name(), tagKey)
+		if skip || jsonName == "-" || ginBindingSkipped(tag) {
+			continue
+		}
+		if schemaFlattenEmbedded(field, tag, jsonName, tagKey, opts) {
+			if ginStructEnforcesRequired(field.Type(), tagKey, seen) {
+				return true
+			}
+			continue
+		}
+		if !field.Exported() {
+			continue
+		}
+		if ginBindingFieldRequiredSeen(tag, field.Type(), tagKey, seen) {
+			return true
+		}
+		if ginIsNonPointerStruct(field.Type()) {
+			if ginStructEnforcesRequired(field.Type(), tagKey, seen) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func ginIsNestedCollection(t types.Type) bool {
+	for t != nil {
+		t = types.Unalias(t)
+		switch x := t.(type) {
+		case *types.Pointer:
+			t = x.Elem()
+		case *types.Named:
+			t = x.Underlying()
+		case *types.Slice:
+			if b, ok := x.Elem().(*types.Basic); ok && b.Kind() == types.Byte {
+				return false
+			}
+			return true
+		case *types.Array:
+			if b, ok := x.Elem().(*types.Basic); ok && b.Kind() == types.Byte {
+				return false
+			}
+			return true
+		case *types.Map:
+			return true
+		default:
+			return false
 		}
 	}
 	return false

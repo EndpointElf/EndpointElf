@@ -227,20 +227,48 @@ func TestGinBindingRequired(t *testing.T) {
 	require.True(t, ginBindingRequired(`json:"name" binding:"required"`))
 	require.True(t, ginBindingRequired(`form:"limit" binding:"required,min=1"`))
 	require.True(t, ginBindingRequired(`binding:"required,omitempty"`))
-	require.False(t, ginBindingRequired(`binding:"omitempty,required"`))
-	require.False(t, ginBindingRequired(`binding:"omitzero,required"`))
-	require.False(t, ginBindingRequired(`binding:"omitnil,required"`))
+	require.True(t, ginBindingRequired(`binding:"omitempty,required"`))
+	require.True(t, ginBindingRequired(`binding:"omitzero,required"`))
+	require.True(t, ginBindingRequired(`binding:"omitnil,required"`))
 	require.False(t, ginBindingRequired(`binding:"-"`))
 	require.False(t, ginBindingRequired(`binding:"required_if=Status open"`))
 	require.False(t, ginBindingRequired(`binding:"required_unless=X y"`))
 	require.False(t, ginBindingRequired(`binding:"required_with=Other"`))
 	require.False(t, ginBindingRequired(`binding:"required_without=Other"`))
-	require.False(t, ginBindingRequired(`binding:"dive,required"`))
+	require.True(t, ginBindingRequired(`binding:"dive,required"`))
 	require.True(t, ginBindingRequired(`binding:"required,dive"`))
 	require.True(t, ginBindingRequired(`binding:"required,dive,required"`))
 	require.False(t, ginBindingRequired(`binding:"required|email"`))
 	require.False(t, ginBindingRequired(`binding:"`))
 	require.False(t, ginBindingRequired(`binding:"required`))
+}
+
+func TestGinBindingFieldRequired(t *testing.T) {
+	t.Parallel()
+	str := types.Typ[types.String]
+	ptrStr := types.NewPointer(str)
+	sl := types.NewSlice(str)
+	require.False(t, ginBindingFieldRequired("", str))
+	require.True(t, ginBindingFieldRequired(`binding:"required"`, str))
+	require.True(t, ginBindingFieldRequired(`binding:"required,min=1"`, str))
+	require.False(t, ginBindingFieldRequired(`binding:"omitempty,required"`, str))
+	require.False(t, ginBindingFieldRequired(`binding:"omitzero,required"`, str))
+	require.True(t, ginBindingFieldRequired(`binding:"omitnil,required"`, str))
+	require.False(t, ginBindingFieldRequired(`binding:"omitnil,required"`, ptrStr))
+	require.False(t, ginBindingFieldRequired(`binding:"omitnil,required"`, sl))
+	require.False(t, ginBindingFieldRequired(`binding:"-"`, str))
+	require.False(t, ginBindingFieldRequired(`binding:"dive,required"`, sl))
+	require.True(t, ginBindingFieldRequired(`binding:"required,dive"`, sl))
+	require.False(t, ginBindingFieldRequired(`binding:"required|email"`, str))
+	require.False(t, ginBindingFieldRequired(`binding:"required_if=Status open"`, str))
+	require.True(t, ginBindingSkipped(`binding:"-"`))
+	require.False(t, ginBindingSkipped(`binding:"required"`))
+	require.True(t, ginBindingHasDive(`binding:"dive,required"`))
+	require.True(t, ginBindingHasDive(`binding:"required,dive"`))
+	require.False(t, ginBindingHasDive(`binding:"required"`))
+	require.True(t, ginOmitNilApplies(ptrStr))
+	require.True(t, ginOmitNilApplies(sl))
+	require.False(t, ginOmitNilApplies(str))
 }
 
 func TestIsGinContextTypeExpr(t *testing.T) {
@@ -521,13 +549,13 @@ func TestSchemaStructYAMLBSONInlineFlattens(t *testing.T) {
 
 	p := &Program{}
 	for _, tag := range []string{"yaml", "bson"} {
-		inline := p.schemaStruct(envelope, "Envelope", map[string]*Schema{}, map[string]bool{}, tag, false, false, false)
+		inline := p.schemaStruct(envelope, "Envelope", map[string]*Schema{}, map[string]bool{}, tag, false, false, false, false)
 		require.True(t, schemaHasProp(inline, "code"), "%s inline must flatten Stamp.Code", tag)
 		require.False(t, schemaHasProp(inline, "stamp"), "%s inline must not nest under stamp", tag)
 		require.False(t, schemaHasProp(inline, "Stamp"), "%s inline must not nest under Stamp", tag)
 		require.Contains(t, inline.Required, "code", "%s inline required fields stay at the top level", tag)
 
-		nested := p.schemaStruct(parcel, "Parcel", map[string]*Schema{}, map[string]bool{}, tag, false, false, false)
+		nested := p.schemaStruct(parcel, "Parcel", map[string]*Schema{}, map[string]bool{}, tag, false, false, false, false)
 		require.True(t, schemaHasProp(nested, "stamp"), "%s without inline nests under the lowercase name", tag)
 		require.False(t, schemaHasProp(nested, "code"), "%s without inline must not flatten", tag)
 		require.False(t, schemaHasProp(nested, "Stamp"))
@@ -542,38 +570,92 @@ func TestSchemaStructTOMLInlineStaysNested(t *testing.T) {
 	wrap := types.NewStruct([]*types.Var{
 		types.NewField(token.NoPos, nil, "Stamp", stamp, true),
 	}, []string{`toml:"stamp,inline"`})
-	sch := (&Program{}).schemaStruct(wrap, "Wrapper", map[string]*Schema{}, map[string]bool{}, "toml", false, false, false)
+	sch := (&Program{}).schemaStruct(wrap, "Wrapper", map[string]*Schema{}, map[string]bool{}, "toml", false, false, false, false)
 	require.True(t, schemaHasProp(sch, "stamp"), "toml inline keeps the explicit stamp name")
 	require.False(t, schemaHasProp(sch, "code"), "toml inline must not promote Stamp fields")
 	require.False(t, schemaHasProp(sch, "Stamp"))
 }
 
-func TestReclaimGinRequestOnlySchemas(t *testing.T) {
+func TestFinalizeGinRequestSchemas(t *testing.T) {
 	t.Parallel()
-	p := &Program{ginRequestNames: map[string]string{
-		"NoteRequest":       "Note",
-		"CreateUserRequest": "CreateUser",
-	}}
+	p := &Program{
+		schemaKeys: map[string]string{
+			"example.Note":          "Note",
+			"example.Note#ginreq":   "NoteRequest",
+			"example.Draft#ginreq":  "DraftRequest",
+			"example.Orphan#ginreq": "OrphanRequest",
+		},
+		schemaDisplay: map[string]string{
+			"example.Note": "Note",
+		},
+		ginRequestComps: map[string]ginRequestComp{
+			"NoteRequest":   {orig: "Note", pkgPath: "example", key: "example.Note"},
+			"DraftRequest":  {orig: "Draft", pkgPath: "example", key: "example.Draft"},
+			"OrphanRequest": {orig: "Orphan", pkgPath: "example", key: "example.Orphan"},
+		},
+	}
 	schemas := map[string]*Schema{
-		"Note":              {Name: "Note", Type: "object", Required: []string{"text"}},
-		"NoteRequest":       {Name: "NoteRequest", Type: "object"},
-		"CreateUserRequest": {Name: "CreateUserRequest", Type: "object"},
+		"Note":          {Name: "Note", Type: "object", Required: []string{"text"}},
+		"NoteRequest":   {Name: "NoteRequest", Type: "object"},
+		"DraftRequest":  {Name: "DraftRequest", Type: "object"},
+		"OrphanRequest": {Name: "OrphanRequest", Type: "object"},
+		"Legacy":        {Name: "Legacy", Type: "object"},
 	}
 	routes := []Route{
 		{
 			RequestBody: &Body{Schema: &Schema{Ref: "NoteRequest"}},
 			Responses:   []Response{{Body: &Body{Schema: &Schema{Ref: "Note"}}}},
 		},
-		{RequestBody: &Body{Schema: &Schema{Ref: "CreateUserRequest"}}},
+		{RequestBody: &Body{Schema: &Schema{Ref: "DraftRequest"}}},
 	}
-	p.reclaimGinRequestOnlySchemas(schemas, routes)
+	p.finalizeGinRequestSchemas(schemas, routes)
 	require.Contains(t, schemas, "Note")
 	require.Contains(t, schemas, "NoteRequest")
-	require.Contains(t, schemas, "CreateUser")
-	require.NotContains(t, schemas, "CreateUserRequest")
+	require.Contains(t, schemas, "Draft")
+	require.NotContains(t, schemas, "DraftRequest")
+	require.NotContains(t, schemas, "OrphanRequest")
+	require.Contains(t, schemas, "Legacy")
 	require.Equal(t, "NoteRequest", routes[0].RequestBody.Schema.Ref)
 	require.Equal(t, "Note", routes[0].Responses[0].Body.Schema.Ref)
-	require.Equal(t, "CreateUser", routes[1].RequestBody.Schema.Ref)
+	require.Equal(t, "Draft", routes[1].RequestBody.Schema.Ref)
+}
+
+func TestFinalizeGinRequestSchemasPreservesRealTypeRequest(t *testing.T) {
+	t.Parallel()
+	p := &Program{
+		schemaKeys: map[string]string{
+			"example.Forced":        "Forced",
+			"example.Forced#ginreq": "ForcedRequest",
+			"example.ForcedRequest": "ExampleForcedRequest",
+		},
+		schemaDisplay: map[string]string{
+			"example.Forced":        "Forced",
+			"example.ForcedRequest": "ForcedRequest",
+		},
+		ginRequestComps: map[string]ginRequestComp{
+			"ForcedRequest": {orig: "Forced", pkgPath: "example", key: "example.Forced"},
+		},
+	}
+	schemas := map[string]*Schema{
+		"Forced":               {Name: "Forced", Type: "object"},
+		"ForcedRequest":        {Name: "ForcedRequest", Type: "object", Required: []string{"title"}},
+		"ExampleForcedRequest": {Name: "ExampleForcedRequest", Type: "object", Required: []string{"mark"}},
+	}
+	routes := []Route{
+		{
+			RequestBody: &Body{Schema: &Schema{Ref: "ForcedRequest"}},
+			Responses:   []Response{{Body: &Body{Schema: &Schema{Ref: "Forced"}}}},
+		},
+		{Responses: []Response{{Body: &Body{Schema: &Schema{Ref: "ExampleForcedRequest"}}}}},
+	}
+	p.finalizeGinRequestSchemas(schemas, routes)
+	require.Contains(t, schemas, "Forced")
+	require.Contains(t, schemas, "ForcedRequest")
+	require.Equal(t, []string{"mark"}, schemas["ForcedRequest"].Required)
+	require.Equal(t, "Forced", routes[0].Responses[0].Body.Schema.Ref)
+	require.Equal(t, "ForcedRequest", routes[1].Responses[0].Body.Schema.Ref)
+	require.NotEqual(t, "ForcedRequest", routes[0].RequestBody.Schema.Ref)
+	require.Equal(t, []string{"title"}, schemas[routes[0].RequestBody.Schema.Ref].Required)
 }
 
 func TestSchemaStructGinRequestRequiredFromBinding(t *testing.T) {
@@ -589,8 +671,8 @@ func TestSchemaStructGinRequestRequiredFromBinding(t *testing.T) {
 	})
 	p := &Program{}
 	for _, tag := range []string{"json", "form", "xml", "yaml"} {
-		def := p.schemaStruct(st, "Note", map[string]*Schema{}, map[string]bool{}, tag, false, false, false)
-		req := p.schemaStruct(st, "Note", map[string]*Schema{}, map[string]bool{}, tag, false, false, true)
+		def := p.schemaStruct(st, "Note", map[string]*Schema{}, map[string]bool{}, tag, false, false, false, false)
+		req := p.schemaStruct(st, "Note", map[string]*Schema{}, map[string]bool{}, tag, false, false, true, false)
 		require.ElementsMatch(t, []string{"name", "hint"}, def.Required, tag)
 		require.ElementsMatch(t, []string{"name", "title"}, req.Required, tag)
 	}
@@ -611,8 +693,8 @@ func TestSchemaStructGinRequestEmbeddedBinding(t *testing.T) {
 
 	p := &Program{}
 	for _, tag := range []string{"yaml", "bson"} {
-		def := p.schemaStruct(envelope, "Envelope", map[string]*Schema{}, map[string]bool{}, tag, false, false, false)
-		req := p.schemaStruct(envelope, "Envelope", map[string]*Schema{}, map[string]bool{}, tag, false, false, true)
+		def := p.schemaStruct(envelope, "Envelope", map[string]*Schema{}, map[string]bool{}, tag, false, false, false, false)
+		req := p.schemaStruct(envelope, "Envelope", map[string]*Schema{}, map[string]bool{}, tag, false, false, true, false)
 		require.True(t, schemaHasProp(req, "code"), tag)
 		require.True(t, schemaHasProp(req, "meta"), tag)
 		require.Contains(t, def.Required, "code", tag)
@@ -620,6 +702,79 @@ func TestSchemaStructGinRequestEmbeddedBinding(t *testing.T) {
 		require.Contains(t, req.Required, "code", tag)
 		require.NotContains(t, req.Required, "meta", tag)
 	}
+}
+
+func TestSchemaStructGinSkipDiveAndStructRequired(t *testing.T) {
+	t.Parallel()
+	child := types.NewStruct([]*types.Var{
+		types.NewField(token.NoPos, nil, "Code", types.Typ[types.String], false),
+		types.NewField(token.NoPos, nil, "Meta", types.Typ[types.String], false),
+	}, []string{
+		`json:"code" binding:"required"`,
+		`json:"meta"`,
+	})
+	childNamed := types.NewNamed(types.NewTypeName(token.NoPos, nil, "Child", nil), child, nil)
+	meta := types.NewStruct([]*types.Var{
+		types.NewField(token.NoPos, nil, "Note", types.Typ[types.String], false),
+	}, []string{`json:"note"`})
+	metaNamed := types.NewNamed(types.NewTypeName(token.NoPos, nil, "Meta", nil), meta, nil)
+	st := types.NewStruct([]*types.Var{
+		types.NewField(token.NoPos, nil, "Skip", childNamed, false),
+		types.NewField(token.NoPos, nil, "Items", types.NewSlice(childNamed), false),
+		types.NewField(token.NoPos, nil, "Dived", types.NewSlice(childNamed), false),
+		types.NewField(token.NoPos, nil, "Child", childNamed, false),
+		types.NewField(token.NoPos, nil, "Meta", metaNamed, false),
+		types.NewField(token.NoPos, nil, "Ptr", types.NewPointer(childNamed), false),
+	}, []string{
+		`json:"skip" binding:"-"`,
+		`json:"items"`,
+		`json:"dived" binding:"dive"`,
+		`json:"child" binding:"required"`,
+		`json:"meta" binding:"required"`,
+		`json:"ptr" binding:"required"`,
+	})
+	p := &Program{}
+	schemas := map[string]*Schema{}
+	req := p.schemaStruct(st, "Review", schemas, map[string]bool{}, "json", false, false, true, false)
+	require.NotContains(t, req.Required, "skip")
+	require.NotContains(t, req.Required, "items")
+	require.NotContains(t, req.Required, "dived")
+	require.Contains(t, req.Required, "child")
+	require.NotContains(t, req.Required, "meta")
+	require.Contains(t, req.Required, "ptr")
+	skip := schemaPropByName(req, "skip")
+	require.NotNil(t, skip)
+	require.NotContains(t, skip.Required, "code")
+	items := schemaPropByName(req, "items")
+	require.NotNil(t, items)
+	require.NotNil(t, items.Items)
+	itemElem := items.Items
+	if itemElem.Ref != "" {
+		itemElem = schemas[itemElem.Ref]
+	}
+	require.NotNil(t, itemElem)
+	require.NotContains(t, itemElem.Required, "code")
+	dived := schemaPropByName(req, "dived")
+	require.NotNil(t, dived)
+	require.NotNil(t, dived.Items)
+	diveElem := dived.Items
+	if diveElem.Ref != "" {
+		diveElem = schemas[diveElem.Ref]
+	}
+	require.NotNil(t, diveElem)
+	require.Contains(t, diveElem.Required, "code")
+}
+
+func schemaPropByName(s *Schema, name string) *Schema {
+	if s == nil {
+		return nil
+	}
+	for _, p := range s.Properties {
+		if p.Name == name {
+			return p.Schema
+		}
+	}
+	return nil
 }
 
 func schemaHasProp(s *Schema, name string) bool {

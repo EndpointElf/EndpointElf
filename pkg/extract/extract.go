@@ -80,7 +80,7 @@ func (p *Program) Extract(opts Options) (*Spec, error) {
 		}
 	}
 
-	p.reclaimGinRequestOnlySchemas(schemas, routes)
+	p.finalizeGinRequestSchemas(schemas, routes)
 
 	deduped, mergeWarns := dedupRoutes(routes, schemas)
 	if len(mergeWarns) > 0 {

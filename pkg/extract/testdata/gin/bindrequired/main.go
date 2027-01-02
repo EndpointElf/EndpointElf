@@ -2,6 +2,7 @@ package main
 
 import (
 	"net/http"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/gin-gonic/gin/binding"
@@ -44,6 +45,37 @@ type Node struct {
 	Next  *Node  `json:"next,omitempty"`
 }
 
+// Draft is request-only. Body is optional on bind, so the component keeps
+// the original name instead of DraftRequest.
+type Draft struct {
+	Body string `json:"body"`
+}
+
+// ForcedRequest is a real type whose name matches the synthetic suffix
+// that dual-use Forced would otherwise take.
+type ForcedRequest struct {
+	Mark string `json:"mark"`
+}
+
+type Meta struct {
+	Note string `json:"note"`
+}
+
+type Review struct {
+	Name  string    `json:"name" binding:"omitnil,required"`
+	Skip  Child     `json:"skip" binding:"-"`
+	Items []Child   `json:"items"`
+	Dived []Child   `json:"dived" binding:"dive"`
+	Child Child     `json:"child" binding:"required"`
+	Meta  Meta      `json:"meta" binding:"required"`
+	Ptr   *Child    `json:"ptr" binding:"required"`
+	At    time.Time `json:"at" binding:"required"`
+}
+
+type BSONForced struct {
+	Title string `bson:"title,omitempty" json:"title,omitempty" binding:"required"`
+}
+
 func main() {
 	r := gin.New()
 	r.POST("/note", note)
@@ -57,6 +89,10 @@ func main() {
 	r.POST("/toml", tomlNote)
 	r.POST("/bson", bsonNote)
 	r.POST("/negotiate", negotiateNote)
+	r.POST("/draft", draft)
+	r.GET("/forced-request", forcedRequest)
+	r.POST("/review", review)
+	r.POST("/bson-forced", bsonForced)
 }
 
 func note(c *gin.Context) {
@@ -123,4 +159,26 @@ func negotiateNote(c *gin.Context) {
 	var in Note
 	_ = c.ShouldBind(&in)
 	c.JSON(http.StatusOK, in)
+}
+
+func draft(c *gin.Context) {
+	var in Draft
+	_ = c.ShouldBindJSON(&in)
+	c.Status(http.StatusOK)
+}
+
+func forcedRequest(c *gin.Context) {
+	c.JSON(http.StatusOK, ForcedRequest{Mark: "x"})
+}
+
+func review(c *gin.Context) {
+	var in Review
+	_ = c.ShouldBindJSON(&in)
+	c.Status(http.StatusOK)
+}
+
+func bsonForced(c *gin.Context) {
+	var in BSONForced
+	_ = c.MustBindWith(&in, binding.BSON)
+	c.Status(http.StatusOK)
 }
