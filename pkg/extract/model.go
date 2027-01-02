@@ -75,6 +75,15 @@ type Param struct {
 	Schema   *Schema
 	Pattern  string
 	Example  string
+	// queryInferred is true when Required was set by a missing/empty query
+	// reject in this PR's analysis. Merge drops that flag when another
+	// mechanism already required the parameter, so later stripping of
+	// inferred requiredness leaves gin/gorilla required flags intact.
+	queryInferred bool
+	// formInferred is true when requiredness depends only on FormValue.
+	// Direct Query.Get evidence clears this so POST does not drop it.
+	// finishRoute keeps form-only parameters required only on GET/HEAD.
+	formInferred bool
 }
 
 // Body is a request or response payload.

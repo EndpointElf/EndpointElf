@@ -48,6 +48,7 @@ func (info *handlerInfo) mergeSecurityProvenance(src handlerInfo) {
 }
 
 func finishRoute(r Route, info handlerInfo) Route {
+	r.Params = applyFormQueryRequired(r.Params, r.Method)
 	applyAuthSecurity(&r, info)
 	return r
 }

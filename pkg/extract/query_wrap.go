@@ -624,6 +624,7 @@ func (in *inspector) seedQueryReceiver(child *inspector, h resolvedHandler, call
 	}
 	if in.isQueryValues(recvExpr) {
 		child.queryVars[recv] = true
+		in.seedQueryValuesDirty(child, recvExpr)
 	} else if in.isTrackedURL(recvExpr) {
 		child.urlVars[recv] = true
 	} else if in.isTrackedRequest(recvExpr) || in.isHTTPContextExpr(recvExpr) {

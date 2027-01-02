@@ -341,6 +341,9 @@ func (p *Program) applyGinHandlersFilter(pkg *packages.Package, handlers []ast.E
 	last := handlers[len(handlers)-1]
 	info := p.inspectHandlerFilterIn(p.exprPkg(pkg, last), last, schemas, filterMethod, method)
 	info.params = mergeParams(mwInfo.params, info.params)
+	if len(handlers) > 1 {
+		info.params = clearInferredQueryRequired(info.params)
+	}
 	info.responses = mergeResponses(mwInfo.responses, info.responses, schemas)
 	info.auth.merge(mwInfo.auth)
 	info.mergeSecurityProvenance(mwInfo)

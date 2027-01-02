@@ -640,7 +640,7 @@ func (in *inspector) applyBodyHelperResult(call *ast.CallExpr, res bodyHelperRes
 	}
 	// Documented helper params stay, but unused nested-closure headers
 	// must not be promoted to request-path provenance.
-	in.params = mergeParams(in.params, res.params)
+	in.mergeHelperParams(res.params)
 	in.onPathHeaders = mergeHeaderNames(in.onPathHeaders, res.onPathHeaders)
 	if res.unknownStatus {
 		in.unknownStatus = true

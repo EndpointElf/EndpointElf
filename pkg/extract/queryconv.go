@@ -133,61 +133,101 @@ func (in *inspector) noteQueryParamConv(name, typ string) {
 	}
 }
 
+type queryReqSrc uint8
+
+const (
+	queryReqSrcOther queryReqSrc = iota
+	queryReqSrcQuery
+	queryReqSrcForm
+)
+
+type queryValueBind struct {
+	name string
+	src  queryReqSrc
+}
+
 func (in *inspector) queryValueName(expr ast.Expr) (string, bool) {
-	if expr == nil {
+	b, ok := in.queryValueBindOf(expr)
+	if !ok || b.name == "" {
 		return "", false
 	}
+	return b.name, true
+}
+
+func (in *inspector) queryValueBindOf(expr ast.Expr) (queryValueBind, bool) {
+	if expr == nil {
+		return queryValueBind{}, false
+	}
 	expr = unparen(expr)
-	if name, ok := in.queryValueIdent(expr); ok {
-		return name, true
+	if b, ok := in.queryValueIdent(expr); ok {
+		return b, true
 	}
 	call, ok := expr.(*ast.CallExpr)
 	if !ok {
-		return "", false
+		return queryValueBind{}, false
 	}
 	sc := in.p.resolveCall(in.pkg, call)
+	if in.p.callIs(in.pkg, call, sc, pkgStrings, "TrimSpace") && len(sc.Args) >= 1 {
+		return in.queryValueBindOf(sc.Args[0])
+	}
 	if len(sc.Args) < 1 {
-		return "", false
+		return queryValueBind{}, false
 	}
 	name, ok := in.queryArgString(sc.Args[0])
 	if !ok || name == "" {
-		return "", false
+		return queryValueBind{}, false
 	}
 	if sc.Name == "Get" && in.isQueryValues(sc.RecvExpr) {
-		return name, true
+		src := queryReqSrcOther
+		if in.isNetURLValuesMethod(call, sc) && !in.queryValuesMutated(sc.RecvExpr) {
+			src = queryReqSrcQuery
+		}
+		return queryValueBind{name: name, src: src}, true
 	}
-	if (sc.Name == "FormValue" || sc.Name == "PostFormValue") && in.isRequestIdent(sc.RecvExpr) {
-		return name, true
+	if sc.Name == "FormValue" && in.isRequestIdent(sc.RecvExpr) {
+		return queryValueBind{name: name, src: queryReqSrcForm}, true
 	}
-	if (sc.Name == "Query" || sc.Name == "DefaultQuery" || sc.Name == "GetQuery") && in.isGinContext(sc.RecvExpr) {
-		return name, true
+	if sc.Name == "PostFormValue" && in.isRequestIdent(sc.RecvExpr) {
+		return queryValueBind{name: name, src: queryReqSrcOther}, true
 	}
-	return "", false
+	if (sc.Name == "Query" || sc.Name == "GetQuery") && in.isGinContext(sc.RecvExpr) {
+		return queryValueBind{name: name, src: queryReqSrcQuery}, true
+	}
+	if sc.Name == "DefaultQuery" && in.isGinContext(sc.RecvExpr) {
+		src := queryReqSrcOther
+		if len(sc.Args) >= 2 {
+			if def, ok := in.stringValue(sc.Args[1]); ok && def == "" {
+				src = queryReqSrcQuery
+			}
+		}
+		return queryValueBind{name: name, src: src}, true
+	}
+	return queryValueBind{}, false
 }
 
-func (in *inspector) queryValueIdent(expr ast.Expr) (string, bool) {
+func (in *inspector) queryValueIdent(expr ast.Expr) (queryValueBind, bool) {
 	ident, ok := unparen(expr).(*ast.Ident)
 	if !ok || ident.Name == "" || ident.Name == "_" {
-		return "", false
+		return queryValueBind{}, false
 	}
 	if in.queryValueVars == nil || in.pkg == nil || in.pkg.TypesInfo == nil {
-		return "", false
+		return queryValueBind{}, false
 	}
 	obj := in.pkg.TypesInfo.ObjectOf(ident)
 	if obj == nil {
-		return "", false
+		return queryValueBind{}, false
 	}
-	name, ok := in.queryValueVars[obj]
-	if !ok || name == "" {
-		return "", false
+	b, ok := in.queryValueVars[obj]
+	if !ok || b.name == "" {
+		return queryValueBind{}, false
 	}
-	return name, true
+	return b, true
 }
 
 type queryValueVarUpdate struct {
 	obj  types.Object
 	ok   bool
-	name string
+	bind queryValueBind
 }
 
 func (in *inspector) classifyQueryValueVar(ident *ast.Ident, rhs ast.Expr, op token.Token) (queryValueVarUpdate, bool) {
@@ -201,27 +241,27 @@ func (in *inspector) classifyQueryValueVar(ident *ast.Ident, rhs ast.Expr, op to
 	if op != token.ASSIGN && op != token.DEFINE {
 		return queryValueVarUpdate{obj: obj}, true
 	}
-	if name, ok := in.queryValueName(rhs); ok {
-		return queryValueVarUpdate{obj: obj, ok: true, name: name}, true
+	if b, ok := in.queryValueBindOf(rhs); ok {
+		return queryValueVarUpdate{obj: obj, ok: true, bind: b}, true
 	}
 	return queryValueVarUpdate{obj: obj}, true
 }
 
-func (in *inspector) applyQueryValueVar(obj types.Object, ok bool, name string) {
-	if obj == nil {
+func (in *inspector) applyQueryValueVar(u queryValueVarUpdate) {
+	if u.obj == nil {
 		return
 	}
 	if in.queryValueVars == nil {
-		if !ok || name == "" {
+		if !u.ok || u.bind.name == "" {
 			return
 		}
-		in.queryValueVars = map[types.Object]string{}
+		in.queryValueVars = map[types.Object]queryValueBind{}
 	}
-	if !ok || name == "" {
-		delete(in.queryValueVars, obj)
+	if !u.ok || u.bind.name == "" {
+		delete(in.queryValueVars, u.obj)
 		return
 	}
-	in.queryValueVars[obj] = name
+	in.queryValueVars[u.obj] = u.bind
 }
 
 func (in *inspector) invalidateQueryValueVar(expr ast.Expr) {
@@ -236,17 +276,118 @@ func (in *inspector) invalidateQueryValueVar(expr ast.Expr) {
 	delete(in.queryValueVars, obj)
 }
 
-func joinQueryValueVars(a, b map[types.Object]string) map[types.Object]string {
+func (in *inspector) invalidateCapturedQueryValues(lit *ast.FuncLit) {
+	if lit == nil || lit.Body == nil {
+		return
+	}
+	ast.Inspect(lit.Body, func(n ast.Node) bool {
+		if n == nil {
+			return false
+		}
+		switch e := n.(type) {
+		case *ast.AssignStmt:
+			for _, lhs := range e.Lhs {
+				in.invalidateQueryValueVar(lhs)
+				in.noteQueryIndexMutation(lhs)
+			}
+		case *ast.UnaryExpr:
+			if e.Op == token.AND {
+				in.invalidateQueryValueVar(e.X)
+			}
+		case *ast.CallExpr:
+			if in.p == nil {
+				break
+			}
+			sc := in.p.resolveCall(in.pkg, e)
+			if (sc.Name == "Set" || sc.Name == "Add" || sc.Name == "Del") && in.isQueryValues(sc.RecvExpr) {
+				in.noteQueryValuesMutation(sc.RecvExpr)
+			}
+		}
+		return true
+	})
+}
+
+func (in *inspector) invalidateCapturedQueryCall(call *ast.CallExpr) {
+	if call == nil {
+		return
+	}
+	fun := unparen(call.Fun)
+	if lit, ok := fun.(*ast.FuncLit); ok {
+		in.invalidateCapturedQueryValues(lit)
+		return
+	}
+	id, ok := fun.(*ast.Ident)
+	if !ok || in.pkg == nil || in.pkg.TypesInfo == nil || in.p == nil {
+		return
+	}
+	lit := in.p.uniqueLocalFuncLit(in.pkg, in.pkg.TypesInfo.ObjectOf(id))
+	if lit != nil {
+		in.invalidateCapturedQueryValues(lit)
+	}
+}
+
+func (in *inspector) markQueryValuesDirty() {
+	in.queryValuesDirty = true
+}
+
+func (in *inspector) queryValuesMutated(expr ast.Expr) bool {
+	if !in.queryValuesDirty {
+		return false
+	}
+	return !in.isRequestQuery(expr)
+}
+
+func (in *inspector) noteQueryValuesMutation(expr ast.Expr) {
+	if expr == nil || in.isRequestQuery(expr) || !in.isQueryValues(expr) {
+		return
+	}
+	in.markQueryValuesDirty()
+}
+
+func (in *inspector) seedQueryValuesDirty(child *inspector, expr ast.Expr) {
+	if child == nil || !in.queryValuesMutated(expr) {
+		return
+	}
+	child.queryValuesDirty = true
+}
+
+func (in *inspector) noteQueryIndexMutation(lhs ast.Expr) {
+	idx, ok := unparen(lhs).(*ast.IndexExpr)
+	if !ok {
+		return
+	}
+	in.noteQueryValuesMutation(idx.X)
+}
+
+func joinQueryValueVars(a, b map[types.Object]queryValueBind) map[types.Object]queryValueBind {
 	if a == nil || b == nil {
 		return nil
 	}
-	out := map[types.Object]string{}
+	out := map[types.Object]queryValueBind{}
 	for k, va := range a {
 		vb, ok := b[k]
-		if !ok || va == "" || va != vb {
+		if !ok || va.name == "" || va.name != vb.name {
 			continue
 		}
-		out[k] = va
+		bind := va
+		if va.src != vb.src {
+			bind.src = queryReqSrcOther
+		}
+		out[k] = bind
+	}
+	return out
+}
+
+func cloneQueryValueVars(m map[types.Object]queryValueBind) map[types.Object]queryValueBind {
+	if m == nil {
+		return nil
+	}
+	out := make(map[types.Object]queryValueBind, len(m))
+	for k, v := range m {
+		if v.name == "" {
+			continue
+		}
+		out[k] = v
 	}
 	return out
 }
@@ -269,13 +410,13 @@ func (in *inspector) seedQueryValueArgs(child *inspector, h resolvedHandler, cal
 		if objs[i] == nil || mapped[i] == nil {
 			continue
 		}
-		name, ok := in.queryValueName(mapped[i])
-		if !ok || name == "" {
+		b, ok := in.queryValueBindOf(mapped[i])
+		if !ok || b.name == "" {
 			continue
 		}
 		if child.queryValueVars == nil {
-			child.queryValueVars = map[types.Object]string{}
+			child.queryValueVars = map[types.Object]queryValueBind{}
 		}
-		child.queryValueVars[objs[i]] = name
+		child.queryValueVars[objs[i]] = b
 	}
 }
