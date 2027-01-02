@@ -8,11 +8,12 @@ import (
 // component targets. Wrappers and containers are copied when they still share
 // pointers with an input document so neither input is mutated. Schema cycles
 // are preserved.
-func rebindLocalComponentRefs(doc *openapi3.T) {
+func rebindLocalComponentRefs(doc *openapi3.T, origins *paramRefOrigins) {
 	if doc == nil || doc.Components == nil {
 		return
 	}
 	w := newComponentRebinder(doc.Components)
+	w.origins = origins
 	comps, compsChanged := w.components(doc.Components)
 	if compsChanged {
 		doc.Components = comps
@@ -44,6 +45,7 @@ func rebindLocalComponentRefs(doc *openapi3.T) {
 
 type componentRebinder struct {
 	comps        *openapi3.Components
+	origins      *paramRefOrigins
 	seenSchema   map[*openapi3.Schema]*openapi3.Schema
 	walking      map[*openapi3.Schema]struct{}
 	seenPathItem map[*openapi3.PathItem]*openapi3.PathItem
@@ -204,9 +206,7 @@ func (w *componentRebinder) schemaRef(in *openapi3.SchemaRef) (*openapi3.SchemaR
 				want = copied
 			}
 			if in.Value != want {
-				out := *in
-				out.Value = want
-				return &out, true
+				return w.copySchemaRef(in, want), true
 			}
 		}
 		return in, false
@@ -215,9 +215,17 @@ func (w *componentRebinder) schemaRef(in *openapi3.SchemaRef) (*openapi3.SchemaR
 	if !valChanged {
 		return in, false
 	}
+	return w.copySchemaRef(in, nextVal), true
+}
+
+func (w *componentRebinder) copySchemaRef(in *openapi3.SchemaRef, value *openapi3.Schema) *openapi3.SchemaRef {
 	out := *in
-	out.Value = nextVal
-	return &out, true
+	out.Value = value
+	cp := &out
+	if w != nil {
+		w.origins.adoptSchema(in, cp)
+	}
+	return cp
 }
 
 func (w *componentRebinder) schema(in *openapi3.Schema) (*openapi3.Schema, bool) {
@@ -402,9 +410,17 @@ func (w *componentRebinder) parameterRef(in *openapi3.ParameterRef) (*openapi3.P
 	if !valChanged {
 		return in, false
 	}
+	return w.copyParameterRef(in, nextVal), true
+}
+
+func (w *componentRebinder) copyParameterRef(in *openapi3.ParameterRef, value *openapi3.Parameter) *openapi3.ParameterRef {
 	out := *in
-	out.Value = nextVal
-	return &out, true
+	out.Value = value
+	cp := &out
+	if w != nil {
+		w.origins.adoptParam(in, cp)
+	}
+	return cp
 }
 
 func (w *componentRebinder) parameter(in *openapi3.Parameter) (*openapi3.Parameter, bool) {
