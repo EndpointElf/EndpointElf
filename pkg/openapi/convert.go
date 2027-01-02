@@ -42,8 +42,9 @@ func (c *converter) paths(paths *openapi3.Paths) *openapi3.Paths {
 	if paths == nil {
 		return nil
 	}
-	out := openapi3.NewPaths()
-	for _, k := range paths.Keys() {
+	out := openapi3.NewPathsWithCapacity(paths.Len())
+	out.Origin = cloneOrigin(paths.Origin)
+	for _, k := range pathKeysInOrder(paths) {
 		out.Set(k, c.pathItem(paths.Value(k)))
 	}
 	return out

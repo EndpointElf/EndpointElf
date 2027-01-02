@@ -3,6 +3,12 @@ info:
   title: merge
   version: 1.0.0
 paths:
+  /zebra:
+    get:
+      operationId: getZebra
+      responses:
+        "200":
+          description: Hand-documented route kept from the base spec
   "/items/{id}":
     get:
       operationId: getItemsId
@@ -28,6 +34,12 @@ paths:
                 $ref: "#/components/schemas/Item"
         "400":
           description: Bad Request
+  /alpha:
+    get:
+      operationId: getAlpha
+      responses:
+        "200":
+          description: OK
 components:
   schemas:
     Item:

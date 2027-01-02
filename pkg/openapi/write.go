@@ -217,12 +217,7 @@ func pathsNode(paths *openapi3.Paths) *yaml.Node {
 	if paths == nil {
 		return n
 	}
-	keys := make([]string, 0, paths.Len())
-	for k := range paths.Map() {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	for _, k := range keys {
+	for _, k := range pathKeysInOrder(paths) {
 		put(n, k, pathItemNode(paths.Value(k)))
 	}
 	return n

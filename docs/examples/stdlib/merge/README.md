@@ -1,6 +1,6 @@
 ## Merge into an existing spec (stdlib)
 
-Hand-edited parameter descriptions, examples, and extra response headers stay on matching generated operations. A generated `Content-Type` response header is not added when the base response already exists; the media type is already in `response.content`.
+Hand-edited parameter descriptions, examples, and extra response headers stay on matching generated operations. A generated `Content-Type` response header is not added when the base response already exists; the media type is already in `response.content`. Existing paths stay in base document order (`/zebra` before `/items/{id}`); newly discovered routes such as `/alpha` are appended.
 
 From this directory:
 
@@ -30,7 +30,12 @@ type Item struct {
 func main() {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /items/{id}", getItem)
+	mux.HandleFunc("GET /alpha", getAlpha)
 	http.ListenAndServe(":8080", mux)
+}
+
+func getAlpha(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusOK)
 }
 
 func getItem(w http.ResponseWriter, r *http.Request) {
@@ -47,7 +52,7 @@ func getItem(w http.ResponseWriter, r *http.Request) {
 
 ### Existing spec (`base.yaml`)
 
-The path parameter is documented with a description, a parameter-level example, and a schema example. The `200` response has an `X-Total-Count` header and no `Content-Type` header.
+`/zebra` is listed before `/items/{id}` so the base order is not alphabetical. The path parameter is documented with a description, a parameter-level example, and a schema example. The `200` response has an `X-Total-Count` header and no `Content-Type` header.
 
 ```yaml
 openapi: 3.0.3
@@ -55,6 +60,12 @@ info:
   title: merge
   version: 1.0.0
 paths:
+  /zebra:
+    get:
+      operationId: getZebra
+      responses:
+        "200":
+          description: Hand-documented route kept from the base spec
   "/items/{id}":
     get:
       operationId: getItemsId
@@ -96,7 +107,7 @@ components:
 
 ### Merged result (`merged.yaml`)
 
-The generated `id` parameter does not replace the documented one. `X-Total-Count` stays; generated `Content-Type` is not added on the existing `200` response.
+The generated `id` parameter does not replace the documented one. `X-Total-Count` stays; generated `Content-Type` is not added on the existing `200` response. `/zebra` stays first, `/items/{id}` stays second, and generated `/alpha` is appended.
 
 ```yaml
 openapi: 3.0.3
@@ -104,6 +115,12 @@ info:
   title: merge
   version: 1.0.0
 paths:
+  /zebra:
+    get:
+      operationId: getZebra
+      responses:
+        "200":
+          description: Hand-documented route kept from the base spec
   "/items/{id}":
     get:
       operationId: getItemsId
@@ -129,6 +146,12 @@ paths:
                 $ref: "#/components/schemas/Item"
         "400":
           description: Bad Request
+  /alpha:
+    get:
+      operationId: getAlpha
+      responses:
+        "200":
+          description: OK
 components:
   schemas:
     Item:

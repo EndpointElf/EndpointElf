@@ -39,7 +39,65 @@ func FromReader(r io.Reader) (*openapi3.T, error) {
 	if err != nil {
 		return nil, fmt.Errorf("reading openapi document: %w", err)
 	}
+	attachPathKeyOrder(doc, pathKeysFromDocumentBytes(data))
 	return doc, nil
+}
+
+// pathKeysFromDocumentBytes returns paths-object keys in YAML (or JSON-as-YAML)
+// source order. kin-openapi Paths.Keys is sorted, so load-time order is stored
+// separately and used when merging and serializing.
+func pathKeysFromDocumentBytes(data []byte) []string {
+	var doc yaml.Node
+	if err := yaml.Unmarshal(data, &doc); err != nil {
+		return nil
+	}
+	root := yamlRootMapping(&doc)
+	if root == nil {
+		return nil
+	}
+	fields := resolveYAMLMapping(root, map[*yaml.Node]struct{}{})
+	if fields == nil {
+		return nil
+	}
+	return yamlMappingKeysInOrder(fields["paths"])
+}
+
+func yamlMappingKeysInOrder(n *yaml.Node) []string {
+	n = resolveYAMLAlias(n, nil)
+	if n == nil || n.Kind != yaml.MappingNode {
+		return nil
+	}
+	var keys []string
+	seen := map[string]struct{}{}
+	seenNodes := map[*yaml.Node]struct{}{}
+	var walk func(*yaml.Node)
+	walk = func(node *yaml.Node) {
+		node = resolveYAMLAlias(node, nil)
+		if node == nil || node.Kind != yaml.MappingNode {
+			return
+		}
+		if _, ok := seenNodes[node]; ok {
+			return
+		}
+		seenNodes[node] = struct{}{}
+		for i := 0; i+1 < len(node.Content); i += 2 {
+			key := resolveYAMLAlias(node.Content[i], nil)
+			if isYAMLMergeKey(key) {
+				walk(node.Content[i+1])
+				continue
+			}
+			if key == nil || key.Kind != yaml.ScalarNode || key.Value == "" {
+				continue
+			}
+			if _, ok := seen[key.Value]; ok {
+				continue
+			}
+			seen[key.Value] = struct{}{}
+			keys = append(keys, key.Value)
+		}
+	}
+	walk(n)
+	return keys
 }
 
 // rejectSwagger20Document fails when data is a Swagger 2.0 document, identified

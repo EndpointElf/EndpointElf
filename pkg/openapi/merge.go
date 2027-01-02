@@ -50,6 +50,11 @@ import (
 // mergeSchemaRef. Inputs are not mutated.
 //
 // Paths that exist only in base are kept. Generated paths are added or updated.
+// Existing paths stay in the order they appear in the base document; newly
+// discovered generated paths are appended in generated order. Equivalent path
+// templates with different parameter names occupy the base path's position
+// under the generated template key. YAML serializes PathItem methods in a
+// fixed OpenAPI 3.0 field order.
 //
 // Non-empty operationIds are then made unique. Operations whose operationId
 // is preserved from base keep that id over a colliding generated operation,
@@ -180,6 +185,7 @@ func MergePreserving(base, generated *openapi3.T) *openapi3.T {
 		origin: baseOrigins,
 		paths:  remaps,
 	})
+	applyMergedPathKeyOrder(base.Paths, generated.Paths, out.Paths)
 	return &out
 }
 
