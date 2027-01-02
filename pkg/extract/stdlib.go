@@ -2034,39 +2034,135 @@ func (w *constructorWalker) walkLoopBody(body *ast.BlockStmt, env constructorEnv
 // summarizeSuppressedLoop is a linear, non-recursing over-approximation of a
 // nested loop whose full revisit was skipped because an outer loop is already
 // in a repass. Nested loops stay O(D^2) instead of O(2^D).
+// Assignments on terminating paths are applied only for markReturn; they are
+// not unioned into the loop-exit environment.
 func (w *constructorWalker) summarizeSuppressedLoop(body *ast.BlockStmt, entryEnv, postEnv constructorEnv) constructorEnv {
 	summary := w.mergeEnv(entryEnv, postEnv)
 	if w == nil || body == nil {
 		return summary
 	}
-	ast.Inspect(body, func(n ast.Node) bool {
-		if n == nil {
+	env := cloneConstructorEnv(summary)
+	if env == nil {
+		env = constructorEnv{}
+	}
+	var breaks, continues []constructorEnv
+	allRet := w.summarizeLoopStmts(body.List, env, &breaks, &continues)
+	joined := w.mergeEnv(w.mergeEnvs(breaks...), w.mergeEnvs(continues...))
+	if !allRet {
+		joined = w.mergeEnv(joined, env)
+	}
+	return joined
+}
+
+func (w *constructorWalker) summarizeLoopStmts(stmts []ast.Stmt, env constructorEnv, breaks, continues *[]constructorEnv) bool {
+	for _, stmt := range stmts {
+		if w.summarizeLoopStmt(stmt, env, breaks, continues) {
+			return true
+		}
+	}
+	return false
+}
+
+func (w *constructorWalker) summarizeLoopStmt(stmt ast.Stmt, env constructorEnv, breaks, continues *[]constructorEnv) bool {
+	if stmt == nil {
+		return false
+	}
+	switch s := stmt.(type) {
+	case *ast.AssignStmt:
+		w.applyAssign(s, env, true)
+	case *ast.DeclStmt:
+		w.applyDecl(s, env, true)
+	case *ast.ReturnStmt:
+		w.markReturn(s, env)
+		return true
+	case *ast.BlockStmt:
+		return w.summarizeLoopStmts(s.List, env, breaks, continues)
+	case *ast.LabeledStmt:
+		return w.summarizeLoopStmt(s.Stmt, env, breaks, continues)
+	case *ast.BranchStmt:
+		if s.Tok == token.BREAK && s.Label == nil && breaks != nil {
+			*breaks = append(*breaks, cloneConstructorEnv(env))
+			return true
+		}
+		if s.Tok == token.CONTINUE && s.Label == nil && continues != nil {
+			*continues = append(*continues, cloneConstructorEnv(env))
+			return true
+		}
+	case *ast.IfStmt:
+		if s.Init != nil && w.summarizeLoopStmt(s.Init, env, breaks, continues) {
+			return true
+		}
+		thenEnv := cloneConstructorEnv(env)
+		thenRet := false
+		if s.Body != nil {
+			thenRet = w.summarizeLoopStmts(s.Body.List, thenEnv, breaks, continues)
+		}
+		elseEnv := cloneConstructorEnv(env)
+		elseRet := false
+		if s.Else != nil {
+			elseRet = w.summarizeLoopStmt(s.Else, elseEnv, breaks, continues)
+		}
+		if thenRet && elseRet {
+			return true
+		}
+		switch {
+		case thenRet:
+			replaceConstructorEnv(env, elseEnv)
+		case elseRet:
+			replaceConstructorEnv(env, thenEnv)
+		default:
+			replaceConstructorEnv(env, w.mergeEnv(thenEnv, elseEnv))
+		}
+	case *ast.ForStmt:
+		if s.Init != nil && w.summarizeLoopStmt(s.Init, env, breaks, continues) {
+			return true
+		}
+		w.summarizeNestedLoop(s.Body, env)
+	case *ast.RangeStmt:
+		w.summarizeNestedLoop(s.Body, env)
+	default:
+		w.summarizeLoopFallback(s, env)
+	}
+	return false
+}
+
+func (w *constructorWalker) summarizeNestedLoop(body *ast.BlockStmt, env constructorEnv) {
+	if body == nil {
+		return
+	}
+	nested := cloneConstructorEnv(env)
+	if nested == nil {
+		nested = constructorEnv{}
+	}
+	var br, cont []constructorEnv
+	allRet := w.summarizeLoopStmts(body.List, nested, &br, &cont)
+	joined := cloneConstructorEnv(env)
+	if !allRet {
+		joined = w.mergeEnv(joined, nested)
+	}
+	joined = w.mergeEnv(joined, w.mergeEnvs(br...))
+	joined = w.mergeEnv(joined, w.mergeEnvs(cont...))
+	replaceConstructorEnv(env, joined)
+}
+
+func (w *constructorWalker) summarizeLoopFallback(n ast.Node, env constructorEnv) {
+	ast.Inspect(n, func(x ast.Node) bool {
+		if x == nil {
 			return false
 		}
-		if _, ok := n.(*ast.FuncLit); ok {
+		if _, ok := x.(*ast.FuncLit); ok {
 			return false
 		}
-		switch s := n.(type) {
+		switch s := x.(type) {
 		case *ast.AssignStmt:
-			w.applyAssign(s, summary, true)
+			w.applyAssign(s, env, true)
 		case *ast.DeclStmt:
-			w.applyDecl(s, summary, true)
+			w.applyDecl(s, env, true)
+		case *ast.ReturnStmt:
+			w.markReturn(s, env)
 		}
 		return true
 	})
-	ast.Inspect(body, func(n ast.Node) bool {
-		if n == nil {
-			return false
-		}
-		if _, ok := n.(*ast.FuncLit); ok {
-			return false
-		}
-		if s, ok := n.(*ast.ReturnStmt); ok {
-			w.markReturn(s, summary)
-		}
-		return true
-	})
-	return summary
 }
 
 func containsLoopExitBranch(node ast.Node) bool {
